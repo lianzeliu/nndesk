@@ -42,6 +42,9 @@ enum SaveScope {
     Full,
     Details,
     Ensure,
+    /// 账号同步写入：与 `Details` 一样不覆盖页签/快速启动应用，但
+    /// `custom_alias` 以传入值为准（含 `None` 清空），不做旧值兜底。
+    CloudSync,
 }
 
 /// SQLite 设备簿仓储适配器，内部以互斥连接封装并在 Tokio 阻塞池中执行磁盘事务。
@@ -74,6 +77,16 @@ impl SqliteDeviceRepository {
             db_path,
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// 保存账号同步合并后的设备资料：`custom_alias` 以服务端同步结果为准，
+    /// 服务端已清除 ID（`None`）时本地旧 ID 一并清空。仅供账号同步集内设备
+    /// 调用；普通资料保存仍保留本地 alias，避免「其他设备」保存的 ID 被
+    /// 无关的资料刷新误删。
+    pub async fn save_cloud_synced_device_details(&self, device: &Device) -> Result<(), AppError> {
+        self.save_scoped(device, SaveScope::CloudSync)
+            .await
+            .map(|_| ())
     }
 
     /// 返回当前数据库文件路径，供诊断与测试核对隔离目录。
@@ -355,7 +368,8 @@ impl SqliteDeviceRepository {
                     default_profile_json = excluded.default_profile_json,
                     notes = excluded.notes,
                     last_app_tab = CASE WHEN ?18 THEN excluded.last_app_tab ELSE devices.last_app_tab END,
-                    custom_alias = COALESCE(excluded.custom_alias, devices.custom_alias)",
+                    custom_alias = CASE WHEN ?20 THEN excluded.custom_alias
+                                        ELSE COALESCE(excluded.custom_alias, devices.custom_alias) END",
                 params![
                     device.id.to_string(),
                     device.name,
@@ -376,6 +390,7 @@ impl SqliteDeviceRepository {
                     device.last_app_tab.as_str(),
                     scope == SaveScope::Full,
                     device.custom_alias,
+                    scope == SaveScope::CloudSync,
                 ],
             );
             if let Err(err) = upsert_result {
@@ -418,7 +433,7 @@ impl SqliteDeviceRepository {
                 }
             }
 
-            if scope != SaveScope::Details {
+            if scope != SaveScope::Details && scope != SaveScope::CloudSync {
                 tx.execute("DELETE FROM device_quick_apps WHERE device_id = ?1", [&device_id_str])
                     .map_err(|err| InfraError::database("清理旧快速启动应用", err.to_string()))?;
                 for app in &device.quick_apps {

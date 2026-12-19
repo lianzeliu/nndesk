@@ -376,3 +376,46 @@ async fn sqlite_roundtrips_and_cascade_deletes_device_quick_apps() -> TestResult
     assert_eq!(remaining_apps, 0);
     Ok(())
 }
+
+/// 验证自定义 ID 的两种保存语义：普通资料保存不误删本地 alias（保护
+/// 「其他设备」保存的 ID），账号同步保存以服务端为准、服务端清空时本地
+/// 旧 ID 一并清掉（ID 清除后另一端不再显示旧 ID）。
+#[tokio::test]
+async fn sqlite_cloud_sync_clears_alias_but_details_save_preserves_it() -> TestResult {
+    let dir = tempdir()?;
+    let db_path = dir.path().join("devices.sqlite");
+    let repo = SqliteDeviceRepository::open(&db_path)?;
+
+    let now = Utc::now().trunc_subsecs(3);
+    let ep = endpoint("node-alias-0011223344")?;
+    let mut device = Device::new("家里电脑", ep, DeviceOs::Windows, now)?;
+    device.custom_alias = Some("jiali2".to_owned());
+    repo.save_device_details(&device).await?;
+
+    // 普通资料刷新传入 None 不得清掉本地 alias。
+    device.custom_alias = None;
+    repo.save_device_details(&device).await?;
+    let loaded = repo
+        .get_device(device.id)
+        .await?
+        .ok_or("普通保存后应可读取设备")?;
+    assert_eq!(loaded.custom_alias.as_deref(), Some("jiali2"));
+
+    // 账号同步传入 None（服务端已清除 ID）必须清掉本地旧 ID。
+    repo.save_cloud_synced_device_details(&device).await?;
+    let loaded = repo
+        .get_device(device.id)
+        .await?
+        .ok_or("账号同步保存后应可读取设备")?;
+    assert_eq!(loaded.custom_alias, None);
+
+    // 账号同步传入新 ID 时正常写入。
+    device.custom_alias = Some("jiali3".to_owned());
+    repo.save_cloud_synced_device_details(&device).await?;
+    let loaded = repo
+        .get_device(device.id)
+        .await?
+        .ok_or("账号同步写入新 ID 后应可读取设备")?;
+    assert_eq!(loaded.custom_alias.as_deref(), Some("jiali3"));
+    Ok(())
+}

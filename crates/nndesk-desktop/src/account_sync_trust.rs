@@ -160,17 +160,17 @@ impl AccountSyncManager {
                 }
             };
             // 同步服务端自定义 ID 到本地记录，侧栏/详情据此显示 ID。
-            // 服务端有 alias 时以服务端为准；服务端为 None 时保留本地已保存的
-            // alias（「其他设备」时期存下的），否则登出后同步集清空、alias 又被
-            // 清掉，设备会卡在「我的设备」回不到「其他设备」。
-            if let Some(alias) = item
+            // 本循环只处理账号同步集内的设备，alias 以服务端为准：服务端为空
+            // （ID 已被清除）时本地旧 ID 一并清掉，避免另一端仍显示旧 ID。
+            // 分组已改为以同步集为准，清 alias 不会让设备卡在「我的设备」；
+            // 同步集外设备（登出降级的无主行、「其他设备」本地保存的 ID）
+            // 不进入本循环，本地 alias 不会被账号同步误删。
+            dev.custom_alias = item
                 .alias
                 .as_deref()
                 .map(str::trim)
                 .filter(|alias| !alias.is_empty())
-            {
-                dev.custom_alias = Some(alias.to_owned());
-            }
+                .map(str::to_owned);
             if let Some(mac) = item.wol_mac.as_deref()
                 && let Ok(parsed_mac) = nndesk_domain::MacAddress::parse(mac)
             {
@@ -190,7 +190,11 @@ impl AccountSyncManager {
             if !self.session_generation_matches(expected_gen) {
                 return Ok(false);
             }
-            if let Err(err) = self.device_repo.save_device_details(&dev).await {
+            if let Err(err) = self
+                .device_repo
+                .save_cloud_synced_device_details(&dev)
+                .await
+            {
                 warn!(endpoint = %ep.short_label(), "写入云端同步设备至本地 SQLite 失败：{err}");
             }
         }
