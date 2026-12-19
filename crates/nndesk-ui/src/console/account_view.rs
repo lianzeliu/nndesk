@@ -326,6 +326,9 @@ fn render_signed_in_card(
                                     match res {
                                         Ok(()) => {
                                             view.account_snapshot = view.bridge.account_snapshot();
+                                            // 登出后同步集已清空，立即刷新设备列表，
+                                            // 带自定义 ID 的设备当场回到「其他设备」。
+                                            view.refresh_snapshots(cx);
                                             view.account_error = None;
                                             view.show_notice(
                                                 NoticeKind::Info,
