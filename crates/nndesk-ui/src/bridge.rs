@@ -267,15 +267,16 @@ pub trait UiAppBridge: Send + Sync {
     fn create_desktop_shortcut(&self, _name: &str, _target: &str) -> Result<String, String> {
         Err("当前平台不支持创建桌面快捷方式".to_owned())
     }
-    /// 设置本机自定义 ID（alias）：登录状态下同步到服务端；409 占用返回 Conflict 供 UI 弹验证码框。
+    /// 设置本机自定义 ID（alias）：已登录同步到账号，未登录凭访问密钥绑定；
+    /// 409 占用返回 Conflict 供 UI 弹验证码框。
     fn set_custom_alias(&self, _alias: &str) -> Result<(), SetCustomAliasError> {
         Err(SetCustomAliasError::Other(
-            "请先登录自建服务器账号后再设置自定义 ID".to_owned(),
+            "当前未接入自建服务器，无法设置自定义 ID".to_owned(),
         ))
     }
     /// 自定义 ID 被占用时凭服务器验证码（access-key）强制更改。
     fn force_set_custom_alias(&self, _alias: &str, _access_key: &str) -> Result<(), String> {
-        Err("请先登录自建服务器账号后再设置自定义 ID".to_owned())
+        Err("当前未接入自建服务器，无法设置自定义 ID".to_owned())
     }
     /// 探测自建 `nndesk-server` HTTP 连通性、往返延迟与中继节点状态。
     fn test_server_connection(&self, _server_url: &str) -> Result<ServerProbeResult, String> {

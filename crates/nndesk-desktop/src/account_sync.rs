@@ -39,9 +39,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{
-    server_client::{PatchDeviceRequest, ServerApiClient},
+    server_client::{PatchDeviceRequest, ServerApiClient, device_os_to_api},
     service_host_client::ServiceHostClient,
-    shared_peer::resolve_effective_device_name,
+    shared_peer::{current_device_os, resolve_effective_device_name},
 };
 
 pub(crate) const ACCOUNT_SESSION_VAULT_KEY: &str = "nndesk/account/session/v1";
@@ -375,25 +375,70 @@ impl AccountSyncManager {
         self.api.resolve_alias(&server_url, alias).await
     }
 
-    /// 设置本机自定义 ID：登录状态下 PATCH 本机设备 alias；未登录明确报错，服务端错误原样透传中文。
+    /// 未登录时解析服务器地址：优先当前会话，其次调用方偏好值，空则默认地址。
+    fn server_url_or_preferred(&self, preferred_server_url: &str) -> String {
+        let server_url = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .session
+                .as_ref()
+                .map(|sess| sess.server_url.clone())
+                .unwrap_or_else(|| preferred_server_url.trim().to_owned())
+        };
+        if server_url.is_empty() {
+            nndesk_application::ports::transport::DEFAULT_SERVER_URL.to_owned()
+        } else {
+            server_url
+        }
+    }
+
+    /// 设置本机自定义 ID：已登录 PATCH 本机设备 alias；未登录走 bind 接口凭访问密钥绑定。
     /// `host_endpoint_id` 必须传被控端身份（服务委派模式为系统服务 `H`）：服务端 devices 表
     /// 登记的是被控端，传桌面主控身份 `V` 会查无此设备返回 404，alias 存不进去。
     pub async fn set_custom_alias(
         &self,
+        preferred_server_url: &str,
         host_endpoint_id: &EndpointIdentity,
         alias: &str,
     ) -> Result<(), nndesk_ui::SetCustomAliasError> {
         let alias = alias.trim();
-        let Some(sess) = self
+        let sess = self
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .session
-            .clone()
-        else {
-            return Err(nndesk_ui::SetCustomAliasError::Other(
-                "请先登录自建服务器账号后再设置自定义 ID".to_owned(),
-            ));
+            .clone();
+        let Some(sess) = sess else {
+            // 未登录：bind 接口凭 X-Access-Key 头绑定，带本机 name/os 供服务端首次落行。
+            let server_url = self.server_url_or_preferred(preferred_server_url);
+            let name = resolve_effective_device_name(
+                &self
+                    .device_name
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone(),
+            );
+            let os = device_os_to_api(current_device_os());
+            return self
+                .api
+                .bind_alias(
+                    &server_url,
+                    host_endpoint_id.as_str(),
+                    alias,
+                    Some(&name),
+                    Some(os),
+                    None,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|err| match err.status {
+                    Some(409) => nndesk_ui::SetCustomAliasError::Conflict(err.message),
+                    Some(403) => nndesk_ui::SetCustomAliasError::Other(
+                        "服务端未启用不登录设置 ID，或访问密钥错误：请核对「设置 → 网络」的访问密钥，并确认服务端已配置 --access-key"
+                            .to_owned(),
+                    ),
+                    _ => nndesk_ui::SetCustomAliasError::Other(err.message),
+                });
         };
         let req = PatchDeviceRequest {
             alias: Some(if alias.is_empty() {
@@ -421,33 +466,62 @@ impl AccountSyncManager {
             })
     }
 
-    /// 自定义 ID 被占用时凭服务器验证码强制更改（验证码须与服务端 --access-key 一致）。
+    /// 自定义 ID 被占用时凭服务器验证码强制更改（验证码须与服务端 --access-key 一致）：
+    /// 已登录走 alias/force，未登录走 bind + force_access_key。
     pub async fn force_set_custom_alias(
         &self,
+        preferred_server_url: &str,
         host_endpoint_id: &EndpointIdentity,
         alias: &str,
         access_key: &str,
     ) -> Result<(), String> {
-        let Some(sess) = self
+        let sess = self
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .session
-            .clone()
-        else {
-            return Err("请先登录自建服务器账号后再设置自定义 ID".to_owned());
+            .clone();
+        let result = match sess {
+            Some(sess) => {
+                self.api
+                    .force_set_alias(
+                        &sess.server_url,
+                        &sess.token,
+                        host_endpoint_id.as_str(),
+                        alias.trim(),
+                        access_key.trim(),
+                    )
+                    .await
+            }
+            None => {
+                let server_url = self.server_url_or_preferred(preferred_server_url);
+                let name = resolve_effective_device_name(
+                    &self
+                        .device_name
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone(),
+                );
+                let os = device_os_to_api(current_device_os());
+                self.api
+                    .bind_alias(
+                        &server_url,
+                        host_endpoint_id.as_str(),
+                        alias.trim(),
+                        Some(&name),
+                        Some(os),
+                        Some(access_key.trim()),
+                    )
+                    .await
+            }
         };
-        self.api
-            .force_set_alias(
-                &sess.server_url,
-                &sess.token,
-                host_endpoint_id.as_str(),
-                alias.trim(),
-                access_key.trim(),
-            )
-            .await
-            .map(|_| ())
-            .map_err(|err| err.message)
+        result.map(|_| ()).map_err(|err| {
+            if err.status == Some(403) {
+                "服务器验证码错误，或服务端未启用访问密钥（--access-key）".to_owned()
+            } else {
+                err.message
+            }
+        })
     }
 
     /// 按对端 `EndpointId` 查询云端最新同步的直连地址与中继 URL 提示，辅助 P2P 一键建链。

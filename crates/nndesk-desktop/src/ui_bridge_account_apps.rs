@@ -121,12 +121,13 @@ impl DesktopUiBridge {
         })
     }
 
-    /// 设置本机自定义 ID：登录态 PATCH 服务端，未登录/重复/非法透传中文错误。
+    /// 设置本机自定义 ID：登录态 PATCH 服务端，未登录走 bind 接口凭访问密钥绑定。
     pub(super) fn set_custom_alias_impl(
         &self,
         alias: &str,
     ) -> Result<(), nndesk_ui::SetCustomAliasError> {
         let sync = Arc::clone(&self.runtime.account_sync);
+        let server_url = self.runtime.prefs.ui_preferences().server_url;
         let alias = alias.trim().to_owned();
         // 服务端登记的是被控端身份（委派模式为系统服务 H），必须传 effective host id，
         // 传桌面主控身份 V 会 PATCH 404、alias 存不进去。
@@ -135,7 +136,11 @@ impl DesktopUiBridge {
         await_off_gui(
             &self.runtime.runtime_handle,
             Duration::from_secs(12),
-            async move { Ok(sync.set_custom_alias(&host_endpoint_id, &alias).await) },
+            async move {
+                Ok(sync
+                    .set_custom_alias(&server_url, &host_endpoint_id, &alias)
+                    .await)
+            },
         )
         .unwrap_or_else(|err| Err(nndesk_ui::SetCustomAliasError::Other(err)))
     }
@@ -147,6 +152,7 @@ impl DesktopUiBridge {
         access_key: &str,
     ) -> Result<(), String> {
         let sync = Arc::clone(&self.runtime.account_sync);
+        let server_url = self.runtime.prefs.ui_preferences().server_url;
         let alias = alias.trim().to_owned();
         let access_key = access_key.trim().to_owned();
         let host_endpoint_id = self.runtime.effective_host_endpoint_id();
@@ -154,7 +160,7 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(12),
             async move {
-                sync.force_set_custom_alias(&host_endpoint_id, &alias, &access_key)
+                sync.force_set_custom_alias(&server_url, &host_endpoint_id, &alias, &access_key)
                     .await
             },
         )

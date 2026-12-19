@@ -360,20 +360,13 @@ impl MainConsoleView {
         }
     }
 
-    /// 打开主页更改本机自定义 ID 弹层：未登录先提示，登录态预填当前 ID 并聚焦输入框。
+    /// 打开主页更改本机自定义 ID 弹层：预填当前 ID 并聚焦输入框（不登录也可设置，
+    /// 未登录提交走 bind 接口凭访问密钥绑定）。
     pub(crate) fn open_change_custom_alias_modal(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.account_snapshot.signed_in {
-            self.show_notice(
-                NoticeKind::Error,
-                "请先登录自建服务器账号后再设置自定义 ID",
-                cx,
-            );
-            return;
-        }
         let current = crate::console::quick_assist::effective_local_custom_alias(self);
         self.change_alias_input.update(cx, |state, cx| {
             state.set_value(current, window, cx);

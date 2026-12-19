@@ -576,6 +576,48 @@ impl ServerApiClient {
         .await
     }
 
+    /// 调用 `POST /api/v1/devices/{endpoint_id}/alias/bind`：不登录绑定本机自定义 ID。
+    ///
+    /// 凭请求头 `X-Access-Key`（由 `send_json_checked` 统一带上）证明归属；服务端未配
+    /// access-key 返回 403，alias 被其他设备占用返回 409，`force_access_key`（服务器验证码）
+    /// 正确时强制抢占、错误返回 403。`name`/`os` 供服务端首次登记该设备时落行。
+    pub async fn bind_alias(
+        &self,
+        server_url: &str,
+        endpoint_id: &str,
+        alias: &str,
+        name: Option<&str>,
+        os: Option<&str>,
+        force_access_key: Option<&str>,
+    ) -> Result<ServerDeviceView, ServerApiError> {
+        let base = Self::normalize_base_url(server_url).map_err(|message| ServerApiError {
+            status: None,
+            message,
+        })?;
+        #[derive(Serialize)]
+        struct BindAliasRequest<'a> {
+            alias: &'a str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            name: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            os: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            force_access_key: Option<&'a str>,
+        }
+        self.send_json_checked(
+            Method::POST,
+            &format!("{base}/api/v1/devices/{endpoint_id}/alias/bind"),
+            None,
+            Some(&BindAliasRequest {
+                alias,
+                name,
+                os,
+                force_access_key,
+            }),
+        )
+        .await
+    }
+
     /// 调用 `GET /api/v1/resolve/{alias}` 按自定义 ID 解析目标设备（无需登录，带访问密钥头）。
     ///
     /// 错误文案按状态码区分：404 自定义 ID 不存在、401/403 访问密钥错误、其余透传服务端中文错误；

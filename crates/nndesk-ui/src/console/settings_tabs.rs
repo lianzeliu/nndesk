@@ -230,7 +230,7 @@ pub(crate) fn render_network_tab(
             div()
                 .text_size(theme.text_xs)
                 .text_color(theme.muted)
-                .child("自定义 ID 需先登录账号设置，全局唯一；他人在快速连接输入该 ID 即可连接本机（仍需验证码/无人值守密码）。"),
+                .child("自定义 ID 全局唯一，不登录也可设置（凭上方访问密钥绑定）；他人在快速连接输入该 ID 即可连接本机（仍需验证码/无人值守密码）。"),
         )
         .when_some(probe_note, |card, (ok, text)| {
             card.child(
