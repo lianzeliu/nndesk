@@ -95,6 +95,8 @@ impl HostControlledBannerView {
         } else {
             window.resize(size(px(BANNER_COLLAPSED_SIZE), px(BANNER_COLLAPSED_SIZE)));
         }
+        // 尺寸变化后强制整窗重绘，清理透明区域的重绘残留（右侧蓝色溢出）。
+        window.refresh();
         cx.notify();
     }
 
@@ -152,12 +154,11 @@ impl Render for HostControlledBannerView {
                 .child(
                     div()
                         .id("host-controlled-banner-dot")
-                        .w(px(14.0))
-                        .h(px(14.0))
+                        .w(px(12.0))
+                        .h(px(12.0))
                         .rounded_full()
-                        .bg(theme.accent)
-                        .border_1()
-                        .border_color(theme.popup_surface)
+                        .bg(gpui_kit::rgb(0x22c55e))
+                        .shadow_lg()
                         .cursor_pointer()
                         .titlebar_interactive()
                         .on_click(cx.listener(|view, _, window, cx| {
@@ -171,9 +172,8 @@ impl Render for HostControlledBannerView {
             .size_full()
             .px(px(12.0))
             .bg(theme.popup_surface)
-            .border_1()
-            .border_color(theme.accent)
-            .rounded(theme.radius_panel)
+            .rounded_full()
+            .shadow_lg()
             .flex()
             .items_center()
             .justify_between()
@@ -194,7 +194,7 @@ impl Render for HostControlledBannerView {
                             .h(px(14.0))
                             .flex_shrink_0()
                             .rounded_full()
-                            .bg(theme.accent)
+                            .bg(gpui_kit::rgb(0x22c55e))
                             .cursor_pointer()
                             .titlebar_interactive()
                             .on_click(cx.listener(|view, _, window, cx| {

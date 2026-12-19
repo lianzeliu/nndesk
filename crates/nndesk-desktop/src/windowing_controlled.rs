@@ -7,8 +7,8 @@
 use std::{cell::RefCell, rc::Rc, sync::Arc, time::Duration};
 
 use gpui_kit::{
-    App, AppContext as _, Bounds, Pixels, TitlebarOptions, WindowBounds, WindowDecorations,
-    WindowKind, WindowOptions, px, size,
+    App, AppContext as _, Bounds, Pixels, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowDecorations, WindowKind, WindowOptions, px, size,
 };
 use nndesk_ui::{
     ActiveThemePreferences, BANNER_COLLAPSED_SIZE, BANNER_EXPANDED_HEIGHT, BANNER_EXPANDED_WIDTH,
@@ -108,6 +108,8 @@ pub(super) fn sync_incoming_host_banner(
         is_minimizable: false,
         window_min_size: Some(size(px(BANNER_COLLAPSED_SIZE), px(BANNER_COLLAPSED_SIZE))),
         window_decorations: Some(WindowDecorations::Client),
+        // 收起态只显示小绿点：窗口背景透明，避免白方块底。
+        window_background: WindowBackgroundAppearance::Transparent,
         // macOS 上自绘胶囊拖动区由应用侧接管 `start_window_move`，需关闭 AppKit 原生标题栏拖动；
         // Windows/Linux 保持默认值，继续依赖 `WindowControlArea::Drag` 原生命中行为。
         app_owns_titlebar_drag: cfg!(target_os = "macos"),
