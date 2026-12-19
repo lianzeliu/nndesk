@@ -1,7 +1,7 @@
 //! 自适应音频抗抖动缓冲（`AdaptiveJitterBuffer`）与 5ms 线性交叉淡入淡出防爆音引擎（Declick）：
 //! 1. 基于 `seq` 展开序号的轻量有序重排窗口，吸收 QUIC Datagram 乱序到达与重复包；
 //! 2. 丢包时优先调用下一包带内 FEC（In-band FEC）恢复，无紧邻后续包时调用原生 PLC 插值补偿；
-//! 3. `20ms` 起播预缓冲水位与 `60ms` 动态平滑水位裁剪（Overrun Trim）；
+//! 3. `60ms` 起播预缓冲水位与 `200ms` 动态平滑水位裁剪（Overrun Trim）；
 //! 4. 任何缓冲欠载（Underrun）、恢复起播或水位裁剪边界强制执行 **5ms（48kHz 下 240 samples/ch）**
 //!    线性交叉淡入淡出（Crossfade / Declick），确保任意极端网络抖动下输出波形连续无突变阶跃。
 //!
@@ -11,12 +11,12 @@ use std::collections::{BTreeMap, VecDeque};
 
 use nndesk_application::AppError;
 
-/// 默认起播预缓冲水位（20 ms = 2 × 10ms Opus 帧）。
-pub const DEFAULT_PREBUFFER_MS: usize = 20;
-/// 默认最高允许缓冲水位（60 ms），超出即触发带 5ms 交叉淡化的平滑收缩。
-pub const DEFAULT_MAX_BUFFER_MS: usize = 60;
-/// 触发 60ms 收缩后回落的安全目标水位（35 ms），留出迟滞区间避免边界反复裁剪。
-pub const DEFAULT_TRIM_TARGET_MS: usize = 35;
+/// 默认起播预缓冲水位（60 ms = 6 × 10ms Opus 帧）：吸收声卡时钟漂移与视频突发占用，避免欠载卡顿。
+pub const DEFAULT_PREBUFFER_MS: usize = 60;
+/// 默认最高允许缓冲水位（200 ms），超出即触发带 5ms 交叉淡化的平滑收缩。
+pub const DEFAULT_MAX_BUFFER_MS: usize = 200;
+/// 触发 200ms 收缩后回落的安全目标水位（90 ms），留出迟滞区间避免边界反复裁剪。
+pub const DEFAULT_TRIM_TARGET_MS: usize = 90;
 /// 强制防爆音线性交叉淡入淡出窗口时长（5 ms = 48kHz 下严格 240 samples/ch）。
 pub const DECLICK_CROSSFADE_MS: usize = 5;
 /// 乱序重排窗口最大包数上限。
@@ -97,7 +97,7 @@ pub struct AdaptiveJitterBuffer {
 }
 
 impl AdaptiveJitterBuffer {
-    /// 按目标采样率（如 `48_000`）与声道数（`1` 或 `2`）创建默认低延迟抖动缓冲（20ms 预缓冲 / 60ms 收缩 / 5ms Declick）。
+    /// 按目标采样率（如 `48_000`）与声道数（`1` 或 `2`）创建默认抖动缓冲（60ms 预缓冲 / 200ms 收缩 / 5ms Declick）。
     pub fn new(sample_rate: u32, channels: usize) -> Self {
         Self::with_watermarks(
             sample_rate,

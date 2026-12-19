@@ -1,5 +1,5 @@
 //! 主控端与被控端虚拟麦注入共用的超低延迟自适应音频播放器（`CpalAudioPlayer`）：
-//! 1. 内置 `AdaptiveJitterBuffer`（`seq` 有序重排、`20ms` 起播预缓冲、`60ms` 动态裁剪）+
+//! 1. 内置 `AdaptiveJitterBuffer`（`seq` 有序重排、`60ms` 起播预缓冲、`200ms` 动态裁剪）+
 //!    真 Opus 解码器（支持 In-band FEC 与丢包原生 PLC 隐藏）；
 //! 2. 任何缓冲欠载、恢复起播或超限裁剪边界强制执行 **5ms（48kHz 下 240 samples/ch）线性交叉淡入淡出**，
 //!    彻底根除网络抖动噼啪爆音；
@@ -82,7 +82,7 @@ impl PlaybackPipeline {
         })
     }
 
-    /// 推入到达的网络音频包（自动重排、Opus 解码与 60ms 水位交叉淡化裁剪）。
+    /// 推入到达的网络音频包（自动重排、Opus 解码与 200ms 水位交叉淡化裁剪）。
     fn push_frame(&mut self, frame: &AudioFrame) -> Result<(), AppError> {
         self.jitter
             .push_packet(frame.seq, frame.frame_ms, &frame.payload, &mut self.decoder)

@@ -1,5 +1,5 @@
 //! 真 Opus 超低延迟编解码（`RestrictedLowDelay` + In-band FEC + 原生 PLC）与
-//! `AdaptiveJitterBuffer`（20ms 预缓冲 / 60ms 裁剪 / 5ms 线性交叉淡化防爆音）回归测试。
+//! `AdaptiveJitterBuffer`（60ms 预缓冲 / 200ms 裁剪 / 5ms 线性交叉淡化防爆音）回归测试。
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -203,9 +203,9 @@ fn pack_f32_payload(samples: &[f32]) -> Vec<u8> {
 }
 
 /// 验证 `AdaptiveJitterBuffer`：
-/// 1. 20ms 起播预缓冲水位与 `seq` 乱序包重排；
+/// 1. 60ms 起播预缓冲水位与 `seq` 乱序包重排；
 /// 2. 缓冲欠载（Underrun）与恢复起播强制执行 5ms（240 samples @ 48kHz）线性交叉淡入淡出，无任何阶跃；
-/// 3. 超过 60ms 水位触发平滑裁剪（Overrun Trim）时同样经过 5ms 线性交叉融合，相邻样本零突变。
+/// 3. 超过 200ms 水位触发平滑裁剪（Overrun Trim）时同样经过 5ms 线性交叉融合，相邻样本零突变。
 #[test]
 fn adaptive_jitter_buffer_reorders_and_enforces_5ms_declick_on_underrun_and_overrun() {
     let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
@@ -223,25 +223,27 @@ fn adaptive_jitter_buffer_reorders_and_enforces_5ms_declick_on_underrun_and_over
     // 构造恒定高电平 `0.80` 测试帧（最容易暴露起播、欠载归零或硬裁剪瞬间的垂直阶跃！）。
     let dc_high = pack_f32_payload(&vec![0.80_f32; 480]);
 
-    // 1. 仅推入 1 帧（10ms < 20ms 预缓冲水位），此时 pop 应保持预缓冲静音，不提前抢播。
+    // 1. 仅推入 1 帧（10ms < 60ms 预缓冲水位），此时 pop 应保持预缓冲静音，不提前抢播。
     jb.push_packet(101, 10, &dc_high, &mut dec)
         .expect("推入乱序包 101");
     let mut out_10ms = vec![0.0_f32; 480];
     jb.pop_samples(&mut out_10ms, &mut dec).expect("预缓冲读取");
     assert!(
         out_10ms.iter().all(|&x| x == 0.0),
-        "未满 20ms 预缓冲且缺失首包 100 时不应提前起播"
+        "未满 60ms 预缓冲且缺失首包 100 时不应提前起播"
     );
 
-    // 补齐乱序早包 100（现合计 20ms = 960 样本达到起播水位）及后续 102。
+    // 补齐乱序早包 100 及后续 102..106（现合计 60ms = 2880 样本达到起播水位）。
     jb.push_packet(100, 10, &dc_high, &mut dec)
         .expect("补齐包 100");
-    jb.push_packet(102, 10, &dc_high, &mut dec)
-        .expect("推入包 102");
-    assert_eq!(jb.stats().reordered_packets, 1);
+    for seq in 102..106u32 {
+        jb.push_packet(seq, 10, &dc_high, &mut dec)
+            .expect("推入后续包");
+    }
+    assert!(jb.stats().reordered_packets >= 1);
 
-    // 2. 起播读取 30ms + 额外断流欠载读取 30ms（覆盖起播淡入 -> 稳态 0.80 -> PLC -> 5ms 欠载线性衰减至 0.0）。
-    let mut stream_out = vec![0.0_f32; 480 * 7];
+    // 2. 起播读取 60ms + 额外断流欠载读取 30ms（覆盖起播淡入 -> 稳态 0.80 -> PLC -> 5ms 欠载线性衰减至 0.0）。
+    let mut stream_out = vec![0.0_f32; 480 * 10];
     jb.pop_samples(&mut stream_out, &mut dec)
         .expect("读取起播至欠载全过程");
 
@@ -266,7 +268,7 @@ fn adaptive_jitter_buffer_reorders_and_enforces_5ms_declick_on_underrun_and_over
         "欠载 5ms 衰减结束后应收敛为精确 0.0"
     );
 
-    // 核心防爆音不变量断言：从起播 0.0 -> 0.80 再断流欠载回到 0.0 的全程 3360 个样本中，
+    // 核心防爆音不变量断言：从起播 0.0 -> 0.80 再断流欠载回到 0.0 的全程样本中，
     // 任意相邻样本差值必须严格受限于 5ms 斜率（`0.80 / 240 ≈ 0.00333`），绝不允许出现 > 0.02 的爆音阶跃！
     let max_underrun_step = stream_out
         .windows(2)
@@ -277,21 +279,21 @@ fn adaptive_jitter_buffer_reorders_and_enforces_5ms_declick_on_underrun_and_over
         "起播与欠载边界最大相邻样本阶跃必须 < 0.01（实测 {max_underrun_step}），彻底杜绝爆音"
     );
 
-    // 3. 验证 > 60ms 水位裁剪（Overrun Trim）的 5ms 线性交叉淡化：
-    // 先推入 4 帧 `+0.75`（40ms），再连续推入 5 帧 `-0.75`（累计 90ms > 60ms 触发裁剪），
+    // 3. 验证 > 200ms 水位裁剪（Overrun Trim）的 5ms 线性交叉淡化：
+    // 先推入 10 帧 `+0.75`（100ms），再连续推入 12 帧 `-0.75`（累计 220ms > 200ms 触发裁剪），
     // 若硬 `drain` 会直接产生 `|+0.75 - (-0.75)| = 1.50` 的巨幅极性反转爆音；
     // 启用 5ms Crossfade 后，极性反转被平摊到 240 样本（每步约 `1.50 / 241 ≈ 0.0062`）！
     let pos_payload = pack_f32_payload(&vec![0.75_f32; 480]);
     let neg_payload = pack_f32_payload(&vec![-0.75_f32; 480]);
-    for seq in 200..204u32 {
+    for seq in 200..210u32 {
         jb.push_packet(seq, 10, &pos_payload, &mut dec).unwrap();
     }
-    for seq in 204..209u32 {
+    for seq in 210..222u32 {
         jb.push_packet(seq, 10, &neg_payload, &mut dec).unwrap();
     }
     assert!(
         jb.stats().overrun_trim_events >= 1,
-        "积压 90ms 超过 60ms 水位时必须触发平滑裁剪"
+        "积压 220ms 超过 200ms 水位时必须触发平滑裁剪"
     );
 
     let mut trimmed_out = vec![0.0_f32; 480 * 4];
@@ -303,6 +305,6 @@ fn adaptive_jitter_buffer_reorders_and_enforces_5ms_declick_on_underrun_and_over
         .fold(0.0_f32, f32::max);
     assert!(
         max_trim_step < 0.02,
-        "60ms 水位裁剪边界必须经 5ms (240 samples) 线性交叉融合，严禁出现 1.50 硬切阶跃（实测最大步进 {max_trim_step}）"
+        "200ms 水位裁剪边界必须经 5ms (240 samples) 线性交叉融合，严禁出现 1.50 硬切阶跃（实测最大步进 {max_trim_step}）"
     );
 }

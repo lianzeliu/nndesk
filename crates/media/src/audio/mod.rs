@@ -1,7 +1,7 @@
 //! 超低延迟音频子系统：
 //! - 真 Opus 10ms（`RestrictedLowDelay` + In-band FEC + 原生 PLC）编解码；
 //! - 跨回调有状态相位连续重采样器（`StatefulResampler`）与无锁 SPSC 环形缓冲（`LockFreeAudioRingBuffer`）；
-//! - 自适应抗抖动缓冲（`20ms` 预缓冲 / `60ms` 裁剪）与强制 `5ms`（240 samples/ch）线性交叉淡化防爆音；
+//! - 自适应抗抖动缓冲（`60ms` 预缓冲 / `200ms` 裁剪）与强制 `5ms`（240 samples/ch）线性交叉淡化防爆音；
 //! - 桌面特性（`desktop`）下进一步启用 Windows WASAPI Process Loopback、CPAL 流管理与纯 Rust WebRTC AEC3。
 //!
 //! @author kongweiguang
