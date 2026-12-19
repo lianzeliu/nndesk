@@ -106,6 +106,8 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 #endif
 
 [UninstallDelete]
+; 注意：{app}\.nndesk（桌面配置与 host 身份凭证，便携化目录）故意不在此列，
+; 卸载只删程序文件，保留身份/配置，重装后可直接续用；用户需彻底清除时手动删该目录。
 Type: filesandordirs; Name: "{app}\.stale"
 Type: filesandordirs; Name: "{app}\drivers"
 Type: files; Name: "{app}\{#MyAppExeName}.old"
@@ -116,7 +118,10 @@ Type: files; Name: "{app}\{#MyHostExeName}.old"
 Filename: "{app}\{#MyHostExeName}"; Parameters: "--setup-vdd"; Components: vdd; Check: ShouldRunVddSetup; StatusMsg: "Installing virtual display driver..."; Flags: runhidden waituntilterminated
 #endif
 Filename: "{app}\{#MyHostExeName}"; Parameters: "--setup-steam-audio"; Components: steam_audio; Check: ShouldRunSteamAudioSetup; StatusMsg: "Enabling Steam virtual audio driver..."; Flags: runhidden waituntilterminated
-Filename: "{app}\{#MyHostExeName}"; Parameters: "--install-service --config-root ""{commonappdata}\nnDesk\host"""; Check: ShouldSetupHostService; StatusMsg: "Configuring NNDesk background host service..."; Flags: runhidden waituntilterminated
+; 不传 --config-root：由 nndesk-host 按便携化规则自行解析服务配置根（默认 {app}\.nndesk\host，
+; 旧 %ProgramData%\nnDesk\host 有身份凭证时自动复制迁移，{app} 不可写时回退旧位置），
+; 解析结果会写入服务注册命令行。安装脚本若写死路径会绕过迁移/回退，升级后被控身份会变。
+Filename: "{app}\{#MyHostExeName}"; Parameters: "--install-service"; Check: ShouldSetupHostService; StatusMsg: "Configuring NNDesk background host service..."; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall runasoriginaluser skipifsilent
 Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser skipifnotsilent; Check: HasRelaunchSwitch
 
@@ -413,7 +418,8 @@ end;
 
 // 判断旧版每用户安装目录是否为可安全整目录删除的独占子目录（绝不允许盘符根或用户共享目录）。
 // 设计原因：若用户历史曾将旧版装在 D:\Tools 等非独占目录，DelTree 会误删无关文件；
-// 仅当目录非盘符根且为默认 %LOCALAPPDATA%\Programs\nnDesk 或末级目录名为 nnDesk 时才允许整目录删除。
+// 仅当目录非盘符根且为默认 %LOCALAPPDATA%\Programs\nnDesk 或末级目录名为 nnDesk 时才允许整目录删除；
+// 目录内存在便携配置 .nndesk（身份凭证）时同样禁止整目录删除，改走已知文件清理保留凭证。
 function IsSafeDedicatedLegacyDir(const DirPath, DefaultLegacyDir: String): Boolean;
 var
   DriveRoot: String;
@@ -424,6 +430,9 @@ begin
     Exit;
   DriveRoot := RemoveBackslashUnlessRoot(ExtractFileDrive(DirPath) + '\');
   if CompareText(DirPath, DriveRoot) = 0 then
+    Exit;
+
+  if DirExists(DirPath + '\.nndesk') then
     Exit;
 
   LeafName := ExtractFileName(DirPath);
