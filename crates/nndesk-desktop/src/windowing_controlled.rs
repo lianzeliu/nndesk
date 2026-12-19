@@ -10,7 +10,10 @@ use gpui_kit::{
     App, AppContext as _, Bounds, Pixels, TitlebarOptions, WindowBounds, WindowDecorations,
     WindowKind, WindowOptions, px, size,
 };
-use nndesk_ui::{ActiveThemePreferences, HostControlledBannerView};
+use nndesk_ui::{
+    ActiveThemePreferences, BANNER_COLLAPSED_SIZE, BANNER_EXPANDED_HEIGHT, BANNER_EXPANDED_WIDTH,
+    HostControlledBannerView,
+};
 use tracing::warn;
 
 use super::WindowRegistry;
@@ -19,14 +22,14 @@ use crate::{
     win_window_ops::configure_host_controlled_banner_window,
 };
 
-const BANNER_WIDTH: f32 = 388.0;
-const BANNER_HEIGHT: f32 = 44.0;
+const BANNER_WIDTH: f32 = BANNER_EXPANDED_WIDTH;
+const BANNER_HEIGHT: f32 = BANNER_EXPANDED_HEIGHT;
 // macOS 顶部菜单栏 + 刘海安全高度约 37pt，设 48pt 彻底避免悬浮被控胶囊条与系统顶栏重叠遮挡。
 #[cfg(target_os = "macos")]
 const BANNER_TOP_MARGIN: f32 = 48.0;
 #[cfg(not(target_os = "macos"))]
 const BANNER_TOP_MARGIN: f32 = 18.0;
-const BANNER_RIGHT_BIAS: f32 = 120.0;
+const BANNER_RIGHT_BIAS: f32 = 0.0;
 const BANNER_EDGE_MARGIN: f32 = 16.0;
 
 /// 同步入站被控状态至主控制台视图与桌面置顶悬浮胶囊窗：非空时打开/刷新胶囊窗，变空时立即关闭。
@@ -63,7 +66,10 @@ pub(super) fn sync_incoming_host_banner(
         registry.borrow_mut().controlled_banner = None;
     }
 
-    let bounds = compute_banner_bounds(cx);
+    let mut bounds = compute_banner_bounds(cx);
+    // 默认收起为小圆点：窗口缩到圆点尺寸并右对齐展开态位置，点击后由视图放大。
+    bounds.origin.x += px((BANNER_WIDTH - BANNER_COLLAPSED_SIZE) / 2.0);
+    bounds.size = size(px(BANNER_COLLAPSED_SIZE), px(BANNER_COLLAPSED_SIZE));
     let settings = desktop_runtime.cached_settings();
     let theme_prefs = ActiveThemePreferences {
         preference: settings.theme,
@@ -100,7 +106,7 @@ pub(super) fn sync_incoming_host_banner(
         is_movable: true,
         is_resizable: false,
         is_minimizable: false,
-        window_min_size: Some(size(px(BANNER_WIDTH), px(BANNER_HEIGHT))),
+        window_min_size: Some(size(px(BANNER_COLLAPSED_SIZE), px(BANNER_COLLAPSED_SIZE))),
         window_decorations: Some(WindowDecorations::Client),
         // macOS 上自绘胶囊拖动区由应用侧接管 `start_window_move`，需关闭 AppKit 原生标题栏拖动；
         // Windows/Linux 保持默认值，继续依赖 `WindowControlArea::Drag` 原生命中行为。

@@ -15,12 +15,11 @@
 //! 斜率估计过冲（backlog 突发灌入后 drift 冲到约 1900ppm 再硬裁
 //! 211ms）已淘汰。
 //!
-//! 发送端定速与采集看门狗不变；本模块只替换接收端。诊断字段保留
-//! 原语义映射：buffered=NetEq 当前缓冲水位，target=直方图目标，
-//! trims=Accelerate 次数/移除帧数，underruns=延迟包中断事件，
-//! drift=暖机后累计（移除-插入）帧率折算 ppm，plc=Expand
-//! 隐藏的 10ms 帧数。解码后 PCM（NetEq 之前）可由
-//! `NNDESK_AUDIO_DUMP_WAV` 落盘诊断，见 `audio_dump`。
+//! 发送端定速与采集看门狗不变；本模块只替换接收端。统计字段保留
+//! 原语义映射（供回归测试断言）：buffered=NetEq 当前缓冲水位，
+//! target=直方图目标，trims=Accelerate 次数/移除帧数，
+//! underruns=延迟包中断事件，drift=暖机后累计（移除-插入）帧率
+//! 折算 ppm，plc=Expand 隐藏的 10ms 帧数。
 //!
 //! @author kongweiguang
 
@@ -30,10 +29,6 @@ use std::sync::Arc;
 use neteq::api::audio_decoder::{AudioDecoder, AudioDecoderFactory, SpeechType};
 use neteq::{AudioFrame, Config, NetEq, Operation, RtpHeader, RtpPacketInfo, SdpAudioFormat};
 use nndesk_application::AppError;
-
-use super::audio_dump::{
-    DumpKind, LevelMeter, SharedAudioDump, SharedLevelMeter, audio_dump_from_env, dump_decoded_pcm,
-};
 
 /// 最低目标水位（120 ms）：NetEq `min_delay_ms`，局域网稳态水位下限。
 /// 实测 80ms 时稳态水位约 110ms 长期高于目标，Accelerate 几乎每
@@ -58,7 +53,7 @@ const TICK_MS: usize = 10;
 /// 新会话，flush 后重新锚定虚拟序号与时间戳，不让 NetEq 对秒级
 /// 缺口做 Expand 拉长。
 const SEQ_DISCONTINUITY_PACKETS: i32 = 50;
-/// drift 诊断暖机时长（秒）：暖机后以累计时间伸缩净移除帧率
+/// drift 统计暖机时长（秒）：暖机后以累计时间伸缩净移除帧率
 /// 折算 ppm。Accelerate 是突发式移除（攒够水位偏离才触发），
 /// 短窗口估计会混叠出数倍于真时钟差的尖峰，累计估计才收敛。
 const DRIFT_WARMUP_SEC: u64 = 10;
@@ -89,7 +84,7 @@ pub trait JitterPacketDecoder: Send {
     ) -> Result<(), AppError>;
 }
 
-/// 抖动缓冲运行统计（诊断日志与测试断言），字段语义映射见模块头。
+/// 抖动缓冲运行统计（供回归测试断言），字段语义映射见模块头。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct JitterBufferStats {
     pub received_packets: u64,
@@ -105,30 +100,22 @@ pub struct JitterBufferStats {
     pub drift_adjust_ppm: i32,
     /// 当前直方图自适应目标水位（ms），下限 120、上限 600。
     pub target_buffer_ms: usize,
-    /// 解码后 PCM 窗口峰值（千分比满幅，1000=满幅）：自上次
-    /// `stats()` 调用以来最大值，取后清零。缓冲计数完美仍爆音时
-    /// 峰值贴满/削波多即源头 PCM 本身已坏。
-    pub decoded_peak_milli: u32,
-    /// 解码后 PCM 窗口削波样本数（|样本|>=0.999），取后清零。
-    pub decoded_clip_samples: u64,
 }
 
 /// 把自有 f32 解码器适配为 NetEq 的 i16 `AudioDecoder`：载荷首字节
 /// 是入队时附加的帧长毫秒数（NetEq 需在解码前知道包时长），解码
-/// 后先落盘诊断 PCM 再量化为 i16 交 NetEq。取舍：NetEq 内部全程
-/// i16 定点（与 C++ 一致），16bit 量化对 128kbps Opus 无可闻损失，
+/// 后量化为 i16 交 NetEq。取舍：NetEq 内部全程
+/// i16 定点（与 C++ 一致），16bit 量化对 256kbps Opus 无可闻损失（峰值 0.12 时有效动态仍约 78dB），
 /// 换来决策/伸缩/PLC 的成熟实现。
 struct NetEqDecoderAdapter {
     inner: Box<dyn JitterPacketDecoder>,
     sample_rate: u32,
     channels: usize,
-    dump: SharedAudioDump,
-    level: SharedLevelMeter,
     scratch: Vec<f32>,
 }
 
 impl AudioDecoder for NetEqDecoderAdapter {
-    /// 解码一包：剥帧长前缀、调自有解码器、落盘、f32 量化 i16，
+    /// 解码一包：剥帧长前缀、调自有解码器、f32 量化 i16，
     /// 长度与声明帧长不符时补零/截断，错误返回 -1 让 NetEq 隐藏。
     fn decode_internal(
         &mut self,
@@ -148,8 +135,6 @@ impl AudioDecoder for NetEqDecoderAdapter {
         {
             return -1;
         }
-        dump_decoded_pcm(&self.dump, &self.scratch);
-        self.level.observe(&self.scratch);
         let want_frames = self.sample_rate as usize * usize::from(frame_ms) / 1000;
         let want = want_frames * self.channels;
         let n = want.min(decoded.len());
@@ -192,8 +177,6 @@ struct NetEqDecoderFactory {
     pending: std::sync::Mutex<Option<Box<dyn JitterPacketDecoder>>>,
     sample_rate: u32,
     channels: usize,
-    dump: SharedAudioDump,
-    level: SharedLevelMeter,
 }
 
 impl AudioDecoderFactory for NetEqDecoderFactory {
@@ -204,8 +187,6 @@ impl AudioDecoderFactory for NetEqDecoderFactory {
             inner,
             sample_rate: self.sample_rate,
             channels: self.channels,
-            dump: Arc::clone(&self.dump),
-            level: Arc::clone(&self.level),
             scratch: Vec::new(),
         }))
     }
@@ -239,12 +220,6 @@ pub struct AdaptiveJitterBuffer {
     output_frames: u64,
     drift_snapshot: (u64, u64, u64),
     drift_ppm: i32,
-    /// 解码后电平表（与适配解码器共享，stats 时快照清零）。
-    level: SharedLevelMeter,
-    /// NetEq 输出诊断落盘（与解码前落盘对照定位拼接爆音）。
-    out_dump: SharedAudioDump,
-    /// NetEq tick 输出 f32 暂存（落盘与 FIFO 共用，避免逐样本分配）。
-    tick_scratch: Vec<f32>,
 }
 
 impl AdaptiveJitterBuffer {
@@ -274,15 +249,10 @@ impl AdaptiveJitterBuffer {
         let sr = sample_rate.max(8_000);
         let ch = channels.max(1);
         let _ = trim_target_ms;
-        let dump = audio_dump_from_env(sr, ch, DumpKind::Decoded);
-        let out_dump = audio_dump_from_env(sr, ch, DumpKind::Output);
-        let level: SharedLevelMeter = Arc::new(LevelMeter::new());
         let factory = NetEqDecoderFactory {
             pending: std::sync::Mutex::new(Some(decoder)),
             sample_rate: sr,
             channels: ch,
-            dump,
-            level: Arc::clone(&level),
         };
         let config = Config {
             sample_rate_hz: sr as i32,
@@ -319,17 +289,12 @@ impl AdaptiveJitterBuffer {
             output_frames: 0,
             drift_snapshot: (0, 0, 0),
             drift_ppm: 0,
-            level,
-            out_dump,
-            tick_scratch: Vec::new(),
         }
     }
 
-    /// 返回累计统计快照（NetEq lifetime 与本地计数合并映射）；
-    /// 解码电平为自上次调用以来的窗口峰值/削波数，取后清零。
+    /// 返回累计统计快照（NetEq lifetime 与本地计数合并映射）。
     pub fn stats(&self) -> JitterBufferStats {
         let lifetime = self.neteq.lifetime_statistics();
-        let (peak, clip_samples, _total) = self.level.snapshot_and_reset();
         let tick_frames = (self.sample_rate as u64 * TICK_MS as u64 / 1000).max(1);
         JitterBufferStats {
             received_packets: self.received_packets,
@@ -343,8 +308,6 @@ impl AdaptiveJitterBuffer {
             gap_skipped_packets: self.gap_skipped_packets,
             drift_adjust_ppm: self.drift_ppm,
             target_buffer_ms: self.neteq.target_delay_ms().max(0) as usize,
-            decoded_peak_milli: (peak * 1000.0).round() as u32,
-            decoded_clip_samples: clip_samples,
         }
     }
 
@@ -454,13 +417,8 @@ impl AdaptiveJitterBuffer {
                 break;
             }
             self.output_frames += tick_frames as u64;
-            self.tick_scratch.clear();
-            self.tick_scratch
+            self.fifo
                 .extend(self.frame.data().iter().map(|&s| f32::from(s) / 32768.0));
-            // NetEq 后落盘：与解码前录音对照，爆音只在出盘出现即
-            // 时间伸缩/拼接问题，两盘都有即采集/编码侧问题。
-            dump_decoded_pcm(&self.out_dump, &self.tick_scratch);
-            self.fifo.extend(self.tick_scratch.iter().copied());
             // 声道数与预期不符时（理论不发生）补齐/截断到 tick 帧长。
             let want = tick_frames * self.channels;
             let have = self.frame.data().len();
@@ -478,7 +436,7 @@ impl AdaptiveJitterBuffer {
         Ok(())
     }
 
-    /// 更新 drift 诊断：暖机 10 秒（避开初始水位回落）后，用累计
+    /// 更新 drift 统计：暖机 10 秒（避开初始水位回落）后，用累计
     /// 时间伸缩净移除（Accelerate 移除 - PreemptiveExpand 插入）
     /// 帧率折算 ppm。这是观测映射而非控制量，NetEq 本身不估计
     /// 时钟差；累计口径对突发式移除不混叠、向真时钟差收敛。

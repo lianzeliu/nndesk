@@ -84,3 +84,65 @@ fn sinc_resampler_44k1_to_48k_snr_above_60db() {
     }
     assert!(best > 60.0, "sinc 重采样 SNR 必须 >60dB，实测 {best:.1}dB");
 }
+
+/// 音乐类多音+噪声信号在指定码率下的往返 SNR 与最大包长。
+fn music_roundtrip(bitrate_bps: u32) -> (f64, usize) {
+    let sr = 48_000usize;
+    let mut input = Vec::with_capacity(sr * 2 * 2);
+    let mut lcg = 0x1234_5678u32;
+    let mut noise = move || {
+        lcg = lcg.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (lcg >> 9) as f32 / (1u32 << 23) as f32 - 1.0
+    };
+    for n in 0..sr * 2 {
+        let t = n as f64 / sr as f64;
+        let env = 0.7 + 0.3 * (2.0 * std::f64::consts::PI * 0.5 * t).sin();
+        let mut l = 0.0f64;
+        let mut r = 0.0f64;
+        for (i, f) in [110.0, 440.0, 1_320.0, 3_500.0, 7_000.0, 12_000.0, 16_000.0]
+            .iter()
+            .enumerate()
+        {
+            let amp = 0.16 / (1.0 + i as f64 * 0.35);
+            l += amp * (2.0 * std::f64::consts::PI * f * t).sin();
+            r += amp * (2.0 * std::f64::consts::PI * f * t + 0.9).sin();
+        }
+        // 峰值约 0.12 量级（与用户实测电平一致）+ 高频噪声细节。
+        input.push((l * env * 0.35) as f32 + noise() * 0.012);
+        input.push((r * env * 0.35) as f32 + noise() * 0.012);
+    }
+    let mut enc = OpusAudioEncoder::new_system_stereo().unwrap();
+    enc.set_bitrate_bps(bitrate_bps);
+    let mut dec = OpusAudioDecoder::new(2).unwrap();
+    let mut output = Vec::new();
+    let mut pkt = Vec::new();
+    let mut frame_out = Vec::new();
+    let mut max_pkt = 0usize;
+    for chunk in input.chunks(960 * 2) {
+        enc.encode_20ms_frame(chunk, &mut pkt).unwrap();
+        max_pkt = max_pkt.max(pkt.len());
+        dec.decode(&pkt, &mut frame_out).unwrap();
+        output.extend_from_slice(&frame_out);
+    }
+    let mut best = f64::MIN;
+    for delay in (0..4000).step_by(2) {
+        best = best.max(snr_db(&input, &output, delay));
+    }
+    (best, max_pkt)
+}
+
+/// 系统音频默认 256kbps/复杂度 10，音乐信号 SNR 显著优于旧 128kbps。
+#[test]
+fn system_opus_256k_music_snr_beats_128k() {
+    let enc = OpusAudioEncoder::new_system_stereo().unwrap();
+    assert_eq!(enc.bitrate_bps(), 256_000, "系统音频默认码率须为 256kbps");
+    assert_eq!(enc.complexity(), 10, "编码复杂度须拉满");
+    let (snr_128, _) = music_roundtrip(128_000);
+    let (snr_256, max_pkt) = music_roundtrip(256_000);
+    println!("music SNR: 128kbps={snr_128:.1}dB 256kbps={snr_256:.1}dB max_pkt={max_pkt}B");
+    assert!(
+        snr_256 > snr_128 + 3.0,
+        "256kbps SNR({snr_256:.1}dB) 须显著优于 128kbps({snr_128:.1}dB)"
+    );
+    assert!(max_pkt <= 1024, "256kbps 包长 {max_pkt}B 不得超缓冲");
+}

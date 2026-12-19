@@ -752,6 +752,30 @@ impl LiveViewerSession {
             .clone()
     }
 
+    /// 记录对端自定义 ID（连接启动时从设备簿解析），供会话标题展示；空值清除。
+    pub fn set_custom_alias(&self, alias: Option<String>) {
+        let cleaned = alias
+            .map(|a| a.trim().chars().take(20).collect::<String>())
+            .filter(|a| !a.is_empty());
+        *self.custom_alias.write().unwrap_or_else(|p| p.into_inner()) = cleaned;
+    }
+
+    /// 会话标题展示名：有自定义 ID 时为「ID · 设备名」，无则仅设备名。
+    pub fn display_title_name(&self) -> String {
+        let name = self.device_name();
+        let alias = self
+            .custom_alias
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        match alias {
+            Some(alias) if !alias.eq_ignore_ascii_case(name.trim()) => {
+                format!("{alias} · {name}")
+            }
+            _ => name,
+        }
+    }
+
     /// 更新当前会话对外展示的设备名称；当名称实际发生变化时返回 `true`。
     pub fn update_device_name(&self, next: String) -> bool {
         let cleaned: String = next.trim().chars().take(64).collect();

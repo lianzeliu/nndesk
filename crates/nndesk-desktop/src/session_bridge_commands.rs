@@ -195,6 +195,17 @@ impl SessionCommandBridge for DesktopSessionBridge {
 
     fn update_profile(&self, profile: StreamProfile) -> Result<(), String> {
         profile.validate().map_err(|err| err.to_string())?;
+        // 画质改动持久保存为全局默认配置，下次连接沿用，不再恢复 60Hz/自动。
+        if let Some(ui_bridge) = &self.ui_bridge {
+            let mut draft = ui_bridge.settings();
+            if draft.default_profile != profile {
+                let revision = draft.revision;
+                draft.default_profile = profile.clone();
+                if let Err(err) = ui_bridge.save_settings(draft, revision) {
+                    warn!("保存画质设置失败：{err}");
+                }
+            }
+        }
         self.session.remember_profile(profile.clone());
         let sess = Arc::clone(&self.session);
         self.session.runtime.spawn(async move {

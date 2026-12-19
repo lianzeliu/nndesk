@@ -1,5 +1,5 @@
 //! 音频管线回归测试：
-//! - 系统音频 20ms 帧 / `Application::Audio` / 128kbps CBR / FEC 关闭（opus1 FEC+丢包预期失真），麦克风 10ms；
+//! - 系统音频 20ms 帧 / `Application::Audio` / 256kbps CBR / FEC 关闭（opus1 FEC+丢包预期失真），麦克风 10ms；
 //! - 接收端 WebRTC NetEq（相对延迟直方图自适应目标、最低 80ms，
 //!   Accelerate/PreemptiveExpand/Expand/Merge 决策）；
 //! - 时钟差 +500/+1800/-1800ppm、多音音乐、重连 backlog 突发、
@@ -28,7 +28,7 @@ fn compute_rms(samples: &[f32]) -> f32 {
     (sum_sq / samples.len() as f64).sqrt() as f32
 }
 
-/// 验证系统音频 20ms/Audio/128kbps 与麦克风 10ms 往返编解码。
+/// 验证系统音频 20ms/Audio/256kbps 与麦克风 10ms 往返编解码。
 #[test]
 fn system_opus_20ms_audio_roundtrip_and_mic_10ms() {
     let mut stereo_enc = OpusAudioEncoder::new_system_stereo().expect("系统编码器");
@@ -60,8 +60,8 @@ fn system_opus_20ms_audio_roundtrip_and_mic_10ms() {
             .encode_20ms_frame(&pcm, &mut packet)
             .expect("20ms 编码");
         assert!(
-            packet.len() > 100 && packet.len() < 640,
-            "20ms @128kbps CBR 包长应约 320B，实际 {}",
+            packet.len() > 100 && packet.len() <= 1024,
+            "20ms @256kbps CBR 包长应约 640B，实际 {}",
             packet.len()
         );
         let n = stereo_dec.decode(&packet, &mut decoded).expect("解码");
@@ -562,74 +562,4 @@ fn jitter_buffer_seq_discontinuity_reanchors() {
         jb.pop_samples(&mut out).unwrap();
     }
     assert!(out.iter().any(|&x| x.abs() > 0.1), "重置后继续出声");
-}
-
-/// 诊断落盘：`NNDESK_AUDIO_DUMP_WAV=<路径>` 时解码前 PCM 写入
-/// 该路径、NetEq 后 PCM 写入派生 `-out` 路径，析构后两文件头
-/// 合法且数据区非空（三路对照定位爆音段的回归锁）。
-#[test]
-fn jitter_buffer_audio_dump_wav_env() {
-    let path =
-        std::env::temp_dir().join(format!("nndesk-audio-dump-test-{}.wav", std::process::id()));
-    let _ = std::fs::remove_file(&path);
-    // SAFETY: 测试进程内临时设置，结束即移除；并发构造的抖动缓冲
-    // 至多把诊断 PCM 追加进同一临时文件，不影响断言。
-    unsafe { std::env::set_var("NNDESK_AUDIO_DUMP_WAV", &path) };
-    {
-        let mut jb = make_jb();
-        let mut out = vec![0.0_f32; 960];
-        for seq in 1..=120u32 {
-            jb.push_packet(seq, 20, &sine_packet(u64::from(seq)))
-                .unwrap();
-            jb.pop_samples(&mut out).unwrap();
-        }
-    }
-    unsafe { std::env::remove_var("NNDESK_AUDIO_DUMP_WAV") };
-    let out_path = path.with_file_name(format!(
-        "{}-out.wav",
-        path.file_stem().unwrap().to_string_lossy()
-    ));
-    let out_bytes = std::fs::read(&out_path).expect("NetEq 后落盘文件应存在");
-    let _ = std::fs::remove_file(&out_path);
-    assert!(
-        out_bytes.len() > 44 && &out_bytes[0..4] == b"RIFF",
-        "NetEq 后 WAV 数据区非空，实际 {} 字节",
-        out_bytes.len()
-    );
-    let bytes = std::fs::read(&path).expect("落盘文件应存在");
-    let _ = std::fs::remove_file(&path);
-    assert!(
-        bytes.len() > 44,
-        "WAV 数据区非空，实际 {} 字节",
-        bytes.len()
-    );
-    assert_eq!(&bytes[0..4], b"RIFF");
-    assert_eq!(&bytes[8..12], b"WAVE");
-    let data_len = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) as usize;
-    assert!(data_len > 0 && 44 + data_len <= bytes.len(), "头尺寸回填");
-}
-
-/// 解码电平诊断：满幅信号峰值贴满且削波计数非零，stats 取后清零。
-#[test]
-fn jitter_buffer_decoded_level_peak_and_clip() {
-    let mut enc = OpusAudioEncoder::new_system_stereo().expect("系统编码器");
-    let mut packet = Vec::new();
-    let pcm = vec![1.0_f32; SYSTEM_FRAME_SAMPLES_PER_CHANNEL * 2];
-    let mut jb = make_jb();
-    let mut out = vec![0.0_f32; 960];
-    for seq in 1..=60u32 {
-        enc.encode_20ms_frame(&pcm, &mut packet).expect("编码");
-        jb.push_packet(seq, 20, &packet).unwrap();
-        jb.pop_samples(&mut out).unwrap();
-    }
-    let stats = jb.stats();
-    assert!(
-        stats.decoded_peak_milli >= 990,
-        "满幅峰值应贴满，实际 {}",
-        stats.decoded_peak_milli
-    );
-    assert!(stats.decoded_clip_samples > 0, "满幅应计削波样本");
-    let cleared = jb.stats();
-    assert_eq!(cleared.decoded_clip_samples, 0, "stats 取后削波清零");
-    assert_eq!(cleared.decoded_peak_milli, 0, "stats 取后峰值清零");
 }

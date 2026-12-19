@@ -267,7 +267,7 @@ pub fn render(
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(theme.foreground)
                                     .truncate()
-                                    .max_w(px(if compact_bar { 76.0 } else { 120.0 }))
+                                    .max_w(px(if compact_bar { 110.0 } else { 190.0 }))
                                     .child(view.device_name.clone()),
                             )
                         }),

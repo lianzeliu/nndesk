@@ -26,9 +26,6 @@ use nndesk_application::{
 };
 use tracing::{debug, info, warn};
 
-use crate::audio::audio_dump::{
-    DumpKind, LevelMeter, SharedAudioDump, audio_dump_from_env, dump_decoded_pcm,
-};
 pub(crate) use crate::audio::cpal_stream::{
     HOTSWAP_FADE_IN_FRAMES_48K, RawPcmCaptureChunk, apply_hotswap_fade_in,
     build_raw_pcm_input_stream_from_device,
@@ -138,13 +135,6 @@ pub struct CpalAudioCapturer {
     _wasapi_watcher: Option<crate::audio::win_wasapi_notify::WasapiDefaultDeviceWatcher>,
     sample_rate: u32,
     channels: u8,
-    /// 编码前电平表与诊断日志节拍：峰值贴满/削波多说明源 PCM
-    /// 在进 Opus 前已坏，与主控解码侧峰值对照可定界爆音位置。
-    level: LevelMeter,
-    last_level_log_at: Instant,
-    /// 编码前诊断落盘：与主控解码后录音对照，爆音在编码前即
-    /// 采集/重采样问题，编码前干净而解码后有即 Opus 编解码问题。
-    capture_dump: SharedAudioDump,
 }
 
 // SAFETY: 底层 WASAPI 工作线程或已启动 `cpal::Stream` 均通过有界线程安全通道传输 PCM 块，析构时统一停止回收。
@@ -191,13 +181,6 @@ impl CpalAudioCapturer {
             _wasapi_watcher: wasapi_watcher,
             sample_rate: STREAM_AUDIO_SAMPLE_RATE,
             channels: STREAM_AUDIO_CHANNELS,
-            level: LevelMeter::new(),
-            last_level_log_at: Instant::now(),
-            capture_dump: audio_dump_from_env(
-                STREAM_AUDIO_SAMPLE_RATE,
-                usize::from(STREAM_AUDIO_CHANNELS),
-                DumpKind::Capture,
-            ),
         })
     }
 
@@ -225,7 +208,7 @@ impl CpalAudioCapturer {
         self.selected_device.as_deref()
     }
 
-    /// 动态调整系统音频 Opus 目标比特率（自动钳位在 `96~128 kbps`）。
+    /// 动态调整系统音频 Opus 目标比特率（自动钳位在 `128~256 kbps`）。
     pub fn set_bitrate_bps(&mut self, bitrate_bps: u32) {
         self.encoder.set_bitrate_bps(bitrate_bps);
     }
@@ -330,20 +313,6 @@ impl AudioCapturer for CpalAudioCapturer {
                     usize::from(STREAM_AUDIO_CHANNELS),
                     &mut self.fade_in_remaining,
                 );
-                self.level.observe(&chunk.samples);
-                dump_decoded_pcm(&self.capture_dump, &chunk.samples);
-                if self.last_level_log_at.elapsed() >= Duration::from_secs(5) {
-                    let (peak, clip_samples, total_samples) = self.level.snapshot_and_reset();
-                    if total_samples > 0 {
-                        info!(
-                            peak_milli = (peak * 1000.0).round() as u32,
-                            clip_samples,
-                            total_samples,
-                            "系统音频采集诊断（编码前电平，近 5 秒窗口）"
-                        );
-                    }
-                    self.last_level_log_at = Instant::now();
-                }
                 self.encoder
                     .encode_20ms_frame(&chunk.samples, &mut self.opus_payload_scratch)?;
                 Ok(Some(AudioFrame {

@@ -8,7 +8,6 @@
 
 #[cfg(feature = "desktop")]
 pub mod aec;
-pub(crate) mod audio_dump;
 #[cfg(feature = "desktop")]
 pub mod capture;
 #[cfg(feature = "desktop")]

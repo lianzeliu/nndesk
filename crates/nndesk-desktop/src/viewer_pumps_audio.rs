@@ -64,12 +64,11 @@ pub(crate) fn spawn_viewer_audio_worker(
             let mut stall_warned = false;
             let mut pending_since: Option<Instant> = None;
             let mut pending_warned = false;
-            // 周期诊断：每 5 秒输出一次抖动缓冲增量计数、水位与声卡回调帧数增量，
-            // 定位卡顿发生在网络丢包（late/gap）、欠载、PLC、时钟漂移还是回调停摆。
-            let mut last_diag_at = Instant::now();
-            let mut last_diag_stats = nndesk_media::JitterBufferStats::default();
-            let mut last_diag_callback_frames: u64 = 0;
-            let mut last_diag_ring_underruns: (u64, u64) = (0, 0);
+            // 回调停摆看门狗：每 5 秒核对一次——期间收到远端帧但声卡
+            // 回调帧数零增量即判定播放流停摆并重建（只留 warn，不打周期日志）。
+            let mut last_callback_check_at = Instant::now();
+            let mut last_callback_frames: u64 = 0;
+            let mut frames_since_callback_check: u64 = 0;
             // 预创建播放器：声卡打开耗时与建连/首帧到达并行，避免首帧到达后
             // 才打开设备、失败再叠加退避造成数秒无声。
             if try_open_player(
@@ -80,12 +79,11 @@ pub(crate) fn spawn_viewer_audio_worker(
                 &mut next_open_at,
                 worker_started_at,
             ) {
-                reset_diag_baseline(
+                reset_callback_watchdog_baseline(
                     &player,
-                    &mut last_diag_at,
-                    &mut last_diag_stats,
-                    &mut last_diag_callback_frames,
-                                &mut last_diag_ring_underruns,
+                    &mut last_callback_check_at,
+                    &mut last_callback_frames,
+                    &mut frames_since_callback_check,
                 );
             }
             loop {
@@ -138,13 +136,12 @@ pub(crate) fn spawn_viewer_audio_worker(
                                 worker_started_at,
                             )
                         {
-                            reset_diag_baseline(
-                                &player,
-                                &mut last_diag_at,
-                                &mut last_diag_stats,
-                                &mut last_diag_callback_frames,
-                                &mut last_diag_ring_underruns,
-                            );
+                            reset_callback_watchdog_baseline(
+                    &player,
+                    &mut last_callback_check_at,
+                    &mut last_callback_frames,
+                    &mut frames_since_callback_check,
+                );
                             if drain_pending(player.as_mut().expect("播放器已就绪"), &mut pending)
                             {
                                 pending_since = None;
@@ -174,15 +171,14 @@ pub(crate) fn spawn_viewer_audio_worker(
                                 consecutive_failures = 0;
                                 next_open_at = Instant::now();
                             } else {
-                                // 热切换换了新播放状态，回调帧计数归零，必须重置诊断基线，
-                                // 否则下个诊断周期会误判回调零增量并误重建。
-                                reset_diag_baseline(
-                                    &player,
-                                    &mut last_diag_at,
-                                    &mut last_diag_stats,
-                                    &mut last_diag_callback_frames,
-                                &mut last_diag_ring_underruns,
-                                );
+                                // 热切换换了新播放状态，回调帧计数归零，必须重置看门狗基线，
+                                // 否则下个检查周期会误判回调零增量并误重建。
+                                reset_callback_watchdog_baseline(
+                    &player,
+                    &mut last_callback_check_at,
+                    &mut last_callback_frames,
+                    &mut frames_since_callback_check,
+                );
                             }
                         } else {
                             consecutive_failures = 0;
@@ -205,6 +201,7 @@ pub(crate) fn spawn_viewer_audio_worker(
                                 "远端音频首帧已到达主控播放线程"
                             );
                         }
+                        frames_since_callback_check += 1;
                         if player.is_none()
                             && Instant::now() >= next_open_at
                             && try_open_player(
@@ -216,13 +213,12 @@ pub(crate) fn spawn_viewer_audio_worker(
                                 worker_started_at,
                             )
                         {
-                            reset_diag_baseline(
-                                &player,
-                                &mut last_diag_at,
-                                &mut last_diag_stats,
-                                &mut last_diag_callback_frames,
-                                &mut last_diag_ring_underruns,
-                            );
+                            reset_callback_watchdog_baseline(
+                    &player,
+                    &mut last_callback_check_at,
+                    &mut last_callback_frames,
+                    &mut frames_since_callback_check,
+                );
                         }
                         // 当前帧先入待播队列再统一灌入：播放器未就绪时自然积压
                         // （上限 1s 丢最旧保实时性），灌入中途失败时未播帧仍留在
@@ -259,59 +255,16 @@ pub(crate) fn spawn_viewer_audio_worker(
                             worker_started_at,
                             first_frame_at,
                         );
-                        if last_diag_at.elapsed() >= Duration::from_secs(5)
+                        if last_callback_check_at.elapsed() >= Duration::from_secs(5)
                             && let Some(p) = player.as_ref()
                         {
-                            let stats = p.jitter_stats();
-                            let buffered_ms = p.jitter_buffered_ms();
                             let callback_frames = p.render_callback_frames();
-                            let (ring_underrun_events, ring_underrun_frames) = p.ring_underruns();
-                            let received_delta = stats
-                                .received_packets
-                                .saturating_sub(last_diag_stats.received_packets);
                             let callback_delta =
-                                callback_frames.saturating_sub(last_diag_callback_frames);
-                            info!(
-                                received = received_delta,
-                                late_dropped = stats
-                                    .late_dropped_packets
-                                    .saturating_sub(last_diag_stats.late_dropped_packets),
-                                gap_skipped = stats
-                                    .gap_skipped_packets
-                                    .saturating_sub(last_diag_stats.gap_skipped_packets),
-                                fec = stats
-                                    .fec_recovered_frames
-                                    .saturating_sub(last_diag_stats.fec_recovered_frames),
-                                plc = stats
-                                    .plc_concealed_frames
-                                    .saturating_sub(last_diag_stats.plc_concealed_frames),
-                                underruns = stats
-                                    .underrun_events
-                                    .saturating_sub(last_diag_stats.underrun_events),
-                                trims = stats
-                                    .overrun_trim_events
-                                    .saturating_sub(last_diag_stats.overrun_trim_events),
-                                trim_dropped_ms = stats
-                                    .overrun_trim_dropped_frames
-                                    .saturating_sub(last_diag_stats.overrun_trim_dropped_frames)
-                                    * 1000
-                                    / 48_000,
-                                buffered_ms,
-                                drift_ppm = stats.drift_adjust_ppm,
-                                target_ms = stats.target_buffer_ms,
-                                render_callback_frames = callback_delta,
-                                decoded_peak_milli = stats.decoded_peak_milli,
-                                decoded_clip_samples = stats.decoded_clip_samples,
-                                ring_underrun_events = ring_underrun_events
-                                    .saturating_sub(last_diag_ring_underruns.0),
-                                ring_underrun_frames = ring_underrun_frames
-                                    .saturating_sub(last_diag_ring_underruns.1),
-                                "远端音频播放诊断（近 5 秒增量）"
-                            );
-                            last_diag_at = Instant::now();
-                            last_diag_stats = stats;
-                            last_diag_callback_frames = callback_frames;
-                            last_diag_ring_underruns = (ring_underrun_events, ring_underrun_frames);
+                                callback_frames.saturating_sub(last_callback_frames);
+                            let received_delta = frames_since_callback_check;
+                            last_callback_check_at = Instant::now();
+                            last_callback_frames = callback_frames;
+                            frames_since_callback_check = 0;
                             // 收到帧但声卡回调帧数零增量：播放流已停摆（设备失效/
                             // 流被暂停却无错误上报），继续灌帧只会静默无声，必须重建。
                             if received_delta > 0 && callback_delta == 0 {
@@ -323,8 +276,7 @@ pub(crate) fn spawn_viewer_audio_worker(
                                 consecutive_failures = consecutive_failures.saturating_add(1);
                                 next_open_at = Instant::now()
                                     + audio_startup_retry_backoff(consecutive_failures);
-                                last_diag_stats = nndesk_media::JitterBufferStats::default();
-                                last_diag_callback_frames = 0;
+                                last_callback_frames = 0;
                             }
                         }
                     }
@@ -375,25 +327,20 @@ fn try_open_player(
     }
 }
 
-/// 重置周期诊断基线：新播放器/热切换后抖动统计与声卡回调计数都从零起算，
-/// 基线不重置会把计数归零误判为回调停摆；诊断时刻一并重置，给新流一个完整周期再判定。
-fn reset_diag_baseline(
+/// 重置回调停摆看门狗基线：新播放器/热切换后声卡回调计数从零起算，
+/// 基线不重置会把计数归零误判为回调停摆；检查时刻一并重置，给新流一个完整周期再判定。
+fn reset_callback_watchdog_baseline(
     player: &Option<CpalAudioPlayer>,
-    last_diag_at: &mut Instant,
-    last_diag_stats: &mut nndesk_media::JitterBufferStats,
-    last_diag_callback_frames: &mut u64,
-    last_diag_ring_underruns: &mut (u64, u64),
+    last_callback_check_at: &mut Instant,
+    last_callback_frames: &mut u64,
+    frames_since_callback_check: &mut u64,
 ) {
-    *last_diag_at = Instant::now();
-    *last_diag_stats = nndesk_media::JitterBufferStats::default();
-    *last_diag_callback_frames = player
+    *last_callback_check_at = Instant::now();
+    *last_callback_frames = player
         .as_ref()
         .map(|p| p.render_callback_frames())
         .unwrap_or_default();
-    *last_diag_ring_underruns = player
-        .as_ref()
-        .map(|p| p.ring_underruns())
-        .unwrap_or_default();
+    *frames_since_callback_check = 0;
 }
 
 /// 待播帧积压超过阈值时警告一次（积压清空后由调用方重置标志，下次积压再警告）：

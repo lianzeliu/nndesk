@@ -5,7 +5,7 @@
 //! 节奏约束（见 `send_pacing`）：时间线所有权在发送泵——泵严格按 20ms 节拍
 //! 发包、无帧补静音。采集层严禁再补静音（真静音补帧或设备位置间隙补帧），
 //! 否则同一段空洞被补两次、时间线被拉长、延迟单调累积；采集层只交付
-//! 真实包，空洞与不连续仅计数诊断。采集线程以 MMCSS「Pro Audio」高优先级
+//! 真实包。采集线程以 MMCSS「Pro Audio」高优先级
 //! 运行，避免被视频编码等负载延迟唤醒超过 40ms 环形缓冲导致驱动覆盖数据。
 //!
 //! @author kongweiguang
@@ -28,8 +28,8 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, S_FALSE, S_OK, WAIT_OBJECT_0},
         Media::Audio::{
-            AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
-            AUDCLNT_E_DEVICE_INVALIDATED, IMMDeviceEnumerator, MMDeviceEnumerator,
+            AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, IMMDeviceEnumerator,
+            MMDeviceEnumerator,
         },
         System::{
             Com::{
@@ -60,11 +60,11 @@ const WORKER_STOP_TIMEOUT: Duration = Duration::from_millis(500);
 /// 队列只在消费端（编码+发送）停滞时才积压；容量须能吸收发送侧
 /// 数十毫秒抖动，否则满队列丢弃的真实帧在序号上不留缺口、接收端
 /// 无法用 FEC/PLC 救援，波形硬拼接即爆音。320ms 上界防停滞时
-/// 无限堆延迟，正常水位由诊断 queue_max_len 观测。
+/// 无限堆延迟。
 const MAX_QUEUED_PCM_CHUNKS: usize = 16;
-/// 采集诊断计数周期输出间隔（区间内丢帧/不连续时 info 输出；
-/// 零包时 warn 输出——采集流已就绪却 10 秒无包是保活失效的直接证据，不得静默）。
-const DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(10);
+/// 零包看门狗周期：采集流已就绪却 10 秒无包是保活失效的直接证据，
+/// 必须 warn，不得静默（无周期诊断日志）。
+const ZERO_PACKET_WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// 采集线程向编码器交付的 10ms 48kHz 双声道浮点块。
 pub(crate) struct CapturedPcmChunk {
@@ -147,45 +147,15 @@ impl Drop for MmcssGuard {
     }
 }
 
-/// 采集循环诊断计数（按区间统计，周期输出后清零）。
+/// 零包看门狗计数（按区间统计，周期核对后清零）。
 #[derive(Clone, Copy, Default)]
-struct CaptureDiagnostics {
-    /// 收到的数据包数。
+struct ZeroPacketWatchdog {
+    /// 收到的数据包数（为零即触发 warn）。
     packets: u64,
-    /// 收到的源帧数（每声道样本数）。
-    captured_frames: u64,
-    /// 事件唤醒但无包可读的次数（唤醒与包就绪竞态的观测指标）。
+    /// 事件唤醒但无包可读的次数（零包 warn 的附带定位字段）。
     spurious_wakeups: u64,
-    /// 等待事件超时的次数。
+    /// 等待事件超时的次数（零包 warn 的附带定位字段）。
     wait_timeouts: u64,
-    /// 驱动报告 DATA_DISCONTINUITY 的次数（缓冲被覆盖/时间线断裂）。
-    discontinuity_events: u64,
-    /// 有界队列满被丢弃的 10ms 块数（真实音频丢失，序号不留缺口）。
-    queue_dropped_chunks: u64,
-    /// 观测到的队列水位峰值（块数）。
-    queue_max_len: usize,
-}
-
-impl CaptureDiagnostics {
-    /// 区间内是否存在值得输出诊断的异常（丢帧/不连续）。
-    const fn has_anomaly(&self) -> bool {
-        self.queue_dropped_chunks > 0 || self.discontinuity_events > 0
-    }
-
-    /// 以结构化字段输出一行诊断日志。
-    fn log(&self, context: &str) {
-        info!(
-            packets = self.packets,
-            captured_frames = self.captured_frames,
-            spurious_wakeups = self.spurious_wakeups,
-            wait_timeouts = self.wait_timeouts,
-            discontinuity_events = self.discontinuity_events,
-            queue_dropped_chunks = self.queue_dropped_chunks,
-            queue_max_len = self.queue_max_len,
-            queue_capacity = MAX_QUEUED_PCM_CHUNKS,
-            "WASAPI 环回采集诊断（{context}）"
-        );
-    }
 }
 
 /// Windows 原生 WASAPI Loopback 会话句柄。
@@ -321,7 +291,7 @@ fn join_worker_bounded(worker: JoinHandle<()>, timeout: Duration) -> bool {
 /// 独立 MTA 线程执行 WASAPI Loopback 初始化、静默保活与 10ms 连续采集循环。
 ///
 /// 失败可见性约束：保活建立失败、保活泵送失败（限频）、`GetBuffer` 失败、
-/// 诊断周期零包都必须留 `warn`，不得静默吞错——保活死或采集零包时
+/// 看门狗周期零包都必须留 `warn`，不得静默吞错——保活死或采集零包时
 /// 静音段无包可发，整场无声且无日志将无从定位。循环退出以 `info`
 /// 记录原因（stop / device_invalidated / 具体错误）。
 fn run_wasapi_loopback_worker(
@@ -435,8 +405,8 @@ fn run_wasapi_loopback_worker(
     let mut raw_f32 = Vec::with_capacity(frame_samples * 2);
     let mut resampled = Vec::with_capacity(frame_samples * 2);
     let mut pending = Vec::with_capacity(frame_samples * 4);
-    let mut diagnostics = CaptureDiagnostics::default();
-    let mut diagnostics_deadline = Instant::now() + DIAGNOSTICS_INTERVAL;
+    let mut watchdog = ZeroPacketWatchdog::default();
+    let mut watchdog_deadline = Instant::now() + ZERO_PACKET_WATCHDOG_INTERVAL;
     // 循环退出原因：默认外部 stop，失效/错误路径在 break 前覆盖，退出时 info 记录。
     let mut exit_reason = "stop";
     // 静默保活泵送失败限频状态：每 10 秒最多一条 warn，期间失败次数累计上报。
@@ -451,7 +421,7 @@ fn run_wasapi_loopback_worker(
             break;
         }
         if wait_rc != WAIT_OBJECT_0 {
-            diagnostics.wait_timeouts += 1;
+            watchdog.wait_timeouts += 1;
         }
 
         if let Some(ka) = &keep_alive
@@ -535,13 +505,9 @@ fn run_wasapi_loopback_worker(
 
             if num_frames > 0 {
                 captured_any = true;
-                diagnostics.packets += 1;
-                diagnostics.captured_frames += u64::from(num_frames);
-                // 数据不连续（驱动覆盖/时间线断裂）只计数诊断：缺失时长由
-                // 发送泵在节拍点补静音覆盖，采集层再补会双重拉长时间线。
-                if (flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32)) != 0 {
-                    diagnostics.discontinuity_events += 1;
-                }
+                watchdog.packets += 1;
+                // 数据不连续（驱动覆盖/时间线断裂）的缺失时长由发送泵
+                // 在节拍点补静音覆盖，采集层再补会双重拉长时间线。
                 let _ = device_position;
 
                 let total_src_samples = (num_frames as usize) * cap.src_channels;
@@ -563,7 +529,7 @@ fn run_wasapi_loopback_worker(
 
                 resampler.process(&raw_f32, &mut resampled);
                 pending.extend_from_slice(&resampled);
-                if !drain_pending_chunks(&mut pending, frame_samples, &tx, &mut diagnostics) {
+                if !drain_pending_chunks(&mut pending, frame_samples, &tx) {
                     exit_reason = "receiver_disconnected";
                     stop.store(true, Ordering::Release);
                     break;
@@ -576,28 +542,23 @@ fn run_wasapi_loopback_worker(
         // 无包时不补静音：真静音空洞由发送泵按 20ms 节拍补帧，
         // 采集层补帧会与泵层重复、把时间线拉长。
         if !captured_any && wait_rc == WAIT_OBJECT_0 {
-            diagnostics.spurious_wakeups += 1;
+            watchdog.spurious_wakeups += 1;
         }
 
-        if Instant::now() >= diagnostics_deadline {
-            if diagnostics.packets == 0 {
+        if Instant::now() >= watchdog_deadline {
+            if watchdog.packets == 0 {
                 warn!(
-                    wait_timeouts = diagnostics.wait_timeouts,
-                    spurious_wakeups = diagnostics.spurious_wakeups,
+                    wait_timeouts = watchdog.wait_timeouts,
+                    spurious_wakeups = watchdog.spurious_wakeups,
                     keep_alive_present = keep_alive.is_some(),
                     "WASAPI 环回采集最近 10 秒零包：采集流已就绪但无数据包（静默保活可能已失效或端点无渲染活动），静音段将整场无声"
                 );
-            } else if diagnostics.has_anomaly() {
-                diagnostics.log("最近 10 秒");
             }
-            diagnostics = CaptureDiagnostics::default();
-            diagnostics_deadline = Instant::now() + DIAGNOSTICS_INTERVAL;
+            watchdog = ZeroPacketWatchdog::default();
+            watchdog_deadline = Instant::now() + ZERO_PACKET_WATCHDOG_INTERVAL;
         }
     }
 
-    if diagnostics.has_anomaly() {
-        diagnostics.log("退出前区间");
-    }
     info!(
         exit_reason,
         device_invalidated = invalidated.load(Ordering::Acquire),
@@ -660,14 +621,12 @@ fn decode_wasapi_buffer_to_f32(
 /// 从暂存缓冲按 `10ms` 定长切片发送到有界通道；消费端断开时返回 `false`。
 ///
 /// 约束：
-/// - 队列满时丢弃新块以保低延迟，但必须计数——丢弃的真实帧在消费端序号上
-///   不留缺口，接收端 FEC/PLC 无法救援，丢帧频率是定位卡顿的关键证据；
+/// - 队列满时丢弃新块以保低延迟；
 /// - 一次排空多块时按积压帧数回溯时间戳，避免整簇帧共用同一时刻戳。
 fn drain_pending_chunks(
     pending: &mut Vec<f32>,
     frame_samples: usize,
     tx: &Sender<CapturedPcmChunk>,
-    diagnostics: &mut CaptureDiagnostics,
 ) -> bool {
     while pending.len() >= frame_samples {
         let samples: Vec<f32> = pending.drain(..frame_samples).collect();
@@ -677,13 +636,8 @@ fn drain_pending_chunks(
             timestamp_us: now_unix_micros()
                 .saturating_sub(queued_behind * u64::from(SYSTEM_AUDIO_FRAME_MS) * 1000),
         };
-        diagnostics.queue_max_len = diagnostics.queue_max_len.max(tx.len());
         match tx.try_send(chunk) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                diagnostics.queue_dropped_chunks += 1;
-                diagnostics.queue_max_len = MAX_QUEUED_PCM_CHUNKS;
-            }
+            Ok(()) | Err(TrySendError::Full(_)) => {}
             Err(TrySendError::Disconnected(_)) => return false,
         }
     }

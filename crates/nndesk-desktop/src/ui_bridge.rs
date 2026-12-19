@@ -135,6 +135,16 @@ impl UiAppBridge for DesktopUiBridge {
     }
 
     fn open_session(&self, mut request: SessionLaunchRequest) -> Result<(), String> {
+        // 连接沿用上次保存的画质设置；旧版默认（60fps/自动）迁移为高码率+144。
+        let saved = self.runtime.cached_settings().default_profile;
+        request.profile = if saved.target_fps == 60
+            && saved.max_bitrate_kbps == 45_000
+            && saved.quality_preset == nndesk_domain::QualityPreset::Balanced
+        {
+            nndesk_domain::StreamProfile::balanced()
+        } else {
+            saved
+        };
         // 「其他设备」分组的 alias 设备重连时重新向服务端解析，不用保存的 endpoint 快照直连。
         if let Some(device_id) = request.device_id
             && let Some(alias) = self

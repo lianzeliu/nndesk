@@ -214,7 +214,7 @@ impl RemoteSessionView {
             let (restored_profile, restored_bitrate) = self
                 .pre_game_profile
                 .clone()
-                .unwrap_or_else(|| (StreamProfile::balanced(), BitrateChoice::Auto));
+                .unwrap_or_else(|| (StreamProfile::balanced(), BitrateChoice::default()));
             match self.bridge.update_profile(restored_profile.clone()) {
                 Ok(()) => {
                     self.pre_game_profile = None;

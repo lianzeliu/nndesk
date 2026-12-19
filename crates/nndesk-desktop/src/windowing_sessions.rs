@@ -206,7 +206,7 @@ pub(super) fn open_remote_session_window(
     if let Some(did) = secondary_display_id {
         initial_snapshot.active_display_id = Some(did);
     }
-    let session_title_name = session.device_name();
+    let session_title_name = session.display_title_name();
     let title = match secondary_display_id {
         Some(did) => format!("{session_title_name} · 显示屏 {} · nnDesk 副屏", did + 1),
         None => format!("{session_title_name} · nnDesk 远程桌面"),

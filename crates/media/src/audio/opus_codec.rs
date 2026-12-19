@@ -2,7 +2,7 @@
 //! - 采样率固定 `48_000 Hz`，标准帧长 `10 ms`（每声道 `480` 样本）；
 //! - 默认启用 `Application::RestrictedLowDelay`（算法前瞻仅 `2.5 ms`），彻底终结过去每秒 200 包裸 PCM16
 //!   占用 `1.56 Mbps` 的带宽浪费；
-//! - 系统立体声默认 `112 kbps`（`96~128 kbps`）、麦克风单声道默认 `56 kbps`（`48~64 kbps`）；
+//! - 系统立体声默认 `256 kbps`（`128~256 kbps`）、麦克风单声道默认 `56 kbps`（`48~64 kbps`）；
 //! - 系统音频严禁开启 DTX：桌面/音乐音频的安静段与停顿会被 DTX 压成 1 字节包，
 //!   解码端只能按丢包 PLC 隐藏、起音瞬态被吃掉，表现为断续与爆音；且本链路本就
 //!   每 10ms 固定发包，DTX 省不下包数。DTX 仅保留给麦克风语音；
@@ -16,7 +16,8 @@ use std::num::NonZeroU32;
 
 use nndesk_application::AppError;
 use opus1::{
-    Application, Bitrate, Channels, InbandFec, OpusDecoder, OpusEncoder, SampleRate, Signal,
+    Application, Bandwidth, Bitrate, Channels, InbandFec, OpusDecoder, OpusEncoder, SampleRate,
+    Signal,
 };
 
 use crate::audio::jitter_buffer::JitterPacketDecoder;
@@ -33,20 +34,22 @@ pub const OPUS_FRAME_SAMPLES_PER_CHANNEL: usize = 480;
 pub const SYSTEM_AUDIO_FRAME_MS: u8 = 20;
 /// 48kHz 下单个 20ms 系统音频帧的每声道采样点数。
 pub const SYSTEM_FRAME_SAMPLES_PER_CHANNEL: usize = 960;
-/// 系统立体声音频推荐比特率下限（96 kbps）。
-pub const OPUS_STEREO_MIN_BITRATE_BPS: u32 = 96_000;
-/// 系统立体声音频默认比特率（112 kbps，兼顾音乐细节与超低包体积 ~140B/包）。
-pub const OPUS_STEREO_DEFAULT_BITRATE_BPS: u32 = 128_000;
-/// 系统立体声音频推荐比特率上限（128 kbps）。
-pub const OPUS_STEREO_MAX_BITRATE_BPS: u32 = 128_000;
+/// 系统立体声音频推荐比特率下限（128 kbps，动态降码率时的保底音质）。
+pub const OPUS_STEREO_MIN_BITRATE_BPS: u32 = 128_000;
+/// 系统立体声音频默认比特率（256 kbps：立体声音乐近透明，20ms 包约 640B，
+/// 相对视频流量可忽略；128 kbps 对复杂音乐高频/立体声细节有可闻压缩感）。
+pub const OPUS_STEREO_DEFAULT_BITRATE_BPS: u32 = 256_000;
+/// 系统立体声音频推荐比特率上限（256 kbps）。
+pub const OPUS_STEREO_MAX_BITRATE_BPS: u32 = 256_000;
 /// 麦克风单声道语音推荐比特率下限（48 kbps）。
 pub const OPUS_MONO_MIN_BITRATE_BPS: u32 = 48_000;
 /// 麦克风单声道语音默认比特率（56 kbps，平均仅 ~70B/包）。
 pub const OPUS_MONO_DEFAULT_BITRATE_BPS: u32 = 56_000;
 /// 麦克风单声道语音推荐比特率上限（64 kbps）。
 pub const OPUS_MONO_MAX_BITRATE_BPS: u32 = 64_000;
-/// 单条 10ms Opus 压缩帧最大编码缓冲上限（远小于 1200B QUIC Datagram MTU）。
-pub const MAX_OPUS_PACKET_BYTES: usize = 640;
+/// 单条 Opus 压缩帧最大编码缓冲上限（256 kbps × 20ms = 640B，留余量取 1024B，
+/// 加协议头仍小于 1200B QUIC Datagram MTU）。
+pub const MAX_OPUS_PACKET_BYTES: usize = 1024;
 /// 解码器支持的最大单帧每声道样本容量（兼容 2.5ms ~ 20ms 帧长，20ms @ 48kHz = 960）。
 const MAX_DECODE_SAMPLES_PER_CH: usize = 960;
 
@@ -61,7 +64,7 @@ pub struct OpusAudioEncoder {
 }
 
 impl OpusAudioEncoder {
-    /// 创建被控端系统音频立体声编码器（`Audio`, 48kHz, 2ch, 128kbps CBR, 20ms 帧）。
+    /// 创建被控端系统音频立体声编码器（`Audio`, 48kHz, 2ch, 256kbps CBR, 20ms 帧）。
     ///
     /// 重写要点（对齐 RustDesk 成熟做法）：`Application::Audio` 而非
     /// `RestrictedLowDelay`——后者 CELT-only 不携带 LBRR，FEC 开关形同虚设，
@@ -118,8 +121,8 @@ impl OpusAudioEncoder {
         )
     }
 
-    /// 创建带 DTX 与信号类型选项的 48kHz Opus 编码器（复杂度固定 9，与 libopus 默认一致；
-    /// 实测纯 Rust 编码 10ms 立体声帧约 0.1ms，复杂度不是卡顿来源，不以音质换这点 CPU）。
+    /// 创建带 DTX 与信号类型选项的 48kHz Opus 编码器（复杂度固定 10 拉满；
+    /// 实测纯 Rust 编码 20ms 立体声帧远小于帧长，复杂度不是卡顿来源，不以音质换这点 CPU）。
     fn new_with_options(
         channels: u8,
         bitrate_bps: u32,
@@ -138,9 +141,23 @@ impl OpusAudioEncoder {
         let nz_bps = NonZeroU32::new(clamped_bps).unwrap_or(NonZeroU32::MIN);
         inner.set_bitrate(Bitrate::BitsPerSecond(nz_bps));
         inner
-            .set_complexity(9)
+            .set_complexity(10)
             .map_err(|err| AppError::Media(format!("设置 Opus 编码复杂度失败：{err}")))?;
         inner.set_signal(signal);
+        // 输入为 f32 浮点采集，按 24bit 精度声明，避免编码器分析按
+        // 低精度输入做噪声整形假设。
+        inner
+            .set_lsb_depth(24)
+            .map_err(|err| AppError::Media(format!("设置 Opus 输入精度失败：{err}")))?;
+        if channels == 2 {
+            // 立体声保真：强制双声道（防复杂段被降单声道）、全带宽
+            // 20kHz（防高频被砍到超宽带 12kHz）、关相位反转
+            // （保立体声声像，256kbps 码率足够承担代价）。
+            inner.set_force_channels(Some(Channels::Stereo));
+            inner.set_max_bandwidth(Bandwidth::Fullband);
+            inner.set_bandwidth(Some(Bandwidth::Fullband));
+            inner.set_phase_inversion_disabled(true);
+        }
         // 带内 FEC 必须关闭：实测 opus1 在 FEC 开 + 丢包预期 >0 时
         // 编码严重失真（见 new_system_stereo 注释）；丢包靠解码端 PLC。
         inner.set_inband_fec(InbandFec::Off);
@@ -178,6 +195,11 @@ impl OpusAudioEncoder {
         self.application
     }
 
+    /// 返回编码复杂度（0~10，工程固定拉满 10）。
+    pub fn complexity(&self) -> u8 {
+        self.inner.complexity()
+    }
+
     /// 返回带内 FEC 是否已开启。
     pub fn is_inband_fec_enabled(&self) -> bool {
         self.inner.inband_fec() != InbandFec::Off
@@ -188,7 +210,7 @@ impl OpusAudioEncoder {
         self.inner.dtx()
     }
 
-    /// 动态热调整目标编码码率（立体声自动钳位 `96~128 kbps`，单声道钳位 `48~64 kbps`）。
+    /// 动态热调整目标编码码率（立体声自动钳位 `128~256 kbps`，单声道钳位 `48~64 kbps`）。
     pub fn set_bitrate_bps(&mut self, bitrate_bps: u32) {
         let clamped = clamp_bitrate_for_channels(self.channels, bitrate_bps);
         if let Some(nz) = NonZeroU32::new(clamped) {
@@ -259,7 +281,7 @@ impl OpusAudioEncoder {
 /// 生成系统音频 20ms 立体声静音 Opus 载荷模板，供发送泵节拍点无帧时补帧。
 ///
 /// 设计意图：补帧发生在泵层、没有采集编码器可用，故预先用与系统音频
-/// 完全相同的编码参数（`Audio` 模式、128kbps CBR、关 DTX）编码一帧
+/// 完全相同的编码参数（`Audio` 模式、256kbps CBR、关 DTX）编码一帧
 /// 全零 PCM 作为模板反复发送；每帧都是合法独立 Opus 包，解码端按正常
 /// 帧解出静音而非走 PLC。先喂数帧静音让编码器进入稳态再取模板，
 /// 避免首帧的编码器初始状态在真实音频后拼接出可闻瞬态。
@@ -449,7 +471,7 @@ fn parse_opus_channels(channels: u8) -> Result<Channels, AppError> {
     }
 }
 
-/// 按声道规格将比特率钳位至工程规范区间（单声道 `48~64 kbps`，立体声 `96~128 kbps`）。
+/// 按声道规格将比特率钳位至工程规范区间（单声道 `48~64 kbps`，立体声 `128~256 kbps`）。
 const fn clamp_bitrate_for_channels(channels: u8, bitrate_bps: u32) -> u32 {
     if channels == 1 {
         if bitrate_bps < OPUS_MONO_MIN_BITRATE_BPS {

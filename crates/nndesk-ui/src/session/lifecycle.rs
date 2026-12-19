@@ -328,9 +328,9 @@ impl RemoteSessionView {
             // 新代次重置等待计时；画面缓存由 `should_clear_frame_store_for_snapshot` 决定是否保留（重连态保留最后一帧）。
             self.clear_waiting_frame_overlay_state();
             // 安全状态机由会话在启动接收泵前唯一重置，窗口层不再各自 reset 造成竞态。
-            self.bitrate_choice = BitrateChoice::Auto;
-            self.custom_bitrate_enabled = false;
-            self.custom_bitrate_preview_mbps = 30;
+            self.bitrate_choice = BitrateChoice::from_profile(&next.profile);
+            self.custom_bitrate_enabled = matches!(self.bitrate_choice, BitrateChoice::Custom(_));
+            self.custom_bitrate_preview_mbps = self.bitrate_choice.display_mbps();
             self.game_mode_active = false;
             self.pre_game_profile = None;
             self.resolution_preset = ResolutionPreset::Auto;

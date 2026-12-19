@@ -28,8 +28,8 @@ pub use crate::audio::devices::{
 };
 use crate::audio::{
     AdaptiveJitterBuffer, AudioDeviceBrief, AudioHotRebindTracker, AudioRenderReferenceTap,
-    DEFAULT_AUDIO_REBIND_BACKOFF, JitterBufferStats, LockFreeAudioRingBuffer,
-    STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE, StatefulResampler,
+    DEFAULT_AUDIO_REBIND_BACKOFF, LockFreeAudioRingBuffer, STREAM_AUDIO_CHANNELS,
+    STREAM_AUDIO_SAMPLE_RATE, StatefulResampler,
     cpal_stream::build_f32_output_stream_from_device,
     default_playback_reference_tap,
     devices::{
@@ -159,10 +159,6 @@ struct SharedPlaybackState {
     /// 声卡回调已渲染的帧数（每声道一帧计一）：回调停摆时该计数冻结，
     /// 上层据此区分“没收到帧”与“收到帧但声卡没在播”的静默失败。
     render_callback_frames: AtomicU64,
-    /// 声卡回调环欠载事件数与欠载帧数：NetEq 计数完美仍爆音时，
-    /// 若此计数增长，爆音在拉取线程调度/环水位而非缓冲层。
-    ring_underrun_events: AtomicU64,
-    ring_underrun_frames: AtomicU64,
     /// 回调欠载淡出状态（仅回调线程访问，经 Mutex 仅为满足 Sync，实际无竞争）。
     callback_fade: Mutex<CallbackFade>,
 }
@@ -214,8 +210,6 @@ impl SharedPlaybackState {
             stop_audio_thread,
             audio_thread: Mutex::new(Some(audio_thread)),
             render_callback_frames: AtomicU64::new(0),
-            ring_underrun_events: AtomicU64::new(0),
-            ring_underrun_frames: AtomicU64::new(0),
             callback_fade: Mutex::new(CallbackFade {
                 last_frame: vec![0.0; dst_channels],
                 fade_start: vec![0.0; dst_channels],
@@ -226,7 +220,7 @@ impl SharedPlaybackState {
     }
 
     /// 声卡回调填充：只从无锁环取样，欠载 5ms 淡出归零，应用增益并旁路 AEC 参考。
-    /// 每次回调先累计渲染帧数供上层诊断回调是否停摆（无锁原子自增，不阻塞实时回调）。
+    /// 每次回调先累计渲染帧数供上层检测回调是否停摆（无锁原子自增，不阻塞实时回调）。
     fn render_into_f32(&self, dst: &mut [f32]) {
         self.render_callback_frames.fetch_add(
             (dst.len() / self.dst_channels.max(1)) as u64,
@@ -237,9 +231,6 @@ impl SharedPlaybackState {
         let ch = self.dst_channels;
         let got = self.ring.pop_slice(dst);
         if got < dst.len() {
-            self.ring_underrun_events.fetch_add(1, Ordering::Relaxed);
-            self.ring_underrun_frames
-                .fetch_add(((dst.len() - got) / ch.max(1)) as u64, Ordering::Relaxed);
             // 环欠载（拉取线程/网络停顿）：从最后样本 5ms 线性淡出，严禁硬归零阶跃。
             let mut fade = self.callback_fade.lock().unwrap_or_else(|p| p.into_inner());
             if fade.fade_pos >= fade.fade_frames {
@@ -504,38 +495,10 @@ impl CpalAudioPlayer {
         self.state.reference_tap.clone()
     }
 
-    /// 返回当前抖动缓冲内已解码 PCM 的水位（毫秒，供周期诊断日志观察水位/丢弃/欠载）。
-    pub fn jitter_buffered_ms(&self) -> usize {
-        let guard = self
-            .state
-            .pipeline
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        guard.jitter.buffered_pcm_frames() * 1000 / STREAM_AUDIO_SAMPLE_RATE as usize
-    }
-
-    /// 返回声卡回调自本播放状态创建以来已渲染的帧数（供周期诊断增量与回调停摆检测；
-    /// 热切换/热重绑换新状态后计数归零，调用方须同步重置诊断基线）。
+    /// 返回声卡回调自本播放状态创建以来已渲染的帧数（供回调停摆检测；
+    /// 热切换/热重绑换新状态后计数归零，调用方须同步重置看门狗基线）。
     pub fn render_callback_frames(&self) -> u64 {
         self.state.render_callback_frames.load(Ordering::Relaxed)
-    }
-
-    /// 返回声卡回调环欠载（事件数, 欠载帧数）累计（供诊断增量）。
-    pub fn ring_underruns(&self) -> (u64, u64) {
-        (
-            self.state.ring_underrun_events.load(Ordering::Relaxed),
-            self.state.ring_underrun_frames.load(Ordering::Relaxed),
-        )
-    }
-
-    /// 返回内部 NetEq 抗抖动统计快照（供监控与测试校验）。
-    pub fn jitter_stats(&self) -> JitterBufferStats {
-        self.state
-            .pipeline
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .jitter
-            .stats()
     }
 
     /// 主动触发一次播放设备热重绑检查。

@@ -47,7 +47,10 @@ pub use console::{
     settings_view::SettingsTab,
     update_panel::UpdatePanelUiState,
 };
-pub use controlled_banner::{HostControlledBannerView, format_duration_hms};
+pub use controlled_banner::{
+    BANNER_COLLAPSED_SIZE, BANNER_EXPANDED_HEIGHT, BANNER_EXPANDED_WIDTH, HostControlledBannerView,
+    format_duration_hms,
+};
 pub use file_transfer::FileTransferView;
 pub use session::{
     RemoteSessionView,

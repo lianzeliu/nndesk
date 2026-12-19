@@ -7,15 +7,21 @@
 use nndesk_domain::{ChromaSubsampling, ColorDepth, QualityPreset, StreamProfile, VideoCodecKind};
 
 /// 码率档位显式选择状态：与帧率、色度采样、位深解耦，确保切换其他画质项时不破坏「自动」高亮。
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BitrateChoice {
-    /// 自动（ABR 自适应码率，默认上限 45 Mbps）
-    #[default]
+    /// 自动（ABR 自适应码率，上限 45 Mbps）
     Auto,
     /// 固定档位预设（kbps：`30_000` 高码率 / `14_000` 均衡 / `8_000` 流畅）
     Preset(u32),
     /// 手动自定义码率（kbps：`1_000..=500_000`，对应 `1..=500 Mbps`）
     Custom(u32),
+}
+
+impl Default for BitrateChoice {
+    /// 新会话默认高码率档位（30 Mbps），已有用户选择不覆盖。
+    fn default() -> Self {
+        Self::Preset(Self::ORIGINAL_KBPS)
+    }
 }
 
 impl BitrateChoice {
@@ -78,6 +84,17 @@ impl BitrateChoice {
             Self::Auto => QualityPreset::Balanced,
             Self::Preset(_) | Self::Custom(_) => QualityPreset::Custom,
         };
+    }
+
+    /// 从已保存的串流配置恢复码率策略高亮，确保重连沿用上次设置而非重置自动。
+    pub fn from_profile(profile: &StreamProfile) -> Self {
+        match profile.max_bitrate_kbps {
+            Self::ORIGINAL_KBPS => Self::Preset(Self::ORIGINAL_KBPS),
+            Self::ULTRA_HD_KBPS => Self::Preset(Self::ULTRA_HD_KBPS),
+            Self::HD_KBPS => Self::Preset(Self::HD_KBPS),
+            _ if profile.quality_preset == QualityPreset::Balanced => Self::Auto,
+            kbps => Self::Custom(kbps),
+        }
     }
 
     /// 判断当前是否处于「自动」高亮态。

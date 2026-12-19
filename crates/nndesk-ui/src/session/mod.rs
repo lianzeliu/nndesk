@@ -499,7 +499,7 @@ impl RemoteSessionView {
             display_resolution_modes: HashMap::new(),
             pending_resolution_transition: None,
             display_modes_requested_for: None,
-            bitrate_choice: BitrateChoice::Auto,
+            bitrate_choice: BitrateChoice::default(),
             custom_bitrate_enabled: false,
             custom_bitrate_preview_mbps: 30,
             custom_bitrate_slider,

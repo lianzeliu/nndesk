@@ -358,6 +358,17 @@ impl DesktopRuntime {
             force_relay_flag,
             active_transport_forced_relay,
         )?;
+        if let Some(alias) = self
+            .cached_devices()
+            .into_iter()
+            .find(|d| {
+                prompt_device_id.is_some_and(|id| d.id == id)
+                    || d.endpoint_id.as_str() == target_endpoint_id
+            })
+            .and_then(|d| d.custom_alias)
+        {
+            session.set_custom_alias(Some(alias));
+        }
         session.set_iroh_transport_slot(captured_peer);
         session.set_system_clipboard(Some(Arc::clone(&self.clipboard)));
         session.set_preferred_display_id(req.preferred_display_id);

@@ -242,14 +242,14 @@ pub struct StreamProfile {
 }
 
 impl StreamProfile {
-    /// 返回默认均衡画质配置（60fps、HEVC 4:2:0 8-bit，最高 45 Mbps），
-    /// 为 1440p/4K 局域网直连提供充足清晰度余量，公网/中继仍由 ABR 按链路自动收紧。
+    /// 返回默认画质配置（144fps、高码率 30 Mbps、HEVC 4:2:0 8-bit），
+    /// 仅用于新装/无配置时的默认值，已有用户配置不覆盖。
     pub fn balanced() -> Self {
         Self {
-            quality_preset: QualityPreset::Balanced,
-            target_fps: 60,
-            min_bitrate_kbps: 2_000,
-            max_bitrate_kbps: 45_000,
+            quality_preset: QualityPreset::Custom,
+            target_fps: 144,
+            min_bitrate_kbps: 5_000,
+            max_bitrate_kbps: 30_000,
             preferred_codec: VideoCodecKind::Hevc,
             chroma: ChromaSubsampling::Yuv420,
             color_depth: ColorDepth::Bit8,
