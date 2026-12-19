@@ -375,7 +375,7 @@ pub(crate) fn init_endpoint_loopback(
     let mix_ptr = unsafe { audio_client.GetMixFormat() }
         .map_err(|err| AppError::Media(format!("GetMixFormat 失败：{err}")))?;
     let parsed = unsafe { parse_waveformat(mix_ptr) };
-    let native_init = parsed.as_ref().map(|_| ()).and_then(|()| {
+    let native_init: Result<(), AppError> = if parsed.is_ok() {
         unsafe {
             audio_client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
@@ -387,7 +387,9 @@ pub(crate) fn init_endpoint_loopback(
             )
         }
         .map_err(|err| AppError::Media(format!("端点 Loopback 原生格式 Initialize 失败：{err}")))
-    });
+    } else {
+        Err(AppError::Media("MixFormat 解析失败".to_owned()))
+    };
     unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
 
     let (src_rate, src_channels, encoding) = match (parsed, native_init) {
