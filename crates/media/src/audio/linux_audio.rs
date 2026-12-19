@@ -30,7 +30,7 @@ use nndesk_application::{
 use tracing::{debug, info, warn};
 
 use crate::audio::{
-    OPUS_AUDIO_FRAME_MS, OpusAudioEncoder, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE,
+    OpusAudioEncoder, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE, SYSTEM_AUDIO_FRAME_MS,
     devices::normalize_device_selector, samples_per_frame,
 };
 
@@ -210,7 +210,7 @@ impl LinuxMonitorAudioCapturer {
         let frame_samples = samples_per_frame(
             STREAM_AUDIO_SAMPLE_RATE,
             STREAM_AUDIO_CHANNELS,
-            OPUS_AUDIO_FRAME_MS,
+            SYSTEM_AUDIO_FRAME_MS,
         );
         let raw_ptr = pa_handle as usize;
         let source_for_log = source_name.clone();
@@ -247,7 +247,7 @@ impl LinuxMonitorAudioCapturer {
                     }
 
                     if encoder
-                        .encode_10ms_frame(&f32_buf, &mut opus_bytes)
+                        .encode_20ms_frame(&f32_buf, &mut opus_bytes)
                         .is_err()
                     {
                         continue;
@@ -257,7 +257,7 @@ impl LinuxMonitorAudioCapturer {
                         timestamp_us: now_unix_micros(),
                         sample_rate: STREAM_AUDIO_SAMPLE_RATE,
                         channels: STREAM_AUDIO_CHANNELS,
-                        frame_ms: OPUS_AUDIO_FRAME_MS,
+                        frame_ms: SYSTEM_AUDIO_FRAME_MS,
                         payload: opus_bytes.clone(),
                     };
                     seq = seq.wrapping_add(1);
@@ -400,7 +400,7 @@ fn open_pulse_monitor_stream(
     let frag_bytes = (samples_per_frame(
         STREAM_AUDIO_SAMPLE_RATE,
         STREAM_AUDIO_CHANNELS,
-        OPUS_AUDIO_FRAME_MS,
+        SYSTEM_AUDIO_FRAME_MS,
     ) * std::mem::size_of::<f32>()) as u32;
     let attr = PaBufferAttr {
         maxlength: u32::MAX,

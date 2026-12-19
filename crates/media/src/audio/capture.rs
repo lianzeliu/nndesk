@@ -35,7 +35,7 @@ use crate::audio::devices::probe_virtual_speaker_output_device;
 pub use crate::audio::mic::CpalMicrophoneCapturer;
 use crate::audio::{
     AudioDeviceBrief, AudioHotRebindTracker, AudioRenderReferenceTap, DEFAULT_AUDIO_REBIND_BACKOFF,
-    OPUS_AUDIO_FRAME_MS, OpusAudioEncoder, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE,
+    OpusAudioEncoder, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE, SYSTEM_AUDIO_FRAME_MS,
     devices::{
         enumerate_audio_output_devices, normalize_device_selector, resolve_output_device,
         try_open_with_default_fallback,
@@ -314,13 +314,13 @@ impl AudioCapturer for CpalAudioCapturer {
                     &mut self.fade_in_remaining,
                 );
                 self.encoder
-                    .encode_10ms_frame(&chunk.samples, &mut self.opus_payload_scratch)?;
+                    .encode_20ms_frame(&chunk.samples, &mut self.opus_payload_scratch)?;
                 Ok(Some(AudioFrame {
                     seq: self.seq.fetch_add(1, Ordering::Relaxed),
                     timestamp_us: chunk.timestamp_us,
                     sample_rate: STREAM_AUDIO_SAMPLE_RATE,
                     channels: STREAM_AUDIO_CHANNELS,
-                    frame_ms: OPUS_AUDIO_FRAME_MS,
+                    frame_ms: SYSTEM_AUDIO_FRAME_MS,
                     payload: self.opus_payload_scratch.clone(),
                 }))
             }
@@ -392,13 +392,14 @@ fn open_loopback_backend(
     let frame_samples = samples_per_frame(
         STREAM_AUDIO_SAMPLE_RATE,
         STREAM_AUDIO_CHANNELS,
-        OPUS_AUDIO_FRAME_MS,
+        SYSTEM_AUDIO_FRAME_MS,
     );
     let (stream, rx) = build_raw_pcm_input_stream_from_device(
         &device,
         supported,
         usize::from(STREAM_AUDIO_CHANNELS),
         frame_samples,
+        SYSTEM_AUDIO_FRAME_MS,
         invalidated,
         "环回音频",
     )?;

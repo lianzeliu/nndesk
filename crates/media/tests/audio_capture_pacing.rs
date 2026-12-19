@@ -16,21 +16,21 @@ use nndesk_media::audio::{
 /// 验证判定间隙推导：默认周期取 40ms 下限，大周期设备按 2×周期+一帧放大并钳位。
 #[test]
 fn silence_fill_min_gap_scales_with_device_period() {
-    assert_eq!(silence_fill_min_gap(None, 10), Duration::from_millis(40));
+    assert_eq!(silence_fill_min_gap(None, 20), Duration::from_millis(60));
     assert_eq!(
-        silence_fill_min_gap(Some(10), 10),
-        Duration::from_millis(40)
+        silence_fill_min_gap(Some(10), 20),
+        Duration::from_millis(60)
     );
     assert_eq!(
-        silence_fill_min_gap(Some(20), 10),
-        Duration::from_millis(50)
+        silence_fill_min_gap(Some(20), 20),
+        Duration::from_millis(60)
     );
     assert_eq!(
-        silence_fill_min_gap(Some(30), 10),
-        Duration::from_millis(70)
+        silence_fill_min_gap(Some(30), 20),
+        Duration::from_millis(80)
     );
     assert_eq!(
-        silence_fill_min_gap(Some(500), 10),
+        silence_fill_min_gap(Some(500), 20),
         Duration::from_millis(120)
     );
 }
@@ -74,7 +74,7 @@ fn silence_fill_starts_after_min_gap_and_continues_per_frame() {
 fn silence_fill_catchup_is_capped_with_clock_resync() {
     let mut planner = SilenceFillPlanner::new(Duration::from_millis(10), Duration::from_millis(40));
     let plan = planner.plan(Duration::from_millis(500));
-    assert_eq!(plan.frames, 8);
+    assert_eq!(plan.frames, 4);
     assert!(plan.resync_clock);
 }
 
@@ -107,11 +107,11 @@ fn position_gap_fill_dedupes_silence_fill_and_clamps() {
 fn system_encoder_disables_dtx_while_microphone_keeps_it() {
     let mut system = OpusAudioEncoder::new_system_stereo().expect("初始化系统立体声编码器");
     assert!(!system.is_dtx_enabled(), "系统音频严禁开启 DTX");
-    let silence = vec![0.0_f32; OPUS_FRAME_SAMPLES_PER_CHANNEL * 2];
+    let silence = vec![0.0_f32; OPUS_FRAME_SAMPLES_PER_CHANNEL * 4];
     let mut packet = Vec::new();
     for frame_idx in 0..50 {
         system
-            .encode_10ms_frame(&silence, &mut packet)
+            .encode_20ms_frame(&silence, &mut packet)
             .expect("静音帧编码成功");
         assert!(
             packet.len() > 1,

@@ -14,7 +14,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use cpal::{Stream, StreamConfig, traits::DeviceTrait};
@@ -29,8 +29,8 @@ pub use crate::audio::devices::{
 };
 use crate::audio::{
     AdaptiveJitterBuffer, AudioDeviceBrief, AudioHotRebindTracker, AudioRenderReferenceTap,
-    DEFAULT_AUDIO_REBIND_BACKOFF, JitterBufferStats, STREAM_AUDIO_CHANNELS,
-    STREAM_AUDIO_SAMPLE_RATE, StatefulResampler,
+    DEFAULT_AUDIO_REBIND_BACKOFF, JitterBufferStats, LockFreeAudioRingBuffer,
+    STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE, StatefulResampler,
     cpal_stream::build_f32_output_stream_from_device,
     default_playback_reference_tap,
     devices::{
@@ -120,18 +120,37 @@ impl PlaybackPipeline {
     }
 }
 
-/// 渲染回调与推流线程共享的播放引擎状态。
+/// 播放引擎共享状态（重写版解耦模型）：
+/// - 网络线程 `play()` 只锁 pipeline 做重排/解码入抖动缓冲；
+/// - 专用音频线程每 5ms 从抖动缓冲拉样本（PLC/淡化/重采样都在此线程），
+///   写入无锁 SPSC 环形缓冲，保持环内约 60ms 水位；
+/// - 声卡回调只从环形缓冲取样 + 增益，零锁、零解码、零分配，
+///   绝不被网络/解码抖动堵住——旧版回调直接锁 pipeline 解码，
+///   推包线程持锁解码/PLC 时回调等待，是爆音的直接来源之一。
 struct SharedPlaybackState {
-    pipeline: Mutex<PlaybackPipeline>,
+    pipeline: Arc<Mutex<PlaybackPipeline>>,
+    ring: Arc<LockFreeAudioRingBuffer>,
     dst_rate: u32,
     dst_channels: usize,
     muted: AtomicBool,
     volume_bits: AtomicU32,
     reference_tap: Option<Arc<AudioRenderReferenceTap>>,
+    stop_audio_thread: Arc<AtomicBool>,
+    audio_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// 回调欠载淡出状态（仅回调线程访问，经 Mutex 仅为满足 Sync，实际无竞争）。
+    callback_fade: Mutex<CallbackFade>,
+}
+
+/// 声卡回调环形缓冲欠载时的 5ms 线性淡出状态。
+struct CallbackFade {
+    last_frame: Vec<f32>,
+    fade_start: Vec<f32>,
+    fade_pos: usize,
+    fade_frames: usize,
 }
 
 impl SharedPlaybackState {
-    /// 创建共享播放状态并继承静音、音量与 AEC 参考流句柄。
+    /// 创建共享播放状态并启动专用音频拉取线程。
     fn new(
         dst_rate: u32,
         dst_channels: usize,
@@ -139,33 +158,131 @@ impl SharedPlaybackState {
         volume: f32,
         reference_tap: Option<Arc<AudioRenderReferenceTap>>,
     ) -> Result<Self, AppError> {
-        let pipeline = PlaybackPipeline::new(dst_rate, dst_channels)?;
+        let dst_channels = dst_channels.max(1);
+        let pipeline = Arc::new(Mutex::new(PlaybackPipeline::new(dst_rate, dst_channels)?));
+        // 环容量 500ms 设备样本，水位目标 60ms：回调与拉取线程双向吸收调度抖动。
+        let ring = Arc::new(LockFreeAudioRingBuffer::with_min_capacity(
+            (dst_rate as usize / 2) * dst_channels,
+        ));
+        let stop_audio_thread = Arc::new(AtomicBool::new(false));
+        let audio_thread = {
+            let pipeline = Arc::clone(&pipeline);
+            let ring = Arc::clone(&ring);
+            let stop = Arc::clone(&stop_audio_thread);
+            std::thread::Builder::new()
+                .name("nndesk-audio-pull".to_owned())
+                .spawn(move || audio_pull_loop(pipeline, ring, dst_rate, dst_channels, stop))
+                .map_err(|err| AppError::Media(format!("启动音频拉取线程失败：{err}")))?
+        };
+        let fade_frames = ((dst_rate as usize * 5) / 1000).max(1);
         Ok(Self {
-            pipeline: Mutex::new(pipeline),
+            pipeline,
+            ring,
             dst_rate,
-            dst_channels: dst_channels.max(1),
+            dst_channels,
             muted: AtomicBool::new(muted),
             volume_bits: AtomicU32::new(volume.clamp(0.0, 1.0).to_bits()),
             reference_tap,
+            stop_audio_thread,
+            audio_thread: Mutex::new(Some(audio_thread)),
+            callback_fade: Mutex::new(CallbackFade {
+                last_frame: vec![0.0; dst_channels],
+                fade_start: vec![0.0; dst_channels],
+                fade_pos: fade_frames,
+                fade_frames,
+            }),
         })
     }
 
-    /// 填充声卡输出切片，应用静音/音量增益，并将实际送往物理声卡的波形无锁旁路给 AEC3 参考端。
+    /// 声卡回调填充：只从无锁环取样，欠载 5ms 淡出归零，应用增益并旁路 AEC 参考。
     fn render_into_f32(&self, dst: &mut [f32]) {
         let muted = self.muted.load(Ordering::Relaxed);
         let volume = f32::from_bits(self.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
-        {
-            let mut guard = self.pipeline.lock().unwrap_or_else(|p| p.into_inner());
-            guard.pop_device_samples(dst);
+        let ch = self.dst_channels;
+        let got = self.ring.pop_slice(dst);
+        if got < dst.len() {
+            // 环欠载（拉取线程/网络停顿）：从最后样本 5ms 线性淡出，严禁硬归零阶跃。
+            let mut fade = self.callback_fade.lock().unwrap_or_else(|p| p.into_inner());
+            if fade.fade_pos >= fade.fade_frames {
+                for c in 0..ch {
+                    fade.fade_start[c] = fade.last_frame[c];
+                }
+                fade.fade_pos = 0;
+            }
+            let frames = dst.len() / ch;
+            let got_frames = got / ch;
+            for f in got_frames..frames {
+                if fade.fade_pos < fade.fade_frames {
+                    let gain = 1.0 - (fade.fade_pos + 1) as f32 / fade.fade_frames as f32;
+                    fade.fade_pos += 1;
+                    for c in 0..ch {
+                        dst[f * ch + c] = fade.fade_start[c] * gain;
+                    }
+                } else {
+                    for c in 0..ch {
+                        dst[f * ch + c] = 0.0;
+                    }
+                }
+            }
+            for rem in &mut dst[frames * ch..] {
+                *rem = 0.0;
+            }
+        } else {
+            let mut fade = self.callback_fade.lock().unwrap_or_else(|p| p.into_inner());
+            fade.fade_pos = fade.fade_frames;
+            let frames = dst.len() / ch;
+            if frames > 0 {
+                fade.last_frame
+                    .copy_from_slice(&dst[(frames - 1) * ch..frames * ch]);
+            }
         }
-
         let gain = if muted { 0.0 } else { volume };
         for sample in dst.iter_mut() {
             *sample = (*sample * gain).clamp(-1.0, 1.0);
         }
-
         if let Some(tap) = &self.reference_tap {
             tap.push_rendered_interleaved(dst, self.dst_rate, self.dst_channels);
+        }
+    }
+}
+
+impl Drop for SharedPlaybackState {
+    /// 停止音频拉取线程并回收，避免设备热重绑后旧线程残留抢占 pipeline。
+    fn drop(&mut self) {
+        self.stop_audio_thread.store(true, Ordering::Release);
+        if let Ok(mut handle) = self.audio_thread.lock()
+            && let Some(handle) = handle.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// 专用音频拉取线程：每 5ms 把抖动缓冲样本搬入环形缓冲并维持约 60ms 环水位。
+/// 解码/PLC/重采样全部在此线程（与网络推包线程短暂互斥），声卡回调永不等待。
+fn audio_pull_loop(
+    pipeline: Arc<Mutex<PlaybackPipeline>>,
+    ring: Arc<LockFreeAudioRingBuffer>,
+    dst_rate: u32,
+    dst_channels: usize,
+    stop: Arc<AtomicBool>,
+) {
+    let chunk_frames = ((dst_rate as usize * 5) / 1000).max(1);
+    let target_ring_samples = ((dst_rate as usize * 60) / 1000) * dst_channels;
+    let mut scratch = vec![0.0_f32; chunk_frames * dst_channels];
+    while !stop.load(Ordering::Acquire) {
+        if ring.available_read() < target_ring_samples {
+            {
+                let mut guard = pipeline.lock().unwrap_or_else(|p| p.into_inner());
+                guard.pop_device_samples(&mut scratch);
+            }
+            ring.push_slice(&scratch);
+            // 环水位未达目标时立即续拉（起播攒水位），达标后按 5ms 节奏。
+            if ring.available_read() >= target_ring_samples {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 }

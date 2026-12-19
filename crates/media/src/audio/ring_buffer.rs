@@ -110,6 +110,35 @@ impl LockFreeAudioRingBuffer {
         to_write
     }
 
+    /// 消费者侧无锁读取样本填入 `dst` 前缀，返回实际读出样本数（声卡回调专用，
+    /// 零锁零分配；不足部分由调用方补零/淡出）。
+    pub fn pop_slice(&self, dst: &mut [f32]) -> usize {
+        if dst.is_empty() {
+            return 0;
+        }
+        let r = self.read_pos.load(Ordering::Relaxed);
+        let w = self.write_pos.load(Ordering::Acquire);
+        let avail = w.wrapping_sub(r).min(self.capacity);
+        let to_read = avail.min(dst.len());
+        if to_read == 0 {
+            return 0;
+        }
+        let start = r & self.mask;
+        let first = to_read.min(self.capacity - start);
+        let second = to_read - first;
+        // SAFETY: 区间已由生产者 Release 发布且不会被覆写（容量内未读区）。
+        unsafe {
+            let buf = &*self.storage.get();
+            dst[..first].copy_from_slice(&buf[start..start + first]);
+            if second > 0 {
+                dst[first..to_read].copy_from_slice(&buf[..second]);
+            }
+        }
+        self.read_pos
+            .store(r.wrapping_add(to_read), Ordering::Release);
+        to_read
+    }
+
     /// 消费者侧无锁读取最多 `max_samples` 个样本追加到 `out`，返回实际读出样本数。
     pub fn pop_into(&self, out: &mut Vec<f32>, max_samples: usize) -> usize {
         if max_samples == 0 {

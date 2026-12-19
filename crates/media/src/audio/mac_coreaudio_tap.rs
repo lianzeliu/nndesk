@@ -87,7 +87,7 @@ mod platform {
         supports_coreaudio_process_tap,
     };
     use crate::audio::{
-        OPUS_AUDIO_FRAME_MS, OpusAudioEncoder, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE,
+        OpusAudioEncoder, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE, SYSTEM_AUDIO_FRAME_MS,
         StatefulResampler, samples_per_frame,
     };
 
@@ -424,7 +424,7 @@ mod platform {
             let frame_samples = samples_per_frame(
                 STREAM_AUDIO_SAMPLE_RATE,
                 STREAM_AUDIO_CHANNELS,
-                OPUS_AUDIO_FRAME_MS,
+                SYSTEM_AUDIO_FRAME_MS,
             );
             let encoder = OpusAudioEncoder::new_system_stereo()?;
             info!(
@@ -513,7 +513,7 @@ mod platform {
             let frame_samples = samples_per_frame(
                 STREAM_AUDIO_SAMPLE_RATE,
                 STREAM_AUDIO_CHANNELS,
-                OPUS_AUDIO_FRAME_MS,
+                SYSTEM_AUDIO_FRAME_MS,
             );
 
             self.drain_ring_into_pending();
@@ -544,14 +544,14 @@ mod platform {
             }
 
             self.encoder
-                .encode_10ms_frame(&self.pending[..frame_samples], &mut self.payload_scratch)?;
+                .encode_20ms_frame(&self.pending[..frame_samples], &mut self.payload_scratch)?;
             self.pending.drain(..frame_samples);
             Ok(Some(AudioFrame {
                 seq: self.seq.fetch_add(1, Ordering::Relaxed),
                 timestamp_us: now_unix_micros(),
                 sample_rate: STREAM_AUDIO_SAMPLE_RATE,
                 channels: STREAM_AUDIO_CHANNELS,
-                frame_ms: OPUS_AUDIO_FRAME_MS,
+                frame_ms: SYSTEM_AUDIO_FRAME_MS,
                 payload: self.payload_scratch.clone(),
             }))
         }

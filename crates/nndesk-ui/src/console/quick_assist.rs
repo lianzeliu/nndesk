@@ -68,6 +68,7 @@ pub fn render(
         )
         .child(render_local_identity_card(view, theme, cx))
         .child(render_focus_connect_card(view, theme, cx))
+        .child(render_local_id_name_line(view, theme))
         .child(
             div()
                 .flex()
@@ -226,6 +227,46 @@ fn render_local_identity_card(
                             view.open_change_unattended_password_modal(window, cx);
                         })),
                 ),
+        )
+        .into_any_element()
+}
+
+/// 快速连接卡下方一行：本机 ID 与电脑名称。ID 与本机身份卡同源
+/// （`effective_local_custom_alias`，改 ID 后随快照刷新立即更新，未设置显示「未设置」）；
+/// 电脑名称取设置中的本机设备名称，空则回退「本机设备」。
+fn render_local_id_name_line(view: &MainConsoleView, theme: ThemeTokens) -> AnyElement {
+    let local_alias = effective_local_custom_alias(view);
+    let id_display = if local_alias.trim().is_empty() {
+        "未设置".to_owned()
+    } else {
+        local_alias
+    };
+    let device_name = if view.settings_draft.device_name.trim().is_empty() {
+        "本机设备".to_owned()
+    } else {
+        view.settings_draft.device_name.trim().to_owned()
+    };
+    div()
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.0))
+        .text_size(theme.text_sm)
+        .text_color(theme.muted)
+        .child("本机 ID：")
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .font_family(ThemeTokens::mono_font_family())
+                .text_color(theme.foreground)
+                .child(id_display),
+        )
+        .child("· 电脑名称：")
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child(device_name),
         )
         .into_any_element()
 }

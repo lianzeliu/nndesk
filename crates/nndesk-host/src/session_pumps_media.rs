@@ -694,7 +694,7 @@ pub(super) fn spawn_audio_tx_task(
             let enabled_cap = Arc::clone(&audio_enabled);
             let cap_handle = tokio::task::spawn_blocking(move || {
                 while !c_audio.is_cancelled() && enabled_cap.load(Ordering::SeqCst) {
-                    match capturer.capture_next(20) {
+                    match capturer.capture_next(50) {
                         Ok(Some(frame)) => {
                             if tx.blocking_send(frame).is_err() {
                                 break;

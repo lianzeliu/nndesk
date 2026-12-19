@@ -19,11 +19,11 @@
 use std::time::Duration;
 
 /// 静音补帧判定间隙下限（40ms = WASAPI 共享模式缓冲时长，覆盖默认 10ms 设备周期数倍余量）。
-pub const SILENCE_FILL_MIN_GAP_FLOOR_MS: u64 = 40;
+pub const SILENCE_FILL_MIN_GAP_FLOOR_MS: u64 = 60;
 /// 静音补帧判定间隙上限（设备周期异常大时也不让真静音断流超过此值才开始补帧）。
 pub const SILENCE_FILL_MIN_GAP_CEIL_MS: u64 = 120;
 /// 单次静音补帧上限（8 帧 = 80ms；超出说明采集线程曾长时停滞，直接重新对齐时钟）。
-pub const SILENCE_FILL_MAX_CATCHUP_FRAMES: usize = 8;
+pub const SILENCE_FILL_MAX_CATCHUP_FRAMES: usize = 4;
 /// 设备位置间隙补静音上限（100ms；更长间隙视为流重启/长静音，不回填历史时间线）。
 pub const POSITION_GAP_FILL_MAX_MS: u64 = 100;
 

@@ -63,7 +63,7 @@ pub use opus_codec::{
     MAX_OPUS_PACKET_BYTES, OPUS_AUDIO_FRAME_MS, OPUS_FRAME_SAMPLES_PER_CHANNEL,
     OPUS_MONO_DEFAULT_BITRATE_BPS, OPUS_MONO_MAX_BITRATE_BPS, OPUS_MONO_MIN_BITRATE_BPS,
     OPUS_STEREO_DEFAULT_BITRATE_BPS, OPUS_STEREO_MAX_BITRATE_BPS, OPUS_STEREO_MIN_BITRATE_BPS,
-    OpusAudioDecoder, OpusAudioEncoder,
+    OpusAudioDecoder, OpusAudioEncoder, SYSTEM_AUDIO_FRAME_MS, SYSTEM_FRAME_SAMPLES_PER_CHANNEL,
 };
 pub use resampler::{StatefulResampler, resample_and_remix_f32};
 pub use ring_buffer::LockFreeAudioRingBuffer;

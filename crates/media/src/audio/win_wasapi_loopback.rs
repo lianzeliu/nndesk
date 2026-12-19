@@ -44,7 +44,8 @@ use windows::{
 };
 
 use crate::audio::{
-    OPUS_AUDIO_FRAME_MS, POSITION_GAP_FILL_MAX_MS, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE,
+    POSITION_GAP_FILL_MAX_MS, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE,
+    SYSTEM_AUDIO_FRAME_MS,
     capture_pacing::{
         DevicePositionTracker, SilenceFillPlanner, position_gap_fill_frames, silence_fill_min_gap,
     },
@@ -61,7 +62,7 @@ const WORKER_STOP_TIMEOUT: Duration = Duration::from_millis(500);
 /// 采集侧已分帧 PCM 块队列上限（10 × 10ms = 100ms）。
 /// 队列只在消费端（编码+发送）停滞时才积压；容量须能吸收发送侧数十毫秒抖动，
 /// 否则满队列丢弃的真实帧在序号上不留缺口，接收端无法用 FEC/PLC 救援。
-const MAX_QUEUED_PCM_CHUNKS: usize = 10;
+const MAX_QUEUED_PCM_CHUNKS: usize = 6;
 /// 采集诊断计数周期输出间隔（仅在区间内出现丢帧/不连续/补帧时输出，避免刷屏）。
 const DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(10);
 
@@ -381,7 +382,7 @@ fn run_wasapi_loopback_worker(
     }
 
     let silence_min_gap =
-        silence_fill_min_gap(cap.device_period_ms, u64::from(OPUS_AUDIO_FRAME_MS));
+        silence_fill_min_gap(cap.device_period_ms, u64::from(SYSTEM_AUDIO_FRAME_MS));
     info!(
         ?mode,
         src_rate = cap.src_rate,
@@ -396,7 +397,7 @@ fn run_wasapi_loopback_worker(
     let frame_samples = samples_per_frame(
         STREAM_AUDIO_SAMPLE_RATE,
         STREAM_AUDIO_CHANNELS,
-        OPUS_AUDIO_FRAME_MS,
+        SYSTEM_AUDIO_FRAME_MS,
     );
     let mut resampler = StatefulResampler::new(
         cap.src_rate,
@@ -407,7 +408,7 @@ fn run_wasapi_loopback_worker(
     let mut raw_f32 = Vec::with_capacity(frame_samples * 2);
     let mut resampled = Vec::with_capacity(frame_samples * 2);
     let mut pending = Vec::with_capacity(frame_samples * 4);
-    let frame_interval = Duration::from_millis(u64::from(OPUS_AUDIO_FRAME_MS));
+    let frame_interval = Duration::from_millis(u64::from(SYSTEM_AUDIO_FRAME_MS));
     let frame_frames = frame_samples / usize::from(STREAM_AUDIO_CHANNELS);
     let max_position_gap_fill_frames =
         (u64::from(STREAM_AUDIO_SAMPLE_RATE) * POSITION_GAP_FILL_MAX_MS) / 1000;
@@ -420,8 +421,7 @@ fn run_wasapi_loopback_worker(
     let mut diagnostics_deadline = Instant::now() + DIAGNOSTICS_INTERVAL;
 
     while !stop.load(Ordering::Acquire) {
-        let wait_rc =
-            unsafe { WaitForSingleObject(capture_event.0, u32::from(OPUS_AUDIO_FRAME_MS)) };
+        let wait_rc = unsafe { WaitForSingleObject(capture_event.0, 10) };
         if stop.load(Ordering::Acquire)
             || unsafe { WaitForSingleObject(stop_event.0, 0) } == WAIT_OBJECT_0
         {
@@ -645,7 +645,7 @@ fn drain_pending_chunks(
         let chunk = CapturedPcmChunk {
             samples,
             timestamp_us: now_unix_micros()
-                .saturating_sub(queued_behind * u64::from(OPUS_AUDIO_FRAME_MS) * 1000),
+                .saturating_sub(queued_behind * u64::from(SYSTEM_AUDIO_FRAME_MS) * 1000),
         };
         diagnostics.queue_max_len = diagnostics.queue_max_len.max(tx.len());
         match tx.try_send(chunk) {

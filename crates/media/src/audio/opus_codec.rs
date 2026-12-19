@@ -23,14 +23,20 @@ use crate::audio::jitter_buffer::JitterPacketDecoder;
 #[cfg(feature = "desktop")]
 use crate::audio::{STREAM_AUDIO_SAMPLE_RATE, decode_pcm16_le_to_f32, samples_per_frame};
 
-/// 真 Opus 超低延迟标准帧长（10 ms = 480 samples/ch @ 48kHz）。
+/// 麦克风/AEC 标准帧长（10 ms = 480 samples/ch @ 48kHz，WebRTC AEC3 固定 10ms 处理块）。
 pub const OPUS_AUDIO_FRAME_MS: u8 = 10;
 /// 48kHz 下单个 10ms Opus 帧的每声道采样点数。
 pub const OPUS_FRAME_SAMPLES_PER_CHANNEL: usize = 480;
+/// 系统音频帧长（20 ms = 960 samples/ch @ 48kHz）：与 RustDesk 等成熟远控一致，
+/// 包率减半、单包可携带真实 LBRR FEC，采集/传输/播放的调度抖动余量翻倍；
+/// 代价是固定多 10ms 算法延迟，局域网总延迟仍远低于 200ms。
+pub const SYSTEM_AUDIO_FRAME_MS: u8 = 20;
+/// 48kHz 下单个 20ms 系统音频帧的每声道采样点数。
+pub const SYSTEM_FRAME_SAMPLES_PER_CHANNEL: usize = 960;
 /// 系统立体声音频推荐比特率下限（96 kbps）。
 pub const OPUS_STEREO_MIN_BITRATE_BPS: u32 = 96_000;
 /// 系统立体声音频默认比特率（112 kbps，兼顾音乐细节与超低包体积 ~140B/包）。
-pub const OPUS_STEREO_DEFAULT_BITRATE_BPS: u32 = 112_000;
+pub const OPUS_STEREO_DEFAULT_BITRATE_BPS: u32 = 128_000;
 /// 系统立体声音频推荐比特率上限（128 kbps）。
 pub const OPUS_STEREO_MAX_BITRATE_BPS: u32 = 128_000;
 /// 麦克风单声道语音推荐比特率下限（48 kbps）。
@@ -55,17 +61,19 @@ pub struct OpusAudioEncoder {
 }
 
 impl OpusAudioEncoder {
-    /// 创建被控端系统音频立体声超低延迟编码器（`RestrictedLowDelay`, 48kHz, 2ch, 112kbps）。
+    /// 创建被控端系统音频立体声编码器（`Audio`, 48kHz, 2ch, 128kbps CBR, 20ms 帧）。
     ///
-    /// 约束：DTX 必须关闭、信号类型固定为 `Music`。系统音频包含音乐/视频安静段与
-    /// 停顿，DTX 会在 200ms 无活动后把帧压成 1 字节包，解码端按丢包 PLC 隐藏，
-    /// 起音被吃、停顿后首帧与 PLC 衰减波形硬拼接；本链路每 10ms 固定发包，
-    /// DTX 也不减少包数，没有任何收益。
+    /// 重写要点（对齐 RustDesk 成熟做法）：`Application::Audio` 而非
+    /// `RestrictedLowDelay`——后者 CELT-only 不携带 LBRR，FEC 开关形同虚设，
+    /// 丢包只能 PLC 硬隐藏；Audio 模式 20ms 帧带真实带内 FEC，音乐音质也更好，
+    /// 代价约 16ms 额外前瞻延迟。恒定码率（关 VBR）使每包大小/发送节奏可预测，
+    /// 不再出现 VBR 突发大包与视频流量抢占时的成串丢弃。DTX 必须关闭：
+    /// 系统音频安静段会被 DTX 压成 1 字节包，起音被吃、与 PLC 波形硬拼接爆音。
     pub fn new_system_stereo() -> Result<Self, AppError> {
         Self::new_with_options(
             2,
             OPUS_STEREO_DEFAULT_BITRATE_BPS,
-            Application::RestrictedLowDelay,
+            Application::Audio,
             10,
             false,
             Signal::Music,
@@ -132,6 +140,8 @@ impl OpusAudioEncoder {
         // 注意：RestrictedLowDelay 为 CELT-only，包内无 SILK LBRR，FEC 开关在此模式下
         // 不产生冗余数据，丢包靠解码端 PLC；保留开启以便应用模式切换时自动生效。
         inner.set_inband_fec(InbandFec::On);
+        // 系统音频恒定码率：包大小恒定、发送节奏均匀；麦克风语音保留 VBR 省带宽。
+        inner.set_vbr(channels == 1);
         inner.set_dtx(dtx_enabled);
         inner
             .set_packet_loss_perc(expected_loss_perc.min(100))
@@ -143,7 +153,7 @@ impl OpusAudioEncoder {
             bitrate_bps: clamped_bps,
             application,
             clean_pcm_scratch: Vec::with_capacity(
-                OPUS_FRAME_SAMPLES_PER_CHANNEL * usize::from(channels),
+                SYSTEM_FRAME_SAMPLES_PER_CHANNEL * usize::from(channels),
             ),
             packet_scratch: [0u8; MAX_OPUS_PACKET_BYTES],
         })
@@ -183,16 +193,35 @@ impl OpusAudioEncoder {
         }
     }
 
-    /// 将一帧 10ms（每声道 480 样本）交错 `f32` PCM 编码为紧凑 Opus 字节包写入 `out`。
+    /// 将一帧 10ms（每声道 480 样本）交错 `f32` PCM 编码为紧凑 Opus 字节包写入 `out`（麦克风路径）。
     pub fn encode_10ms_frame(
         &mut self,
         pcm_f32: &[f32],
         out: &mut Vec<u8>,
     ) -> Result<(), AppError> {
-        let expected_len = OPUS_FRAME_SAMPLES_PER_CHANNEL * usize::from(self.channels);
+        self.encode_frame(pcm_f32, OPUS_FRAME_SAMPLES_PER_CHANNEL, out)
+    }
+
+    /// 将一帧 20ms（每声道 960 样本）交错 `f32` PCM 编码为 Opus 字节包写入 `out`（系统音频路径）。
+    pub fn encode_20ms_frame(
+        &mut self,
+        pcm_f32: &[f32],
+        out: &mut Vec<u8>,
+    ) -> Result<(), AppError> {
+        self.encode_frame(pcm_f32, SYSTEM_FRAME_SAMPLES_PER_CHANNEL, out)
+    }
+
+    /// 通用帧编码：校验交错样本数与声明的每声道帧长一致后编码写入 `out`。
+    fn encode_frame(
+        &mut self,
+        pcm_f32: &[f32],
+        frame_samples_per_ch: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<(), AppError> {
+        let expected_len = frame_samples_per_ch * usize::from(self.channels);
         if pcm_f32.len() != expected_len {
             return Err(AppError::Media(format!(
-                "Opus 10ms 编码要求 {} 个交错样本（ch={}），实际收到 {}",
+                "Opus 编码要求 {} 个交错样本（ch={}），实际收到 {}",
                 expected_len,
                 self.channels,
                 pcm_f32.len()
@@ -212,7 +241,7 @@ impl OpusAudioEncoder {
             .inner
             .encode(
                 &self.clean_pcm_scratch,
-                OPUS_FRAME_SAMPLES_PER_CHANNEL,
+                frame_samples_per_ch,
                 &mut self.packet_scratch,
             )
             .map_err(|err| AppError::Media(format!("Opus 帧编码失败：{err}")))?;

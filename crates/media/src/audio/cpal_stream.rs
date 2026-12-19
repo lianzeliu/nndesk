@@ -18,13 +18,11 @@ use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use nndesk_application::AppError;
 use tracing::{info, warn};
 
-use crate::audio::{
-    OPUS_AUDIO_FRAME_MS, STREAM_AUDIO_SAMPLE_RATE, StatefulResampler, is_stream_device_invalidated,
-};
+use crate::audio::{STREAM_AUDIO_SAMPLE_RATE, StatefulResampler, is_stream_device_invalidated};
 
-/// 有界原始 10ms PCM 采集块队列上限（10 帧 × 10ms = 100ms，与 WASAPI 原生路径一致；
-/// 队列仅在消费端停滞时积压，容量须吸收发送侧数十毫秒抖动，避免丢真实帧）。
-const MAX_QUEUED_RAW_PCM_CHUNKS: usize = 10;
+/// 有界原始 PCM 采集块队列上限（系统音频 6 帧 × 20ms = 120ms、麦克风 6×10ms=60ms；
+/// 队列仅在消费端停滞时积压，容量吸收发送侧数十毫秒抖动，满时丢新帧保低延迟并计数）。
+const MAX_QUEUED_RAW_PCM_CHUNKS: usize = 6;
 /// 采集丢帧诊断输出最小间隔（回调线程内限频，避免刷屏）。
 const DROP_DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(10);
 /// 热切换采集设备后的 5ms（48kHz 下 240 帧/声道）线性淡入长度，消除不同声卡 ADC 直流偏置跳变咔哒声。
@@ -67,6 +65,7 @@ pub(crate) fn build_raw_pcm_input_stream_from_device(
     supported: SupportedStreamConfig,
     dst_channels: usize,
     frame_samples: usize,
+    frame_ms: u8,
     invalidated: Arc<AtomicBool>,
     stream_label: &'static str,
 ) -> Result<(Stream, Receiver<RawPcmCaptureChunk>), AppError> {
@@ -102,6 +101,7 @@ pub(crate) fn build_raw_pcm_input_stream_from_device(
         src_channels,
         dst_channels,
         frame_samples,
+        frame_ms,
         stream_label,
     );
     let stream = match sample_format {
@@ -260,6 +260,7 @@ struct StatefulCaptureAccumulator {
     tx: Sender<RawPcmCaptureChunk>,
     resampler: StatefulResampler,
     frame_samples: usize,
+    frame_ms: u8,
     resampled_scratch: Vec<f32>,
     pending: Vec<f32>,
     stream_label: &'static str,
@@ -277,6 +278,7 @@ impl StatefulCaptureAccumulator {
         src_channels: usize,
         dst_channels: usize,
         frame_samples: usize,
+        frame_ms: u8,
         stream_label: &'static str,
     ) -> Self {
         Self {
@@ -288,6 +290,7 @@ impl StatefulCaptureAccumulator {
                 dst_channels,
             ),
             frame_samples,
+            frame_ms,
             resampled_scratch: Vec::with_capacity(frame_samples * 2),
             pending: Vec::with_capacity(frame_samples * 4),
             stream_label,
@@ -312,7 +315,7 @@ impl StatefulCaptureAccumulator {
             let chunk = RawPcmCaptureChunk {
                 samples,
                 timestamp_us: now_unix_micros()
-                    .saturating_sub(queued_behind * u64::from(OPUS_AUDIO_FRAME_MS) * 1000),
+                    .saturating_sub(queued_behind * u64::from(self.frame_ms) * 1000),
             };
             self.queue_max_len = self.queue_max_len.max(self.tx.len());
             if let Err(TrySendError::Full(_)) = self.tx.try_send(chunk) {

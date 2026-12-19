@@ -280,6 +280,7 @@ fn build_microphone_capture_stream(
         supported,
         usize::from(MIC_AUDIO_CHANNELS),
         OPUS_FRAME_SAMPLES_PER_CHANNEL,
+        OPUS_AUDIO_FRAME_MS,
         invalidated,
         "麦克风",
     )
