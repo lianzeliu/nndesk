@@ -68,7 +68,7 @@ pub(crate) fn create_shortcut_for_device(
 
 /// 左侧栏顶层主导航固定标签顺序（极简直达：仅保留「快速连接」，不含冗余列表、收藏与设置），
 /// 供外置测试核验导航信息架构。
-pub const SIDEBAR_PRIMARY_NAV_LABELS: [&str; 1] = ["快速连接"];
+pub const SIDEBAR_PRIMARY_NAV_LABELS: [&str; 1] = ["本机信息-连接"];
 
 /// 渲染 `228px` 极简左侧导航栏。
 pub fn render(
@@ -126,7 +126,7 @@ pub fn render(
         .child(primary_nav_item(
             "sidebar-nav-quick-assist",
             IconName::Link2,
-            "快速连接",
+            "本机信息-连接",
             quick_assist_selected,
             theme,
             cx.listener(|view, _, _, cx| view.select_nav(ConsoleNav::QuickAssist, cx)),
