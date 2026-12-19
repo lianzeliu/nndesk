@@ -179,8 +179,9 @@ pub fn configure_host_controlled_banner_window(window: &gpui_kit::Window) {
 fn apply_banner_window_region(hwnd: windows_sys::Win32::Foundation::HWND) {
     use windows_sys::Win32::{
         Foundation::RECT,
-        Graphics::Gdi::{CreateEllipticRgn, CreateRoundRectRgn, DeleteObject},
-        UI::WindowsAndMessaging::{GetWindowRgnBox, SetWindowRgn},
+        Graphics::Gdi::{
+            CreateEllipticRgn, CreateRoundRectRgn, DeleteObject, GetWindowRgnBox, SetWindowRgn,
+        },
     };
 
     let mut rect = RECT::default();
