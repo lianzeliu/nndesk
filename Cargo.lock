@@ -6073,7 +6073,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-application"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6092,7 +6092,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-desktop"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "async-trait",
  "blake3",
@@ -6132,7 +6132,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-domain"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "chrono",
  "serde",
@@ -6142,7 +6142,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-host"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "async-trait",
  "blake3",
@@ -6168,7 +6168,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-infrastructure"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "arboard",
  "argon2",
@@ -6207,7 +6207,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-media"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6237,7 +6237,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-protocol"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "blake3",
  "nndesk-domain",
@@ -6249,7 +6249,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-transport"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6282,7 +6282,7 @@ dependencies = [
 
 [[package]]
 name = "nndesk-ui"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "chrono",
  "gpui-kit",
@@ -12231,7 +12231,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.30"
+version = "0.1.31"
 dependencies = [
  "regex",
  "serde_json",
