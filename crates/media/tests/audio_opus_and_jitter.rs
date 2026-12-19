@@ -1,6 +1,6 @@
 //! 音频管线回归测试：
 //! - 系统音频 20ms 帧 / `Application::Audio` / 256kbps CBR / FEC 关闭（opus1 FEC+丢包预期失真），麦克风 10ms；
-//! - 接收端 WebRTC NetEq（相对延迟直方图自适应目标、最低 80ms，
+//! - 接收端 WebRTC NetEq（相对延迟直方图自适应目标、最低 140ms，
 //!   Accelerate/PreemptiveExpand/Expand/Merge 决策）；
 //! - 时钟差 +500/+1800/-1800ppm、多音音乐、重连 backlog 突发、
 //!   WAN 抖动丢包仿真：无大裁剪、无欠载、拼接无爆音步进。
@@ -296,7 +296,7 @@ fn run_sim(rate: f64, ticks: u64, music: bool, burst_at: Option<u64>) -> SimResu
     }
 }
 
-/// 验证首包前填零、乱序重排后正常出声、目标水位下限 120ms。
+/// 验证首包前填零、乱序重排后正常出声、目标水位下限 140ms。
 #[test]
 fn jitter_buffer_startup_silence_and_reorder() {
     let mut jb = make_jb();
@@ -314,8 +314,8 @@ fn jitter_buffer_startup_silence_and_reorder() {
     jb.pop_samples(&mut out).unwrap();
     assert!(out.iter().any(|&x| x.abs() > 0.1), "重排后正常出声");
     assert!(
-        jb.stats().target_buffer_ms >= 120,
-        "目标水位下限 120ms，实际 {}",
+        jb.stats().target_buffer_ms >= 140,
+        "目标水位下限 140ms，实际 {}",
         jb.stats().target_buffer_ms
     );
 }
@@ -357,7 +357,7 @@ fn jitter_buffer_steady_state_no_underrun() {
     assert!(max_step < 0.45, "稳态无爆音步进 {max_step}");
     let buffered_ms = jb.buffered_pcm_frames() * 1000 / 48_000;
     assert!(
-        (40..=160).contains(&buffered_ms),
+        (40..=180).contains(&buffered_ms),
         "水位稳在目标附近 {buffered_ms}ms"
     );
     let _ = dual_tone_samples(0, 1);
@@ -379,7 +379,7 @@ fn jitter_buffer_clock_skew_plus_500ppm_music() {
     );
     assert!(r.max_step < 0.16, "多音拼接无爆音步进 {}", r.max_step);
     assert!(
-        (40..=160).contains(&r.final_buffered_ms),
+        (40..=180).contains(&r.final_buffered_ms),
         "水位回落目标附近 {}ms",
         r.final_buffered_ms
     );
@@ -448,7 +448,7 @@ fn jitter_buffer_reconnect_backlog_burst_no_hard_trim() {
     );
     assert!(r.max_step < 0.16, "多音拼接无爆音步进 {}", r.max_step);
     assert!(
-        r.final_buffered_ms <= 160,
+        r.final_buffered_ms <= 180,
         "水位最终回落 {}ms",
         r.final_buffered_ms
     );
@@ -512,6 +512,47 @@ fn jitter_buffer_wan_jitter_and_loss_adaptive() {
         st.target_buffer_ms
     );
     assert!(st.plc_concealed_frames >= 1, "丢包应 Expand 隐藏 {st:?}");
+}
+
+/// 一份冗余仿真：每拍先重发紧邻上一帧普通包、再发当前帧；
+/// 每 97 包原包单丢一次，副本在下一拍播放前补齐，应零 PLC、
+/// 零欠载且多音无拼接步进。重复到达的副本由 NetEq 按序号丢弃，
+/// 这也是旧接收端兼容路径（普通 OpusAudio 包、无新协议标签）。
+#[test]
+fn jitter_buffer_one_frame_redundancy_conceals_isolated_loss() {
+    let mut jb = make_jb();
+    let mut out = vec![0.0_f32; 960];
+    for seq in 1..=8u32 {
+        jb.push_packet(seq, 20, &music_packet(u64::from(seq - 1)))
+            .unwrap();
+    }
+    let mut prev: Option<f32> = None;
+    let mut max_step = 0.0_f32;
+    for seq in 9..=3000u32 {
+        // 发送端顺序：上一帧冗余副本在前，当前帧在后。
+        jb.push_packet(seq - 1, 20, &music_packet(u64::from(seq - 2)))
+            .unwrap();
+        if !seq.is_multiple_of(97) {
+            jb.push_packet(seq, 20, &music_packet(u64::from(seq - 1)))
+                .unwrap();
+        }
+        jb.pop_samples(&mut out).unwrap();
+        // 跳过起播水位建立期，只测稳态冗余补包拼接。
+        if seq > 58 {
+            for &x in &out {
+                if let Some(p) = prev {
+                    max_step = max_step.max((x - p).abs());
+                }
+                prev = Some(x);
+            }
+        } else {
+            prev = out.last().copied();
+        }
+    }
+    let st = jb.stats();
+    assert_eq!(st.plc_concealed_frames, 0, "冗余副本应免 PLC {st:?}");
+    assert_eq!(st.underrun_events, 0, "冗余仿真零欠载 {st:?}");
+    assert!(max_step < 0.16, "冗余补包无拼接步进 {max_step}");
 }
 
 /// 初始整批 backlog（50 包=1 秒）：不丢弃、不崩溃，持续播放后

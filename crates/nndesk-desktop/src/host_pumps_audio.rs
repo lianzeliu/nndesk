@@ -38,6 +38,8 @@ const REAL_FRAME_STALL_WATCHDOG: Duration = Duration::from_secs(5);
 const SILENCE_FILL_WARN_AFTER: Duration = Duration::from_secs(1);
 /// 单帧发送超时：防 QUIC/WebRTC 发送阻塞卡死整个音频泵，超时按发送失败丢帧计数。
 const AUDIO_SEND_TIMEOUT: Duration = Duration::from_secs(1);
+/// 冗余重发上一帧的发送超时：只给补包一次短机会，绝不拖延当前帧节拍。
+const AUDIO_REDUNDANCY_SEND_TIMEOUT: Duration = Duration::from_millis(20);
 
 /// 单轮采集器的真实帧看门狗状态：跟踪首帧、最近真实帧与静音补帧计数。
 ///
@@ -128,14 +130,31 @@ impl CaptureWatchdog {
 /// 设计约束：首包发送失败多为通道未就绪的瞬时竞态，丢帧计数继续，
 /// 严禁退出泵导致整场无声；会话真断开由取消令牌收尾。单帧发送加
 /// 1 秒超时，防 QUIC/WebRTC 发送阻塞卡死泵，超时计入连续失败并 warn。
+/// 每拍先以普通 OpusAudio 包重发紧邻上一帧（AirHand 式一份冗余）：
+/// 原包单丢时副本在 NetEq 播放前补齐免 PLC 拼接；原包已达时新旧
+/// 接收端都按重复序号丢弃，无需新协议标签，旧端不会因未知包断开。
+/// 冗余发送失败/超时不计数、不拖延当前帧，带宽由 256k 增至约 512k。
 async fn send_paced_audio_frame(
     webrtc_slot: &WebRtcSessionSlot,
     peer_audio: &Arc<IrohPeerTransport>,
     pkt: &DatagramPacket,
+    previous_packet: &mut Option<DatagramPacket>,
     first_frame_sent: &mut bool,
     consecutive_send_failures: &mut u64,
     pump_started_at: Instant,
 ) {
+    if let (
+        Some(previous @ DatagramPacket::OpusAudio { seq: prev_seq, .. }),
+        DatagramPacket::OpusAudio { seq, .. },
+    ) = (previous_packet.as_ref(), pkt)
+        && *prev_seq == seq.wrapping_sub(1)
+    {
+        let _ = tokio::time::timeout(
+            AUDIO_REDUNDANCY_SEND_TIMEOUT,
+            webrtc_slot.send_datagram_prefer_p2p(peer_audio, previous),
+        )
+        .await;
+    }
     match tokio::time::timeout(
         AUDIO_SEND_TIMEOUT,
         webrtc_slot.send_datagram_prefer_p2p(peer_audio, pkt),
@@ -172,6 +191,8 @@ async fn send_paced_audio_frame(
             );
         }
     }
+    // 无论当前帧本地发送成败都留作下一拍冗余：发送失败时副本正好补救。
+    *previous_packet = Some(pkt.clone());
 }
 
 /// 生成可热切换系统环回声卡的 Opus 音频采集与 Plane 1 Datagram 发送泵（优先走活跃 WebRTC P2P `nndesk-media`）。
@@ -190,6 +211,7 @@ pub(crate) fn spawn_audio_tx_task(
             "被控端音频发送泵已启动"
         );
         let mut first_frame_sent = false;
+        let mut previous_audio_packet: Option<DatagramPacket> = None;
         // 发送定速：严格 20ms 节拍发包，提前帧等节拍、超时补静音（见 AudioSendPacer）。
         // 静音模板只生成一次；生成失败时降级为只定速不补帧，序号缺口留给接收端 PLC。
         let mut pacer =
@@ -363,6 +385,7 @@ pub(crate) fn spawn_audio_tx_task(
                                 &webrtc_slot,
                                 &peer_audio,
                                 &pkt,
+                                &mut previous_audio_packet,
                                 &mut first_frame_sent,
                                 &mut consecutive_send_failures,
                                 pump_started_at,
@@ -403,6 +426,7 @@ pub(crate) fn spawn_audio_tx_task(
                                             &webrtc_slot,
                                             &peer_audio,
                                             &pkt,
+                                            &mut previous_audio_packet,
                                             &mut first_frame_sent,
                                             &mut consecutive_send_failures,
                                             pump_started_at,
@@ -443,6 +467,7 @@ pub(crate) fn spawn_audio_tx_task(
                                                 &webrtc_slot,
                                                 &peer_audio,
                                                 &pkt,
+                                                &mut previous_audio_packet,
                                                 &mut first_frame_sent,
                                                 &mut consecutive_send_failures,
                                                 pump_started_at,
@@ -476,6 +501,7 @@ pub(crate) fn spawn_audio_tx_task(
                                                 &webrtc_slot,
                                                 &peer_audio,
                                                 &pkt,
+                                                &mut previous_audio_packet,
                                                 &mut first_frame_sent,
                                                 &mut consecutive_send_failures,
                                                 pump_started_at,

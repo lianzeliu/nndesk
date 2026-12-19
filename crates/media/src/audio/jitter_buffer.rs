@@ -3,7 +3,7 @@
 //!
 //! 决策模型（每 10ms tick）：Normal / Accelerate / PreemptiveExpand /
 //! Expand(PLC) / Merge，由相对延迟直方图（95 分位、指数遗忘）自适应
-//! 目标水位驱动，最低目标 120ms、上限 600ms。时钟差不靠连续变比率
+//! 目标水位驱动，最低目标 140ms、上限 600ms。时钟差不靠连续变比率
 //! 或周期删帧吸收：水位高于目标时才偶发 Accelerate（相关性对齐的
 //! WSOLA 整段压缩、重叠相加拼接），水位过低时 PreemptiveExpand
 //! 拉长，丢包 Expand 做音高同步 PLC，恢复 Merge 对齐拼接。
@@ -30,17 +30,16 @@ use neteq::api::audio_decoder::{AudioDecoder, AudioDecoderFactory, SpeechType};
 use neteq::{AudioFrame, Config, NetEq, Operation, RtpHeader, RtpPacketInfo, SdpAudioFormat};
 use nndesk_application::AppError;
 
-/// 最低目标水位（120 ms）：NetEq `min_delay_ms`，局域网稳态水位下限。
+/// 最低目标水位（140 ms）：NetEq `min_delay_ms`，局域网稳态水位下限。
 /// 实测 80ms 时稳态水位约 110ms 长期高于目标，Accelerate 几乎每
-/// tick 被触发（每 5 秒数百次、实际移除仅数 ms，余为 NoStretch
-/// 空转拼接）；抬到 120ms 让目标贴近自然水位，Accelerate 只在
-/// 真积压时触发，代价固定多约 40ms 延迟，仍远低于深缓冲方案。
-pub const DEFAULT_PREBUFFER_MS: usize = 120;
+/// tick 被触发；120ms 后偶发单次拼接仍可见，再抬 20ms 给到达抖动与
+/// 一帧冗余补包留余量，代价固定多约 20ms 延迟，仍远低于深缓冲方案。
+pub const DEFAULT_PREBUFFER_MS: usize = 140;
 /// 目标水位上限（600 ms）：NetEq `max_delay_ms`，广域网抖动升档封顶。
 pub const DEFAULT_MAX_BUFFER_MS: usize = 600;
 /// 兼容保留：旧硬裁剪回落目标。NetEq 无硬裁剪，Accelerate 渐进回落
 /// 到直方图目标，此常量仅为对外 API 形态不变而保留。
-pub const DEFAULT_TRIM_TARGET_MS: usize = 120;
+pub const DEFAULT_TRIM_TARGET_MS: usize = 140;
 /// 兼容保留：旧 5ms 交叉淡化窗口。NetEq 时间伸缩/Expand/Merge 内部
 /// 自带相关性对齐与重叠相加淡化，此常量仅为对外 API 形态保留。
 pub const DECLICK_CROSSFADE_MS: usize = 5;
@@ -98,7 +97,7 @@ pub struct JitterBufferStats {
     pub gap_skipped_packets: u64,
     /// 暖机后累计时间伸缩净移除率折算的时钟差（ppm，正=生产快）。
     pub drift_adjust_ppm: i32,
-    /// 当前直方图自适应目标水位（ms），下限 120、上限 600。
+    /// 当前直方图自适应目标水位（ms），下限 140、上限 600。
     pub target_buffer_ms: usize,
 }
 
@@ -223,7 +222,7 @@ pub struct AdaptiveJitterBuffer {
 }
 
 impl AdaptiveJitterBuffer {
-    /// 按采样率、声道与解码器创建 NetEq 接收端（目标下限 120ms）。
+    /// 按采样率、声道与解码器创建 NetEq 接收端（目标下限 140ms）。
     pub fn new(sample_rate: u32, channels: usize, decoder: Box<dyn JitterPacketDecoder>) -> Self {
         Self::with_watermarks(
             sample_rate,

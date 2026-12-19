@@ -1,6 +1,6 @@
 //! 主控端与被控端虚拟麦注入共用的 NetEq 抗抖动音频播放器（`CpalAudioPlayer`）：
 //! 1. 内置 `AdaptiveJitterBuffer`（WebRTC NetEq：相对延迟直方图自适应目标水位、
-//!    最低 80ms，Accelerate/PreemptiveExpand/Expand/Merge 决策）+ 真 Opus 解码器；
+//!    最低 140ms，Accelerate/PreemptiveExpand/Expand/Merge 决策）+ 真 Opus 解码器；
 //! 2. 时间伸缩与丢包隐藏的拼接由 NetEq 相关性对齐重叠相加处理，根除网络抖动噼啪爆音；
 //! 3. 实时输出回调无锁旁路投递扬声器真实输出波形至 `AudioRenderReferenceTap`，驱动本地麦克风 WebRTC AEC3；
 //! 4. 支持耳机/蓝牙热插拔自动无缝重建及按设备 ID/名称运行时热切换（保持静音与音量状态不丢失）。
@@ -182,9 +182,9 @@ impl SharedPlaybackState {
     ) -> Result<Self, AppError> {
         let dst_channels = dst_channels.max(1);
         let pipeline = Arc::new(Mutex::new(PlaybackPipeline::new(dst_rate, dst_channels)?));
-        // 环容量 1 秒设备样本（仅内存上界），水位目标 40ms：吸收拉取线程
-        // 与声卡回调间的调度抖动（Windows 定时器粒度可达 15.6ms，20ms
-        // 水位一晚醒即欠载淡出爆音），抖动垫在队列侧 NetEq 目标水位。
+        // 环容量 1 秒设备样本（仅内存上界），水位目标 60ms：吸收拉取线程
+        // 与声卡回调间的调度抖动（Windows 定时器粒度可达 15.6ms），
+        // 比 40ms 多一帧余量，代价约 20ms 固定延迟。
         let ring = Arc::new(LockFreeAudioRingBuffer::with_min_capacity(
             dst_rate as usize * dst_channels,
         ));
@@ -299,7 +299,7 @@ impl Drop for SharedPlaybackState {
 }
 
 /// 专用音频拉取线程：每 10ms（与 NetEq tick 对齐）把抖动缓冲样本
-/// 搬入环形缓冲并维持约 40ms 环水位。解码/PLC/重采样全部在此线程
+/// 搬入环形缓冲并维持约 60ms 环水位。解码/PLC/重采样全部在此线程
 /// （与网络推包线程短暂互斥），声卡回调永不等待。
 ///
 /// 节奏约束：禁止裸 `sleep(5ms)`——Windows 默认定时器粒度约 15.6ms，
@@ -314,7 +314,7 @@ fn audio_pull_loop(
     stop: Arc<AtomicBool>,
 ) {
     let chunk_frames = ((dst_rate as usize * 10) / 1000).max(1);
-    let target_ring_samples = ((dst_rate as usize * 40) / 1000) * dst_channels;
+    let target_ring_samples = ((dst_rate as usize * 60) / 1000) * dst_channels;
     let mut scratch = vec![0.0_f32; chunk_frames * dst_channels];
     let period = Duration::from_millis(10);
     let mut next_deadline = Instant::now() + period;
