@@ -52,8 +52,10 @@ async fn legacy(path: &Path) -> Result<(Device, Connection), Box<dyn Error>> {
         ALTER TABLE device_quick_apps DROP COLUMN launch_mode;
         ALTER TABLE device_quick_apps DROP COLUMN app_id;
         ALTER TABLE devices DROP COLUMN last_app_tab;
+        DROP INDEX idx_devices_custom_alias;
+        ALTER TABLE devices DROP COLUMN custom_alias;
         CREATE INDEX idx_quick_apps_device_order ON device_quick_apps(device_id,sort_order);
-        DELETE FROM schema_migrations WHERE version=3;
+        DELETE FROM schema_migrations WHERE version IN (3, 4);
         PRAGMA user_version=2;
         UPDATE devices SET notes='wal';",
     )?;
@@ -93,7 +95,7 @@ async fn migrates_live_wal_and_preserves_recovery_copy() -> TestResult {
         .await?;
     drop(repo);
     let repo = SqliteDeviceRepository::open(path)?;
-    assert_eq!(repo.schema_version().await?, 3);
+    assert_eq!(repo.schema_version().await?, 4);
     let current = repo.get_device(saved.id).await?.unwrap();
     assert_eq!(current.last_app_tab, StandaloneApp);
     assert_eq!(current.quick_apps.len(), 2);
@@ -131,12 +133,12 @@ async fn rolls_back_failed_ddl_and_rejects_future_schema() -> TestResult {
     );
     conn.execute_batch("DROP TRIGGER fail")?;
     drop(SqliteDeviceRepository::open(&path)?);
-    conn.execute_batch("PRAGMA user_version=4")?;
+    conn.execute_batch("PRAGMA user_version=5")?;
     assert!(matches!(
         SqliteDeviceRepository::open(path),
         Err(InfraError::UnsupportedSchemaVersion {
-            found: 4,
-            supported: 3,
+            found: 5,
+            supported: 4,
             ..
         })
     ));
@@ -305,5 +307,19 @@ async fn lan_identity_and_persistence_errors_are_preserved() -> TestResult {
     let saved = repo.get_device(id).await?.unwrap();
     assert_eq!(saved.discovery_source, DeviceDiscoverySource::Saved);
     assert_eq!(saved.quick_apps.len(), 1);
+    Ok(())
+}
+
+/// v4 列与迁移记录已存在但版本号被回滚时，重开必须幂等补齐而非重复加列报错。
+#[tokio::test]
+async fn v4_migration_is_idempotent_when_column_already_exists() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("apps.db");
+    drop(SqliteDeviceRepository::open(&path)?);
+    let conn = Connection::open(&path)?;
+    conn.execute_batch("PRAGMA user_version=3")?;
+    drop(conn);
+    let repo = SqliteDeviceRepository::open(&path)?;
+    assert_eq!(repo.schema_version().await?, 4);
     Ok(())
 }

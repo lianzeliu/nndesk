@@ -189,7 +189,24 @@ fn migrate(conn: &mut Connection, path: Option<&Path>) -> Result<(), InfraError>
     tx.commit().map_err(migration_error)
 }
 
+/// 查询表是否已有指定列，供迁移幂等判断，避免重复 `ADD COLUMN` 报错。
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, InfraError> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(migration_error)?;
+    let mut rows = stmt.query([]).map_err(migration_error)?;
+    while let Some(row) = rows.next().map_err(migration_error)? {
+        let name: String = row.get(1).map_err(migration_error)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// v4：设备表新增 `custom_alias` 列，保存经自定义 ID 连接的非本账号设备（纯本地地址簿）。
+/// 幂等约束：列或迁移记录已存在（部分迁移、降级回滚后重开）时跳过重复添加，
+/// 只补齐索引、版本号与历史记录，保证全新库、旧版库、已迁移库三条路径都可重开。
 fn migrate_v4(conn: &mut Connection) -> Result<(), InfraError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -197,15 +214,18 @@ fn migrate_v4(conn: &mut Connection) -> Result<(), InfraError> {
     if read_schema_version(&tx)? >= 4 {
         return Ok(());
     }
+    if !table_has_column(&tx, "devices", "custom_alias")? {
+        tx.execute_batch("ALTER TABLE devices ADD COLUMN custom_alias TEXT;")
+            .map_err(migration_error)?;
+    }
     tx.execute_batch(
-        "ALTER TABLE devices ADD COLUMN custom_alias TEXT;
-         CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_custom_alias
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_custom_alias
              ON devices(custom_alias) WHERE custom_alias IS NOT NULL;
          PRAGMA user_version=4;",
     )
     .map_err(migration_error)?;
     tx.execute(
-        "INSERT INTO schema_migrations(version, description, applied_at) VALUES (4, 'add devices.custom_alias for saved custom-id peers', ?1)",
+        "INSERT OR IGNORE INTO schema_migrations(version, description, applied_at) VALUES (4, 'add devices.custom_alias for saved custom-id peers', ?1)",
         [Utc::now().to_rfc3339()],
     )
     .map_err(migration_error)?;
