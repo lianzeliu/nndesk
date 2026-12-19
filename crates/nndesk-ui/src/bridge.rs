@@ -41,8 +41,8 @@ pub use types::{
     HardwareCodecSource, HardwareCodecStatusSnapshot, HostServiceStatusSnapshot,
     IncomingControllerSession, LocalNetProbeSnapshot, LocalNodeStatus, OfferedRemoteFilesSummary,
     PeripheralDriverSnapshot, PortForwardRuleView, ResolvedCustomId, ServerProbeResult,
-    SessionLaunchRequest, SystemControlAck, TransferProgressItem, UiExtraPreferences,
-    VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
+    SessionLaunchRequest, SetCustomAliasError, SystemControlAck, TransferProgressItem,
+    UiExtraPreferences, VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
 };
 
 /// 主控制台窗口业务动作桥接接口，由组合根注入真实 `application` 服务实现。
@@ -262,8 +262,14 @@ pub trait UiAppBridge: Send + Sync {
     fn save_custom_alias_device(&self, _resolved: &ResolvedCustomId) -> Result<(), String> {
         Ok(())
     }
-    /// 设置本机自定义 ID（alias）：登录状态下同步到服务端，未登录返回中文提示。
-    fn set_custom_alias(&self, _alias: &str) -> Result<(), String> {
+    /// 设置本机自定义 ID（alias）：登录状态下同步到服务端；409 占用返回 Conflict 供 UI 弹验证码框。
+    fn set_custom_alias(&self, _alias: &str) -> Result<(), SetCustomAliasError> {
+        Err(SetCustomAliasError::Other(
+            "请先登录自建服务器账号后再设置自定义 ID".to_owned(),
+        ))
+    }
+    /// 自定义 ID 被占用时凭服务器验证码（access-key）强制更改。
+    fn force_set_custom_alias(&self, _alias: &str, _access_key: &str) -> Result<(), String> {
         Err("请先登录自建服务器账号后再设置自定义 ID".to_owned())
     }
     /// 探测自建 `nndesk-server` HTTP 连通性、往返延迟与中继节点状态。

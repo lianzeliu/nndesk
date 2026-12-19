@@ -20,6 +20,19 @@ use serde::{Deserialize, Serialize};
 const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// 自建服务器 API 结构化错误：保留 HTTP 状态码，供上层区分 409 占用等情形，不靠匹配文案。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServerApiError {
+    pub status: Option<u16>,
+    pub message: String,
+}
+
+impl std::fmt::Display for ServerApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 /// NAT 发现 v2 单个 STUN 观测站点。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct StunSiteDiscovery {
@@ -514,6 +527,55 @@ impl ServerApiClient {
         .await
     }
 
+    /// 同 `patch_device`，但保留 HTTP 状态码（设置自定义 ID 区分 409 占用用）。
+    pub async fn patch_device_checked(
+        &self,
+        server_url: &str,
+        token: &str,
+        endpoint_id: &str,
+        req: &PatchDeviceRequest,
+    ) -> Result<ServerDeviceView, ServerApiError> {
+        let base = Self::normalize_base_url(server_url).map_err(|message| ServerApiError {
+            status: None,
+            message,
+        })?;
+        self.send_json_checked(
+            Method::PATCH,
+            &format!("{base}/api/v1/devices/{endpoint_id}"),
+            Some(token),
+            Some(req),
+        )
+        .await
+    }
+
+    /// 调用 `POST /api/v1/devices/{endpoint_id}/alias/force`：验证码（服务端 access-key）正确时
+    /// 强制抢占已被其他设备占用的自定义 ID；验证码错误或服务端未启用 access-key 返回 403。
+    pub async fn force_set_alias(
+        &self,
+        server_url: &str,
+        token: &str,
+        endpoint_id: &str,
+        alias: &str,
+        access_key: &str,
+    ) -> Result<ServerDeviceView, ServerApiError> {
+        let base = Self::normalize_base_url(server_url).map_err(|message| ServerApiError {
+            status: None,
+            message,
+        })?;
+        #[derive(Serialize)]
+        struct ForceAliasRequest<'a> {
+            alias: &'a str,
+            access_key: &'a str,
+        }
+        self.send_json_checked(
+            Method::POST,
+            &format!("{base}/api/v1/devices/{endpoint_id}/alias/force"),
+            Some(token),
+            Some(&ForceAliasRequest { alias, access_key }),
+        )
+        .await
+    }
+
     /// 调用 `GET /api/v1/resolve/{alias}` 按自定义 ID 解析目标设备（无需登录，带访问密钥头）。
     ///
     /// 错误文案按状态码区分：404 自定义 ID 不存在、401/403 访问密钥错误、其余透传服务端中文错误；
@@ -577,6 +639,23 @@ impl ServerApiClient {
         B: Serialize + ?Sized,
         R: for<'de> Deserialize<'de>,
     {
+        self.send_json_checked(method, url, bearer_token, body)
+            .await
+            .map_err(|err| err.message)
+    }
+
+    /// 同 `send_json`，但错误保留 HTTP 状态码。
+    async fn send_json_checked<B, R>(
+        &self,
+        method: Method,
+        url: &str,
+        bearer_token: Option<&str>,
+        body: Option<&B>,
+    ) -> Result<R, ServerApiError>
+    where
+        B: Serialize + ?Sized,
+        R: for<'de> Deserialize<'de>,
+    {
         let mut req = self.http.request(method, url);
         if let Some(key) = self.access_key_snapshot() {
             req = req.header("X-Access-Key", key);
@@ -585,32 +664,38 @@ impl ServerApiClient {
             req = req.header(AUTHORIZATION, format!("Bearer {token}"));
         }
         if let Some(payload) = body {
-            let encoded =
-                serde_json::to_vec(payload).map_err(|err| format!("序列化请求体失败：{err}"))?;
+            let encoded = serde_json::to_vec(payload).map_err(|err| ServerApiError {
+                status: None,
+                message: format!("序列化请求体失败：{err}"),
+            })?;
             req = req
                 .header(CONTENT_TYPE, "application/json; charset=utf-8")
                 .body(encoded);
         }
 
-        let response = req
-            .send()
-            .await
-            .map_err(|err| format!("无法连接自建服务器：{err}"))?;
+        let response = req.send().await.map_err(|err| ServerApiError {
+            status: None,
+            message: format!("无法连接自建服务器：{err}"),
+        })?;
         let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|err| format!("读取服务器响应失败：{err}"))?;
+        let bytes = response.bytes().await.map_err(|err| ServerApiError {
+            status: Some(status.as_u16()),
+            message: format!("读取服务器响应失败：{err}"),
+        })?;
 
         if !status.is_success() {
-            return Err(format_server_error(status, &bytes));
+            return Err(ServerApiError {
+                status: Some(status.as_u16()),
+                message: format_server_error(status, &bytes),
+            });
         }
 
-        serde_json::from_slice(&bytes).map_err(|err| {
-            format!(
+        serde_json::from_slice(&bytes).map_err(|err| ServerApiError {
+            status: Some(status.as_u16()),
+            message: format!(
                 "解析服务器 JSON 响应失败（HTTP {}）：{err}",
                 status.as_u16()
-            )
+            ),
         })
     }
 }

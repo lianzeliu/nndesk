@@ -81,6 +81,7 @@ impl AccountSyncManager {
         }
 
         let mut peer_hints = HashMap::new();
+        let mut local_custom_alias: Option<String> = None;
         let mut synced_endpoints = Vec::new();
         let mut remote_count = 0usize;
         for item in &cloud.devices {
@@ -91,6 +92,10 @@ impl AccountSyncManager {
                 continue;
             };
             if self.is_self_endpoint(&ep) {
+                // 本机设备 alias 同步回主页显示（绑定在被控端 H 上，V 条目一般无 alias）。
+                if item.alias.is_some() {
+                    local_custom_alias = item.alias.clone();
+                }
                 // 心跳拉取时若发现云端本机条目仍为历史占位名（如旧版 NNDesk-Host 或截断短码），
                 // 而本机已解析出真实计算机名，则主动异步回补云端，无需等待重启。
                 if is_placeholder_device_name(&item.name) {
@@ -195,6 +200,7 @@ impl AccountSyncManager {
         }
         guard.peer_hints = peer_hints;
         guard.synced_endpoints = synced_endpoints;
+        guard.local_custom_alias = local_custom_alias;
         guard.controller_endpoints = controller_endpoints;
         guard.last_sync_count = remote_count;
         guard.last_synced_at = Some(Local::now().format("%H:%M:%S").to_string());

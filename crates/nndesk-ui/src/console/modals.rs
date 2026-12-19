@@ -21,6 +21,8 @@ use gpui_kit::{
 use nndesk_application::RemotePowerAction;
 use nndesk_domain::DeviceId;
 
+use crate::bridge::SetCustomAliasError;
+
 use crate::{
     console::{
         MainConsoleView, NoticeKind, port_forward_drawer, quick_apps_manage, quick_apps_picker,
@@ -64,6 +66,12 @@ pub(crate) enum ConsoleModal {
     /// 清除固定无人值守密码二次确认弹层（处于仅无人值守密码模式时提示将自动回退临时验证码）。
     ConfirmClearUnattendedPassword {
         fallback_to_pin_only: bool,
+    },
+    /// 主页更改本机自定义 ID 输入弹层（复用设置页保存逻辑）。
+    ChangeCustomAlias,
+    /// 自定义 ID 被占用：输入服务器验证码后强制更改。
+    ForceCustomAlias {
+        alias: String,
     },
 }
 
@@ -122,6 +130,9 @@ pub(crate) fn modal_input_scope(modal: &ConsoleModal) -> ModalInputScope {
         | ConsoleModal::ConfirmPowerAction { .. }
         | ConsoleModal::ConfirmDisableHostService
         | ConsoleModal::ConfirmClearUnattendedPassword { .. } => ModalInputScope::None,
+        ConsoleModal::ChangeCustomAlias | ConsoleModal::ForceCustomAlias { .. } => {
+            ModalInputScope::Rename
+        }
     }
 }
 
@@ -209,6 +220,8 @@ fn modal_kind(modal: &ConsoleModal) -> &'static str {
         ConsoleModal::PortForward { .. } => "PortForward",
         ConsoleModal::ConfirmDisableHostService => "ConfirmDisableHostService",
         ConsoleModal::ConfirmClearUnattendedPassword { .. } => "ConfirmClearUnattendedPassword",
+        ConsoleModal::ChangeCustomAlias => "ChangeCustomAlias",
+        ConsoleModal::ForceCustomAlias { .. } => "ForceCustomAlias",
     }
 }
 
@@ -275,6 +288,10 @@ impl MainConsoleView {
             ConsoleModal::ConfirmClearUnattendedPassword {
                 fallback_to_pin_only: false,
             },
+            ConsoleModal::ChangeCustomAlias,
+            ConsoleModal::ForceCustomAlias {
+                alias: "home-pc".to_owned(),
+            },
         ]
         .iter()
         .map(modal_focus_policy)
@@ -339,10 +356,138 @@ impl MainConsoleView {
         }
     }
 
+    /// 打开主页更改本机自定义 ID 弹层：未登录先提示，登录态预填当前 ID 并聚焦输入框。
+    pub(crate) fn open_change_custom_alias_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.account_snapshot.signed_in {
+            self.show_notice(
+                NoticeKind::Error,
+                "请先登录自建服务器账号后再设置自定义 ID",
+                cx,
+            );
+            return;
+        }
+        let current = self
+            .account_snapshot
+            .local_custom_alias
+            .clone()
+            .filter(|alias| !alias.trim().is_empty())
+            .unwrap_or_else(|| self.ui_prefs.custom_alias.clone());
+        self.change_alias_input.update(cx, |state, cx| {
+            state.set_value(current, window, cx);
+            state.select_all(window, cx);
+        });
+        self.active_modal = Some(ConsoleModal::ChangeCustomAlias);
+        let input_focus = self.change_alias_input.read(cx).focus_handle(cx);
+        self.begin_modal_focus(&input_focus, window, cx);
+        cx.notify();
+    }
+
+    /// 保存本机自定义 ID（设置页与主页「更改」共用）：409 占用时弹验证码强制更改框。
+    pub(crate) fn submit_custom_alias(&mut self, alias: String, cx: &mut Context<Self>) {
+        if self.custom_alias_busy {
+            return;
+        }
+        let bridge = std::sync::Arc::clone(&self.bridge);
+        self.custom_alias_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let alias_for_save = alias.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { bridge.set_custom_alias(&alias_for_save) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.custom_alias_busy = false;
+                match res {
+                    Ok(()) => {
+                        let _ = view.commit_ui_prefs_change(|p| p.custom_alias = alias.clone(), cx);
+                        if matches!(view.active_modal, Some(ConsoleModal::ChangeCustomAlias)) {
+                            view.close_modal(cx);
+                        }
+                        view.show_notice(
+                            NoticeKind::Success,
+                            if alias.is_empty() {
+                                "已清除本机自定义 ID".to_owned()
+                            } else {
+                                format!("本机自定义 ID 已设为「{alias}」")
+                            },
+                            cx,
+                        );
+                    }
+                    Err(SetCustomAliasError::Conflict(_)) => {
+                        view.force_alias_error = None;
+                        view.active_modal = Some(ConsoleModal::ForceCustomAlias {
+                            alias: alias.clone(),
+                        });
+                        cx.notify();
+                    }
+                    Err(SetCustomAliasError::Other(err)) => {
+                        view.show_notice(NoticeKind::Error, err, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 凭服务器验证码强制更改被占用的自定义 ID；失败留在弹层内显示服务端中文错误。
+    pub(crate) fn submit_force_custom_alias(&mut self, alias: String, cx: &mut Context<Self>) {
+        if self.force_alias_busy {
+            return;
+        }
+        let code = self
+            .force_alias_code_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if code.is_empty() {
+            self.force_alias_error = Some("请输入服务器验证码".to_owned());
+            cx.notify();
+            return;
+        }
+        let bridge = std::sync::Arc::clone(&self.bridge);
+        self.force_alias_busy = true;
+        self.force_alias_error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let alias_for_save = alias.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { bridge.force_set_custom_alias(&alias_for_save, &code) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.force_alias_busy = false;
+                match res {
+                    Ok(()) => {
+                        let _ = view.commit_ui_prefs_change(|p| p.custom_alias = alias.clone(), cx);
+                        view.close_modal(cx);
+                        view.show_notice(
+                            NoticeKind::Success,
+                            format!("本机自定义 ID 已强制更改为「{alias}」"),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        view.force_alias_error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// 关闭当前模态确认或输入弹层、清理临时错误文案并将键盘焦点交还控制台根节点。
     pub(crate) fn close_modal(&mut self, cx: &mut Context<Self>) {
         self.active_modal = None;
         self.rename_error = None;
+        self.force_alias_error = None;
         self.picker = Default::default();
         self.port_forward_error = None;
         self.pending_root_focus = true;
@@ -739,6 +884,116 @@ pub fn render_console_modal(
                 }),
                 cx,
             )
+        }
+        ConsoleModal::ChangeCustomAlias => popup_surface(theme, px(384.0))
+            .p(px(18.0))
+            .gap(px(12.0))
+            .child(render_modal_header(
+                theme,
+                IconName::Pencil,
+                theme.accent,
+                "更改本机自定义 ID",
+                "modal-change-alias-close",
+                cx,
+            ))
+            .child(
+                div()
+                    .text_size(theme.text_xs)
+                    .text_color(theme.muted)
+                    .child("1-20 位字母数字-_，首位非 0，全局唯一；留空保存为清除。"),
+            )
+            .child(Input::new(&view.change_alias_input))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .pt(px(4.0))
+                    .child(
+                        Button::new("modal-change-alias-cancel")
+                            .small()
+                            .label("取消")
+                            .on_click(cx.listener(|view, _, _, cx| view.close_modal(cx))),
+                    )
+                    .child(
+                        Button::new("modal-change-alias-save")
+                            .primary()
+                            .small()
+                            .disabled(view.custom_alias_busy)
+                            .label(if view.custom_alias_busy {
+                                "保存中…"
+                            } else {
+                                "保存"
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                let alias =
+                                    view.change_alias_input.read(cx).value().trim().to_owned();
+                                view.submit_custom_alias(alias, cx);
+                            })),
+                    ),
+            )
+            .into_any_element(),
+        ConsoleModal::ForceCustomAlias { alias } => {
+            let target_alias = alias.clone();
+            let error_note = view.force_alias_error.clone();
+            popup_surface(theme, px(384.0))
+                .p(px(18.0))
+                .gap(px(12.0))
+                .child(render_modal_header(
+                    theme,
+                    IconName::TriangleAlert,
+                    theme.warning,
+                    "自定义 ID 已被占用",
+                    "modal-force-alias-close",
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_size(theme.text_sm)
+                        .text_color(theme.muted)
+                        .child(format!(
+                            "该 ID「{target_alias}」已被占用，输入服务器验证码后可强制更改"
+                        )),
+                )
+                .child(Input::new(&view.force_alias_code_input))
+                .when_some(error_note, |box_el, err| {
+                    box_el.child(
+                        div()
+                            .text_size(theme.text_xs)
+                            .text_color(theme.danger)
+                            .child(err),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .pt(px(4.0))
+                        .child(
+                            Button::new("modal-force-alias-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(cx.listener(|view, _, _, cx| view.close_modal(cx))),
+                        )
+                        .child(
+                            Button::new("modal-force-alias-confirm")
+                                .primary()
+                                .small()
+                                .disabled(view.force_alias_busy)
+                                .label(if view.force_alias_busy {
+                                    "更改中…"
+                                } else {
+                                    "强制更改"
+                                })
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.submit_force_custom_alias(target_alias.clone(), cx);
+                                })),
+                        ),
+                )
+                .into_any_element()
         }
     };
 

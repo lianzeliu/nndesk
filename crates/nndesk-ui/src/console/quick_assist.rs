@@ -9,7 +9,7 @@ use gpui_kit::{
     AnyElement, Context, Entity, FontWeight, MouseButton, SharedString, Subscription, Window,
     assets::IconName,
     component::{
-        Icon, Sizable as _,
+        Disableable as _, Icon, Sizable as _,
         button::{Button, ButtonVariants as _},
         input::{Input, InputEvent, InputState},
     },
@@ -64,7 +64,8 @@ pub fn render(
                         .text_size(theme.text_sm)
                         .text_color(theme.muted)
                         .child("输入自定义 ID 经自建服务器解析连接，或粘贴分享口令自动拆填票据与验证码"),
-                ),
+                )
+                .child(render_local_custom_alias_row(view, theme, cx)),
         )
         .child(render_focus_connect_card(view, theme, cx))
         .child(
@@ -136,6 +137,103 @@ pub(super) fn init_assist_inputs(
     (target_input, credential_input, vec![target_sub, cred_sub])
 }
 
+/// 主页本机自定义 ID 显示行：数据优先登录同步到的服务端 alias，回退本地偏好；旁带「更改」按钮。
+fn render_local_custom_alias_row(
+    view: &MainConsoleView,
+    theme: ThemeTokens,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    let local_alias = view
+        .account_snapshot
+        .local_custom_alias
+        .clone()
+        .filter(|alias| !alias.trim().is_empty())
+        .unwrap_or_else(|| view.ui_prefs.custom_alias.clone());
+    let display = if local_alias.trim().is_empty() {
+        "未设置".to_owned()
+    } else {
+        local_alias
+    };
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .pt(px(4.0))
+        .child(
+            div()
+                .text_size(theme.text_sm)
+                .text_color(theme.muted)
+                .child("本机自定义 ID："),
+        )
+        .child(
+            div()
+                .text_size(theme.text_body)
+                .font_weight(FontWeight::SEMIBOLD)
+                .font_family(ThemeTokens::mono_font_family())
+                .text_color(theme.foreground)
+                .child(display),
+        )
+        .child(
+            Button::new("home-change-custom-alias")
+                .small()
+                .label("更改")
+                .on_click(cx.listener(|view, _, window, cx| {
+                    view.open_change_custom_alias_modal(window, cx);
+                })),
+        )
+        .into_any_element()
+}
+
+/// 手动把输入框里的自定义 ID 解析后保存到「其他设备」（不发起连接）。
+fn save_alias_device_manually(view: &mut MainConsoleView, cx: &mut Context<MainConsoleView>) {
+    if view.save_alias_device_busy {
+        return;
+    }
+    let raw_target = view.assist_target_input.read(cx).value().to_string();
+    let (parsed_target, _) = parse_assist_share_input(&raw_target);
+    if !is_custom_alias_like(&parsed_target) {
+        view.assist_error = Some("请输入自定义 ID 后再保存到其他设备".to_owned());
+        cx.notify();
+        return;
+    }
+    let alias = parsed_target;
+    let bridge = std::sync::Arc::clone(&view.bridge);
+    view.save_alias_device_busy = true;
+    view.assist_error = None;
+    cx.notify();
+    cx.spawn(async move |this, cx| {
+        let alias_for_resolve = alias.clone();
+        let bridge_for_resolve = std::sync::Arc::clone(&bridge);
+        let resolved = cx
+            .background_executor()
+            .spawn(async move { bridge_for_resolve.resolve_custom_id(&alias_for_resolve) })
+            .await;
+        let _ = this.update(cx, |view, cx| {
+            view.save_alias_device_busy = false;
+            match resolved {
+                Ok(resolved) => match view.bridge.save_custom_alias_device(&resolved) {
+                    Ok(()) => {
+                        view.refresh_snapshots(cx);
+                        view.show_notice(
+                            NoticeKind::Success,
+                            format!("已保存「{}」到其他设备", alias),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        view.assist_error = Some(format!("保存到其他设备失败：{err}"));
+                    }
+                },
+                Err(err) => {
+                    view.assist_error = Some(err);
+                }
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
 /// 统一执行远控连接提交：先尝试智能解析分享口令自动拆填目标与 PIN，再经桥接发起真实 P2P 会话。
 pub(crate) fn submit_assist_connection(
     view: &mut MainConsoleView,
@@ -201,7 +299,15 @@ pub(crate) fn submit_assist_connection(
                     };
                     match view.bridge.open_session(req) {
                         Ok(()) => {
-                            let _ = view.bridge.save_custom_alias_device(&resolved);
+                            if let Err(err) = view.bridge.save_custom_alias_device(&resolved) {
+                                view.show_notice(
+                                    NoticeKind::Error,
+                                    format!("保存到其他设备失败：{err}"),
+                                    cx,
+                                );
+                            } else {
+                                view.refresh_snapshots(cx);
+                            }
                             view.record_recent_assist_target(&alias);
                             view.assist_error = None;
                             view.show_notice(
@@ -330,6 +436,20 @@ fn render_focus_connect_card(
                         .w(px(140.0))
                         .flex_shrink_0()
                         .child(Input::new(&view.assist_credential_input)),
+                )
+                .child(
+                    div().flex_shrink_0().child(
+                        Button::new("assist-save-alias-device")
+                            .disabled(view.save_alias_device_busy)
+                            .label(if view.save_alias_device_busy {
+                                "保存中…"
+                            } else {
+                                "保存到其他设备"
+                            })
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                save_alias_device_manually(view, cx);
+                            })),
+                    ),
                 )
                 .child(
                     div().flex_shrink_0().child(

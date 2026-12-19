@@ -189,6 +189,14 @@ pub struct MainConsoleView {
     pub(crate) server_access_key_input: Entity<InputState>,
     pub(crate) custom_alias_input: Entity<InputState>,
     pub(crate) custom_alias_busy: bool,
+    /// ID 被占用强制更改弹层的验证码输入（掩码）与状态。
+    pub(crate) force_alias_code_input: Entity<InputState>,
+    /// 主页「更改」本机 ID 弹层的输入框。
+    pub(crate) change_alias_input: Entity<InputState>,
+    pub(crate) force_alias_busy: bool,
+    pub(crate) force_alias_error: Option<String>,
+    /// 快速连接「保存到其他设备」手动保存进行中标记。
+    pub(crate) save_alias_device_busy: bool,
     pub(crate) server_probe_busy: bool,
     pub(crate) server_probe_note: Option<(bool, String)>,
     pub(crate) unattended_password_input: Entity<InputState>,
@@ -336,6 +344,15 @@ impl MainConsoleView {
             InputState::new(window, cx)
                 .placeholder("本机自定义 ID，如 home-pc（1-20 位字母数字-_，首位非 0）")
                 .default_value(ui_prefs.custom_alias.clone())
+        });
+        let force_alias_code_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("服务器验证码（服务端 access-key）")
+                .masked(true)
+        });
+        let change_alias_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("本机自定义 ID，如 home-pc（1-20 位字母数字-_，首位非 0）")
         });
         let unattended_password_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -510,6 +527,11 @@ impl MainConsoleView {
             server_access_key_input,
             custom_alias_input,
             custom_alias_busy: false,
+            force_alias_code_input,
+            change_alias_input,
+            force_alias_busy: false,
+            force_alias_error: None,
+            save_alias_device_busy: false,
             server_probe_busy: false,
             server_probe_note: None,
             unattended_password_input,

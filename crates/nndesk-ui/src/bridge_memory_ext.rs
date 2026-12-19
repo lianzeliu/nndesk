@@ -48,6 +48,7 @@ pub(super) fn login_account(
             .iter()
             .map(|dev| dev.endpoint_id.as_str().to_owned())
             .collect(),
+        local_custom_alias: None,
     };
     state.account = snap.clone();
     state.ui_prefs.server_url = server.to_owned();

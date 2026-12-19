@@ -93,8 +93,10 @@ pub struct AccountSessionSnapshot {
     pub last_synced_at: Option<String>,
     pub advertised_relay_url: Option<String>,
     pub relay_quic_port: Option<u16>,
-    /// 本账号同步设备 endpoint_id 集合；带 custom_alias 且不在此集合的设备归「其他设备」分组。
+    /// 本账号同步设备 endpoint_id 集合（分组已改为带 custom_alias 即归「其他设备」，此集合保留供重连判定）。
     pub synced_endpoint_ids: Vec<String>,
+    /// 登录同步到的本机自定义 ID（服务端本机设备 alias）；未同步到时 None，UI 回退本地偏好。
+    pub local_custom_alias: Option<String>,
 }
 
 impl Default for AccountSessionSnapshot {
@@ -109,6 +111,7 @@ impl Default for AccountSessionSnapshot {
             advertised_relay_url: None,
             relay_quic_port: None,
             synced_endpoint_ids: Vec::new(),
+            local_custom_alias: None,
         }
     }
 }
@@ -122,6 +125,23 @@ pub struct ResolvedCustomId {
     pub online: bool,
     pub relay_url: Option<String>,
     pub alias: String,
+}
+
+/// 设置本机自定义 ID 的错误：409 占用单独区分，UI 据此弹验证码强制更改框，不靠匹配文案。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SetCustomAliasError {
+    /// 该 ID 已被其他设备占用（服务端 409），可输入服务器验证码强制更改。
+    Conflict(String),
+    /// 其他错误（未登录、非法格式、网络等），直接展示文案。
+    Other(String),
+}
+
+impl SetCustomAliasError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Conflict(msg) | Self::Other(msg) => msg,
+        }
+    }
 }
 
 /// 自建服务器连通性测试结果，包含实测 HTTP 往返延迟、中继状态与通告的自建中继地址/端口。

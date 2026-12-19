@@ -114,6 +114,8 @@ pub(crate) struct AccountRuntimeState {
     pub(crate) last_sync_count: usize,
     pub(crate) peer_hints: HashMap<String, PeerAddress>,
     pub(crate) synced_endpoints: Vec<EndpointIdentity>,
+    /// 登录同步到的本机自定义 ID（服务端本机 host 设备 alias），供主页显示刷新。
+    pub(crate) local_custom_alias: Option<String>,
     pub(crate) controller_endpoints: Vec<EndpointIdentity>,
 }
 
@@ -339,6 +341,7 @@ impl AccountSyncManager {
                         .iter()
                         .map(|ep| ep.as_str().to_owned())
                         .collect(),
+                    local_custom_alias: guard.local_custom_alias.clone(),
                 }
             }
             None => AccountSessionSnapshot::default(),
@@ -379,7 +382,7 @@ impl AccountSyncManager {
         &self,
         host_endpoint_id: &EndpointIdentity,
         alias: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), nndesk_ui::SetCustomAliasError> {
         let alias = alias.trim();
         let Some(sess) = self
             .state
@@ -388,7 +391,9 @@ impl AccountSyncManager {
             .session
             .clone()
         else {
-            return Err("请先登录自建服务器账号后再设置自定义 ID".to_owned());
+            return Err(nndesk_ui::SetCustomAliasError::Other(
+                "请先登录自建服务器账号后再设置自定义 ID".to_owned(),
+            ));
         };
         let req = PatchDeviceRequest {
             alias: Some(if alias.is_empty() {
@@ -399,7 +404,7 @@ impl AccountSyncManager {
             ..Default::default()
         };
         self.api
-            .patch_device(
+            .patch_device_checked(
                 &sess.server_url,
                 &sess.token,
                 host_endpoint_id.as_str(),
@@ -407,6 +412,42 @@ impl AccountSyncManager {
             )
             .await
             .map(|_| ())
+            .map_err(|err| {
+                if err.status == Some(409) {
+                    nndesk_ui::SetCustomAliasError::Conflict(err.message)
+                } else {
+                    nndesk_ui::SetCustomAliasError::Other(err.message)
+                }
+            })
+    }
+
+    /// 自定义 ID 被占用时凭服务器验证码强制更改（验证码须与服务端 --access-key 一致）。
+    pub async fn force_set_custom_alias(
+        &self,
+        host_endpoint_id: &EndpointIdentity,
+        alias: &str,
+        access_key: &str,
+    ) -> Result<(), String> {
+        let Some(sess) = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session
+            .clone()
+        else {
+            return Err("请先登录自建服务器账号后再设置自定义 ID".to_owned());
+        };
+        self.api
+            .force_set_alias(
+                &sess.server_url,
+                &sess.token,
+                host_endpoint_id.as_str(),
+                alias.trim(),
+                access_key.trim(),
+            )
+            .await
+            .map(|_| ())
+            .map_err(|err| err.message)
     }
 
     /// 按对端 `EndpointId` 查询云端最新同步的直连地址与中继 URL 提示，辅助 P2P 一键建链。

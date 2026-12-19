@@ -33,9 +33,9 @@ pub use bridge::{
     LocalNetProbeSnapshot, LocalNodeStatus, MacKeyMapping, MacModifierTarget,
     OfferedRemoteFilesSummary, PeripheralDriverSnapshot, PortForwardRuleView, RemoteFsEntry,
     RemoteFsEntryKind, ResolvedCustomId, ServerProbeResult, SessionCommandBridge,
-    SessionLaunchRequest, SystemControlAck, SystemControlKind, TransferProgressItem, UiAppBridge,
-    UiExtraPreferences, UpdatePhase, UpdateStatusSnapshot, VirtualAudioDriverSummary,
-    VirtualDisplayDriverSummary,
+    SessionLaunchRequest, SetCustomAliasError, SystemControlAck, SystemControlKind,
+    TransferProgressItem, UiAppBridge, UiExtraPreferences, UpdatePhase, UpdateStatusSnapshot,
+    VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
 };
 pub use console::{
     ConsoleNav, MainConsoleView,

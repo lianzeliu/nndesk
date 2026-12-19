@@ -42,14 +42,9 @@ pub fn render(
     let controlled_count = count_unique_controller_devices(&view.incoming_controllers);
 
     let local_endpoint = &view.node_status.endpoint_id;
-    // 分组规则：带 custom_alias 且不在本账号同步集内的设备归「其他设备」，其余归「我的设备」。
-    let synced_ids = &view.account_snapshot.synced_endpoint_ids;
-    let is_other = |device: &Device| {
-        device.custom_alias.is_some()
-            && !synced_ids
-                .iter()
-                .any(|ep| ep == device.endpoint_id.as_str())
-    };
+    // 分组规则：经自定义 ID 保存（带 custom_alias）的设备归「其他设备」，其余归「我的设备」。
+    // 同账号设备用 ID 连接保存后也进其他设备，不再按同步集排除（旧规则导致保存了却看不见）。
+    let is_other = |device: &Device| device.custom_alias.is_some();
     let remote_devices: Vec<&Device> = view
         .devices
         .iter()
@@ -161,7 +156,7 @@ pub fn render(
                     .py(px(8.0))
                     .text_size(theme.text_xs)
                     .text_color(theme.subtle)
-                    .child("暂无其他设备，用自定义 ID 连接后自动保存"),
+                    .child("暂无其他设备，用自定义 ID 连接或点「保存到其他设备」后显示"),
             );
         } else {
             for device in other_devices {

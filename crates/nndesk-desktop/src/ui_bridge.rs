@@ -172,8 +172,12 @@ impl UiAppBridge for DesktopUiBridge {
         self.save_custom_alias_device_impl(resolved)
     }
 
-    fn set_custom_alias(&self, alias: &str) -> Result<(), String> {
+    fn set_custom_alias(&self, alias: &str) -> Result<(), nndesk_ui::SetCustomAliasError> {
         self.set_custom_alias_impl(alias)
+    }
+
+    fn force_set_custom_alias(&self, alias: &str, access_key: &str) -> Result<(), String> {
+        self.force_set_custom_alias_impl(alias, access_key)
     }
 
     fn wake_device(&self, device_id: DeviceId) -> Result<(), String> {

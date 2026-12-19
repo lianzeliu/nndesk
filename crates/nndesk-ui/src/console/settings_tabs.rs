@@ -216,52 +216,13 @@ pub(crate) fn render_network_tab(
                             "保存自定义 ID"
                         })
                         .on_click(cx.listener(|view, _, _, cx| {
-                            if view.custom_alias_busy {
-                                return;
-                            }
                             let alias = view
                                 .custom_alias_input
                                 .read(cx)
                                 .value()
                                 .trim()
                                 .to_owned();
-                            let bridge = Arc::clone(&view.bridge);
-                            view.custom_alias_busy = true;
-                            cx.notify();
-                            cx.spawn(async move |this, cx| {
-                                let alias_for_save = alias.clone();
-                                let res = cx
-                                    .background_executor()
-                                    .spawn(async move {
-                                        bridge.set_custom_alias(&alias_for_save)
-                                    })
-                                    .await;
-                                let _ = this.update(cx, |view, cx| {
-                                    view.custom_alias_busy = false;
-                                    match res {
-                                        Ok(()) => {
-                                            let _ = view.commit_ui_prefs_change(
-                                                |p| p.custom_alias = alias.clone(),
-                                                cx,
-                                            );
-                                            view.show_notice(
-                                                NoticeKind::Success,
-                                                if alias.is_empty() {
-                                                    "已清除本机自定义 ID".to_owned()
-                                                } else {
-                                                    format!("本机自定义 ID 已设为「{alias}」")
-                                                },
-                                                cx,
-                                            );
-                                        }
-                                        Err(err) => {
-                                            view.show_notice(NoticeKind::Error, err, cx);
-                                        }
-                                    }
-                                    cx.notify();
-                                });
-                            })
-                            .detach();
+                            view.submit_custom_alias(alias, cx);
                         })),
                 ),
         )
