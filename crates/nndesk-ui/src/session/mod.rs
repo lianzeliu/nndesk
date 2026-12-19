@@ -323,13 +323,16 @@ impl RemoteSessionView {
             other => other,
         };
 
+        // 码率策略从已保存配置恢复：与帧率一样读 snapshot.profile，
+        // 不能用默认值，否则重连后高亮永远回到高码率（实际配置并未丢）。
+        let initial_bitrate_choice = BitrateChoice::from_profile(&snapshot.profile);
         let custom_bitrate_slider = cx.new(|_| {
             SliderState::new()
                 .min(1.0)
                 .max(500.0)
                 .step(1.0)
                 .scale(SliderScale::Linear)
-                .default_value(30.0)
+                .default_value(initial_bitrate_choice.display_mbps() as f32)
         });
         let volume_slider = cx.new(|_| {
             SliderState::new()
@@ -499,9 +502,9 @@ impl RemoteSessionView {
             display_resolution_modes: HashMap::new(),
             pending_resolution_transition: None,
             display_modes_requested_for: None,
-            bitrate_choice: BitrateChoice::default(),
-            custom_bitrate_enabled: false,
-            custom_bitrate_preview_mbps: 30,
+            bitrate_choice: initial_bitrate_choice,
+            custom_bitrate_enabled: matches!(initial_bitrate_choice, BitrateChoice::Custom(_)),
+            custom_bitrate_preview_mbps: initial_bitrate_choice.display_mbps(),
             custom_bitrate_slider,
             volume_slider,
             audio_volume: initial_volume,

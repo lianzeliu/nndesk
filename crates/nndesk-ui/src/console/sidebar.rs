@@ -21,12 +21,12 @@ use nndesk_domain::{AccessMode, Device, DeviceStatus, StreamProfile};
 use crate::{
     console::{
         ConsoleNav, MainConsoleView, NoticeKind, controlled_view::count_unique_controller_devices,
-        quick_assist::effective_local_custom_alias,
+        modals::ConsoleModal, quick_assist::effective_local_custom_alias,
     },
     session::input_bridge::current_local_os,
     theme::{
         ThemeTokens,
-        ui_popup::{menu_item_row, popup_surface},
+        ui_popup::{menu_item_row, popup_divider, popup_surface},
         ui_surface::{os_badge, status_dot},
     },
 };
@@ -426,7 +426,8 @@ fn section_group_header(
 
 /// 渲染单台设备侧栏导航项：在线/离线点、原创几何 OS 图标、标题与活跃连接数小角标；
 /// 有自定义 ID 的机器（我的设备/其他设备一致）主标题显示 ID、电脑名/备注名作副标题小字，
-/// 没设 ID 的显示电脑名。右键展开上下文菜单（重命名 / 创建桌面快捷方式），菜单锚定在该行下方。
+/// 没设 ID 的显示电脑名。右键展开上下文菜单（重命名 / 创建桌面快捷方式 / 删除设备），菜单锚定在该行下方；
+/// 删除复用详情页二次确认弹层与既有删除逻辑（我的设备删服务端、其他设备删本地），远控中禁用防误删。
 fn device_nav_item(
     device: &Device,
     selected: bool,
@@ -450,6 +451,8 @@ fn device_nav_item(
     let stable_id = SharedString::from(format!("sidebar-device-{}", device.id));
     let menu_device = device.clone();
     let rename_name = device.name.clone();
+    let delete_name = device.name.clone();
+    let delete_disabled = active_sessions > 0;
 
     div()
         .id(stable_id)
@@ -564,6 +567,45 @@ fn device_nav_item(
                                                         cx,
                                                     );
                                                 })),
+                                            )
+                                            .child(popup_divider(theme))
+                                            .child(
+                                                menu_item_row(
+                                                    "sidebar-dev-menu-remove",
+                                                    theme,
+                                                    IconName::Trash,
+                                                    if delete_disabled {
+                                                        "删除设备（远控中）"
+                                                    } else {
+                                                        "删除设备"
+                                                    },
+                                                    None,
+                                                    false,
+                                                    !delete_disabled,
+                                                )
+                                                .when(delete_disabled, |row| row.opacity(0.45))
+                                                .on_click(cx.listener(
+                                                    move |view, _, window, cx| {
+                                                        view.sidebar_context_device = None;
+                                                        if delete_disabled {
+                                                            view.show_notice(
+                                                                NoticeKind::Info,
+                                                                "该设备正在远控中，请先断开远控后再删除",
+                                                                cx,
+                                                            );
+                                                        } else {
+                                                            view.open_confirm_modal(
+                                                                ConsoleModal::ConfirmDeleteDevice {
+                                                                    device_id,
+                                                                    device_name: delete_name
+                                                                        .clone(),
+                                                                },
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }
+                                                    },
+                                                )),
                                             ),
                                     ),
                             ),

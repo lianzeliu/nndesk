@@ -165,7 +165,12 @@ fn ack_tracker_commits_all_extended_control_kinds_and_prevents_in_flight_inversi
 
 #[test]
 fn bitrate_choice_auto_highlight_survives_fps_and_chroma_changes_and_custom_clamps() {
-    let mut choice = BitrateChoice::default();
+    // 默认高码率档位；自动档位显式选择后高亮保活。
+    assert_eq!(
+        BitrateChoice::default(),
+        BitrateChoice::Preset(BitrateChoice::ORIGINAL_KBPS)
+    );
+    let mut choice = BitrateChoice::Auto;
     assert!(choice.is_auto());
     assert_eq!(choice.max_bitrate_kbps(), 45_000);
 
@@ -195,6 +200,22 @@ fn bitrate_choice_auto_highlight_survives_fps_and_chroma_changes_and_custom_clam
     choice = BitrateChoice::Custom(496_000).step_custom(10);
     assert_eq!(choice, BitrateChoice::Custom(500_000));
     assert_eq!(choice.display_mbps(), 500);
+}
+
+#[test]
+fn bitrate_choice_restores_from_saved_profile_on_reconnect() {
+    // 重连恢复：已保存配置的每个档位都必须还原高亮，不能回到默认高码率。
+    for saved in [
+        BitrateChoice::Auto,
+        BitrateChoice::Preset(BitrateChoice::HD_KBPS),
+        BitrateChoice::Preset(BitrateChoice::ULTRA_HD_KBPS),
+        BitrateChoice::Preset(BitrateChoice::ORIGINAL_KBPS),
+        BitrateChoice::Custom(64_000),
+    ] {
+        let mut profile = StreamProfile::balanced();
+        saved.apply_to_profile(&mut profile);
+        assert_eq!(BitrateChoice::from_profile(&profile), saved);
+    }
 }
 
 #[test]
