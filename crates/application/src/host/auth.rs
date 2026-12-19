@@ -110,11 +110,25 @@ pub fn resolve_color_and_hdr_exclusivity(
 
     if want_444 && (!client_caps.supports_yuv444 || !host_caps.supports_yuv444) {
         want_444 = false;
-        reasons.push("主控端或被控端硬件不支持真彩 4:4:4，已自动回退为常规色彩 4:2:0".to_owned());
+        let side = match (client_caps.supports_yuv444, host_caps.supports_yuv444) {
+            (false, false) => "主控端与被控端硬件均",
+            (false, true) => "主控端硬件",
+            (true, false) => "被控端硬件",
+            (true, true) => unreachable!(),
+        };
+        reasons.push(format!(
+            "{side}不支持真彩 4:4:4，已自动回退为常规色彩 4:2:0"
+        ));
     }
     if want_hdr && (!client_caps.supports_hdr10 || !host_caps.supports_hdr10) {
         want_hdr = false;
-        reasons.push("主控端或被控端硬件不支持 10-bit HDR，已自动关闭 HDR".to_owned());
+        let side = match (client_caps.supports_hdr10, host_caps.supports_hdr10) {
+            (false, false) => "主控端与被控端硬件均",
+            (false, true) => "主控端硬件",
+            (true, false) => "被控端硬件",
+            (true, true) => unreachable!(),
+        };
+        reasons.push(format!("{side}不支持 10-bit HDR，已自动关闭 HDR"));
     }
 
     let mutually_exclusive =

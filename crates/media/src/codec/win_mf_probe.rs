@@ -44,7 +44,7 @@ use crate::codec::{
         find_hardware_mfts, pack_u64, unlock_and_query_async,
     },
     win_mf_d3d::try_attach_d3d11_manager,
-    win_mf_tuning::try_set_hevc_p010,
+    win_mf_tuning::{try_set_hevc_444, try_set_hevc_p010},
 };
 
 /// D3D11 硬件解码标准 GUID：`D3D11_DECODER_PROFILE_HEVC_VLD_MAIN10` (`107af0e0-ef1a-4d19-aba8-67a163073d13`)。
@@ -181,7 +181,24 @@ fn probe_encoder_mfts_live(
 
             // AMD AMF 消费级硬件编码引擎（VCE/VCN）物理上不支持 4:4:4 比特流编码（仅支持 4:2:0），绝不虚报。
             let mut ayuv_ok = false;
-            if backend != CodecBackendKind::MfAmf
+            if backend != CodecBackendKind::MfAmf && codec == VideoCodecKind::Hevc {
+                // 与真实编码路径同口径：先 Main444 Profile 输出 + AYUV 输入，再普通输出 + AYUV，
+                // 避免部分驱动（Intel QSV 等）因未声明 Main444 而假阴性。
+                let test_cfg = EncoderConfig {
+                    width: 1920,
+                    height: 1080,
+                    target_fps: 60,
+                    bitrate_kbps: 8_000,
+                    chroma: ChromaSubsampling::Yuv444,
+                    color_depth: ColorDepth::Bit8,
+                    intra_refresh: false,
+                };
+                ayuv_ok = try_set_hevc_444(&transform, &subtype, &test_cfg, 60, 8_000_000).is_ok()
+                    || (build_video_media_type(&subtype, 1920, 1080, 60, Some(8_000_000))
+                        .is_ok_and(|out_type| transform.SetOutputType(0, &out_type, 0).is_ok())
+                        && build_video_media_type(&MFVideoFormat_AYUV, 1920, 1080, 60, None)
+                            .is_ok_and(|ayuv_in| transform.SetInputType(0, &ayuv_in, 0).is_ok()));
+            } else if backend != CodecBackendKind::MfAmf
                 && let Ok(out_type) =
                     build_video_media_type(&subtype, 1920, 1080, 60, Some(8_000_000))
                 && transform.SetOutputType(0, &out_type, 0).is_ok()

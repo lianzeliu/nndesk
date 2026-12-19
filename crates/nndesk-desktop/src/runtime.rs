@@ -341,9 +341,25 @@ impl DesktopRuntime {
             codec_outcome.freshly_tripped_fault,
         );
         let display_descriptors = display_infos_to_descriptors(&displays);
+        // 4:4:4/HDR 需双端能力交集，日志如实记录本机双侧真值，便于定位打不开是哪一侧不支持。
+        let preprobed = codec_report.preprobed_format_support.unwrap_or_default();
         info!(
             hw_encoder = codec_report.has_hardware_encoder(),
             hw_decoder = codec_report.has_hardware_decoder(),
+            host_yuv444 = preprobed.host_yuv444,
+            viewer_yuv444 = preprobed.viewer_yuv444,
+            host_hdr10 = preprobed.host_hdr10,
+            viewer_hdr10 = preprobed.viewer_hdr10,
+            encoders = ?codec_report
+                .encoders
+                .iter()
+                .map(|e| format!("{:?}/{:?}", e.codec, e.backend))
+                .collect::<Vec<_>>(),
+            decoders = ?codec_report
+                .decoders
+                .iter()
+                .map(|d| format!("{:?}/{:?}", d.codec, d.backend))
+                .collect::<Vec<_>>(),
             displays = displays.len(),
             "本机编解码器与显示器能力探测完成"
         );

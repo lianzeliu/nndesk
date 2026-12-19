@@ -45,7 +45,7 @@ use windows::{
             CODECAPI_AVLowLatencyMode, ICodecAPI, IMFTransform, MF_MT_MPEG2_PROFILE,
             MFVideoFormat_AYUV, MFVideoFormat_NV12, MFVideoFormat_P010,
             eAVEncCommonRateControlMode_CBR, eAVEncCommonRateControlMode_LowDelayVBR,
-            eAVEncH264VProfile_Base, eAVEncH265VProfile_Main_420_10,
+            eAVEncH264VProfile_Base, eAVEncH265VProfile_Main_420_10, eAVEncH265VProfile_Main_444_8,
         },
     },
     core::{GUID, Interface},
@@ -312,6 +312,15 @@ pub fn configure_encoder_types_with_hint(
         }
     }
 
+    // 1.5 尝试 HEVC Main444 输出 + AYUV 输入：部分驱动（Intel QSV 等）仅在输出类型显式声明
+    // Main_444_8 Profile 时才接受 AYUV 输入，普通 Main 输出下会拒绝，造成 4:4:4 假阴性。
+    if codec == VideoCodecKind::Hevc && cfg.chroma == ChromaSubsampling::Yuv444 {
+        if let Ok(negotiated) = try_set_hevc_444(transform, &subtype, cfg, fps, bps) {
+            return Ok(negotiated);
+        }
+        warn!("硬件 HEVC 编码器 Main444/AYUV 协商未通过，继续尝试普通输出 + AYUV");
+    }
+
     // 2. 设置标准 8-bit 输出媒体类型；对 H.264 ConstrainedBaseline 优先写入 Baseline Profile。
     let out_type = build_video_media_type(&subtype, cfg.width, cfg.height, fps, Some(bps))?;
     let mut profile_applied = false;
@@ -407,6 +416,36 @@ pub(crate) fn try_set_hevc_p010(
         dxgi_format: DXGI_FORMAT_P010,
         color_depth: ColorDepth::Bit10,
         chroma: ChromaSubsampling::Yuv420,
+    })
+}
+
+/// 尝试为 HEVC 硬件编码器协商 Main444 输出与 AYUV 输入媒体类型。
+/// 设计原因：部分驱动仅在输出类型显式声明 `eAVEncH265VProfile_Main_444_8` 时才接受 AYUV 输入，
+/// 普通 Main 输出下直接测 AYUV 会假阴性，导致明明支持 4:4:4 的机器被协商回退 4:2:0。
+pub(crate) fn try_set_hevc_444(
+    transform: &IMFTransform,
+    hevc_subtype: &GUID,
+    cfg: &EncoderConfig,
+    fps: u32,
+    bps: u32,
+) -> Result<NegotiatedInputFormat, AppError> {
+    let out_type = build_video_media_type(hevc_subtype, cfg.width, cfg.height, fps, Some(bps))?;
+    // SAFETY: 设置 HEVC Main444 Profile 并测试 MFT 是否同时接受 Main444 输出与 AYUV 输入。
+    unsafe {
+        let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH265VProfile_Main_444_8.0 as u32);
+        transform
+            .SetOutputType(0, &out_type, 0)
+            .map_err(|err| AppError::Media(format!("SetOutputType(HEVC Main444) 失败：{err}")))?;
+        let ayuv_type =
+            build_video_media_type(&MFVideoFormat_AYUV, cfg.width, cfg.height, fps, None)?;
+        transform
+            .SetInputType(0, &ayuv_type, 0)
+            .map_err(|err| AppError::Media(format!("SetInputType(AYUV) 失败：{err}")))?;
+    }
+    Ok(NegotiatedInputFormat {
+        dxgi_format: DXGI_FORMAT_AYUV,
+        color_depth: ColorDepth::Bit8,
+        chroma: ChromaSubsampling::Yuv444,
     })
 }
 
