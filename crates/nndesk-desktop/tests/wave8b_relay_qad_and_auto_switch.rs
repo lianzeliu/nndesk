@@ -298,7 +298,10 @@ fn login_never_switches_relay_to_advertised_and_apply_custom_relay_persists() {
         .expect("reload settings");
     assert_eq!(persisted.relay_policy, RelayPolicy::default());
     assert_eq!(persisted.revision, 0, "登录不得偷偷推进设置修订号");
-    assert_eq!(desktop_rt.endpoint.relay_policy(), RelayPolicy::default());
+    // 测试以 loopback_only 启动，端点按隔离设计固定 Disabled（不接触公网中继），
+    // 与用户配置的中继策略无关；生产路径端点按 settings.relay_policy 构建。
+    // 登录未改中继已由上面的缓存/磁盘断言覆盖。
+    assert_eq!(desktop_rt.endpoint.relay_policy(), RelayPolicy::Disabled);
 
     // 3. 用户改成自己的中继后再次登录，同样不得被通告覆盖
     let mut user_draft = persisted.clone();

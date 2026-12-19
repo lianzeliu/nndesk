@@ -125,10 +125,13 @@ impl DesktopUiBridge {
     pub(super) fn set_custom_alias_impl(&self, alias: &str) -> Result<(), String> {
         let sync = Arc::clone(&self.runtime.account_sync);
         let alias = alias.trim().to_owned();
+        // 服务端登记的是被控端身份（委派模式为系统服务 H），必须传 effective host id，
+        // 传桌面主控身份 V 会 PATCH 404、alias 存不进去。
+        let host_endpoint_id = self.runtime.effective_host_endpoint_id();
         await_off_gui(
             &self.runtime.runtime_handle,
             Duration::from_secs(12),
-            async move { sync.set_custom_alias(&alias).await },
+            async move { sync.set_custom_alias(&host_endpoint_id, &alias).await },
         )
     }
 

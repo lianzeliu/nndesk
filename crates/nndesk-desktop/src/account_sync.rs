@@ -373,7 +373,13 @@ impl AccountSyncManager {
     }
 
     /// 设置本机自定义 ID：登录状态下 PATCH 本机设备 alias；未登录明确报错，服务端错误原样透传中文。
-    pub async fn set_custom_alias(&self, alias: &str) -> Result<(), String> {
+    /// `host_endpoint_id` 必须传被控端身份（服务委派模式为系统服务 `H`）：服务端 devices 表
+    /// 登记的是被控端，传桌面主控身份 `V` 会查无此设备返回 404，alias 存不进去。
+    pub async fn set_custom_alias(
+        &self,
+        host_endpoint_id: &EndpointIdentity,
+        alias: &str,
+    ) -> Result<(), String> {
         let alias = alias.trim();
         let Some(sess) = self
             .state
@@ -384,7 +390,6 @@ impl AccountSyncManager {
         else {
             return Err("请先登录自建服务器账号后再设置自定义 ID".to_owned());
         };
-        let endpoint_id = self.endpoint.local_endpoint_id();
         let req = PatchDeviceRequest {
             alias: Some(if alias.is_empty() {
                 None
@@ -394,7 +399,12 @@ impl AccountSyncManager {
             ..Default::default()
         };
         self.api
-            .patch_device(&sess.server_url, &sess.token, endpoint_id.as_str(), &req)
+            .patch_device(
+                &sess.server_url,
+                &sess.token,
+                host_endpoint_id.as_str(),
+                &req,
+            )
             .await
             .map(|_| ())
     }
