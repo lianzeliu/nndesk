@@ -1,7 +1,7 @@
 //! 自适应音频抗抖动缓冲（`AdaptiveJitterBuffer`）与 5ms 线性交叉淡入淡出防爆音引擎（Declick）：
 //! 1. 基于 `seq` 展开序号的轻量有序重排窗口，吸收 QUIC Datagram 乱序到达与重复包；
 //! 2. 丢包时优先调用下一包带内 FEC（In-band FEC）恢复，无紧邻后续包时调用原生 PLC 插值补偿；
-//! 3. `60ms` 起播预缓冲水位与 `200ms` 动态平滑水位裁剪（Overrun Trim）；
+//! 3. `60ms` 起播预缓冲水位与 `200ms` 渐进水位裁剪（播放中单次至多丢 20ms、10ms 交叉淡化）；
 //! 4. 任何缓冲欠载（Underrun）、恢复起播或水位裁剪边界强制执行 **5ms（48kHz 下 240 samples/ch）**
 //!    线性交叉淡入淡出（Crossfade / Declick），确保任意极端网络抖动下输出波形连续无突变阶跃。
 //!
@@ -40,8 +40,32 @@ const DRIFT_DEADBAND_MS: f64 = 4.0;
 /// 典型声卡晶振偏差 ±50~100 ppm 只需水位偏离目标约 5 ms 即可完全抵消；
 /// 若无补偿，100 ppm 会让 60 ms 缓冲在约 600 s 后欠载（或涨满触发裁剪）一次。
 const DRIFT_GAIN_PER_MS: f64 = 1.0e-4;
-/// 时钟漂移微调上限（0.25% ≈ 4 音分，听感不可辨），同时决定欠载后水位恢复速度上限。
+/// 时钟漂移微调基础上限（0.25% ≈ 4 音分，听感不可辨），同时决定欠载后水位恢复速度上限。
 const DRIFT_MAX_ADJUST: f64 = 0.0025;
+/// 水位大幅偏离（采集静音补帧突发一次抬高数十毫秒等）时的扩展微调上限（1% ≈ 17 音分）：
+/// 仅在偏离超过 [`DRIFT_EXTENDED_THRESHOLD_MS`] 后按偏离量渐进放宽、数秒内排空突发水位，
+/// 避免水位阶梯爬升到 200ms 后整段裁剪拼接（周期性爆音）；短时 1% 变速远比拼接不可闻。
+const DRIFT_EXTENDED_MAX_ADJUST: f64 = 0.01;
+/// 扩展微调放宽的起始偏离（ms）与每多偏离 1ms 放宽的上限增量。
+const DRIFT_EXTENDED_THRESHOLD_MS: f64 = 30.0;
+const DRIFT_EXTENDED_GAIN_PER_MS: f64 = 1.5e-4;
+/// 水位偏差指数滑动平均时间常数（ms）：包以 10ms 块到达使瞬时水位呈 ±10ms 锯齿，
+/// 若按瞬时值调速，消费步长每回调在 0 与数百 ppm 间跳变，分数相位被反复推拉造成
+/// 高频成分幅度调制（粗糙/爆音感）；EMA 后步长只跟随真实时钟偏差缓慢变化。
+const DRIFT_ERR_EMA_TAU_MS: f64 = 800.0;
+/// 消费步长调整量斜坡上限（ppm/ms 音频）：调整量以此速率渐进逼近目标而非阶跃，
+/// 2500ppm 基础上限约 125ms 斜坡到位，扩展上限约 500ms，避免变速突变本身成为不连续源。
+const DRIFT_SLEW_PPM_PER_MS: f64 = 20.0;
+/// 播放中单次水位裁剪最大丢弃量（ms）：旧版一次裁掉约 110ms（200→90ms）即使 5ms
+/// 交叉淡化也是可闻的内容时间跳变；改为每次至多丢 20ms、10ms 交叉淡化，
+/// 配合扩展漂移排空，裁剪只作最后兜底且单次跳变不可辨。
+const TRIM_MAX_DROP_MS: usize = 20;
+/// 水位超过最高水位两倍（长时积压）时单次裁剪放宽上限（ms），避免延迟长时间居高不下。
+const TRIM_HUGE_MAX_DROP_MS: usize = 50;
+/// 播放中两次裁剪的最小间隔（ms 已消费音频）：防止积压时逐包连续拼接成串。
+const TRIM_COOLDOWN_MS: usize = 250;
+/// 播放中裁剪交叉淡化时长（ms）：比欠载 Declick 更长，摊薄内容跳变。
+const TRIM_CROSSFADE_MS: usize = 10;
 
 /// 供 `AdaptiveJitterBuffer` 驱动的音频帧解码策略接口（支持真 Opus FEC/PLC 及测试解码器）。
 pub trait JitterPacketDecoder {
@@ -82,6 +106,8 @@ pub struct JitterBufferStats {
     pub plc_concealed_frames: u64,
     pub underrun_events: u64,
     pub overrun_trim_events: u64,
+    /// 水位裁剪累计丢弃的每声道帧数（区分偶发小裁剪与整段硬裁剪，诊断周期性爆音用）。
+    pub overrun_trim_dropped_frames: u64,
     /// 因缺口过大（>16 包）被直接跳过的丢失包数（未做 PLC 隐藏）。
     pub gap_skipped_packets: u64,
     /// 最近一次时钟漂移微调量（ppm，正=加速消费以排空过高水位，负=减速以补回水位）。
@@ -118,6 +144,12 @@ pub struct AdaptiveJitterBuffer {
     trim_scratch: Vec<f32>,
     /// 时钟漂移微调的分数源帧读位置（`[0, 1)`），跨回调保留保证变速相位连续。
     drift_frac: f64,
+    /// 水位偏差 EMA（ms，`None` 表示尚未进入播放态采样），滤除包块锯齿。
+    drift_err_ema_ms: Option<f64>,
+    /// 当前实际生效的消费速率调整量（斜坡逼近目标，跨回调保留）。
+    drift_adj_current: f64,
+    /// 距上次播放中裁剪已消费的每声道帧数（裁剪冷却计数，初始为满冷却可立即裁剪）。
+    frames_since_trim: usize,
     stats: JitterBufferStats,
 }
 
@@ -178,8 +210,11 @@ impl AdaptiveJitterBuffer {
             resume_fade_start: vec![0.0; ch],
             resume_fade_pos: fade_frames,
             decode_scratch: Vec::with_capacity(default_frame_samples_per_ch * ch * 2),
-            trim_scratch: Vec::with_capacity(fade_frames * ch),
+            trim_scratch: Vec::with_capacity(fade_frames * 2 * ch),
             drift_frac: 0.0,
+            drift_err_ema_ms: None,
+            drift_adj_current: 0.0,
+            frames_since_trim: usize::MAX / 2,
             stats: JitterBufferStats::default(),
         }
     }
@@ -323,22 +358,46 @@ impl AdaptiveJitterBuffer {
             }
         }
 
-        // 按当前水位与目标水位（首次预缓冲量）的偏差计算本回调的消费步长：
-        // 水位偏高加速消费排空，偏低减速消费补回；死区内步长严格为 1.0 不改波形。
+        // 按水位偏差 EMA 与目标水位（首次预缓冲量）计算消费步长：水位偏高加速排空、
+        // 偏低减速补回，死区内目标调整为 0。瞬时水位因 10ms 包块呈锯齿，必须先 EMA
+        // 平滑、再对调整量做斜坡限幅，否则步长逐回调跳变会调制高频波形产生粗糙爆音感；
+        // 偏离过大（静音补帧突发等）时上限渐进放宽到 1%，数秒排空而非爬到裁剪线硬拼接。
         let step = if self.playing {
-            let err_ms = (self.buffered_pcm_frames() as f64 - self.prebuffer_frames as f64)
+            let err_inst_ms = (self.buffered_pcm_frames() as f64 - self.prebuffer_frames as f64)
                 * 1000.0
                 / f64::from(self.sample_rate);
-            let adj = if err_ms.abs() <= DRIFT_DEADBAND_MS {
+            let requested_ms = requested_frames as f64 * 1000.0 / f64::from(self.sample_rate);
+            let alpha = requested_ms / (DRIFT_ERR_EMA_TAU_MS + requested_ms);
+            let err_ms = match self.drift_err_ema_ms {
+                Some(prev) => prev + (err_inst_ms - prev) * alpha,
+                None => err_inst_ms,
+            };
+            self.drift_err_ema_ms = Some(err_ms);
+            let cap = if err_ms.abs() <= DRIFT_EXTENDED_THRESHOLD_MS {
+                DRIFT_MAX_ADJUST
+            } else {
+                (DRIFT_MAX_ADJUST
+                    + (err_ms.abs() - DRIFT_EXTENDED_THRESHOLD_MS) * DRIFT_EXTENDED_GAIN_PER_MS)
+                    .min(DRIFT_EXTENDED_MAX_ADJUST)
+            };
+            let target_adj = if err_ms.abs() <= DRIFT_DEADBAND_MS {
                 0.0
             } else {
                 ((err_ms.abs() - DRIFT_DEADBAND_MS) * DRIFT_GAIN_PER_MS)
-                    .min(DRIFT_MAX_ADJUST)
+                    .min(cap)
                     .copysign(err_ms)
             };
-            self.stats.drift_adjust_ppm = (adj * 1.0e6) as i32;
-            1.0 + adj
+            let max_delta = DRIFT_SLEW_PPM_PER_MS * 1.0e-6 * requested_ms;
+            self.drift_adj_current +=
+                (target_adj - self.drift_adj_current).clamp(-max_delta, max_delta);
+            self.stats.drift_adjust_ppm = (self.drift_adj_current * 1.0e6) as i32;
+            1.0 + self.drift_adj_current
         } else {
+            // 未播放时调整量缓慢归零、EMA 清空，恢复起播从当前真实水位重新采样，
+            // 避免断流前的旧偏差在恢复瞬间造成变速阶跃。
+            self.drift_adj_current = 0.0;
+            self.drift_err_ema_ms = None;
+            self.stats.drift_adjust_ppm = 0;
             1.0
         };
 
@@ -414,6 +473,7 @@ impl AdaptiveJitterBuffer {
         if consumed > 0 {
             self.pcm_queue.drain(..consumed * ch);
         }
+        self.frames_since_trim = self.frames_since_trim.saturating_add(consumed);
         self.drift_frac = if underran || !self.playing {
             0.0
         } else {
@@ -550,18 +610,38 @@ impl AdaptiveJitterBuffer {
         Ok(())
     }
 
-    /// 当已缓冲样本超过 60ms 水位时，保留队首 `5ms` 与跳过裁剪区后的 `5ms` 做线性交叉融合，无爆音回落至目标水位。
+    /// 水位超过最高水位时交叉淡化裁剪：未起播时一次性回落目标水位（拼接点在淡入前不可闻）；
+    /// 播放中只渐进丢弃至多 [`TRIM_MAX_DROP_MS`] 并设冷却间隔，10ms 交叉淡化摊薄跳变，
+    /// 主要靠扩展漂移变速排空突发水位，杜绝旧版一次裁 110ms 的周期性内容拼接爆音。
     fn trim_overrun_with_crossfade(&mut self) {
         let pcm_frames = self.buffered_pcm_frames();
         if pcm_frames <= self.max_buffer_frames {
             return;
         }
-        let fade = self.fade_frames;
+        let sr = self.sample_rate as usize;
+        let (fade, trim_frames) = if self.playing {
+            let cooldown_frames = sr * TRIM_COOLDOWN_MS / 1000;
+            if self.frames_since_trim < cooldown_frames {
+                return;
+            }
+            let fade = (sr * TRIM_CROSSFADE_MS / 1000).max(1);
+            let max_drop_ms = if pcm_frames > self.max_buffer_frames * 2 {
+                TRIM_HUGE_MAX_DROP_MS
+            } else {
+                TRIM_MAX_DROP_MS
+            };
+            let desired_drop = pcm_frames.saturating_sub(self.trim_target_frames);
+            let trim = desired_drop.min(sr * max_drop_ms / 1000);
+            (fade, trim)
+        } else {
+            let fade = self.fade_frames;
+            let desired_drop = pcm_frames.saturating_sub(self.trim_target_frames);
+            (fade, desired_drop)
+        };
         if pcm_frames <= fade * 2 {
             return;
         }
-        let desired_drop = pcm_frames.saturating_sub(self.trim_target_frames);
-        let trim_frames = desired_drop.min(pcm_frames - fade * 2);
+        let trim_frames = trim_frames.min(pcm_frames - fade * 2);
         if trim_frames == 0 {
             return;
         }
@@ -591,5 +671,7 @@ impl AdaptiveJitterBuffer {
             self.pcm_queue[idx] = self.trim_scratch[idx];
         }
         self.stats.overrun_trim_events += 1;
+        self.stats.overrun_trim_dropped_frames += trim_frames as u64;
+        self.frames_since_trim = 0;
     }
 }

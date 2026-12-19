@@ -424,3 +424,175 @@ fn jitter_buffer_skips_huge_gap_without_plc_burst() {
     jb.pop_samples(&mut out2, &mut dec).unwrap();
     assert!(out2.iter().any(|&x| x > 0.1), "跳过缺口后真实音频应可播放");
 }
+
+/// 构造全局相位连续的 1kHz 正弦包（第 `packet_index` 个 10ms 包，单声道），
+/// 用于检验变速/裁剪全程波形相邻样本步进不出现爆音阶跃。
+fn sine_packet(packet_index: u64) -> Vec<u8> {
+    let samples: Vec<f32> = (0..480u64)
+        .map(|i| {
+            let n = packet_index * 480 + i;
+            (2.0 * std::f32::consts::PI * 1000.0 * n as f32 / 48_000.0).sin() * 0.8
+        })
+        .collect();
+    pack_f32_payload(&samples)
+}
+
+/// 验证周期性爆音根因修复：采集静音补帧突发（每 5 秒一次多投 4 包=+40ms，
+/// 等效 +0.8% 过量生产）下，扩展漂移变速（上限渐进放宽到 1%）应在数秒内排空
+/// 突发水位，全程零裁剪拼接、零欠载，且正弦波形无阶跃。
+/// 旧版漂移上限 0.25% 排不掉 0.8% 过量，水位阶梯爬到 200ms 后整段裁 110ms 拼接爆音。
+#[test]
+fn jitter_buffer_absorbs_silence_fill_bursts_without_trim_splice() {
+    let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
+    let mut dec = ExactFloatTestDecoder {
+        channels: 1,
+        last_sample: 0.0,
+    };
+    let mut seq = 1u32;
+    let mut pkt_idx = 0u64;
+    for _ in 0..6 {
+        jb.push_packet(seq, 10, &sine_packet(pkt_idx), &mut dec)
+            .unwrap();
+        seq += 1;
+        pkt_idx += 1;
+    }
+    let mut out = vec![0.0_f32; 480];
+    let mut max_step = 0.0_f32;
+    let mut prev = 0.0_f32;
+    // 模拟 60 秒：每 10ms 正常一包一读，每 5 秒额外突发 4 包。
+    for tick in 0..6000u64 {
+        if tick > 0 && tick % 500 == 0 {
+            for _ in 0..4 {
+                jb.push_packet(seq, 10, &sine_packet(pkt_idx), &mut dec)
+                    .unwrap();
+                seq += 1;
+                pkt_idx += 1;
+            }
+        }
+        jb.push_packet(seq, 10, &sine_packet(pkt_idx), &mut dec)
+            .unwrap();
+        seq += 1;
+        pkt_idx += 1;
+        jb.pop_samples(&mut out, &mut dec).unwrap();
+        for &x in &out {
+            max_step = max_step.max((x - prev).abs());
+            prev = x;
+        }
+    }
+    assert_eq!(
+        jb.stats().overrun_trim_events,
+        0,
+        "突发水位应由扩展漂移变速排空，不得触发裁剪拼接"
+    );
+    assert_eq!(jb.stats().underrun_events, 0, "突发吸收过程不得欠载");
+    let buffered_ms = jb.buffered_pcm_frames() * 1000 / 48_000;
+    assert!(
+        buffered_ms < 200,
+        "水位应被压在裁剪线以下，实际 {buffered_ms}ms"
+    );
+    // 1kHz/0.8 幅正弦理论最大步进约 0.105，变速插值后放宽 1.5 倍仍远小于爆音阶跃。
+    assert!(
+        max_step < 0.16,
+        "全程波形不得出现拼接阶跃，实测最大步进 {max_step}"
+    );
+}
+
+/// 验证播放中裁剪渐进限量：积压冲过 200ms 时单次至多丢 20ms 且冷却期内不连裁，
+/// 而非旧版一次裁掉约 110ms；消费满冷却时长后才允许下一次小裁剪。
+#[test]
+fn jitter_buffer_trim_is_gradual_with_cooldown_while_playing() {
+    let payload = pack_f32_payload(&vec![0.5_f32; 480]);
+    let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
+    let mut dec = ExactFloatTestDecoder {
+        channels: 1,
+        last_sample: 0.0,
+    };
+    let mut seq = 1u32;
+    for _ in 0..6 {
+        jb.push_packet(seq, 10, &payload, &mut dec).unwrap();
+        seq += 1;
+    }
+    let mut out = vec![0.0_f32; 480];
+    jb.pop_samples(&mut out, &mut dec).unwrap(); // 起播
+    // 不消费地灌入 300ms 积压，水位冲过 200ms 裁剪线。
+    for _ in 0..30 {
+        jb.push_packet(seq, 10, &payload, &mut dec).unwrap();
+        seq += 1;
+    }
+    assert_eq!(
+        jb.stats().overrun_trim_events,
+        1,
+        "冷却期内只允许一次裁剪，不得逐包连裁"
+    );
+    assert!(
+        jb.stats().overrun_trim_dropped_frames <= 960,
+        "播放中单次裁剪至多丢 20ms（960 帧），实际 {} 帧",
+        jb.stats().overrun_trim_dropped_frames
+    );
+    // 消费 300ms（超过 250ms 冷却）后再推包，允许第二次小裁剪。
+    let mut big_out = vec![0.0_f32; 480 * 30];
+    jb.pop_samples(&mut big_out, &mut dec).unwrap();
+    for _ in 0..30 {
+        jb.push_packet(seq, 10, &payload, &mut dec).unwrap();
+        seq += 1;
+    }
+    assert_eq!(
+        jb.stats().overrun_trim_events,
+        2,
+        "冷却期满后应允许下一次渐进裁剪"
+    );
+    assert!(
+        jb.stats().overrun_trim_dropped_frames <= 1920,
+        "两次裁剪累计至多丢 40ms，实际 {} 帧",
+        jb.stats().overrun_trim_dropped_frames
+    );
+}
+
+/// 验证漂移调整平滑化：水位突跳后调整量以斜坡渐进（首回调变化受限），
+/// 持续大幅偏离时上限可突破基础 2500ppm 扩展排空，而非阶跃到目标值。
+#[test]
+fn jitter_buffer_drift_adjustment_ramps_and_extends() {
+    let payload = pack_f32_payload(&vec![0.5_f32; 480]);
+    let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
+    let mut dec = ExactFloatTestDecoder {
+        channels: 1,
+        last_sample: 0.0,
+    };
+    let mut seq = 1u32;
+    for _ in 0..6 {
+        jb.push_packet(seq, 10, &payload, &mut dec).unwrap();
+        seq += 1;
+    }
+    let mut out = vec![0.0_f32; 480];
+    jb.pop_samples(&mut out, &mut dec).unwrap(); // 起播，水位约 50ms
+    // 突发灌入 100ms，水位跳到约 150ms（偏离约 +90ms）。
+    for _ in 0..10 {
+        jb.push_packet(seq, 10, &payload, &mut dec).unwrap();
+        seq += 1;
+    }
+    jb.push_packet(seq, 10, &payload, &mut dec).unwrap();
+    seq += 1;
+    jb.pop_samples(&mut out, &mut dec).unwrap();
+    assert!(
+        jb.stats().drift_adjust_ppm.abs() <= 200,
+        "水位突跳后首回调调整量必须斜坡受限（≤200ppm），实际 {}ppm",
+        jb.stats().drift_adjust_ppm
+    );
+    // 持续正常供包消费 5 秒，调整量应渐进突破基础上限 2500ppm 排空高水位。
+    let mut max_ppm = 0i32;
+    for _ in 0..500 {
+        jb.push_packet(seq, 10, &payload, &mut dec).unwrap();
+        seq += 1;
+        jb.pop_samples(&mut out, &mut dec).unwrap();
+        max_ppm = max_ppm.max(jb.stats().drift_adjust_ppm);
+    }
+    assert!(
+        max_ppm > 2500,
+        "持续大幅偏离时漂移上限应扩展突破 2500ppm，实际峰值 {max_ppm}ppm"
+    );
+    assert_eq!(
+        jb.stats().overrun_trim_events,
+        0,
+        "扩展漂移排空应避免触发裁剪"
+    );
+}

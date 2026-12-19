@@ -175,6 +175,11 @@ pub(crate) fn spawn_viewer_audio_worker(
                                 trims = stats
                                     .overrun_trim_events
                                     .saturating_sub(last_diag_stats.overrun_trim_events),
+                                trim_dropped_ms = stats
+                                    .overrun_trim_dropped_frames
+                                    .saturating_sub(last_diag_stats.overrun_trim_dropped_frames)
+                                    * 1000
+                                    / 48_000,
                                 buffered_ms,
                                 drift_ppm = stats.drift_adjust_ppm,
                                 "远端音频播放诊断（近 5 秒增量）"
