@@ -80,6 +80,10 @@ pub(super) fn sync_incoming_host_banner(
     let on_expand: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let _ = expand_tx.send(WindowCommand::OpenBeingControlledConsole);
     });
+    let layout_tx = desktop_runtime.window_command_sender();
+    let on_layout_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = layout_tx.send(WindowCommand::SyncIncomingHostState);
+    });
 
     let window_options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -120,12 +124,23 @@ pub(super) fn sync_incoming_host_banner(
     let reg_tick = Rc::clone(registry);
     let reg_release = Rc::clone(registry);
 
-    match gpui_kit::open_window(window_options, cx, move |window, cx| {
+    // 不走 gpui_kit::open_window：其 Root 插件会给根视图刷不透明主题背景，
+    // 使 WindowBackgroundAppearance::Transparent 在 Windows 上仍是白方块。
+    // 胶囊窗不需要对话框/通知等 Root 插件，直接以视图为根打开。
+    match cx.open_window(window_options, move |window, cx| {
         let target_handle = window.window_handle();
         configure_host_controlled_banner_window(window);
 
-        let entity =
-            cx.new(|cx| HostControlledBannerView::new(bridge, on_expand, theme_prefs, window, cx));
+        let entity = cx.new(|cx| {
+            HostControlledBannerView::new(
+                bridge,
+                on_expand,
+                on_layout_changed,
+                theme_prefs,
+                window,
+                cx,
+            )
+        });
         let weak_banner = entity.downgrade();
 
         cx.observe_release(&entity, move |_view, _cx| {
@@ -151,6 +166,10 @@ pub(super) fn sync_incoming_host_banner(
                     app.update(|cx| sync_incoming_host_banner(rt_close, &reg_close, cx));
                     break;
                 }
+                // 每秒按当前尺寸重设窗口区域，兜底尺寸切换时序竞态。
+                let _ = target_handle.update(app, |_, window, _| {
+                    configure_host_controlled_banner_window(window);
+                });
                 let alive = weak_banner.update(app, |view, cx| view.refresh(cx)).is_ok();
                 if !alive {
                     break;
@@ -169,8 +188,9 @@ pub(super) fn sync_incoming_host_banner(
 
         entity
     }) {
-        Ok((any_handle, entity)) => {
-            registry.borrow_mut().controlled_banner = Some((any_handle, entity.downgrade()));
+        Ok(handle) => {
+            let entity = handle.entity(cx).expect("胶囊窗根视图刚创建必然存在");
+            registry.borrow_mut().controlled_banner = Some((handle.into(), entity.downgrade()));
         }
         Err(err) => {
             warn!("打开桌面「本机被控中」置顶胶囊窗失败：{err}");

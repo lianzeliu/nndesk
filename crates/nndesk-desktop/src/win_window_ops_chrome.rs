@@ -158,6 +158,7 @@ pub fn configure_host_controlled_banner_window(window: &gpui_kit::Window) {
             if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
                 tracing::warn!("为被控悬浮胶囊窗设置 WDA_EXCLUDEFROMCAPTURE 防录屏标志失败");
             }
+            apply_banner_window_region(hwnd);
         }
     }
     #[cfg(target_os = "macos")]
@@ -167,5 +168,67 @@ pub fn configure_host_controlled_banner_window(window: &gpui_kit::Window) {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = window;
+    }
+}
+
+/// 按当前客户区尺寸给被控悬浮窗设窗口区域裁剪：收起态只留中央圆点椭圆，
+/// 展开态只留全圆角胶囊。区域外像素不绘制也不命中，透明失效时也不会露出
+/// 白方块/白方角，缩放后的重绘残留（右侧溢出）同样被裁掉。
+/// 坐标用物理像素客户区尺寸，天然适配 DPI；尺寸切换后由同步命令再次调用。
+#[cfg(windows)]
+fn apply_banner_window_region(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::{
+        Foundation::RECT,
+        Graphics::Gdi::{CreateEllipticRgn, CreateRoundRectRgn, DeleteObject},
+        UI::WindowsAndMessaging::{GetWindowRgnBox, SetWindowRgn},
+    };
+
+    let mut rect = RECT::default();
+    // SAFETY: hwnd 已由调用方核验；GetClientRect 只写本地 RECT。
+    if unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect) } == 0 {
+        return;
+    }
+    let width = rect.right - rect.left;
+    let height = rect.bottom - rect.top;
+    if width <= 0 || height <= 0 {
+        return;
+    }
+    // 收起态窗为正方形（28 逻辑像素、圆点 12），展开态为宽胶囊（388×44）。
+    let collapsed = width <= height * 2;
+    let (left, top, right, bottom) = if collapsed {
+        // 圆点直径占窗边长 12/28，居中椭圆与绘制圆点对齐。
+        let diameter = (width.min(height) * 12 / 28).max(4);
+        let left = (width - diameter) / 2;
+        let top = (height - diameter) / 2;
+        (left, top, left + diameter, top + diameter)
+    } else {
+        (0, 0, width + 1, height + 1)
+    };
+    // 区域未变化时跳过，避免每秒重设触发重绘闪烁。
+    let mut existing = RECT::default();
+    // SAFETY: existing 为本地 RECT，GetWindowRgnBox 只读当前区域包围盒。
+    if unsafe { GetWindowRgnBox(hwnd, &mut existing) } != 0
+        && existing.left == left
+        && existing.top == top
+        && existing.right == right
+        && existing.bottom == bottom
+    {
+        return;
+    }
+    // SAFETY: 区域句柄创建后所有权移交 SetWindowRgn，成功后系统负责释放；
+    // 失败时手动 DeleteObject 避免 GDI 句柄泄漏。
+    unsafe {
+        let region = if collapsed {
+            CreateEllipticRgn(left, top, right, bottom)
+        } else {
+            // 全圆角胶囊：圆角直径取窗高，与 rounded_full 绘制一致。
+            CreateRoundRectRgn(left, top, right, bottom, height, height)
+        };
+        if region.is_null() {
+            return;
+        }
+        if SetWindowRgn(hwnd, region, 1) == 0 {
+            DeleteObject(region);
+        }
     }
 }

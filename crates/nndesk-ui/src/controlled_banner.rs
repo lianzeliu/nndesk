@@ -44,6 +44,7 @@ pub fn format_duration_hms(total_secs: u64) -> String {
 pub struct HostControlledBannerView {
     bridge: Arc<dyn UiAppBridge>,
     on_expand_console: Arc<dyn Fn() + Send + Sync>,
+    on_layout_changed: Arc<dyn Fn() + Send + Sync>,
     controllers: Vec<IncomingControllerSession>,
     expanded: bool,
     theme_prefs: ActiveThemePreferences,
@@ -55,6 +56,7 @@ impl HostControlledBannerView {
     pub fn new(
         bridge: Arc<dyn UiAppBridge>,
         on_expand_console: Arc<dyn Fn() + Send + Sync>,
+        on_layout_changed: Arc<dyn Fn() + Send + Sync>,
         theme_prefs: ActiveThemePreferences,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -80,6 +82,7 @@ impl HostControlledBannerView {
         Self {
             bridge,
             on_expand_console,
+            on_layout_changed,
             controllers,
             expanded: false,
             theme_prefs,
@@ -97,6 +100,8 @@ impl HostControlledBannerView {
         }
         // 尺寸变化后强制整窗重绘，清理透明区域的重绘残留（右侧蓝色溢出）。
         window.refresh();
+        // 通知桌面层按新尺寸重设窗口区域裁剪（Windows 透明兜底）。
+        (self.on_layout_changed)();
         cx.notify();
     }
 
@@ -158,7 +163,6 @@ impl Render for HostControlledBannerView {
                         .h(px(12.0))
                         .rounded_full()
                         .bg(gpui_kit::rgb(0x22c55e))
-                        .shadow_lg()
                         .cursor_pointer()
                         .titlebar_interactive()
                         .on_click(cx.listener(|view, _, window, cx| {
@@ -173,7 +177,6 @@ impl Render for HostControlledBannerView {
             .px(px(12.0))
             .bg(theme.popup_surface)
             .rounded_full()
-            .shadow_lg()
             .flex()
             .items_center()
             .justify_between()
