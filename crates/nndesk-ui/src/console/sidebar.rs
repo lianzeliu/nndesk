@@ -80,12 +80,19 @@ pub fn render(
     let controlled_count = count_unique_controller_devices(&view.incoming_controllers);
 
     let local_endpoint = &view.node_status.endpoint_id;
-    // 分组规则：带 custom_alias 且不在本账号同步集里的设备归「其他设备」，其余归「我的设备」。
+    // 分组规则：「我的设备」只放本账号同步集里的设备；不在同步集的归「其他设备」。
     // 本账号设备即使曾用自定义 ID 连接被写入 custom_alias，也以账号同步为准留在「我的设备」，
-    // 不重复出现在「其他设备」。
+    // 不重复出现在「其他设备」。登出后同步集清空，本地残留的已同步设备（含刚才连接本机的
+    // 主控机）全部落到「其他设备」，不再挂在「我的设备」里。例外：刚登录尚未完成首轮同步时
+    // 同步集为空，此时无 alias 设备暂留「我的设备」避免列表闪跳，同步完成后按同步集归位。
     let synced = &view.account_snapshot.synced_endpoint_ids;
+    let awaiting_first_sync =
+        view.account_snapshot.signed_in && view.account_snapshot.last_synced_at.is_none();
     let is_other = |device: &Device| {
-        device.custom_alias.is_some() && !synced.iter().any(|ep| ep == device.endpoint_id.as_str())
+        if synced.iter().any(|ep| ep == device.endpoint_id.as_str()) {
+            return false;
+        }
+        device.custom_alias.is_some() || !awaiting_first_sync
     };
     let remote_devices: Vec<&Device> = view
         .devices

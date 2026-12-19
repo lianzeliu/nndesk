@@ -815,9 +815,7 @@ impl AccountSyncManager {
             // 降级无主行保留解析）。只删 V 时 H 行残留在账号列表，主控端同步集重建后
             // 仍含该 endpoint，分组一直归「我的设备」。代次已推进说明新登录已发生，
             // 旧注销放弃服务端清理，避免误删新会话刚登记的记录。
-            if may_clear_service
-                && self.session_generation.load(Ordering::SeqCst) == logout_gen
-            {
+            if may_clear_service && self.session_generation.load(Ordering::SeqCst) == logout_gen {
                 let mut self_ids = vec![self.endpoint.local_endpoint_id()];
                 if let Some(ref svc) = self.service_host {
                     let host_id = svc.endpoint_id();

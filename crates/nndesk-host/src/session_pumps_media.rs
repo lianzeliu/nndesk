@@ -22,7 +22,8 @@ use nndesk_application::{
 use nndesk_domain::{SessionId, StreamProfile, VideoCodecKind};
 use nndesk_media::{
     AudioCapturerFactory, CaptureFactory, EffectiveVideoFormat, FrameBufferPool, HostMediaConfig,
-    HostMediaRunner, capture::is_display_resolution_drifted, has_audio_capture_endpoint,
+    HostMediaRunner, audio_startup_retry_backoff, capture::is_display_resolution_drifted,
+    has_audio_capture_endpoint,
 };
 use nndesk_protocol::{DatagramPacket, DisplayDescriptor};
 use nndesk_transport::{AbrConfig, AbrController, IrohPeerTransport};
@@ -31,7 +32,7 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 use super::{SessionPumpDeps, subordinate::SubordinateDisplayMap};
 use crate::{
@@ -587,6 +588,10 @@ fn observe_output_device<'a>(
 }
 
 /// 每轮采集共用同一设备变更订阅，以覆盖配置采集器及异步发送数据报期间的热切换。
+///
+/// 启动可靠性约束：建连初期端点未就绪、采集器创建失败、首包发送失败均为
+/// 瞬时竞态，严禁任一失败导致整场无声——端点缺失时周期复检、创建失败
+/// 短退避重试、发送失败丢帧计数继续，全部失败路径留诊断日志定位卡点。
 pub(super) fn spawn_audio_tx_task(
     peer_audio: Arc<IrohPeerTransport>,
     webrtc_slot: WebRtcSessionSlot,
@@ -596,10 +601,9 @@ pub(super) fn spawn_audio_tx_task(
     session_cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        if !has_audio_capture_endpoint() {
-            debug!("当前平台无可用系统环回音频采集端点，跳过无头宿主音频发送泵");
-            return;
-        }
+        let pump_started_at = Instant::now();
+        let mut first_frame_sent = false;
+        let mut consecutive_failures: u32 = 0;
         loop {
             if session_cancel.is_cancelled() {
                 break;
@@ -615,19 +619,75 @@ pub(super) fn spawn_audio_tx_task(
                     }
                 }
             }
-
-            let Ok(mut capturer) = AudioCapturerFactory::create_system_loopback() else {
+            // 端点在建连瞬间可能尚未就绪（设备刚插拔/服务刚起）：复检等待，
+            // 严禁直接退出泵导致整场无声且无任何日志。
+            if !has_audio_capture_endpoint() {
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                if consecutive_failures == 1 || consecutive_failures % 10 == 0 {
+                    warn!(
+                        attempts = consecutive_failures,
+                        elapsed_ms = pump_started_at.elapsed().as_millis(),
+                        "系统环回音频采集端点未就绪，等待后复检"
+                    );
+                }
                 tokio::select! {
                     _ = session_cancel.cancelled() => break,
-                    _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                    _ = audio_notify.notified() => continue,
+                    _ = tokio::time::sleep(audio_startup_retry_backoff(consecutive_failures)) => continue,
                 }
-            };
+            }
+
+            // 设备变更订阅须在创建采集器前注册，覆盖创建与发送期间的热切换通知。
             let (target_dev, changed) =
                 observe_output_device(&selected_output_device, &audio_notify);
             tokio::pin!(changed);
-            if target_dev.is_some() {
-                let _ = capturer.select_device(target_dev.as_deref());
-            }
+            // 采集器创建含 WASAPI 激活等待（最长约 2s），放阻塞线程避免占用
+            // Tokio 工作线程拖慢同会话的控制/视频任务。
+            let create_started_at = Instant::now();
+            let create_result = tokio::task::spawn_blocking(move || {
+                let mut capturer = AudioCapturerFactory::create_system_loopback()?;
+                if let Some(dev) = target_dev.as_deref()
+                    && let Err(err) = capturer.select_device(Some(dev))
+                {
+                    warn!("切换至选定音频输出设备失败，沿用默认端点采集：{err}");
+                }
+                Ok::<_, AppError>(capturer)
+            })
+            .await;
+            let mut capturer = match create_result {
+                Ok(Ok(capturer)) => capturer,
+                Ok(Err(err)) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    warn!(
+                        attempts = consecutive_failures,
+                        create_elapsed_ms = create_started_at.elapsed().as_millis(),
+                        elapsed_ms = pump_started_at.elapsed().as_millis(),
+                        "创建系统环回音频采集器失败，短退避后重试：{err}"
+                    );
+                    tokio::select! {
+                        _ = session_cancel.cancelled() => break,
+                        _ = audio_notify.notified() => continue,
+                        _ = tokio::time::sleep(audio_startup_retry_backoff(consecutive_failures)) => continue,
+                    }
+                }
+                Err(join_err) => {
+                    consecutive_failures = consecutive_failures.saturating_add(1);
+                    warn!(
+                        attempts = consecutive_failures,
+                        "音频采集器创建任务异常结束，短退避后重试：{join_err}"
+                    );
+                    tokio::select! {
+                        _ = session_cancel.cancelled() => break,
+                        _ = tokio::time::sleep(audio_startup_retry_backoff(consecutive_failures)) => continue,
+                    }
+                }
+            };
+            consecutive_failures = 0;
+            debug!(
+                create_elapsed_ms = create_started_at.elapsed().as_millis(),
+                elapsed_ms = pump_started_at.elapsed().as_millis(),
+                "系统环回音频采集器已创建"
+            );
             let audio_stop = session_cancel.child_token();
             let (tx, mut rx) = mpsc::channel(8);
             let c_audio = audio_stop.clone();
@@ -641,12 +701,15 @@ pub(super) fn spawn_audio_tx_task(
                             }
                         }
                         Ok(None) => {}
-                        Err(_) => break,
+                        Err(err) => {
+                            warn!("系统环回音频采集失败，将重建采集器：{err}");
+                            break;
+                        }
                     }
                 }
             });
 
-            let mut transport_closed = false;
+            let mut consecutive_send_failures: u64 = 0;
             loop {
                 if !audio_enabled.load(Ordering::SeqCst) {
                     break;
@@ -663,13 +726,31 @@ pub(super) fn spawn_audio_tx_task(
                                 frame_ms: frame.frame_ms,
                                 payload: frame.payload,
                             };
-                            if webrtc_slot
-                                .send_datagram_prefer_p2p(&peer_audio, &pkt)
-                                .await
-                                .is_err()
-                            {
-                                transport_closed = true;
-                                break;
+                            // 首包发送失败多为通道未就绪的瞬时竞态：丢帧计数继续，
+                            // 严禁退出泵导致整场无声；会话真断开由 session_cancel 收尾。
+                            match webrtc_slot.send_datagram_prefer_p2p(&peer_audio, &pkt).await {
+                                Ok(()) => {
+                                    if !first_frame_sent {
+                                        first_frame_sent = true;
+                                        info!(
+                                            elapsed_ms = pump_started_at.elapsed().as_millis(),
+                                            "远端音频首帧已发送"
+                                        );
+                                    }
+                                    consecutive_send_failures = 0;
+                                }
+                                Err(err) => {
+                                    consecutive_send_failures += 1;
+                                    if consecutive_send_failures == 1
+                                        || consecutive_send_failures % 100 == 0
+                                    {
+                                        warn!(
+                                            consecutive_send_failures,
+                                            elapsed_ms = pump_started_at.elapsed().as_millis(),
+                                            "发送远端音频帧失败，丢帧继续重试：{err}"
+                                        );
+                                    }
+                                }
                             }
                         }
                         None => break,
@@ -679,8 +760,13 @@ pub(super) fn spawn_audio_tx_task(
             audio_stop.cancel();
             drop(rx);
             let _ = tokio::time::timeout(Duration::from_millis(500), cap_handle).await;
-            if transport_closed {
-                break;
+            // 采集线程异常退出后短暂退避再重建，避免设备持续故障时忙等重建。
+            if audio_enabled.load(Ordering::SeqCst) && !session_cancel.is_cancelled() {
+                tokio::select! {
+                    _ = session_cancel.cancelled() => break,
+                    _ = audio_notify.notified() => continue,
+                    _ = tokio::time::sleep(Duration::from_millis(150)) => continue,
+                }
             }
         }
     })

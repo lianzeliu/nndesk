@@ -123,3 +123,19 @@ fn system_encoder_disables_dtx_while_microphone_keeps_it() {
     let microphone = OpusAudioEncoder::new_microphone_mono().expect("初始化麦克风编码器");
     assert!(microphone.is_dtx_enabled(), "麦克风语音保留 DTX");
 }
+
+/// 验证音频启动重试退避：首次失败短退避快速恢复、逐次翻倍且有上限，
+/// 避免旧固定 2s 退避叠加两次失败造成 5~6s 无声。
+#[test]
+fn audio_startup_retry_backoff_is_short_and_capped() {
+    use nndesk_media::audio::audio_startup_retry_backoff;
+    assert_eq!(audio_startup_retry_backoff(0), Duration::from_millis(150));
+    assert_eq!(audio_startup_retry_backoff(1), Duration::from_millis(150));
+    assert_eq!(audio_startup_retry_backoff(2), Duration::from_millis(300));
+    assert_eq!(audio_startup_retry_backoff(3), Duration::from_millis(600));
+    assert_eq!(audio_startup_retry_backoff(4), Duration::from_millis(1_000));
+    assert_eq!(
+        audio_startup_retry_backoff(100),
+        Duration::from_millis(1_000)
+    );
+}

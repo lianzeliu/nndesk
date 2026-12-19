@@ -115,6 +115,17 @@ pub fn has_audio_playback_endpoint() -> bool {
 /// 音频设备热重绑最小重试退避间隔（防止全部音频输出拔出时忙等占满 CPU）。
 pub const DEFAULT_AUDIO_REBIND_BACKOFF: Duration = Duration::from_millis(250);
 
+/// 音频会话启动/恢复重试退避：首次失败后 150ms 重试，逐次翻倍、上限 1s。
+///
+/// 设计意图：建连初期采集/播放设备激活失败多为瞬时竞态（端点未就绪、
+/// 进程环回激活超时、声卡被上一会话占用释放中），旧固定 2s 退避叠加
+/// 两次失败即造成 5~6s 无声；短退避使典型恢复落在 1s 内，同时上限
+/// 保证设备真缺失时不忙等。`consecutive_failures` 为已失败次数（≥1）。
+pub fn audio_startup_retry_backoff(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(3);
+    Duration::from_millis((150u64 << shift).min(1_000))
+}
+
 /// 音频端点热切换与失效重建状态机：统一聚合系统默认设备变更代数与流失效标志，
 /// 配合有界退避防抖动，供采集端与播放端共用并支持无硬件确定性单测。
 #[derive(Debug)]
