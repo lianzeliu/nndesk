@@ -111,16 +111,23 @@ pub fn render(
         .filter(|device| device.status == DeviceStatus::Online)
         .count();
 
+    // 快速连接按钮与本机设备行融为一体：同属一个灰色圆角容器（选中底色/悬停底色
+    // 由容器统一承担），按钮行在上、本机行在下，不再白底分离。
+    let quick_assist_selected = view.active_nav == ConsoleNav::QuickAssist;
     let primary_nav = div()
         .flex()
         .flex_col()
-        .gap(px(2.0))
         .mb(px(16.0))
+        .rounded(theme.radius_ctrl)
+        .when(quick_assist_selected, |item| item.bg(theme.selected))
+        .when(!quick_assist_selected, |item| {
+            item.hover(move |style| style.bg(theme.hover))
+        })
         .child(primary_nav_item(
             "sidebar-nav-quick-assist",
             IconName::Link2,
             "快速连接",
-            view.active_nav == ConsoleNav::QuickAssist,
+            quick_assist_selected,
             theme,
             cx.listener(|view, _, _, cx| view.select_nav(ConsoleNav::QuickAssist, cx)),
         ))
@@ -590,7 +597,8 @@ fn device_nav_item(
         .into_any_element()
 }
 
-/// 渲染顶层扁平主导航项（`快速连接`），自带指针手型与语义高亮选中态。
+/// 渲染顶层扁平主导航项（`快速连接`）的按钮行：圆角底色由外层容器统一承担
+/// （与本机设备行融为一体），本行只保留指针手型与选中字重/图标色。
 fn primary_nav_item(
     id: &'static str,
     icon: IconName,
@@ -604,19 +612,13 @@ fn primary_nav_item(
         .relative()
         .h(theme.metrics.nav_item_height)
         .px(px(10.0))
-        .rounded(theme.radius_ctrl)
         .cursor_pointer()
         .flex()
         .items_center()
         .gap(px(9.0))
         .text_size(theme.text_sm)
         .text_color(theme.foreground)
-        .when(selected, |item| {
-            item.bg(theme.selected).font_weight(FontWeight::SEMIBOLD)
-        })
-        .when(!selected, |item| {
-            item.hover(move |style| style.bg(theme.hover))
-        })
+        .when(selected, |item| item.font_weight(FontWeight::SEMIBOLD))
         .on_click(on_click)
         .child(Icon::new(icon).small().text_color(if selected {
             theme.accent
