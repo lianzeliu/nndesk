@@ -159,6 +159,13 @@ impl AccountSyncManager {
                     }
                 }
             };
+            // 同步服务端自定义 ID 到本地记录，侧栏/详情据此显示 ID（服务端为准，含清除）。
+            dev.custom_alias = item
+                .alias
+                .as_deref()
+                .map(str::trim)
+                .filter(|alias| !alias.is_empty())
+                .map(str::to_owned);
             if let Some(mac) = item.wol_mac.as_deref()
                 && let Ok(parsed_mac) = nndesk_domain::MacAddress::parse(mac)
             {

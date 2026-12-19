@@ -346,8 +346,9 @@ fn section_group_header(
         .into_any_element()
 }
 
-/// 渲染单台设备侧栏导航项：在线/离线点、原创几何 OS 图标、设备名与活跃连接数小角标；
-/// 右键展开上下文菜单（重命名 / 创建桌面快捷方式），菜单锚定在该行下方。
+/// 渲染单台设备侧栏导航项：在线/离线点、原创几何 OS 图标、标题与活跃连接数小角标；
+/// 有自定义 ID 的机器（我的设备/其他设备一致）主标题显示 ID、电脑名/备注名作副标题小字，
+/// 没设 ID 的显示电脑名。右键展开上下文菜单（重命名 / 创建桌面快捷方式），菜单锚定在该行下方。
 fn device_nav_item(
     device: &Device,
     selected: bool,
@@ -358,7 +359,16 @@ fn device_nav_item(
 ) -> AnyElement {
     let device_id = device.id;
     let online = device.status == DeviceStatus::Online;
-    let label = SharedString::from(device.name.clone());
+    let alias = device
+        .custom_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|alias| !alias.is_empty());
+    let label = SharedString::from(alias.unwrap_or(device.name.as_str()).to_owned());
+    // 副标题仅在主标题为 ID 且电脑名非空、与 ID 不同时展示，避免重复占行高。
+    let subtitle = alias
+        .filter(|alias| !device.name.trim().is_empty() && device.name.trim() != *alias)
+        .map(|_| SharedString::from(device.name.clone()));
     let stable_id = SharedString::from(format!("sidebar-device-{}", device.id));
     let menu_device = device.clone();
     let rename_name = device.name.clone();
@@ -366,7 +376,12 @@ fn device_nav_item(
     div()
         .id(stable_id)
         .relative()
-        .h(theme.metrics.nav_item_height)
+        // 带副标题时加高一行小字，避免主副标题挤压截断。
+        .h(if subtitle.is_some() {
+            px(46.0)
+        } else {
+            theme.metrics.nav_item_height
+        })
         .mb(px(2.0))
         .px(px(10.0))
         .rounded(theme.radius_ctrl)
@@ -480,7 +495,23 @@ fn device_nav_item(
         })
         .child(status_dot(theme, online))
         .child(os_badge(theme, device.os, online))
-        .child(div().flex_1().min_w_0().truncate().child(label))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().truncate().child(label))
+                .when_some(subtitle, |col, subtitle| {
+                    col.child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.subtle)
+                            .truncate()
+                            .child(subtitle),
+                    )
+                }),
+        )
         .when(active_sessions > 0, |item| {
             item.child(
                 div()

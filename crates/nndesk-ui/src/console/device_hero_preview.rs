@@ -42,8 +42,21 @@ pub(super) fn render_device_command_card(
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let device_id = device.id;
-    let device_name = device.name.clone();
-    let menu_device_name = device_name.clone();
+    // 详情标题：有自定义 ID 的机器（我的设备/其他设备一致）显示「ID · 电脑名」，
+    // 没设 ID 或电脑名为空/与 ID 相同时只显示其一；菜单/重命名仍用真实电脑名。
+    let device_name = match device
+        .custom_alias
+        .as_deref()
+        .map(str::trim)
+        .filter(|alias| !alias.is_empty())
+    {
+        Some(alias) if !device.name.trim().is_empty() && device.name.trim() != alias => {
+            format!("{alias} · {}", device.name)
+        }
+        Some(alias) => alias.to_owned(),
+        None => device.name.clone(),
+    };
+    let menu_device_name = device.name.clone();
     let connected = active_sessions > 0;
     let has_wol = device.wol.is_some();
     let launching = view.session_launching_for == Some(device_id);
