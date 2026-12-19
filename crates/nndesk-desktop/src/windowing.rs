@@ -1,4 +1,4 @@
-//! GPUI 原生窗口编排根模块：负责主控制台无框窗口（980×640）、单连接多屏会话窗口注册表、
+//! GPUI 原生窗口编排根模块：负责主控制台无框窗口（980×720）、单连接多屏会话窗口注册表、
 //! 持久化远程终端窗口、独立文件传输窗口、跨窗聚焦前置与托盘生命周期协调。
 //!
 //! @author kongweiguang
@@ -54,9 +54,9 @@ use crate::{
 };
 
 const CONSOLE_WIDTH: f32 = 980.0;
-const CONSOLE_HEIGHT: f32 = 640.0;
+const CONSOLE_HEIGHT: f32 = 720.0;
 const CONSOLE_MIN_WIDTH: f32 = 780.0;
-const CONSOLE_MIN_HEIGHT: f32 = 520.0;
+const CONSOLE_MIN_HEIGHT: f32 = 600.0;
 pub(crate) const SESSION_WIDTH: f32 = 1280.0;
 pub(crate) const SESSION_HEIGHT: f32 = 760.0;
 pub(crate) const SESSION_MIN_WIDTH: f32 = 520.0;
