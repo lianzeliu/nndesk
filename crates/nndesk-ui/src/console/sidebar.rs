@@ -343,7 +343,7 @@ fn section_group_header(
 }
 
 /// 渲染单台设备侧栏导航项：在线/离线点、原创几何 OS 图标、设备名与活跃连接数小角标；
-/// 右键展开上下文菜单（创建桌面快捷方式），菜单锚定在该行下方。
+/// 右键展开上下文菜单（重命名 / 创建桌面快捷方式），菜单锚定在该行下方。
 fn device_nav_item(
     device: &Device,
     selected: bool,
@@ -357,6 +357,7 @@ fn device_nav_item(
     let label = SharedString::from(device.name.clone());
     let stable_id = SharedString::from(format!("sidebar-device-{}", device.id));
     let menu_device = device.clone();
+    let rename_name = device.name.clone();
 
     div()
         .id(stable_id)
@@ -422,27 +423,50 @@ fn device_nav_item(
                                     })
                                     .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
                                     .child(
-                                        popup_surface(theme, px(196.0)).child(
-                                            menu_item_row(
-                                                "sidebar-dev-menu-shortcut",
-                                                theme,
-                                                IconName::Link2,
-                                                "创建桌面快捷方式",
-                                                None,
-                                                false,
-                                                false,
+                                        popup_surface(theme, px(196.0))
+                                            .child(
+                                                menu_item_row(
+                                                    "sidebar-dev-menu-rename",
+                                                    theme,
+                                                    IconName::Pencil,
+                                                    "重命名",
+                                                    None,
+                                                    false,
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |view, _, window, cx| {
+                                                        view.sidebar_context_device = None;
+                                                        // 复用详情页重命名弹层与保存路径：
+                                                        // 预填当前显示名，空名拦截，保存后刷新列表。
+                                                        view.open_rename_modal(
+                                                            device_id,
+                                                            &rename_name,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
                                             )
-                                            .on_click(
-                                                cx.listener(move |view, _, _, cx| {
+                                            .child(
+                                                menu_item_row(
+                                                    "sidebar-dev-menu-shortcut",
+                                                    theme,
+                                                    IconName::Link2,
+                                                    "创建桌面快捷方式",
+                                                    None,
+                                                    false,
+                                                    false,
+                                                )
+                                                .on_click(cx.listener(move |view, _, _, cx| {
                                                     view.sidebar_context_device = None;
                                                     create_shortcut_for_device(
                                                         view,
                                                         &menu_device,
                                                         cx,
                                                     );
-                                                }),
+                                                })),
                                             ),
-                                        ),
                                     ),
                             ),
                     )
