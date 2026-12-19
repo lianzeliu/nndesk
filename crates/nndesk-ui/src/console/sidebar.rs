@@ -409,7 +409,7 @@ fn device_nav_item(
             }),
         )
         .on_click(
-            cx.listener(move |view, event: &gpui_kit::ClickEvent, _, cx| {
+            cx.listener(move |view, event: &gpui_kit::ClickEvent, window, cx| {
                 view.sidebar_context_device = None;
                 view.select_nav(ConsoleNav::Device(device_id), cx);
                 // 双击直接连接（复用详情页「连接桌面」路径，alias 设备在桥接内先解析）；
@@ -420,6 +420,7 @@ fn device_nav_item(
                         AccessMode::FullControl,
                         StreamProfile::default(),
                         None,
+                        window,
                         cx,
                     );
                 }

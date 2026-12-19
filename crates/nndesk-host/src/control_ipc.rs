@@ -929,6 +929,21 @@ async fn apply_config_patch_inner(
     }
     drop(_session_op_guard);
 
+    // 服务器地址：未登录免登录心跳的目标地址（桌面端每次保存偏好都会重推）。
+    match &patch.server_url {
+        nndesk_infrastructure::PatchValue::Unchanged => {}
+        nndesk_infrastructure::PatchValue::Clear => {
+            if let Some(ref mgr) = host.cloud_sync {
+                mgr.set_server_url(None);
+            }
+        }
+        nndesk_infrastructure::PatchValue::Set(url) => {
+            if let Some(ref mgr) = host.cloud_sync {
+                mgr.set_server_url(Some(url));
+            }
+        }
+    }
+
     // 服务器访问密钥：运行时注入 API 客户端与中继 auth_token（桌面端每次保存偏好都会重推）。
     match &patch.server_access_key {
         nndesk_infrastructure::PatchValue::Unchanged => {}

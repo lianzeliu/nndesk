@@ -26,7 +26,7 @@ use nndesk_infrastructure::{
     EncryptedSecretVault,
     cloud::server_client::{
         HeartbeatDeviceRequest, RegisterDeviceRequest, ServerApiClient, ServerDevicesListResponse,
-        device_os_to_api, is_controller_device_view,
+        UnauthHeartbeatRequest, device_os_to_api, is_controller_device_view,
     },
 };
 use nndesk_transport::{CustomRelayHint, IrohTransportEndpoint};
@@ -81,6 +81,8 @@ pub struct HostCloudSyncManager {
     /// 串行化有效访问策略重算与对 `orchestrator` 的发布，避免乱序覆盖。
     policy_apply_lock: Mutex<()>,
     heartbeat_cancel: AsyncMutex<Option<CancellationToken>>,
+    /// 桌面端下发的自建服务器地址（未登录免登录心跳用）。
+    server_url: Mutex<Option<String>>,
     coalesced_sync: Mutex<CoalescedCloudSync>,
     /// 单调递增的会话变更代次：每次外部/内部主动写入或清除会话时递增，
     /// 供启动异步 `restore_saved_session` 跨 `.await` 核验并发竞态（DEFECT-08）。
@@ -91,6 +93,15 @@ impl HostCloudSyncManager {
     /// 热更新服务器访问密钥：后续 API 请求带 `X-Access-Key` 头（为空则不带）。
     pub fn set_server_access_key(&self, key: Option<&str>) {
         self.api.set_access_key(key);
+    }
+
+    /// 热更新自建服务器地址：未登录时免登录心跳发往该地址（为空则不发）。
+    pub fn set_server_url(&self, url: Option<&str>) {
+        let normalized = url
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        *self.server_url.lock().unwrap_or_else(|p| p.into_inner()) = normalized;
     }
 
     /// 构造云端同步器（尚未发起网络请求，调用 `restore_saved_session` 或 `apply_session` 启动心跳）。
@@ -105,7 +116,7 @@ impl HostCloudSyncManager {
     ) -> Result<Arc<Self>, String> {
         let clean_name = resolve_effective_device_name(&device_name);
         orchestrator.update_host_name(&clean_name);
-        Ok(Arc::new(Self {
+        let mgr = Arc::new(Self {
             api: ServerApiClient::new()?,
             runtime_handle,
             vault,
@@ -119,9 +130,12 @@ impl HostCloudSyncManager {
             session_op_lock: AsyncMutex::new(()),
             policy_apply_lock: Mutex::new(()),
             heartbeat_cancel: AsyncMutex::new(None),
+            server_url: Mutex::new(None),
             coalesced_sync: Mutex::new(CoalescedCloudSync::default()),
             session_generation: AtomicU64::new(0),
-        }))
+        });
+        mgr.spawn_unauth_heartbeat_task();
+        Ok(mgr)
     }
 
     /// 判断当前内存会话是否与给定会话完全一致（供配置事务在写 Vault 前判重）。
@@ -606,6 +620,49 @@ impl HostCloudSyncManager {
             self.apply_effective_access_policy()?;
         }
         Ok(list.devices.len())
+    }
+
+    /// 免登录心跳常驻任务：未登录账号时每 30s 凭 X-Access-Key 向服务端续期
+    /// 本机在线态（更新 last_seen），使他人 resolve 本机自定义 ID 时 online 准确；
+    /// 已登录时跳过（走原账号心跳，不重复）。服务端无此接口时静默失败。
+    fn spawn_unauth_heartbeat_task(self: &Arc<Self>) {
+        let mgr = Arc::clone(self);
+        self.runtime_handle.spawn(async move {
+            let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
+            loop {
+                interval.tick().await;
+                if mgr.has_session() {
+                    continue;
+                }
+                let Some(server_url) = mgr
+                    .server_url
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                else {
+                    continue;
+                };
+                let local_id = mgr.endpoint.local_endpoint_id();
+                let local_addr = mgr.endpoint.local_peer_address().ok();
+                let req = UnauthHeartbeatRequest {
+                    name: mgr
+                        .device_name
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone(),
+                    os: device_os_to_api(current_device_os()).to_owned(),
+                    relay_url: local_addr.as_ref().and_then(|a| a.relay_url.clone()),
+                    direct_addrs: local_addr.map(|a| a.direct_addrs).unwrap_or_default(),
+                };
+                if let Err(err) = mgr
+                    .api
+                    .unauth_heartbeat(&server_url, local_id.as_str(), &req)
+                    .await
+                {
+                    debug!("免登录心跳上报失败（旧服务端可能无此接口）：{err}");
+                }
+            }
+        });
     }
 
     /// 重启后台 30s 云端心跳任务，并在每次上报与拉取设备列表前后校验会话代次。

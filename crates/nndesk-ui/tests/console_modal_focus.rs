@@ -24,6 +24,7 @@ fn every_console_modal_variant_participates_in_dialog_focus_containment() {
             "ChangeCustomAlias",
             "ForceCustomAlias",
             "ChangeUnattendedPassword",
+            "ConnectDevicePassword",
         ]
     );
 

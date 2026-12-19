@@ -24,6 +24,17 @@ impl Render for MainConsoleView {
             self.pending_root_focus = false;
             if matches!(
                 self.active_modal,
+                Some(modals::ConsoleModal::ConnectDevicePassword { .. })
+            ) {
+                // 鉴权失败回退弹框由后台窗口命令触发、无 Window 参数，
+                // 首帧渲染前清空输入并把焦点迁入密码框。
+                self.connect_password_input.update(cx, |state, cx| {
+                    state.set_value(String::new(), window, cx);
+                });
+                let modal_focus = self.connect_password_input.read(cx).focus_handle(cx);
+                self.begin_modal_focus(&modal_focus, window, cx);
+            } else if matches!(
+                self.active_modal,
                 Some(modals::ConsoleModal::PortForward { .. })
             ) {
                 // 端口映射入口暂无 Window 参数，在首帧渲染前捕获触发前焦点并迁入规则名输入框，而非归还根节点。

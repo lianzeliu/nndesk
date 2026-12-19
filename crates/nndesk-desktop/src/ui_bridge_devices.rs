@@ -372,6 +372,13 @@ impl DesktopUiBridge {
             let rt = Arc::clone(&self.runtime);
             self.runtime.runtime_handle.spawn(async move {
                 let _ = rt.directory.delete_device(device_id).await;
+                if !target_ep.is_empty() {
+                    use nndesk_application::ports::storage::SecretVault as _;
+                    let _ = rt
+                        .vault
+                        .delete_secret(&crate::runtime::device_credential_vault_key(&target_ep))
+                        .await;
+                }
                 if sync_delete {
                     rt.account_sync.sync_device_delete_best_effort(target_ep);
                 }
@@ -391,6 +398,13 @@ impl DesktopUiBridge {
                     .await
                     .map(|_| ())
                     .map_err(|e| e.to_string())?;
+                if !target_ep.is_empty() {
+                    use nndesk_application::ports::storage::SecretVault as _;
+                    let _ = rt
+                        .vault
+                        .delete_secret(&crate::runtime::device_credential_vault_key(&target_ep))
+                        .await;
+                }
                 if sync_delete {
                     rt.account_sync.sync_device_delete_best_effort(target_ep);
                 }

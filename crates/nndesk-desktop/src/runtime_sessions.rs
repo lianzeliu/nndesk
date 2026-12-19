@@ -12,7 +12,7 @@ use std::{
 
 use chrono::Utc;
 use nndesk_application::{
-    AppError, ApplicationTaskExecutor, ShutdownDeadline, ViewerConnectRequest,
+    AppError, ApplicationTaskExecutor, AuthMethod, ShutdownDeadline, ViewerConnectRequest,
     ports::{
         media::VirtualDisplayPort,
         system::ClipboardPort,
@@ -295,6 +295,33 @@ impl DesktopRuntime {
         );
         let (auth_method, fallback_auth_method, credential_bytes) =
             resolve_launch_auth_strategy(req.credential.as_deref());
+        // 非本账号设备带凭证连接：成功后把无人值守密码加密存入 Vault，
+        // 鉴权失败则删旧保存值并回退弹密码输入（对方改密场景）。
+        let target_endpoint_id = ticket.address.endpoint_id.as_str().to_owned();
+        let in_account = self
+            .account_sync
+            .snapshot()
+            .synced_endpoint_ids
+            .iter()
+            .any(|ep| ep == &target_endpoint_id);
+        let remember_credential = if in_account {
+            None
+        } else {
+            req.credential
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let prompt_device_id = req.device_id.or_else(|| {
+            self.cached_devices()
+                .into_iter()
+                .find(|d| d.endpoint_id.as_str() == target_endpoint_id)
+                .map(|d| d.id)
+        });
+        let prompt_access_mode = req.access_mode;
+        let prompt_profile = req.profile.clone();
+        let prompt_preferred_display_id = req.preferred_display_id;
 
         let settings = self.cached_settings();
         let codec_report = self.codec_report();
@@ -376,10 +403,48 @@ impl DesktopRuntime {
         }
 
         let session_for_connect = Arc::clone(&session);
+        let vault = Arc::clone(&self.vault);
+        let window_cmd_tx = self.window_cmd_tx.clone();
         self.runtime_handle.spawn(async move {
+            use nndesk_application::ports::storage::SecretVault as _;
             let deadline = ShutdownDeadline::from_timeout(VIEWER_CONNECT_TIMEOUT);
-            if let Err(err) = session_for_connect.connect_and_start(deadline).await {
-                warn!("主控端会话建链失败：{err}");
+            match session_for_connect.connect_and_start(deadline).await {
+                Ok(_) => {
+                    // 仅当实际以无人值守密码鉴权成功才保存（临时 PIN 不保存；
+                    // 6 位数字密码经回退成功时 request.auth_method 已更新）。
+                    if let Some(credential) = remember_credential
+                        && session_for_connect
+                            .request
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .auth_method
+                            == AuthMethod::UnattendedPassword
+                    {
+                        let key = super::device_credential_vault_key(&target_endpoint_id);
+                        if let Err(err) = vault.store_secret(&key, credential.as_bytes()).await {
+                            warn!("保存设备无人值守密码到 Vault 失败：{err}");
+                        }
+                    }
+                }
+                Err(err) => {
+                    warn!("主控端会话建链失败：{err}");
+                    if remember_credential.is_some() && matches!(err, AppError::AuthFailed(_)) {
+                        let key = super::device_credential_vault_key(&target_endpoint_id);
+                        let _ = vault.delete_secret(&key).await;
+                        if let Some(device_id) = prompt_device_id {
+                            let _ = window_cmd_tx.send(WindowCommand::CloseSessionWindow {
+                                session_id: session_for_connect.session_id(),
+                            });
+                            let _ = window_cmd_tx.send(WindowCommand::PromptDevicePassword {
+                                device_id,
+                                access_mode: prompt_access_mode,
+                                profile: prompt_profile,
+                                preferred_display_id: prompt_preferred_display_id,
+                                error: err.to_string(),
+                            });
+                        }
+                    }
+                }
             }
         });
 

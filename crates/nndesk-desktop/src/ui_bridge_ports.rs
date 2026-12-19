@@ -41,6 +41,9 @@ pub fn build_service_config_patch_for_ui_preferences(
         server_access_key: nndesk_infrastructure::PatchValue::from_clearable(
             Some(applied.server_access_key.clone()).filter(|key| !key.trim().is_empty()),
         ),
+        server_url: nndesk_infrastructure::PatchValue::from_clearable(
+            Some(applied.server_url.clone()).filter(|url| !url.trim().is_empty()),
+        ),
         ..nndesk_infrastructure::HostServiceConfigPatch::default()
     }
 }
@@ -385,6 +388,9 @@ impl DesktopUiBridge {
         self.runtime
             .account_sync
             .set_server_access_key(Some(&applied.server_access_key));
+        self.runtime
+            .account_sync
+            .set_preferred_server_url(Some(&applied.server_url));
         {
             let endpoint = Arc::clone(&self.runtime.endpoint);
             let token =

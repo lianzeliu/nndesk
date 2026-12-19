@@ -232,6 +232,28 @@ impl DesktopUiBridge {
         )
     }
 
+    /// 从本地加密 Vault 读取已保存的非本账号设备无人值守密码（连接成功时由运行时写入）。
+    pub(super) fn saved_device_credential_impl(&self, endpoint_id: &str) -> Option<String> {
+        let vault = Arc::clone(&self.runtime.vault);
+        let key = crate::runtime::device_credential_vault_key(endpoint_id);
+        await_off_gui(
+            &self.runtime.runtime_handle,
+            Duration::from_secs(6),
+            async move {
+                use nndesk_application::ports::storage::SecretVault as _;
+                Ok(match vault.load_secret(&key).await {
+                    Ok(Some(raw)) => String::from_utf8(raw)
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty()),
+                    _ => None,
+                })
+            },
+        )
+        .ok()
+        .flatten()
+    }
+
     /// 单选和多选共享认领与提交逻辑，避免 LAN 条目因缺少父行而消失。
     pub(super) fn upsert_quick_app_impl(
         &self,

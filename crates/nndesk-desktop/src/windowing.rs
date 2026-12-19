@@ -415,6 +415,31 @@ fn handle_window_command(
                 },
             );
         }
+        WindowCommand::PromptDevicePassword {
+            device_id,
+            access_mode,
+            profile,
+            preferred_display_id,
+            error,
+        } => {
+            activate_console_and_run(
+                desktop_runtime,
+                registry,
+                quitting,
+                tray_active,
+                cx,
+                move |v, cx| {
+                    v.prompt_device_password(
+                        device_id,
+                        access_mode,
+                        profile,
+                        preferred_display_id,
+                        error,
+                        cx,
+                    );
+                },
+            );
+        }
         WindowCommand::OpenConsoleShortcutSettings => {
             activate_console_and_run(
                 desktop_runtime,

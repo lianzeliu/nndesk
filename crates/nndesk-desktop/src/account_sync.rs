@@ -139,6 +139,8 @@ pub struct AccountSyncManager {
     /// 避免并发云端同步与本地开关竞态导致已关闭的 `allow_incoming` 被旧策略覆盖。
     pub(crate) policy_apply_lock: Mutex<()>,
     pub(crate) heartbeat_cancel: AsyncMutex<Option<CancellationToken>>,
+    /// 偏好中的自建服务器地址（未登录免登录心跳用）。
+    pub(crate) preferred_server_url: Mutex<Option<String>>,
     /// 单调递增的登录会话代次；仅在 `session_op_lock` 保护下切换会话或清理时推进，
     /// 防止旧登录/心跳/预检任务收到的延迟 `401 unauthorized` 误清空更新的登录态。
     pub(crate) session_generation: AtomicU64,
@@ -166,7 +168,7 @@ impl AccountSyncManager {
     pub fn new(init: AccountSyncInit) -> Result<Arc<Self>, String> {
         let clean_name = resolve_effective_device_name(&init.device_name);
         init.host_orchestrator.update_host_name(&clean_name);
-        Ok(Arc::new(Self {
+        let mgr = Arc::new(Self {
             api: ServerApiClient::new()?,
             runtime_handle: init.runtime_handle,
             vault: init.vault,
@@ -183,9 +185,12 @@ impl AccountSyncManager {
             sync_lock: AsyncMutex::new(()),
             policy_apply_lock: Mutex::new(()),
             heartbeat_cancel: AsyncMutex::new(None),
+            preferred_server_url: Mutex::new(None),
             session_generation: AtomicU64::new(0),
             session_op_lock: AsyncMutex::new(()),
-        }))
+        });
+        mgr.spawn_unauth_heartbeat_task();
+        Ok(mgr)
     }
 
     /// 启动时从 `EncryptedSecretVault` 静默恢复已保存的账号会话，刷新健康检查 QAD 提示并启动 30s 心跳。
@@ -351,6 +356,69 @@ impl AccountSyncManager {
     /// 热更新服务器访问密钥：后续所有 API 请求带 `X-Access-Key` 头（为空则不带）。
     pub fn set_server_access_key(&self, key: Option<&str>) {
         self.api.set_access_key(key);
+    }
+
+    /// 热更新偏好服务器地址（未登录免登录心跳目标）。
+    pub fn set_preferred_server_url(&self, url: Option<&str>) {
+        let normalized = url
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        *self
+            .preferred_server_url
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = normalized;
+    }
+
+    /// 免登录心跳常驻任务（仅单进程模式；服务委派模式由被控服务自己发）：
+    /// 未登录时每 30s 凭 X-Access-Key 续期本机在线态，已登录跳过走原账号心跳。
+    fn spawn_unauth_heartbeat_task(self: &Arc<Self>) {
+        if self.service_host.is_some() {
+            return;
+        }
+        let mgr = Arc::clone(self);
+        self.runtime_handle.spawn(async move {
+            let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
+            loop {
+                interval.tick().await;
+                let signed_in = mgr
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .session
+                    .is_some();
+                if signed_in {
+                    continue;
+                }
+                let server_url = mgr
+                    .preferred_server_url
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+                    .unwrap_or_else(|| {
+                        nndesk_application::ports::transport::DEFAULT_SERVER_URL.to_owned()
+                    });
+                let local_id = mgr.endpoint.local_endpoint_id();
+                let local_addr = mgr.endpoint.local_peer_address().ok();
+                let req = crate::server_client::UnauthHeartbeatRequest {
+                    name: mgr
+                        .device_name
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone(),
+                    os: device_os_to_api(current_device_os()).to_owned(),
+                    relay_url: local_addr.as_ref().and_then(|a| a.relay_url.clone()),
+                    direct_addrs: local_addr.map(|a| a.direct_addrs).unwrap_or_default(),
+                };
+                if let Err(err) = mgr
+                    .api
+                    .unauth_heartbeat(&server_url, local_id.as_str(), &req)
+                    .await
+                {
+                    debug!("免登录心跳上报失败（旧服务端可能无此接口）：{err}");
+                }
+            }
+        });
     }
 
     /// 按自定义 ID 向自建服务器解析对端（无需登录）；服务器地址优先当前会话，其次调用方偏好值。

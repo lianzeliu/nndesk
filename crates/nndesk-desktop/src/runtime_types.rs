@@ -82,6 +82,14 @@ pub enum WindowCommand {
     FocusConsoleWindow,
     /// 桌面快捷方式 `--connect <自定义 ID 或 EndpointId>`：前置主控制台并自动发起连接。
     ConnectTarget(String),
+    /// 非本账号设备无人值守密码鉴权失败（密码错误/对方已改密）：前置主控制台重新弹密码输入。
+    PromptDevicePassword {
+        device_id: DeviceId,
+        access_mode: nndesk_domain::AccessMode,
+        profile: nndesk_domain::StreamProfile,
+        preferred_display_id: Option<u16>,
+        error: String,
+    },
     OpenConsoleShortcutSettings,
     RefreshConsoleSnapshots,
     /// 后台配置同步的最终结果，携带本次 desired revision 供 UI 精确恢复错误。
@@ -793,6 +801,69 @@ impl DesktopRuntime {
                 };
                 *rt.cached_devices.write().unwrap_or_else(|p| p.into_inner()) = fresh;
                 if changed {
+                    let _ = rt
+                        .window_cmd_tx
+                        .send(WindowCommand::RefreshConsoleSnapshots);
+                }
+            }
+        });
+    }
+
+    /// 其他设备在线状态定期刷新：每 30s 用 alias 调服务端 resolve 刷新
+    /// online/endpoint 并回写本地库与缓存。服务端 online 依赖对方免登录心跳
+    /// 续期 last_seen；对方未发心跳时 resolve 仍可能报离线。
+    pub fn spawn_other_devices_status_refresh(self: &Arc<Self>) {
+        let rt = Arc::clone(self);
+        self.runtime_handle.spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                interval.tick().await;
+                let synced = rt.account_sync.snapshot().synced_endpoint_ids;
+                let targets: Vec<(DeviceId, String)> = rt
+                    .cached_devices()
+                    .into_iter()
+                    .filter(|d| !synced.iter().any(|ep| ep == d.endpoint_id.as_str()))
+                    .filter_map(|d| {
+                        d.custom_alias
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|a| !a.is_empty())
+                            .map(|a| (d.id, a.to_owned()))
+                    })
+                    .collect();
+                if targets.is_empty() {
+                    continue;
+                }
+                let server_url = rt.prefs.ui_preferences().server_url;
+                let mut changed = false;
+                for (device_id, alias) in targets {
+                    let Ok(resolved) = rt.account_sync.resolve_custom_id(&server_url, &alias).await
+                    else {
+                        continue;
+                    };
+                    let Some(mut dev) = rt.cached_devices().into_iter().find(|d| d.id == device_id)
+                    else {
+                        continue;
+                    };
+                    let before = dev.clone();
+                    if let Ok(ep) = EndpointIdentity::parse(&resolved.endpoint_id) {
+                        dev.endpoint_id = ep;
+                    }
+                    let now = chrono::Utc::now();
+                    if resolved.online {
+                        dev.mark_online(dev.lan_addresses.clone(), now);
+                    } else {
+                        dev.mark_offline(now);
+                    }
+                    if dev.status != before.status || dev.endpoint_id != before.endpoint_id {
+                        changed = true;
+                        let _ = rt.device_repo.save_device_details(&dev).await;
+                    }
+                }
+                if changed {
+                    if let Ok(fresh) = rt.directory.list_merged_devices().await {
+                        rt.set_cached_devices(fresh);
+                    }
                     let _ = rt
                         .window_cmd_tx
                         .send(WindowCommand::RefreshConsoleSnapshots);

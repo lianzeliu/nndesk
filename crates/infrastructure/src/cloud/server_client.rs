@@ -256,6 +256,17 @@ pub struct RegisterDeviceRequest {
     pub direct_addrs: Vec<String>,
 }
 
+/// `POST /api/v1/devices/{endpoint_id}/heartbeat` 免登录心跳请求体：
+/// 未登录账号的被控端凭 `X-Access-Key` 续期在线态（服务端更新 last_seen）。
+#[derive(Clone, Debug, Serialize)]
+pub struct UnauthHeartbeatRequest {
+    pub name: String,
+    pub os: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    pub direct_addrs: Vec<String>,
+}
+
 /// `POST /api/v1/devices/heartbeat` 请求体。
 #[derive(Clone, Debug, Serialize)]
 pub struct HeartbeatDeviceRequest {
@@ -488,6 +499,25 @@ impl ServerApiClient {
             Method::POST,
             &format!("{base}/api/v1/devices/heartbeat"),
             Some(token),
+            Some(req),
+        )
+        .await
+    }
+
+    /// 调用 `POST /api/v1/devices/{endpoint_id}/heartbeat` 免登录心跳：
+    /// 不带账号令牌，靠 `X-Access-Key` 头鉴权，供未登录被控端续期在线态，
+    /// 使 resolve 返回的 `online` 准确。旧服务端无此接口时返回错误，调用方静默忽略。
+    pub async fn unauth_heartbeat(
+        &self,
+        server_url: &str,
+        endpoint_id: &str,
+        req: &UnauthHeartbeatRequest,
+    ) -> Result<ServerDeviceView, String> {
+        let base = Self::normalize_base_url(server_url)?;
+        self.send_json(
+            Method::POST,
+            &format!("{base}/api/v1/devices/{endpoint_id}/heartbeat"),
+            None,
             Some(req),
         )
         .await

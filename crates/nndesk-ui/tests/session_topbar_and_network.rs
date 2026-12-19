@@ -81,6 +81,10 @@ fn mini_mode_topbar_layout_exposes_restore_and_prevents_520px_overflow() {
         "小窗下控制中心仅显示图标 + Tooltip 以保护左侧页签像素预算"
     );
     assert!(mini.show_signal_indicator);
+    assert!(
+        !mini.show_fullscreen_button,
+        "紧凑小窗下隐藏全屏按钮，先还原再全屏，保护左侧页签像素预算"
+    );
 
     // Windows 520px 宽小窗（3 枚原生控制键 42px 与最坏 46px）：左侧页签槽必须至少保留 >= 140px
     // （容纳 1 个激活显示器页签 ~80px + [+] 26px + [▾] 16px + 间距与拖动区 = ~126px，零裁切！）
@@ -112,6 +116,10 @@ fn mini_mode_topbar_layout_exposes_restore_and_prevents_520px_overflow() {
     assert!(regular.show_security_trigger);
     assert!(regular.show_control_center_label);
     assert!(regular.show_signal_indicator);
+    assert!(
+        regular.show_fullscreen_button,
+        "常规窗口顶栏控制中心旁常驻全屏按钮"
+    );
 }
 
 /// 回归测试（Finding 3B）：切换小窗模式成功后必须立即关闭控制中心与全部顶栏互斥弹层

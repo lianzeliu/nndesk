@@ -172,6 +172,10 @@ impl UiAppBridge for DesktopUiBridge {
         self.save_custom_alias_device_impl(resolved)
     }
 
+    fn saved_device_credential(&self, endpoint_id: &str) -> Option<String> {
+        self.saved_device_credential_impl(endpoint_id)
+    }
+
     fn create_desktop_shortcut(&self, name: &str, target: &str) -> Result<String, String> {
         crate::desktop_shortcut::create_desktop_shortcut(name, target)
     }

@@ -19,7 +19,7 @@ use gpui_kit::{
     px,
 };
 use nndesk_application::RemotePowerAction;
-use nndesk_domain::DeviceId;
+use nndesk_domain::{AccessMode, DeviceId, StreamProfile};
 
 use crate::bridge::SetCustomAliasError;
 
@@ -75,6 +75,14 @@ pub(crate) enum ConsoleModal {
     },
     /// 主页更改本机密码（无人值守密码）输入弹层（复用设置页保存逻辑）。
     ChangeUnattendedPassword,
+    /// 连接非本账号设备（其他设备）时输入对方无人值守密码。
+    ConnectDevicePassword {
+        device_id: DeviceId,
+        device_name: String,
+        access_mode: AccessMode,
+        profile: StreamProfile,
+        preferred_display_id: Option<u16>,
+    },
 }
 
 /// 判断模态框是否为高危动作二次确认弹窗，复用统一对话框焦点围栏与 Escape 焦点归还路径。
@@ -94,6 +102,7 @@ pub(crate) enum ModalInputScope {
     None,
     QuickApps,
     Rename,
+    ConnectPassword,
     PortForward,
 }
 
@@ -108,6 +117,7 @@ impl ModalInputScope {
                 "quick_app_path_input",
             ],
             Self::Rename => &["rename_device_input"],
+            Self::ConnectPassword => &["connect_password_input"],
             Self::PortForward => &[
                 "pf_rule_name_input",
                 "pf_local_port_input",
@@ -135,6 +145,7 @@ pub(crate) fn modal_input_scope(modal: &ConsoleModal) -> ModalInputScope {
         ConsoleModal::ChangeCustomAlias
         | ConsoleModal::ForceCustomAlias { .. }
         | ConsoleModal::ChangeUnattendedPassword => ModalInputScope::Rename,
+        ConsoleModal::ConnectDevicePassword { .. } => ModalInputScope::ConnectPassword,
     }
 }
 
@@ -225,6 +236,7 @@ fn modal_kind(modal: &ConsoleModal) -> &'static str {
         ConsoleModal::ChangeCustomAlias => "ChangeCustomAlias",
         ConsoleModal::ForceCustomAlias { .. } => "ForceCustomAlias",
         ConsoleModal::ChangeUnattendedPassword => "ChangeUnattendedPassword",
+        ConsoleModal::ConnectDevicePassword { .. } => "ConnectDevicePassword",
     }
 }
 
@@ -296,6 +308,13 @@ impl MainConsoleView {
                 alias: "home-pc".to_owned(),
             },
             ConsoleModal::ChangeUnattendedPassword,
+            ConsoleModal::ConnectDevicePassword {
+                device_id,
+                device_name: "测试设备".to_owned(),
+                access_mode: AccessMode::FullControl,
+                profile: StreamProfile::default(),
+                preferred_display_id: None,
+            },
         ]
         .iter()
         .map(modal_focus_policy)
@@ -1052,6 +1071,61 @@ pub fn render_console_modal(
                     ),
             )
             .into_any_element(),
+        ConsoleModal::ConnectDevicePassword { device_name, .. } => {
+            let error_note = view.connect_password_error.clone();
+            popup_surface(theme, px(384.0))
+                .p(px(18.0))
+                .gap(px(12.0))
+                .child(render_modal_header(
+                    theme,
+                    IconName::Monitor,
+                    theme.accent,
+                    "输入无人值守密码",
+                    "modal-connect-password-close",
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_size(theme.text_sm)
+                        .text_color(theme.muted)
+                        .child(format!(
+                            "连接「{device_name}」需要对方的无人值守密码，连接成功后将加密保存在本机，下次自动连接。"
+                        )),
+                )
+                .child(Input::new(&view.connect_password_input))
+                .when_some(error_note, |box_el, err| {
+                    box_el.child(
+                        div()
+                            .text_size(theme.text_xs)
+                            .text_color(theme.danger)
+                            .child(err),
+                    )
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .pt(px(4.0))
+                        .child(
+                            Button::new("modal-connect-password-cancel")
+                                .small()
+                                .label("取消")
+                                .on_click(cx.listener(|view, _, _, cx| view.close_modal(cx))),
+                        )
+                        .child(
+                            Button::new("modal-connect-password-connect")
+                                .primary()
+                                .small()
+                                .label("连接")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.submit_connect_device_password(window, cx);
+                                })),
+                        ),
+                )
+                .into_any_element()
+        }
     };
 
     let focus_policy = modal_focus_policy(modal);

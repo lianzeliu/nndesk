@@ -109,6 +109,9 @@ impl MainConsoleView {
             ModalInputScope::Rename => [&self.rename_device_input]
                 .into_iter()
                 .find(|input| input.read(cx).focus_handle(cx).is_focused(window)),
+            ModalInputScope::ConnectPassword => [&self.connect_password_input]
+                .into_iter()
+                .find(|input| input.read(cx).focus_handle(cx).is_focused(window)),
             ModalInputScope::PortForward => [
                 &self.pf_rule_name_input,
                 &self.pf_local_port_input,

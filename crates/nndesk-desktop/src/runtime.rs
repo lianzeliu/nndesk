@@ -93,6 +93,12 @@ pub const UNATTENDED_CHALLENGE_SECRET_VAULT_KEY: &str = "nndesk/unattended/chall
 /// 系统服务委派模式下桌面端作为独立主控端使用的持久化 Ed25519 种子键名（避免与系统服务复用同一 `EndpointId`）。
 pub const VIEWER_IDENTITY_SEED_VAULT_KEY: &str = "nndesk/identity/viewer-ed25519-seed/v1";
 
+/// 非本账号设备无人值守密码在加密 Vault 中的键名（按对方 endpoint_id 索引，
+/// 密码明文只进 Vault 密文，绝不落普通 JSON/SQLite 明文字段）。
+pub fn device_credential_vault_key(endpoint_id: &str) -> String {
+    format!("nndesk/device-credential/v1/{endpoint_id}")
+}
+
 /// 未打开远程桌面窗口时按设备缓存的免视频轻量 Plane 0+3 连接句柄。
 pub(crate) struct CachedFileTransport {
     pub(crate) generation: u64,
@@ -466,6 +472,7 @@ impl DesktopRuntime {
         })
         .map_err(AppError::Internal)?;
         account_sync.set_server_access_key(Some(&ui_prefs.server_access_key));
+        account_sync.set_preferred_server_url(Some(&ui_prefs.server_url));
 
         if service_host.is_none() {
             let sync_for_hook = Arc::clone(&account_sync);
@@ -568,6 +575,9 @@ impl DesktopRuntime {
             window_cmd_rx: Mutex::new(Some(window_cmd_rx)),
         });
         rt.set_cached_devices(raw_initial_devices);
+        if !isolated_env {
+            rt.spawn_other_devices_status_refresh();
+        }
         Ok(rt)
     }
 }

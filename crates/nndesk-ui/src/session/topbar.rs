@@ -1,7 +1,7 @@
 //! 远程桌面会话窗口 `36px` 超薄多 Tab 顶栏：
 //! - 左侧纯粹聚焦「设备与屏幕」：`[2B 图标]` → `[设备名]` → `[多屏页签簇 + [+][▾]]` → 拖动区；
-//! - 右侧统一编排「遥测与状态 → 快捷操作 → 安全防护 → 控制中心 → 窗口控制」：
-//!   `[信号格 + 计时器]` `[🔗 N / 观看模式]` `[还原(小窗)]` `[🎙]` `[🔊]` `[🛡 安全防护]` `[控制中心]` + 窗口三键；
+//! - 右侧统一编排「遥测与状态 → 快捷操作 → 安全防护 → 控制中心 → 全屏 → 窗口控制」：
+//!   `[信号格 + 计时器]` `[🔗 N / 观看模式]` `[还原(小窗)]` `[🎙]` `[🔊]` `[🛡 安全防护]` `[控制中心]` `[全屏]` + 窗口三键；
 //! - 520×340 紧凑小窗自动收紧右侧宽度预算（隐藏控制中心文字与冗余计时、紧凑排列图标），确保左侧页签与 `[+][▾]` 零裁切。
 //!
 //! @author kongweiguang
@@ -59,12 +59,14 @@ pub struct TopbarLayoutPolicy {
     pub show_security_trigger: bool,
     pub show_control_center_label: bool,
     pub show_signal_indicator: bool,
+    pub show_fullscreen_button: bool,
 }
 
 /// 根据当前窗口逻辑像素宽度与 `mini_window_mode` 计算顶栏自适应可见性：
 /// - 安全盾牌固定在右侧紧邻控制中心，即便在 `520×340` 小窗中也保持可见；
 /// - `mini_window_mode` 下隐藏设备名、非关键计时文本与 `[控制中心]` 文字标签（保留图标 + Tooltip），
-///   紧凑排列 `[还原]` `[🎙]` `[🔊]` `[🛡]` `[控制中心图标]`，保证左侧显示器页签与 `[+][▾]` 完整可见、零裁切。
+///   紧凑排列 `[还原]` `[🎙]` `[🔊]` `[🛡]` `[控制中心图标]`，保证左侧显示器页签与 `[+][▾]` 完整可见、零裁切；
+/// - `[全屏]` 按钮紧邻控制中心右侧常驻，唯紧凑小窗下隐藏（小窗先「还原」再全屏，避免挤压页签预算）。
 pub fn compute_topbar_layout_policy(
     viewport_width_px: f32,
     mini_window_mode: bool,
@@ -78,6 +80,7 @@ pub fn compute_topbar_layout_policy(
         show_security_trigger: true,
         show_control_center_label: !mini_window_mode && viewport_width_px >= 680.0,
         show_signal_indicator: !mini_window_mode || viewport_width_px >= 500.0,
+        show_fullscreen_button: !mini_window_mode,
     }
 }
 
@@ -133,6 +136,10 @@ pub fn estimate_topbar_left_tabs_budget_px(
     } else {
         icon_btn_w
     });
+    // [全屏]（紧凑小窗下隐藏，不占预算）
+    if policy.show_fullscreen_button {
+        add_item(icon_btn_w);
+    }
 
     let win_ctrl_total = if budget.show_right_window_controls {
         budget.right_controls_width_px + 9.0
@@ -211,6 +218,9 @@ pub fn render(
     };
     let btn_w = px(if compact_bar { 26.0 } else { 28.0 });
     let cc_shortcut = format_local_shortcut(LocalShortcutAction::ToggleControlCenter);
+    // 全屏态以窗口原生状态为准、悬浮栏状态机为辅（切换动画落地前图标先行翻转，避免迟滞）。
+    let fullscreen = window.is_fullscreen() || view.fullscreen_hud.is_active();
+    let fs_shortcut = format_local_shortcut(LocalShortcutAction::ToggleFullscreen);
 
     WindowDragRegion::new("session-topbar")
         .overlay_blocked(overlay_blocked)
@@ -502,7 +512,49 @@ pub fn render(
                         .child(Icon::new(IconName::SlidersHorizontal).size(px(14.0)))
                         .when(show_label, |btn| btn.child("控制中心"))
                 })
-                // 7. 细竖线 + 原生窗口三键
+                // 7. [全屏/退出全屏] 图标按钮（紧邻控制中心右侧；复用快捷键同一 toggle 入口，
+                //    图标与 Tooltip 随全屏状态切换；紧凑小窗下隐藏，见布局策略）
+                .when(layout_policy.show_fullscreen_button, |right| {
+                    let fs_tip = SharedString::from(format!(
+                        "{} ({fs_shortcut} / F11)",
+                        if fullscreen { "退出全屏" } else { "全屏" }
+                    ));
+                    right.child(
+                        div()
+                            .id("session-fullscreen-toggle")
+                            .titlebar_occlude()
+                            .w(btn_w)
+                            .h(px(26.0))
+                            .rounded(theme.radius_ctrl)
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_color(if fullscreen {
+                                theme.accent
+                            } else {
+                                theme.foreground
+                            })
+                            .when(fullscreen, |btn| btn.bg(theme.accent_soft))
+                            .hover(move |style| style.bg(theme.hover))
+                            .tooltip(move |w, cx| Tooltip::new(fs_tip.clone()).build(w, cx))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.toggle_fullscreen(window, cx);
+                                cx.stop_propagation();
+                            }))
+                            .child(
+                                Icon::new(if fullscreen {
+                                    IconName::Minimize2
+                                } else {
+                                    IconName::Maximize2
+                                })
+                                .size(px(14.0)),
+                            ),
+                    )
+                })
+                // 8. 细竖线 + 原生窗口三键
                 .when(budget.show_right_window_controls, |right| {
                     right
                         .child(titlebar_separator(theme))

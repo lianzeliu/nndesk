@@ -177,6 +177,9 @@ pub(super) async fn connect_service_host_and_select_seed(
                 allow_same_account: Some(args.ui_prefs.allow_same_account_control),
                 unattended_secret_b64: args.unattended_secret_patch,
                 account_session_json: args.account_session_patch,
+                server_url: nndesk_infrastructure::PatchValue::from_clearable(
+                    Some(args.ui_prefs.server_url.clone()).filter(|url| !url.trim().is_empty()),
+                ),
                 server_access_key: nndesk_infrastructure::PatchValue::from_clearable(
                     Some(args.ui_prefs.server_access_key.clone())
                         .filter(|key| !key.trim().is_empty()),
@@ -391,6 +394,9 @@ pub(super) fn build_and_start_host_service(
                 allow_same_account: Some(ui_prefs.allow_same_account_control),
                 unattended_secret_b64: loaded_secrets.unattended_secret_patch,
                 account_session_json: loaded_secrets.account_session_patch,
+                server_url: nndesk_infrastructure::PatchValue::from_clearable(
+                    Some(ui_prefs.server_url.clone()).filter(|url| !url.trim().is_empty()),
+                ),
                 server_access_key: nndesk_infrastructure::PatchValue::from_clearable(
                     Some(ui_prefs.server_access_key.clone()).filter(|key| !key.trim().is_empty()),
                 ),

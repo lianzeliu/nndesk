@@ -223,6 +223,9 @@ pub struct MainConsoleView {
     pub(crate) active_modal: Option<modals::ConsoleModal>,
     pub(crate) rename_device_input: Entity<InputState>,
     pub(crate) rename_error: Option<String>,
+    /// 连接非本账号设备时输入对方无人值守密码的弹层输入框（掩码）。
+    pub(crate) connect_password_input: Entity<InputState>,
+    pub(crate) connect_password_error: Option<String>,
     pub(crate) quick_app_name_input: Entity<InputState>,
     pub(crate) quick_app_path_input: Entity<InputState>,
     quick_app_search: Entity<InputState>,
@@ -402,6 +405,22 @@ impl MainConsoleView {
 
         let rename_device_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新的设备显示名称"));
+        let connect_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("对方无人值守密码")
+                .masked(true)
+        });
+        let connect_password_sub = cx.subscribe_in(
+            &connect_password_input,
+            window,
+            |view, input, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. })
+                    && !crate::is_ime_composing(input, window, cx)
+                {
+                    view.submit_connect_device_password(window, cx);
+                }
+            },
+        );
         let quick_app_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("例如：VS Code / Edge"));
         let quick_app_path_input = cx.new(|cx| {
@@ -455,6 +474,7 @@ impl MainConsoleView {
             account_pwd_sub,
             unattended_pwd_sub,
             rename_sub,
+            connect_password_sub,
             quick_app_sub,
         ];
         input_subs.extend(assist_subs);
@@ -563,6 +583,8 @@ impl MainConsoleView {
             active_modal: None,
             rename_device_input,
             rename_error: None,
+            connect_password_input,
+            connect_password_error: None,
             quick_app_name_input,
             quick_app_path_input,
             quick_app_search,

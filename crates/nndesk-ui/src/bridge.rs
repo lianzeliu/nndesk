@@ -262,6 +262,11 @@ pub trait UiAppBridge: Send + Sync {
     fn save_custom_alias_device(&self, _resolved: &ResolvedCustomId) -> Result<(), String> {
         Ok(())
     }
+    /// 读取已加密保存的非本账号设备无人值守密码（按 endpoint_id 索引，存本地 Vault）；
+    /// 无保存值返回 `None`。调用方须在后台线程调用（涉及磁盘 I/O）。
+    fn saved_device_credential(&self, _endpoint_id: &str) -> Option<String> {
+        None
+    }
     /// 在系统桌面创建指向本程序的快捷方式（参数 `--connect <target>`，双击快速连接该主机）；
     /// 返回生成的快捷方式文件路径。非 Windows 平台默认不支持。
     fn create_desktop_shortcut(&self, _name: &str, _target: &str) -> Result<String, String> {

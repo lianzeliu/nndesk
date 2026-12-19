@@ -6,12 +6,12 @@
 
 use std::{sync::Arc, time::Duration};
 
-use gpui_kit::Context;
+use gpui_kit::{Context, Window};
 use nndesk_domain::{AccessMode, DeviceId, StreamProfile};
 
 use crate::{
     bridge::SessionLaunchRequest,
-    console::{MainConsoleView, NoticeKind},
+    console::{MainConsoleView, NoticeKind, modals::ConsoleModal},
 };
 
 impl MainConsoleView {
@@ -22,6 +22,180 @@ impl MainConsoleView {
         access_mode: AccessMode,
         profile: StreamProfile,
         preferred_display_id: Option<u16>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.session_launching_for == Some(device_id) {
+            return;
+        }
+        let Some(device) = self
+            .devices
+            .iter()
+            .find(|item| item.id == device_id)
+            .cloned()
+        else {
+            self.show_notice(NoticeKind::Error, "未找到目标设备", cx);
+            return;
+        };
+        // 只有本账号同步集内的设备才有同账号信任（TrustedPeerKey）；「其他设备」
+        // 对方未登录本账号时被控端根本未启用该方式，空凭证直连必然鉴权失败，
+        // 必须先弹无人值守密码输入，与快速连接输 ID + 密码的路径一致。
+        let in_account = self
+            .account_snapshot
+            .synced_endpoint_ids
+            .iter()
+            .any(|ep| ep == device.endpoint_id.as_str());
+        if !in_account {
+            // 先查 Vault 里已保存的无人值守密码：有则自动连接不再弹窗，
+            // 没有才弹输入框。读取涉及磁盘 I/O，必须放后台执行器。
+            self.session_launching_for = Some(device_id);
+            let bridge = Arc::clone(&self.bridge);
+            let endpoint_id = device.endpoint_id.as_str().to_owned();
+            let device_name = device.name.clone();
+            cx.spawn(async move |this, cx| {
+                let saved = cx
+                    .background_executor()
+                    .spawn(async move { bridge.saved_device_credential(&endpoint_id) })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    view.session_launching_for = None;
+                    match saved {
+                        Some(credential) => view.launch_device_session_with_credential(
+                            device_id,
+                            access_mode,
+                            profile,
+                            preferred_display_id,
+                            Some(credential),
+                            cx,
+                        ),
+                        None => view.open_connect_password_modal_deferred(
+                            device_id,
+                            device_name,
+                            access_mode,
+                            profile,
+                            preferred_display_id,
+                            None,
+                            cx,
+                        ),
+                    }
+                });
+            })
+            .detach();
+            let _ = window;
+            return;
+        }
+        self.launch_device_session_with_credential(
+            device_id,
+            access_mode,
+            profile,
+            preferred_display_id,
+            None,
+            cx,
+        );
+    }
+
+    /// 提交非本账号设备的无人值守密码并以该凭证发起连接。
+    pub(crate) fn submit_connect_device_password(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ConsoleModal::ConnectDevicePassword {
+            device_id,
+            access_mode,
+            profile,
+            preferred_display_id,
+            ..
+        }) = self.active_modal.clone()
+        else {
+            return;
+        };
+        let credential = self
+            .connect_password_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if credential.is_empty() {
+            self.connect_password_error = Some("请输入对方无人值守密码".to_owned());
+            cx.notify();
+            return;
+        }
+        self.connect_password_input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx);
+        });
+        self.close_modal(cx);
+        self.launch_device_session_with_credential(
+            device_id,
+            access_mode,
+            profile,
+            preferred_display_id,
+            Some(credential),
+            cx,
+        );
+    }
+
+    /// 无 Window 时打开密码弹层（焦点与清空输入在首帧渲染时完成，见 render.rs）。
+    pub(crate) fn open_connect_password_modal_deferred(
+        &mut self,
+        device_id: DeviceId,
+        device_name: String,
+        access_mode: AccessMode,
+        profile: StreamProfile,
+        preferred_display_id: Option<u16>,
+        error: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.connect_password_error = error;
+        self.active_modal = Some(ConsoleModal::ConnectDevicePassword {
+            device_id,
+            device_name,
+            access_mode,
+            profile,
+            preferred_display_id,
+        });
+        self.pending_root_focus = true;
+        cx.notify();
+    }
+
+    /// 鉴权失败回退入口（后台窗口命令触发）：重新弹密码输入并显示失败原因，
+    /// 用户输入新密码连接成功后运行时会更新 Vault 保存值。
+    pub fn prompt_device_password(
+        &mut self,
+        device_id: DeviceId,
+        access_mode: AccessMode,
+        profile: StreamProfile,
+        preferred_display_id: Option<u16>,
+        error: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.session_launching_for = None;
+        let device_name = self
+            .devices
+            .iter()
+            .find(|d| d.id == device_id)
+            .map(|d| d.name.clone())
+            .unwrap_or_else(|| "目标设备".to_owned());
+        self.open_connect_password_modal_deferred(
+            device_id,
+            device_name,
+            access_mode,
+            profile,
+            preferred_display_id,
+            Some(format!("密码不正确或对方已改密，请重新输入。{error}")),
+            cx,
+        );
+    }
+
+    /// 以指定凭证发起设备会话：本账号设备传 `None` 走 TrustedPeerKey 信任直连，
+    /// 非本账号设备传无人值守密码走 UnattendedPassword 鉴权。
+    fn launch_device_session_with_credential(
+        &mut self,
+        device_id: DeviceId,
+        access_mode: AccessMode,
+        profile: StreamProfile,
+        preferred_display_id: Option<u16>,
+        credential: Option<String>,
         cx: &mut Context<Self>,
     ) {
         if self.session_launching_for == Some(device_id) {
@@ -40,7 +214,7 @@ impl MainConsoleView {
         let req = SessionLaunchRequest {
             device_id: Some(device.id),
             target_input: device.endpoint_id.as_str().to_owned(),
-            credential: None,
+            credential,
             access_mode,
             profile,
             preferred_display_id,

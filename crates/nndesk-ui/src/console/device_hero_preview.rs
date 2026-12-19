@@ -286,12 +286,13 @@ fn render_command_cta_cluster(
                     } else {
                         "连接桌面"
                     })
-                    .on_click(cx.listener(move |view, _, _, cx| {
+                    .on_click(cx.listener(move |view, _, window, cx| {
                         view.launch_device_session(
                             device_id,
                             AccessMode::FullControl,
                             profile_connect.clone(),
                             None,
+                            window,
                             cx,
                         );
                     })),
@@ -302,12 +303,13 @@ fn render_command_cta_cluster(
                     .disabled(spec.launching)
                     .icon(IconName::Eye)
                     .label("观看模式")
-                    .on_click(cx.listener(move |view, _, _, cx| {
+                    .on_click(cx.listener(move |view, _, window, cx| {
                         view.launch_device_session(
                             device_id,
                             AccessMode::ViewOnly,
                             profile_view.clone(),
                             None,
+                            window,
                             cx,
                         );
                     })),

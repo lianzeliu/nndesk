@@ -248,6 +248,10 @@ pub struct HostServiceConfigPatch {
     /// 三态：`Unchanged` 省略字段；`Clear` 显式 `null` 清除服务器访问密钥；`Set(key)` 更新密钥。
     #[serde(default, skip_serializing_if = "PatchValue::is_unchanged")]
     pub server_access_key: PatchValue<String>,
+    /// 三态：`Unchanged` 省略字段；`Clear` 显式 `null` 清除服务器地址；`Set(url)` 更新地址
+    /// （供被控服务未登录时发免登录心跳）。
+    #[serde(default, skip_serializing_if = "PatchValue::is_unchanged")]
+    pub server_url: PatchValue<String>,
     /// 三态：`Unchanged` 省略字段；`Clear` 显式 `null` 清空云端会话；`Set(json)` 更新会话。
     #[serde(default, skip_serializing_if = "PatchValue::is_unchanged")]
     pub account_session_json: PatchValue<String>,
