@@ -82,6 +82,8 @@ libc = "0.2"
 libloading = "0.8"
 openh264 = "0.9"
 opus1 = "0.3"
+# WebRTC NetEq 纯 Rust 逐行移植（接收端抗抖动）；early preview 阶段 API 未稳，精确锁定版本防漂移
+neteq = { version = "=1.0.4", default-features = false }
 sonora = "0.3"
 sonora-aec3 = "0.3"
 x11rb = { version = "0.13", features = ["shm", "randr", "xfixes", "xtest"] }

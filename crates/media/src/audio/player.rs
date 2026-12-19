@@ -1,8 +1,7 @@
-//! 主控端与被控端虚拟麦注入共用的小垫 sinc 变比率音频播放器（`CpalAudioPlayer`）：
-//! 1. 内置 `AdaptiveJitterBuffer`（`seq` 有序重排、80ms 目标水位小垫、sinc 变比率吸收时钟差、欠载升档至 250ms）+
-//!    真 Opus 解码器（支持 In-band FEC 与丢包原生 PLC 隐藏）；
-//! 2. 任何缓冲欠载、恢复起播或超限裁剪边界强制执行 **5ms（48kHz 下 240 samples/ch）线性交叉淡入淡出**，
-//!    彻底根除网络抖动噼啪爆音；
+//! 主控端与被控端虚拟麦注入共用的 NetEq 抗抖动音频播放器（`CpalAudioPlayer`）：
+//! 1. 内置 `AdaptiveJitterBuffer`（WebRTC NetEq：相对延迟直方图自适应目标水位、
+//!    最低 80ms，Accelerate/PreemptiveExpand/Expand/Merge 决策）+ 真 Opus 解码器；
+//! 2. 时间伸缩与丢包隐藏的拼接由 NetEq 相关性对齐重叠相加处理，根除网络抖动噼啪爆音；
 //! 3. 实时输出回调无锁旁路投递扬声器真实输出波形至 `AudioRenderReferenceTap`，驱动本地麦克风 WebRTC AEC3；
 //! 4. 支持耳机/蓝牙热插拔自动无缝重建及按设备 ID/名称运行时热切换（保持静音与音量状态不丢失）。
 //!
@@ -43,10 +42,9 @@ use crate::audio::{
 /// 48kHz 到非标准声卡采样率重采样每次拉取的步进帧数（5ms = 240 frames/ch @ 48kHz）。
 const RESAMPLE_PULL_FRAMES_48K: usize = 240;
 
-/// 受互斥锁保护的 sinc 变比率抗抖动解码与固定采样率转换核心。
+/// 受互斥锁保护的 NetEq 抗抖动解码与固定采样率转换核心（解码器所有权在抖动缓冲内）。
 struct PlaybackPipeline {
     jitter: AdaptiveJitterBuffer,
-    decoder: PlayerPacketDecoder,
     resampler: StatefulResampler,
     pull_48k_scratch: Vec<f32>,
     resampled_scratch: Vec<f32>,
@@ -68,8 +66,8 @@ impl PlaybackPipeline {
             jitter: AdaptiveJitterBuffer::new(
                 STREAM_AUDIO_SAMPLE_RATE,
                 usize::from(STREAM_AUDIO_CHANNELS),
+                Box::new(PlayerPacketDecoder::new_stereo()?),
             ),
-            decoder: PlayerPacketDecoder::new_stereo()?,
             resampler: StatefulResampler::new(
                 STREAM_AUDIO_SAMPLE_RATE,
                 usize::from(STREAM_AUDIO_CHANNELS),
@@ -88,10 +86,10 @@ impl PlaybackPipeline {
         })
     }
 
-    /// 推入到达的网络音频包（自动重排、Opus 解码入小垫缓冲，积压超硬上限交叉淡化丢弃）。
+    /// 推入到达的网络音频包（NetEq 包缓冲重排、按决策解码，积压靠 Accelerate 渐进回落）。
     fn push_frame(&mut self, frame: &AudioFrame) -> Result<(), AppError> {
         self.jitter
-            .push_packet(frame.seq, frame.frame_ms, &frame.payload, &mut self.decoder)
+            .push_packet(frame.seq, frame.frame_ms, &frame.payload)
     }
 
     /// 记录一次拉取解码错误：填零保活不变，但累计计数并限频（至多每 5 秒一条）警告，
@@ -114,7 +112,7 @@ impl PlaybackPipeline {
     /// 弹出已对齐到声卡原生采样率与声道的平滑无爆音浮点样本写入 `dst`。
     fn pop_device_samples(&mut self, dst: &mut [f32]) {
         if self.direct_48k_stereo {
-            if let Err(err) = self.jitter.pop_samples(dst, &mut self.decoder) {
+            if let Err(err) = self.jitter.pop_samples(dst) {
                 self.note_decode_error(&err);
                 dst.fill(0.0);
             }
@@ -122,10 +120,7 @@ impl PlaybackPipeline {
         }
 
         while self.device_fifo.len() < dst.len() {
-            if let Err(err) = self
-                .jitter
-                .pop_samples(&mut self.pull_48k_scratch, &mut self.decoder)
-            {
+            if let Err(err) = self.jitter.pop_samples(&mut self.pull_48k_scratch) {
                 self.note_decode_error(&err);
                 self.pull_48k_scratch.fill(0.0);
             }
@@ -331,7 +326,7 @@ fn audio_pull_loop(
     }
 }
 
-/// 基于 `cpal`、真 Opus sinc 变比率 JitterBuffer 与设备热切换监听的固定比率音频播放器。
+/// 基于 `cpal`、真 Opus NetEq JitterBuffer 与设备热切换监听的固定比率音频播放器。
 pub struct CpalAudioPlayer {
     stream: Option<Stream>,
     state: Arc<SharedPlaybackState>,
@@ -487,7 +482,7 @@ impl CpalAudioPlayer {
         self.state.render_callback_frames.load(Ordering::Relaxed)
     }
 
-    /// 返回内部 sinc 变比率抗抖动统计快照（供监控与测试校验）。
+    /// 返回内部 NetEq 抗抖动统计快照（供监控与测试校验）。
     pub fn jitter_stats(&self) -> JitterBufferStats {
         self.state
             .pipeline

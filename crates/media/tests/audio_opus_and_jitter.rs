@@ -1,9 +1,9 @@
-//! 重写版音频管线回归测试：
+//! 音频管线回归测试：
 //! - 系统音频 20ms 帧 / `Application::Audio` / 128kbps CBR / FEC 关闭（opus1 FEC+丢包预期失真），麦克风 10ms；
-//! - 小垫 sinc 变比率（80ms 目标水位、欠载升档至 250ms、稳定慢降，
-//!   慢速学习时钟差后比率近乎恒定；WSOLA 音乐多声部拼接爆音已淘汰）；
-//! - 时钟差 ±1800ppm、抖动、丢包下零硬裁剪、拼接无爆音步进；
-//! - 欠载/恢复/丢弃边界 5ms 交叉淡化无阶跃。
+//! - 接收端 WebRTC NetEq（相对延迟直方图自适应目标、最低 80ms，
+//!   Accelerate/PreemptiveExpand/Expand/Merge 决策）；
+//! - 时钟差 +500/+1800/-1800ppm、多音音乐、重连 backlog 突发、
+//!   WAN 抖动丢包仿真：无大裁剪、无欠载、拼接无爆音步进。
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
@@ -187,251 +187,296 @@ fn sine_packet(idx: u64) -> Vec<u8> {
     pack(&samples)
 }
 
-/// 验证 80ms 小垫起播门控、乱序重排、起播/欠载淡化无阶跃、
-/// 积压超目标+200ms 硬上限丢弃回落且拼接无硬阶跃。
-#[test]
-fn jitter_buffer_small_pad_reorder_declick_and_hard_drop() {
-    let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
-    assert_eq!(jb.declick_fade_frames(), 240);
-    assert_eq!(DECLICK_CROSSFADE_MS, 5);
-    assert_eq!(jb.stats().target_buffer_ms, 80);
-    let mut dec = ExactFloatTestDecoder {
-        channels: 1,
-        last_sample: 0.0,
-    };
-    let dc = dc_packet(0.80);
-    // 3 包（60ms < 80ms）不起播；含一次乱序（104 先于 103 到达）。
-    for seq in [102, 104, 103] {
-        jb.push_packet(seq, 20, &dc, &mut dec).unwrap();
-    }
-    assert!(jb.stats().reordered_packets >= 1);
-    let mut out = vec![0.0_f32; 960];
-    jb.pop_samples(&mut out, &mut dec).unwrap();
-    assert!(out.iter().all(|&x| x == 0.0), "未满 80ms 不起播");
-    jb.push_packet(105, 20, &dc, &mut dec).unwrap();
-    jb.pop_samples(&mut out, &mut dec).unwrap();
-    assert!(out[0] > 0.0 && out[0] < 0.01, "起播淡入 {}", out[0]);
-    assert!((out[239] - 0.80).abs() < 1e-4);
-    let mut stream = vec![0.0_f32; 960 * 10];
-    jb.pop_samples(&mut stream, &mut dec).unwrap();
-    assert!(jb.stats().underrun_events >= 1);
-    assert_eq!(*stream.last().unwrap(), 0.0);
-    let max_step = stream
-        .windows(2)
-        .map(|w| (w[1] - w[0]).abs())
-        .fold(0.0_f32, f32::max);
-    assert!(max_step < 0.01, "起播/欠载最大阶跃 {max_step}");
-    // 欠载升档：目标 80 -> 130ms。
-    assert_eq!(jb.stats().target_buffer_ms, 130);
-
-    // 硬上限：灌入积压超目标+200ms 触发丢弃回落，拼接淡化无硬阶跃。
-    let pos = dc_packet(0.75);
-    let neg = dc_packet(-0.75);
-    for seq in 200..215u32 {
-        jb.push_packet(seq, 20, &pos, &mut dec).unwrap();
-    }
-    for seq in 215..230u32 {
-        jb.push_packet(seq, 20, &neg, &mut dec).unwrap();
-    }
-    assert!(jb.stats().overrun_trim_events >= 1, "超硬上限应丢弃回落");
-    let buffered_ms = jb.buffered_pcm_frames() * 1000 / 48_000;
-    assert!(buffered_ms <= 340, "丢弃后水位回落，实际 {buffered_ms}ms");
-    let mut trimmed = vec![0.0_f32; 960 * 4];
-    jb.pop_samples(&mut trimmed, &mut dec).unwrap();
-    let max_trim_step = trimmed
-        .windows(2)
-        .map(|w| (w[1] - w[0]).abs())
-        .fold(0.0_f32, f32::max);
-    assert!(max_trim_step < 0.02, "丢弃拼接阶跃 {max_trim_step}");
+/// 创建单声道 NetEq 抖动缓冲（直通测试解码器所有权移入）。
+fn make_jb() -> AdaptiveJitterBuffer {
+    AdaptiveJitterBuffer::new(
+        48_000,
+        1,
+        Box::new(ExactFloatTestDecoder {
+            channels: 1,
+            last_sample: 0.0,
+        }),
+    )
 }
 
-/// 验证欠载升档、恢复门控随目标缩放、稳定 10 秒慢降、大缺口跳过。
-#[test]
-fn jitter_buffer_adaptive_target_raise_resume_decay_and_gap_skip() {
-    let dc = dc_packet(0.5);
-    let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
-    let mut dec = ExactFloatTestDecoder {
-        channels: 1,
-        last_sample: 0.0,
-    };
-    for seq in 1..=4u32 {
-        jb.push_packet(seq, 20, &dc, &mut dec).unwrap();
-    }
-    let mut out = vec![0.0_f32; 960 * 10];
-    jb.pop_samples(&mut out, &mut dec).unwrap();
-    assert!(jb.stats().underrun_events >= 1);
-    assert_eq!(jb.stats().target_buffer_ms, 130, "欠载升档 +50ms");
-    // 恢复门控 = 130*3/5=78ms：3 包 60ms 不出声，4 包 80ms 出声。
-    for seq in 100..=102u32 {
-        jb.push_packet(seq, 20, &dc, &mut dec).unwrap();
-    }
-    let mut out2 = vec![0.0_f32; 960];
-    jb.pop_samples(&mut out2, &mut dec).unwrap();
-    assert!(out2.iter().all(|&x| x == 0.0), "恢复未满门控不出声");
-    jb.push_packet(103, 20, &dc, &mut dec).unwrap();
-    jb.pop_samples(&mut out2, &mut dec).unwrap();
-    assert!(out2.iter().any(|&x| x > 0.1), "恢复门控满出声");
-    // 稳定消费 10 秒无欠载慢降一档 130 -> 120。
-    let mut seq = 103u32;
-    for _ in 0..510 {
-        seq += 1;
-        jb.push_packet(seq, 20, &dc, &mut dec).unwrap();
-        jb.pop_samples(&mut out2, &mut dec).unwrap();
-    }
-    assert_eq!(jb.stats().target_buffer_ms, 120, "稳定慢降 -10ms");
-    // 大缺口跳过对齐，不生成 PLC 爆发。
-    let plc_before = jb.stats().plc_concealed_frames;
-    for s in (seq + 100)..=(seq + 110) {
-        jb.push_packet(s, 20, &dc, &mut dec).unwrap();
-    }
-    assert!(jb.stats().gap_skipped_packets >= 90);
-    assert!(jb.stats().plc_concealed_frames - plc_before <= 4);
+/// 六音叠加音乐包（220Hz~7kHz，相位连续）：旧 WSOLA 每约半秒删
+/// 音高周期在此信号上拼接爆音，NetEq 相关性对齐伸缩应无步进。
+fn music_packet(idx: u64) -> Vec<u8> {
+    let freqs = [220.0, 440.0, 660.0, 1320.0, 3520.0, 7040.0];
+    let amps = [0.30, 0.25, 0.20, 0.12, 0.06, 0.03];
+    let samples: Vec<f32> = (0..SYSTEM_FRAME_SAMPLES_PER_CHANNEL as u64)
+        .map(|i| {
+            let t = (idx * SYSTEM_FRAME_SAMPLES_PER_CHANNEL as u64 + i) as f64 / 48_000.0;
+            freqs
+                .iter()
+                .zip(amps.iter())
+                .enumerate()
+                .map(|(k, (f, a))| a * (std::f64::consts::TAU * f * t + 0.3 * k as f64).sin())
+                .sum::<f64>() as f32
+        })
+        .collect();
+    pack(&samples)
 }
 
-/// 稳态等速 60 秒逐样本原样输出（双音含 10kHz），零欠载零裁剪，
-/// 水位稳在 80ms 目标附近——死区内比率恰为 1 无波形调制。
-#[test]
-fn jitter_buffer_steady_state_exact_passthrough() {
-    let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
-    let mut dec = ExactFloatTestDecoder {
-        channels: 1,
-        last_sample: 0.0,
-    };
+/// 仿真结果汇总（断言用）。
+struct SimResult {
+    jb: AdaptiveJitterBuffer,
+    max_step: f32,
+    max_single_trim_ms: u64,
+    max_buffered_ms: usize,
+    final_buffered_ms: usize,
+}
+
+/// 时钟差仿真：生产速率 `rate`（1.0005=+500ppm）持续 `ticks` 个
+/// 20ms tick，`burst_at` 时刻额外突发灌入 10 包（200ms backlog，
+/// 复现重连日志 buffered≈280ms 形态）。逐 tick 记录最大样本步进
+/// 与单次 trim 移除量（旧硬裁剪一次丢 211ms 的反例锁死）。
+fn run_sim(rate: f64, ticks: u64, music: bool, burst_at: Option<u64>) -> SimResult {
+    let mut jb = make_jb();
     let mut seq = 0u32;
     let mut idx = 0u64;
-    for _ in 0..4 {
-        seq += 1;
-        jb.push_packet(seq, 20, &dual_tone_packet(idx), &mut dec)
-            .unwrap();
-        idx += 1;
-    }
-    let mut out = vec![0.0_f32; 960];
-    let mut out_pos = 0u64;
-    let mut max_diff = 0.0_f32;
-    for _ in 0..3000u64 {
-        seq += 1;
-        jb.push_packet(seq, 20, &dual_tone_packet(idx), &mut dec)
-            .unwrap();
-        idx += 1;
-        jb.pop_samples(&mut out, &mut dec).unwrap();
-        let expected = dual_tone_samples(out_pos, 960);
-        for (i, (&got, &want)) in out.iter().zip(expected.iter()).enumerate() {
-            if out_pos + i as u64 >= 240 {
-                max_diff = max_diff.max((got - want).abs());
-            }
+    let packet = |idx: u64| {
+        if music {
+            music_packet(idx)
+        } else {
+            sine_packet(idx)
         }
-        out_pos += 960;
-    }
-    assert!(max_diff < 1e-6, "等速必须逐样本原样输出，最大差 {max_diff}");
-    let st = jb.stats();
-    assert_eq!(st.underrun_events, 0, "稳态不得欠载 {st:?}");
-    assert_eq!(st.overrun_trim_events, 0, "等速不得裁剪 {st:?}");
-    let buffered_ms = jb.buffered_pcm_frames() * 1000 / 48_000;
-    assert!(
-        (60..=110).contains(&buffered_ms),
-        "水位稳在目标附近 {buffered_ms}ms"
-    );
-}
-
-/// 时钟差仿真：生产快/慢 1800ppm 各 3 分钟，sinc 变比率吸收，
-/// 零欠载、零硬裁剪、水位有界、无爆音步进（1kHz 自然步进约 0.105）。
-fn run_clock_skew(rate: f64) -> (AdaptiveJitterBuffer, f32, usize) {
-    let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
-    let mut dec = ExactFloatTestDecoder {
-        channels: 1,
-        last_sample: 0.0,
     };
-    let mut seq = 0u32;
-    let mut idx = 0u64;
     for _ in 0..4 {
         seq += 1;
-        jb.push_packet(seq, 20, &sine_packet(idx), &mut dec)
-            .unwrap();
+        jb.push_packet(seq, 20, &packet(idx)).unwrap();
         idx += 1;
     }
     let mut out = vec![0.0_f32; 960];
     let mut credit = 0.0_f64;
-    let mut max_buffered_ms = 0usize;
+    let mut prev: Option<f32> = None;
     let mut max_step = 0.0_f32;
-    let mut prev = 0.0_f32;
-    for _ in 0..9000 {
+    let mut max_single_trim_ms = 0u64;
+    let mut max_buffered_ms = 0usize;
+    let mut last_dropped = 0u64;
+    for tick in 0..ticks {
         credit += rate;
         while credit >= 1.0 {
             credit -= 1.0;
             seq += 1;
-            jb.push_packet(seq, 20, &sine_packet(idx), &mut dec)
-                .unwrap();
+            jb.push_packet(seq, 20, &packet(idx)).unwrap();
             idx += 1;
         }
-        jb.pop_samples(&mut out, &mut dec).unwrap();
-        for &x in &out {
-            max_step = max_step.max((x - prev).abs());
-            prev = x;
+        if burst_at == Some(tick) {
+            for _ in 0..10 {
+                seq += 1;
+                jb.push_packet(seq, 20, &packet(idx)).unwrap();
+                idx += 1;
+            }
+            max_buffered_ms = max_buffered_ms.max(jb.buffered_pcm_frames() * 1000 / 48_000);
         }
+        jb.pop_samples(&mut out).unwrap();
+        if tick > 2 {
+            for &x in &out {
+                if let Some(p) = prev {
+                    max_step = max_step.max((x - p).abs());
+                }
+                prev = Some(x);
+            }
+        } else {
+            prev = out.last().copied();
+        }
+        let dropped = jb.stats().overrun_trim_dropped_frames;
+        max_single_trim_ms = max_single_trim_ms.max((dropped - last_dropped) * 1000 / 48_000);
+        last_dropped = dropped;
         max_buffered_ms = max_buffered_ms.max(jb.buffered_pcm_frames() * 1000 / 48_000);
     }
-    (jb, max_step, max_buffered_ms)
+    let final_buffered_ms = jb.buffered_pcm_frames() * 1000 / 48_000;
+    SimResult {
+        jb,
+        max_step,
+        max_single_trim_ms,
+        max_buffered_ms,
+        final_buffered_ms,
+    }
 }
 
+/// 验证首包前填零、乱序重排后正常出声、目标水位下限 80ms。
 #[test]
-fn jitter_buffer_clock_skew_plus_1800ppm_sinc_ratio() {
-    let (jb, max_step, max_buffered_ms) = run_clock_skew(1.0018);
-    let st = jb.stats();
-    assert_eq!(st.underrun_events, 0, "零欠载 {st:?}");
-    assert_eq!(st.overrun_trim_events, 0, "零硬裁剪 {st:?}");
-    assert!(max_buffered_ms < 160, "水位峰值受控 {max_buffered_ms}ms");
-    assert!(max_step < 0.16, "sinc 变比率无爆音步进 {max_step}");
+fn jitter_buffer_startup_silence_and_reorder() {
+    let mut jb = make_jb();
+    assert_eq!(jb.declick_fade_frames(), 240);
+    assert_eq!(DECLICK_CROSSFADE_MS, 5);
+    let mut out = vec![1.0_f32; 960];
+    jb.pop_samples(&mut out).unwrap();
+    assert!(out.iter().all(|&x| x == 0.0), "首包前填零");
+    assert_eq!(jb.stats().underrun_events, 0, "首包前不计欠载");
+    // 乱序到达（104 先于 103），NetEq 包缓冲重排后出声。
+    for (seq, idx) in [(102u32, 0u64), (104, 2), (103, 1), (105, 3), (106, 4)] {
+        jb.push_packet(seq, 20, &sine_packet(idx)).unwrap();
+    }
+    assert!(jb.stats().reordered_packets >= 1);
+    jb.pop_samples(&mut out).unwrap();
+    assert!(out.iter().any(|&x| x.abs() > 0.1), "重排后正常出声");
     assert!(
-        (800..=3000).contains(&st.drift_adjust_ppm),
-        "学习时钟差约 +1800ppm，实际 {}",
-        st.drift_adjust_ppm
+        jb.stats().target_buffer_ms >= 80,
+        "目标水位下限 80ms，实际 {}",
+        jb.stats().target_buffer_ms
     );
 }
 
+/// 等速稳态 60 秒双音：零欠载、水位稳在目标附近、无爆音步进
+/// （NetEq Normal 路径 i16 直通，步进不超过自然步进量级）。
 #[test]
-fn jitter_buffer_clock_skew_minus_1800ppm_sinc_ratio() {
-    let (jb, max_step, max_buffered_ms) = run_clock_skew(0.9982);
-    let st = jb.stats();
-    assert_eq!(st.underrun_events, 0, "减速消费防欠载 {st:?}");
-    assert_eq!(st.overrun_trim_events, 0, "零硬裁剪 {st:?}");
-    assert!(max_buffered_ms < 160, "水位峰值受控 {max_buffered_ms}ms");
-    assert!(max_step < 0.16, "sinc 变比率无爆音步进 {max_step}");
-    assert!(
-        (-3000..=-800).contains(&st.drift_adjust_ppm),
-        "学习时钟差约 -1800ppm，实际 {}",
-        st.drift_adjust_ppm
-    );
-}
-
-/// 广域网抖动+丢包仿真：到达间隔抖动 ±60ms、每 97 包丢 1 包，
-/// 自适应升档后零硬裁剪、拼接无爆音步进、目标水位升至 150~250ms。
-#[test]
-fn jitter_buffer_wan_jitter_and_loss_adaptive() {
-    let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
-    let mut dec = ExactFloatTestDecoder {
-        channels: 1,
-        last_sample: 0.0,
-    };
+fn jitter_buffer_steady_state_no_underrun() {
+    let mut jb = make_jb();
     let mut seq = 0u32;
     let mut idx = 0u64;
     for _ in 0..4 {
         seq += 1;
-        jb.push_packet(seq, 20, &sine_packet(idx), &mut dec)
-            .unwrap();
+        jb.push_packet(seq, 20, &dual_tone_packet(idx)).unwrap();
+        idx += 1;
+    }
+    let mut out = vec![0.0_f32; 960];
+    let mut prev: Option<f32> = None;
+    let mut max_step = 0.0_f32;
+    for tick in 0..3000u64 {
+        seq += 1;
+        jb.push_packet(seq, 20, &dual_tone_packet(idx)).unwrap();
+        idx += 1;
+        jb.pop_samples(&mut out).unwrap();
+        if tick > 2 {
+            for &x in &out {
+                if let Some(p) = prev {
+                    max_step = max_step.max((x - p).abs());
+                }
+                prev = Some(x);
+            }
+        } else {
+            prev = out.last().copied();
+        }
+    }
+    let st = jb.stats();
+    assert_eq!(st.underrun_events, 0, "稳态不得欠载 {st:?}");
+    // 双音自然最大步进约 0.39（10kHz 分量主导），拼接步进不应超出。
+    assert!(max_step < 0.45, "稳态无爆音步进 {max_step}");
+    let buffered_ms = jb.buffered_pcm_frames() * 1000 / 48_000;
+    assert!(
+        (40..=160).contains(&buffered_ms),
+        "水位稳在目标附近 {buffered_ms}ms"
+    );
+    let _ = dual_tone_samples(0, 1);
+}
+
+/// +500ppm 多音音乐 90 秒（真机第一会话形态）：Accelerate 偶发
+/// 吸收时钟差，零欠载、单次 trim 不超过 20ms、无拼接步进、
+/// drift 窗口估计不过冲（旧 sinc 阶跃过冲约 1900ppm）。
+#[test]
+fn jitter_buffer_clock_skew_plus_500ppm_music() {
+    let r = run_sim(1.0005, 4500, true, None);
+    let st = r.jb.stats();
+    assert_eq!(st.underrun_events, 0, "零欠载 {st:?}");
+    assert_eq!(st.late_dropped_packets, 0, "零丢弃 {st:?}");
+    assert!(
+        r.max_single_trim_ms <= 20,
+        "单次 trim 不大裁，实际 {}ms",
+        r.max_single_trim_ms
+    );
+    assert!(r.max_step < 0.16, "多音拼接无爆音步进 {}", r.max_step);
+    assert!(
+        (40..=160).contains(&r.final_buffered_ms),
+        "水位回落目标附近 {}ms",
+        r.final_buffered_ms
+    );
+    assert!(
+        (0..=1200).contains(&st.drift_adjust_ppm),
+        "drift 估计不过冲，实际 {}ppm",
+        st.drift_adjust_ppm
+    );
+}
+
+/// +1800ppm 多音音乐 90 秒：Accelerate 频率自适应提高仍零欠载、
+/// 无大裁剪、无拼接步进。
+#[test]
+fn jitter_buffer_clock_skew_plus_1800ppm_music() {
+    let r = run_sim(1.0018, 4500, true, None);
+    let st = r.jb.stats();
+    assert_eq!(st.underrun_events, 0, "零欠载 {st:?}");
+    assert_eq!(st.late_dropped_packets, 0, "零丢弃 {st:?}");
+    assert!(
+        r.max_single_trim_ms <= 20,
+        "单次 trim 不大裁，实际 {}ms",
+        r.max_single_trim_ms
+    );
+    assert!(r.max_step < 0.16, "多音拼接无爆音步进 {}", r.max_step);
+    assert!(
+        r.final_buffered_ms <= 200,
+        "水位受控 {}ms",
+        r.final_buffered_ms
+    );
+}
+
+/// -1800ppm（生产慢）90 秒：PreemptiveExpand 拉长防欠载，
+/// 零中断、无爆音步进。
+#[test]
+fn jitter_buffer_clock_skew_minus_1800ppm() {
+    let r = run_sim(0.9982, 4500, false, None);
+    let st = r.jb.stats();
+    assert_eq!(st.underrun_events, 0, "减速生产防欠载 {st:?}");
+    assert!(r.max_step < 0.16, "扩展拼接无爆音步进 {}", r.max_step);
+    assert!(
+        r.final_buffered_ms <= 200,
+        "水位受控 {}ms",
+        r.final_buffered_ms
+    );
+}
+
+/// 重连 backlog 突发（日志形态）：稳态 5 秒后突发灌入 200ms，
+/// buffered 冲到约 280ms，+500ppm 真时钟差。断言无单次大裁剪
+/// （旧版硬裁 211ms）、无欠载、无丢弃、水位最终回落目标附近、
+/// 多音无拼接步进。
+#[test]
+fn jitter_buffer_reconnect_backlog_burst_no_hard_trim() {
+    let r = run_sim(1.0005, 3000, true, Some(250));
+    let st = r.jb.stats();
+    assert!(
+        r.max_buffered_ms >= 240,
+        "突发应冲高水位，峰值 {}ms",
+        r.max_buffered_ms
+    );
+    assert_eq!(st.underrun_events, 0, "突发后不欠载 {st:?}");
+    assert_eq!(st.late_dropped_packets, 0, "突发不丢弃 {st:?}");
+    assert!(
+        r.max_single_trim_ms <= 20,
+        "无单次大裁剪，实际 {}ms",
+        r.max_single_trim_ms
+    );
+    assert!(r.max_step < 0.16, "多音拼接无爆音步进 {}", r.max_step);
+    assert!(
+        r.final_buffered_ms <= 160,
+        "水位最终回落 {}ms",
+        r.final_buffered_ms
+    );
+}
+
+/// 广域网抖动+丢包仿真：到达延迟 0~120ms、每 97 包丢 1 包，
+/// 直方图目标自适应升档，Expand/Merge 隐藏丢包，无爆音步进。
+#[test]
+fn jitter_buffer_wan_jitter_and_loss_adaptive() {
+    let mut jb = make_jb();
+    let mut seq = 0u32;
+    let mut idx = 0u64;
+    for _ in 0..4 {
+        seq += 1;
+        jb.push_packet(seq, 20, &sine_packet(idx)).unwrap();
         idx += 1;
     }
     let mut out = vec![0.0_f32; 960];
     let mut pending: Vec<(u64, u32, u64)> = Vec::new();
     let mut max_step = 0.0_f32;
-    let mut prev = 0.0_f32;
-    // 确定性伪随机抖动 0~6 tick（0~120ms 延迟），丢包率约 1%。
+    let mut prev: Option<f32> = None;
     let mut rng = 0x1234_5678u64;
-    for tick in 0..6000u64 {
+    for tick in 0..3000u64 {
         rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
         let delay = (rng >> 33) % 7;
         seq += 1;
         idx += 1;
-        if seq % 97 != 0 {
+        if !seq.is_multiple_of(97) {
             pending.push((tick + delay, seq, idx - 1));
         }
         let mut ready: Vec<(u32, u64)> = Vec::new();
@@ -445,123 +490,109 @@ fn jitter_buffer_wan_jitter_and_loss_adaptive() {
         });
         ready.sort_unstable();
         for (s, i) in ready {
-            jb.push_packet(s, 20, &sine_packet(i), &mut dec).unwrap();
+            jb.push_packet(s, 20, &sine_packet(i)).unwrap();
         }
-        jb.pop_samples(&mut out, &mut dec).unwrap();
-        for &x in &out {
-            max_step = max_step.max((x - prev).abs());
-            prev = x;
+        jb.pop_samples(&mut out).unwrap();
+        if tick > 2 {
+            for &x in &out {
+                if let Some(p) = prev {
+                    max_step = max_step.max((x - p).abs());
+                }
+                prev = Some(x);
+            }
+        } else {
+            prev = out.last().copied();
         }
     }
     let st = jb.stats();
-    assert_eq!(st.overrun_trim_events, 0, "抖动下零硬裁剪 {st:?}");
     assert!(max_step < 0.20, "抖动/PLC 拼接无爆音步进 {max_step}");
     assert!(
         st.target_buffer_ms >= 80,
-        "目标水位不低于初始小垫，目标 {}ms",
+        "目标水位不低于下限，实际 {}ms",
         st.target_buffer_ms
     );
-    assert!(st.plc_concealed_frames >= 1, "丢包应 PLC 隐藏 {st:?}");
+    assert!(st.plc_concealed_frames >= 1, "丢包应 Expand 隐藏 {st:?}");
 }
 
-/// 初始灌入对齐：连接瞬间整批 backlog 只保留最新目标水位，
-/// 起播前静默丢弃不计裁剪事件。
+/// 初始整批 backlog（50 包=1 秒）：不丢弃、不崩溃，持续播放后
+/// Accelerate 渐进回落到目标附近。
 #[test]
-fn jitter_buffer_initial_burst_aligns_without_trim_events() {
-    let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
-    let mut dec = ExactFloatTestDecoder {
-        channels: 1,
-        last_sample: 0.0,
-    };
+fn jitter_buffer_initial_burst_drains_gradually() {
+    let mut jb = make_jb();
     let dc = dc_packet(0.5);
     for seq in 1..=50u32 {
-        jb.push_packet(seq, 20, &dc, &mut dec).unwrap();
+        jb.push_packet(seq, 20, &dc).unwrap();
     }
-    let buffered_ms = jb.buffered_pcm_frames() * 1000 / 48_000;
-    assert!(
-        buffered_ms <= 200,
-        "初始 backlog 对齐受控，实际 {buffered_ms}ms"
-    );
-    assert_eq!(jb.stats().overrun_trim_events, 0, "起播前不计裁剪");
+    assert_eq!(jb.stats().late_dropped_packets, 0, "初始 backlog 不丢弃");
     let mut out = vec![0.0_f32; 960];
-    jb.pop_samples(&mut out, &mut dec).unwrap();
-    assert!(out.iter().any(|&x| x > 0.1), "对齐后正常起播");
-    assert_eq!(jb.stats().overrun_trim_events, 0);
+    let mut seq = 50u32;
+    for _ in 0..1500 {
+        seq += 1;
+        jb.push_packet(seq, 20, &dc).unwrap();
+        jb.pop_samples(&mut out).unwrap();
+    }
+    assert!(out.iter().any(|&x| x > 0.1), "持续出声");
+    let buffered_ms = jb.buffered_pcm_frames() * 1000 / 48_000;
+    assert!(buffered_ms <= 200, "水位渐进回落，实际 {buffered_ms}ms");
 }
 
-/// 音乐多声部时钟差仿真：六音叠加（220Hz~7kHz）+ 生产快 1800ppm
-/// 跑 3 分钟，sinc 变比率吸收。WSOLA 在此信号上每约半秒删一个
-/// 音高周期、拼接相位无法同时对齐各声部（离线 SNR 约 -3dB）；
-/// sinc 连续取样离线 SNR 约 81dB。此处断言零欠载零裁剪、
-/// 最大步进不超自然步进量级、末段 RMS 稳定无周期性拼接跌落。
+/// 序号不连续（重连重置 / 长断流跳号）：flush 重锚定后继续出声，
+/// 跳号计入 gap_skipped，不做秒级 Expand。
 #[test]
-fn jitter_buffer_music_multitone_skew_sinc_no_splice_crackle() {
-    fn music_packet(idx: u64) -> Vec<u8> {
-        let freqs = [220.0, 440.0, 660.0, 1320.0, 3520.0, 7040.0];
-        let amps = [0.30, 0.25, 0.20, 0.12, 0.06, 0.03];
-        let samples: Vec<f32> = (0..SYSTEM_FRAME_SAMPLES_PER_CHANNEL as u64)
-            .map(|i| {
-                let t = (idx * SYSTEM_FRAME_SAMPLES_PER_CHANNEL as u64 + i) as f64 / 48_000.0;
-                freqs
-                    .iter()
-                    .zip(amps.iter())
-                    .enumerate()
-                    .map(|(k, (f, a))| a * (std::f64::consts::TAU * f * t + 0.3 * k as f64).sin())
-                    .sum::<f64>() as f32
-            })
-            .collect();
-        pack(&samples)
-    }
-    let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
-    let mut dec = ExactFloatTestDecoder {
-        channels: 1,
-        last_sample: 0.0,
-    };
-    let mut seq = 0u32;
-    let mut idx = 0u64;
-    for _ in 0..4 {
-        seq += 1;
-        jb.push_packet(seq, 20, &music_packet(idx), &mut dec)
-            .unwrap();
-        idx += 1;
-    }
+fn jitter_buffer_seq_discontinuity_reanchors() {
+    let mut jb = make_jb();
     let mut out = vec![0.0_f32; 960];
-    let mut credit = 0.0_f64;
-    let mut max_step = 0.0_f32;
-    let mut prev = 0.0_f32;
-    let mut tail_rms_min = f32::MAX;
-    let mut tail_rms_max = 0.0_f32;
-    for tick in 0..9000u64 {
-        credit += 1.0018;
-        while credit >= 1.0 {
-            credit -= 1.0;
-            seq += 1;
-            jb.push_packet(seq, 20, &music_packet(idx), &mut dec)
+    for seq in 1000..1010u32 {
+        jb.push_packet(seq, 20, &sine_packet(u64::from(seq)))
+            .unwrap();
+        jb.pop_samples(&mut out).unwrap();
+    }
+    // 长断流：序号跳 +1000。
+    for seq in 2010..2020u32 {
+        jb.push_packet(seq, 20, &sine_packet(u64::from(seq)))
+            .unwrap();
+        jb.pop_samples(&mut out).unwrap();
+    }
+    assert!(jb.stats().gap_skipped_packets >= 900, "跳号计数");
+    assert!(out.iter().any(|&x| x.abs() > 0.1), "跳号后继续出声");
+    // 重连重置：序号回到 1。
+    for seq in 1..11u32 {
+        jb.push_packet(seq, 20, &sine_packet(u64::from(seq) + 5000))
+            .unwrap();
+        jb.pop_samples(&mut out).unwrap();
+    }
+    assert!(out.iter().any(|&x| x.abs() > 0.1), "重置后继续出声");
+}
+
+/// 诊断落盘：`NNDESK_AUDIO_DUMP_WAV=<路径>` 时解码 PCM 写入 WAV，
+/// 析构后文件头合法且数据区非空。
+#[test]
+fn jitter_buffer_audio_dump_wav_env() {
+    let path =
+        std::env::temp_dir().join(format!("nndesk-audio-dump-test-{}.wav", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    // SAFETY: 测试进程内临时设置，结束即移除；并发构造的抖动缓冲
+    // 至多把诊断 PCM 追加进同一临时文件，不影响断言。
+    unsafe { std::env::set_var("NNDESK_AUDIO_DUMP_WAV", &path) };
+    {
+        let mut jb = make_jb();
+        let mut out = vec![0.0_f32; 960];
+        for seq in 1..=120u32 {
+            jb.push_packet(seq, 20, &sine_packet(u64::from(seq)))
                 .unwrap();
-            idx += 1;
-        }
-        jb.pop_samples(&mut out, &mut dec).unwrap();
-        if tick >= 6000 {
-            for &x in &out {
-                max_step = max_step.max((x - prev).abs());
-                prev = x;
-            }
-            let rms = compute_rms(&out);
-            tail_rms_min = tail_rms_min.min(rms);
-            tail_rms_max = tail_rms_max.max(rms);
+            jb.pop_samples(&mut out).unwrap();
         }
     }
-    let st = jb.stats();
-    assert_eq!(st.underrun_events, 0, "零欠载 {st:?}");
-    assert_eq!(st.overrun_trim_events, 0, "零硬裁剪 {st:?}");
-    assert!(max_step < 0.20, "无拼接爆音步进 {max_step}");
+    unsafe { std::env::remove_var("NNDESK_AUDIO_DUMP_WAV") };
+    let bytes = std::fs::read(&path).expect("落盘文件应存在");
+    let _ = std::fs::remove_file(&path);
     assert!(
-        tail_rms_min > 0.20 && tail_rms_max < 0.45,
-        "末段 RMS 稳定 {tail_rms_min}~{tail_rms_max}"
+        bytes.len() > 44,
+        "WAV 数据区非空，实际 {} 字节",
+        bytes.len()
     );
-    assert!(
-        (800..=3000).contains(&st.drift_adjust_ppm),
-        "学习时钟差约 +1800ppm，实际 {}",
-        st.drift_adjust_ppm
-    );
+    assert_eq!(&bytes[0..4], b"RIFF");
+    assert_eq!(&bytes[8..12], b"WAVE");
+    let data_len = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) as usize;
+    assert!(data_len > 0 && 44 + data_len <= bytes.len(), "头尺寸回填");
 }
