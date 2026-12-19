@@ -81,7 +81,7 @@ pub struct HostCloudSyncManager {
     /// 串行化有效访问策略重算与对 `orchestrator` 的发布，避免乱序覆盖。
     policy_apply_lock: Mutex<()>,
     heartbeat_cancel: AsyncMutex<Option<CancellationToken>>,
-    /// 桌面端下发的自建服务器地址（未登录免登录心跳用）；默认预填自建服务器，
+    /// 自建服务器地址（未登录免登录心跳用）；启动时从服务偏好加载，
     /// 服务单独重启、桌面未打开时也能立即发免登录心跳，不等桌面下发。
     server_url: Mutex<Option<String>>,
     /// 免登录心跳立即触发信号：服务器地址热更新后不等下一个 30s 周期。
@@ -118,10 +118,39 @@ impl HostCloudSyncManager {
         allow_same_account: bool,
         device_name: String,
     ) -> Result<Arc<Self>, String> {
+        Self::new_with_server_config(
+            runtime_handle,
+            vault,
+            endpoint,
+            orchestrator,
+            initial_policy,
+            allow_same_account,
+            device_name,
+            Some(DEFAULT_SERVER_URL.to_owned()),
+            None,
+        )
+    }
+
+    /// 构造云端同步器并在免登录心跳任务启动前注入持久化的服务器地址与访问密钥，
+    /// 避免服务单独重启后首轮心跳/云同步因缺少 `X-Access-Key` 被服务端拒绝。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_server_config(
+        runtime_handle: tokio::runtime::Handle,
+        vault: Arc<EncryptedSecretVault>,
+        endpoint: Arc<IrohTransportEndpoint>,
+        orchestrator: Arc<HostSessionOrchestrator>,
+        initial_policy: AccessPolicy,
+        allow_same_account: bool,
+        device_name: String,
+        server_url: Option<String>,
+        server_access_key: Option<String>,
+    ) -> Result<Arc<Self>, String> {
         let clean_name = resolve_effective_device_name(&device_name);
         orchestrator.update_host_name(&clean_name);
+        let api = ServerApiClient::new()?;
+        api.set_access_key(server_access_key.as_deref());
         let mgr = Arc::new(Self {
-            api: ServerApiClient::new()?,
+            api,
             runtime_handle,
             vault,
             endpoint,
@@ -134,7 +163,11 @@ impl HostCloudSyncManager {
             session_op_lock: AsyncMutex::new(()),
             policy_apply_lock: Mutex::new(()),
             heartbeat_cancel: AsyncMutex::new(None),
-            server_url: Mutex::new(Some(DEFAULT_SERVER_URL.to_owned())),
+            server_url: Mutex::new(
+                server_url
+                    .map(|url| url.trim().to_owned())
+                    .filter(|url| !url.is_empty()),
+            ),
             unauth_heartbeat_notify: Arc::new(Notify::new()),
             coalesced_sync: Mutex::new(CoalescedCloudSync::default()),
             session_generation: AtomicU64::new(0),

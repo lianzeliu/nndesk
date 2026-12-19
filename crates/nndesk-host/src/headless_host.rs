@@ -343,6 +343,8 @@ impl HeadlessHostRuntime {
             EndpointConfig::default()
                 .with_secret_key(*seed)
                 .with_relay_policy(settings.relay_policy.clone())
+                // 服务启动即带持久化访问密钥绑定中继，避免桌面未打开时 relay 鉴权被拒。
+                .with_relay_auth_token(persisted_prefs.server_access_key.clone())
                 .with_custom_relay_hint(startup_relay_hint)
                 .with_mdns(false)
                 // 系统服务控制面管道需在 ~1s 内就绪供桌面端接管，中继在后台持续异步重连，不在此长时间阻塞。
@@ -468,7 +470,7 @@ impl HeadlessHostRuntime {
             encoder_override: config.encoder_override.clone(),
         };
 
-        let cloud_sync = match HostCloudSyncManager::new(
+        let cloud_sync = match HostCloudSyncManager::new_with_server_config(
             runtime.clone(),
             Arc::clone(&vault),
             Arc::clone(&endpoint),
@@ -476,6 +478,8 @@ impl HeadlessHostRuntime {
             settings.access_policy.clone(),
             persisted_prefs.allow_same_account,
             settings.device_name.clone(),
+            persisted_prefs.server_url.clone(),
+            persisted_prefs.server_access_key.clone(),
         ) {
             Ok(mgr) => Some(mgr),
             Err(err) => {

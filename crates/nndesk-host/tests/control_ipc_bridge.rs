@@ -196,6 +196,10 @@ async fn control_ipc_preserves_security_prefs_across_partial_patches_and_cold_re
                 b"strict-pass-42",
             )),
             preferred_virtual_display: nndesk_infrastructure::PatchValue::Set("mtt_vdd".to_owned()),
+            server_url: nndesk_infrastructure::PatchValue::Set("http://127.0.0.1:21116".to_owned()),
+            server_access_key: nndesk_infrastructure::PatchValue::Set(
+                "persisted-access-key".to_owned(),
+            ),
             hardware_codec_enabled: Some(false),
             keep_virtual_displays_on_disconnect: Some(true),
             ..HostServiceConfigPatch::default()
@@ -233,6 +237,16 @@ async fn control_ipc_preserves_security_prefs_across_partial_patches_and_cold_re
     assert!(
         saved_prefs.keep_virtual_displays_on_disconnect,
         "部分配置补丁不得将已落盘的 keep_virtual_displays_on_disconnect = true 覆写回 false"
+    );
+    assert_eq!(
+        saved_prefs.server_url.as_deref(),
+        Some("http://127.0.0.1:21116"),
+        "桌面下发的服务器地址必须持久化到服务偏好"
+    );
+    assert_eq!(
+        saved_prefs.server_access_key.as_deref(),
+        Some("persisted-access-key"),
+        "桌面下发的访问密钥必须持久化到服务偏好且不被增量补丁冲掉"
     );
 
     host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
@@ -887,6 +901,7 @@ async fn update_config_serializes_concurrent_versioned_writes_and_prevents_parti
         unattended_secret_b64: nndesk_infrastructure::PatchValue::Set(secret_b64),
         account_session_json: nndesk_infrastructure::PatchValue::Clear,
         server_access_key: nndesk_infrastructure::PatchValue::Clear,
+        server_url: nndesk_infrastructure::PatchValue::Clear,
         preferred_virtual_display: nndesk_infrastructure::PatchValue::Clear,
         preferred_virtual_audio: nndesk_infrastructure::PatchValue::Clear,
         hardware_codec_enabled: Some(false),
@@ -1023,6 +1038,7 @@ async fn signed_in_cloud_sync_does_not_block_ipc_when_cloud_http_hangs() {
         unattended_secret_b64: nndesk_infrastructure::PatchValue::Clear,
         account_session_json: nndesk_infrastructure::PatchValue::Set(session_json.clone()),
         server_access_key: nndesk_infrastructure::PatchValue::Unchanged,
+        server_url: nndesk_infrastructure::PatchValue::Clear,
         preferred_virtual_display: nndesk_infrastructure::PatchValue::Clear,
         preferred_virtual_audio: nndesk_infrastructure::PatchValue::Clear,
         hardware_codec_enabled: Some(false),
@@ -1346,6 +1362,7 @@ async fn uninstall_cleanup_resets_persisted_config_revision_so_reinstall_rev1_ad
         )),
         account_session_json: nndesk_infrastructure::PatchValue::Clear,
         server_access_key: nndesk_infrastructure::PatchValue::Clear,
+        server_url: nndesk_infrastructure::PatchValue::Clear,
         preferred_virtual_display: nndesk_infrastructure::PatchValue::Clear,
         preferred_virtual_audio: nndesk_infrastructure::PatchValue::Clear,
         hardware_codec_enabled: Some(true),
@@ -1466,6 +1483,7 @@ async fn update_config_rejects_invalid_relay_policy_before_persisting_or_bumping
                 unattended_secret_b64: nndesk_infrastructure::PatchValue::Clear,
                 account_session_json: nndesk_infrastructure::PatchValue::Clear,
                 server_access_key: nndesk_infrastructure::PatchValue::Clear,
+                server_url: nndesk_infrastructure::PatchValue::Clear,
                 preferred_virtual_display: nndesk_infrastructure::PatchValue::Clear,
                 preferred_virtual_audio: nndesk_infrastructure::PatchValue::Clear,
                 hardware_codec_enabled: Some(true),
@@ -1529,6 +1547,7 @@ async fn relay_policy_switch_acks_within_ipc_budget_without_blocking_on_old_endp
                 unattended_secret_b64: nndesk_infrastructure::PatchValue::Clear,
                 account_session_json: nndesk_infrastructure::PatchValue::Clear,
                 server_access_key: nndesk_infrastructure::PatchValue::Clear,
+                server_url: nndesk_infrastructure::PatchValue::Clear,
                 preferred_virtual_display: nndesk_infrastructure::PatchValue::Clear,
                 preferred_virtual_audio: nndesk_infrastructure::PatchValue::Clear,
                 hardware_codec_enabled: Some(false),

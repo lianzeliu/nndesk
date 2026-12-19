@@ -1,7 +1,8 @@
 //! 无头/系统服务被控端运行时安全与驱动偏好持久化（`host_runtime_prefs.json`）：
 //! 负责将不在 `settings.toml` 中的关键安全开关（`assist_auth_mode`、`allow_file_transfer`、
-//! `allow_same_account`）与首选虚拟外设驱动偏好原子持久化于 `%ProgramData%\nnDesk\host`，
-//! 确保 `AdoptAndSync` 重启或远端电脑重启停留在锁屏界面时全部安全策略 100% 保留不回退。
+//! `allow_same_account`）、自建服务器地址/访问密钥与首选虚拟外设驱动偏好原子持久化于服务数据目录，
+//! 确保 `AdoptAndSync` 重启、服务单独重启或远端电脑重启停留在锁屏界面时，
+//! 安全策略与服务器鉴权配置 100% 保留不回退（访问密钥沿用现有明文配置方式，不做加密存储）。
 //!
 //! @author kongweiguang
 
@@ -10,7 +11,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use nndesk_application::AssistAuthMode;
+use nndesk_application::{AssistAuthMode, ports::transport::DEFAULT_SERVER_URL};
 use nndesk_infrastructure::HostAssistAuthModeDto;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -67,8 +68,20 @@ fn default_true() -> bool {
     true
 }
 
+fn default_server_url() -> Option<String> {
+    Some(DEFAULT_SERVER_URL.to_owned())
+}
+
+/// 规范化可选文本配置：去首尾空白，空白折叠为 `None`。
+pub fn normalize_optional_text(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
 /// 持久化于服务数据目录的安全策略与外设驱动偏好快照。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HostRuntimePrefs {
     #[serde(default)]
     pub assist_auth_mode: Option<HostAssistAuthModeDto>,
@@ -84,6 +97,14 @@ pub struct HostRuntimePrefs {
     pub hardware_codec_enabled: bool,
     #[serde(default)]
     pub keep_virtual_displays_on_disconnect: bool,
+    /// 桌面端下发的自建服务器地址；旧偏好文件缺字段时回退默认自建服务器，
+    /// 桌面端显式清空后保存为 `null`，服务重启后不再发送免登录心跳。
+    #[serde(default = "default_server_url")]
+    pub server_url: Option<String>,
+    /// 桌面端下发的自建服务器访问密钥（明文，沿用桌面端现有存储方式）；
+    /// 服务启动时注入云同步 API 的 `X-Access-Key` 与中继 `auth_token`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_access_key: Option<String>,
     /// 最近一次完整配置同步已确认的单调修订号，重启后仍用于拒绝旧请求。
     #[serde(default)]
     pub config_revision: u64,
@@ -99,8 +120,33 @@ impl Default for HostRuntimePrefs {
             preferred_virtual_audio: None,
             hardware_codec_enabled: true,
             keep_virtual_displays_on_disconnect: false,
+            server_url: default_server_url(),
+            server_access_key: None,
             config_revision: 0,
         }
+    }
+}
+
+impl std::fmt::Debug for HostRuntimePrefs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostRuntimePrefs")
+            .field("assist_auth_mode", &self.assist_auth_mode)
+            .field("allow_file_transfer", &self.allow_file_transfer)
+            .field("allow_same_account", &self.allow_same_account)
+            .field("preferred_virtual_display", &self.preferred_virtual_display)
+            .field("preferred_virtual_audio", &self.preferred_virtual_audio)
+            .field("hardware_codec_enabled", &self.hardware_codec_enabled)
+            .field(
+                "keep_virtual_displays_on_disconnect",
+                &self.keep_virtual_displays_on_disconnect,
+            )
+            .field("server_url", &self.server_url)
+            .field(
+                "server_access_key_configured",
+                &self.server_access_key.is_some(),
+            )
+            .field("config_revision", &self.config_revision)
+            .finish()
     }
 }
 
@@ -117,7 +163,12 @@ impl HostRuntimePrefs {
             return Self::default();
         };
         match serde_json::from_str::<Self>(&raw) {
-            Ok(prefs) => prefs,
+            Ok(mut prefs) => {
+                prefs.server_url = normalize_optional_text(prefs.server_url.as_deref());
+                prefs.server_access_key =
+                    normalize_optional_text(prefs.server_access_key.as_deref());
+                prefs
+            }
             Err(err) => {
                 warn!(path = %path.display(), "解析服务运行时偏好文件失败，使用默认值：{err}");
                 Self::default()
@@ -171,5 +222,57 @@ pub fn map_app_auth_mode_to_dto(mode: AssistAuthMode) -> HostAssistAuthModeDto {
         AssistAuthMode::TempPinOnly => HostAssistAuthModeDto::PinOnly,
         AssistAuthMode::UnattendedOnly => HostAssistAuthModeDto::UnattendedOnly,
         AssistAuthMode::Both => HostAssistAuthModeDto::Both,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_access_key_roundtrips_and_debug_redacts_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prefs = HostRuntimePrefs {
+            server_url: Some("http://127.0.0.1:21116".to_owned()),
+            server_access_key: Some("test-access-key".to_owned()),
+            ..HostRuntimePrefs::default()
+        };
+        prefs.save_atomic(dir.path()).expect("save prefs");
+
+        let loaded = HostRuntimePrefs::load_from_root(dir.path());
+        assert_eq!(loaded.server_url.as_deref(), Some("http://127.0.0.1:21116"));
+        assert_eq!(loaded.server_access_key.as_deref(), Some("test-access-key"));
+        let debug = format!("{loaded:?}");
+        assert!(debug.contains("server_access_key_configured: true"));
+        assert!(!debug.contains("test-access-key"));
+    }
+
+    #[test]
+    fn legacy_prefs_without_server_fields_use_default_url_and_no_key() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            HostRuntimePrefs::file_path(dir.path()),
+            r#"{"allow_file_transfer":false}"#,
+        )
+        .expect("write legacy prefs");
+
+        let loaded = HostRuntimePrefs::load_from_root(dir.path());
+        assert_eq!(loaded.server_url.as_deref(), Some(DEFAULT_SERVER_URL));
+        assert_eq!(loaded.server_access_key, None);
+    }
+
+    #[test]
+    fn explicitly_cleared_server_url_stays_cleared() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let prefs = HostRuntimePrefs {
+            server_url: None,
+            server_access_key: None,
+            ..HostRuntimePrefs::default()
+        };
+        prefs.save_atomic(dir.path()).expect("save prefs");
+        assert_eq!(
+            HostRuntimePrefs::load_from_root(dir.path()).server_url,
+            None
+        );
     }
 }

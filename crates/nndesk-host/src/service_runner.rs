@@ -164,10 +164,12 @@ pub async fn cleanup_service_state_for_layout(layout: &DataDirLayout) {
     }
     if HostRuntimePrefs::file_path(layout.root()).is_file() {
         let mut prefs = HostRuntimePrefs::load_from_root(layout.root());
-        if prefs.config_revision != 0 {
+        if prefs.config_revision != 0 || prefs.server_access_key.is_some() {
             prefs.config_revision = 0;
+            // 卸载后不得让旧访问密钥在重装服务时复活。
+            prefs.server_access_key = None;
             if let Err(err) = prefs.save_atomic(layout.root()) {
-                warn!("卸载服务时重置服务配置修订号失败：{err}");
+                warn!("卸载服务时清理服务配置修订号/访问密钥失败：{err}");
             }
         }
     }

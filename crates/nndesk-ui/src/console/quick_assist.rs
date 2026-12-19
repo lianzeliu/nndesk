@@ -22,11 +22,7 @@ use nndesk_domain::{AccessMode, Device, DeviceId, EndpointIdentity};
 use crate::{
     bridge::SessionLaunchRequest,
     console::{MainConsoleView, NoticeKind, quick_assist_local::render_local_device_card},
-    session::input_bridge::current_local_os,
-    theme::{
-        ThemeTokens,
-        ui_surface::{os_badge, status_dot},
-    },
+    theme::ThemeTokens,
 };
 
 pub use crate::console::quick_assist_lan::{
@@ -229,52 +225,6 @@ fn render_local_identity_card(
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.open_change_unattended_password_modal(window, cx);
                         })),
-                ),
-        )
-        .into_any_element()
-}
-
-/// 快速连接卡片内、发起连接按钮正下方：本机 ID 与电脑名称，与快速连接一体，
-/// 完全按侧栏设备行样式——在线绿点 + OS 图标（Windows 四宫格）+ 两行文字
-/// （第一行 ID、第二行电脑名称小字灰色）。本机程序运行即在线，恒绿点。
-/// ID 与本机身份卡同源（`effective_local_custom_alias`，改 ID 后随快照刷新立即更新，
-/// 未设置显示「未设置」）；电脑名称取设置中的本机设备名称，空则回退「本机设备」。
-/// 只在此处展示一处，左侧栏不再重复。
-fn render_local_id_name_line(view: &MainConsoleView, theme: ThemeTokens) -> AnyElement {
-    let local_alias = effective_local_custom_alias(view);
-    let id_display = if local_alias.trim().is_empty() {
-        "未设置".to_owned()
-    } else {
-        local_alias
-    };
-    let device_name = if view.settings_draft.device_name.trim().is_empty() {
-        "本机设备".to_owned()
-    } else {
-        view.settings_draft.device_name.trim().to_owned()
-    };
-    div()
-        .h(px(46.0))
-        .px(px(10.0))
-        .flex()
-        .items_center()
-        .gap(px(9.0))
-        .text_size(theme.text_sm)
-        .text_color(theme.foreground)
-        .child(status_dot(theme, true))
-        .child(os_badge(theme, current_local_os(), true))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(div().truncate().child(id_display))
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(theme.subtle)
-                        .truncate()
-                        .child(device_name),
                 ),
         )
         .into_any_element()
@@ -619,7 +569,6 @@ fn render_focus_connect_card(
                     ),
                 ),
         )
-        .child(render_local_id_name_line(view, theme))
         .when(!recent_targets.is_empty(), |card| {
             card.child(render_recent_chips_bar(view, recent_targets, theme, cx))
         })

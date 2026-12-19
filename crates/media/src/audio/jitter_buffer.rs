@@ -2,11 +2,16 @@
 //! 1. 20ms 帧、固定目标缓冲 100ms 起播，欠载恢复 60ms，最高 240ms；
 //! 2. `seq` 有序重排窗口吸收乱序/重复，丢包优先带内 FEC、无则原生 PLC，
 //!    大缺口直接跳过对齐，不生成 PLC 爆发；
-//! 3. 水位控制只用极慢速微调（±200ppm 上限、15ms 死区、线性插值），
-//!    吸收声卡时钟 ppm 级漂移；突发积压靠过载时丢最旧帧 + 10ms 交叉淡化，
+//! 3. 水位漂移补偿 ±5000ppm 上限、10ms 死区、斜坡平滑（真机实测生产快
+//!    约 1800ppm，旧 ±200ppm 贴边排不掉导致爬满硬裁爆音）；突发积压靠
+//!    过载渐进小步裁剪（单次 ≤20ms + 10ms 交叉淡化），
 //!    不再有 EMA/斜坡/扩展变速等复杂状态机——旧版多层修补互相耦合，
 //!    周期性爆音始终无法根除，故整体换成可预测的简单模型；
-//! 4. 欠载/恢复边界 5ms 线性淡入淡出，任意拼接点无阶跃。
+//! 4. 欠载/恢复边界 5ms 线性淡入淡出，任意拼接点无阶跃；
+//! 5. 目标水位自适应（对齐 RustDesk 大缓冲抗抖动策略但有界）：欠载说明
+//!    当前深度扛不住网络抖动，目标 +50ms 升档（上限 400ms）；连续稳定
+//!    消费 10 秒无欠载则 -10ms 慢降回 100ms，局域网低延迟、广域网
+//!    自动加深，不靠固定 100ms 硬扛抖动反复欠载。
 //!
 //! @author kongweiguang
 
@@ -33,13 +38,31 @@ const MAX_CONSECUTIVE_EMPTY_PLC_FRAMES: usize = 2;
 const MAX_GAP_CONCEAL_PACKETS: i64 = 4;
 /// 序号重置重锚定阈值。
 const SEQ_RESET_THRESHOLD: i32 = 120;
-/// 极慢速水位微调：死区（ms）与上限（200ppm ≈ 0.35 音分，听感不可辨）。
-/// 100ppm 声卡漂移只需水位偏离目标约 20ms 即可完全抵消，不再周期欠载/裁剪。
-const LEVEL_DEADBAND_MS: f64 = 15.0;
-const LEVEL_MAX_ADJUST: f64 = 0.0002;
-const LEVEL_GAIN_PER_MS: f64 = 1.0e-5;
+/// 水位漂移补偿：死区（ms）、上限与增益。真机日志定案（2026-12-19）：
+/// 被控采集时钟比主控播放快约 0.18%（1800ppm，静音补帧额外产出叠加），
+/// 旧 ±200ppm 上限长期贴边仍排不掉，水位 100→235ms 爬满后一次硬裁
+/// 124ms 即阶段性爆音。上限放宽到 ±5000ppm（0.5% ≈ 8.6 音分，短时
+/// 变速听感不可辨），增益使水位偏离约 25ms 即可抵消 1800ppm 过量生产，
+/// 平衡水位稳定在目标附近，不再爬满裁剪。
+const LEVEL_DEADBAND_MS: f64 = 10.0;
+const LEVEL_MAX_ADJUST: f64 = 0.005;
+const LEVEL_GAIN_PER_MS: f64 = 1.2e-4;
+/// 漂移调整量斜坡限幅（ppm/ms）：5000ppm 约 500ms 到位，防变调阶跃感。
+const LEVEL_SLEW_PPM_PER_MS: f64 = 10.0;
+/// 播放中单次渐进裁剪上限（ms）与两次裁剪最小间隔（已消费 ms）：
+/// 绝不一次丢上百毫秒，20ms 小步 + 交叉淡化听感只是极短跳过。
+const TRIM_MAX_STEP_MS: usize = 20;
+const TRIM_COOLDOWN_CONSUMED_MS: usize = 500;
 /// 过载裁剪交叉淡化时长（ms）。
 const TRIM_CROSSFADE_MS: usize = 10;
+/// 自适应目标水位：欠载升档步长/上限、稳定慢降步长/周期。
+/// RustDesk 用 3 秒环形缓冲 + 12 秒统计周期丢弃硬扛抖动与时钟差，
+/// 代价是延迟可达数百毫秒且丢弃靠淡化兜底；这里保留有界水位 +
+/// 漂移补偿，只借鉴“深度随抖动自适应”：欠载即加深、稳定即回收。
+const ADAPT_MAX_TARGET_MS: usize = 400;
+const ADAPT_STEP_UP_MS: usize = 50;
+const ADAPT_STEP_DOWN_MS: usize = 10;
+const ADAPT_STABLE_MS: usize = 10_000;
 
 /// 供抖动缓冲驱动的解码策略接口（真 Opus FEC/PLC 及测试解码器）。
 pub trait JitterPacketDecoder {
@@ -81,6 +104,8 @@ pub struct JitterBufferStats {
     pub gap_skipped_packets: u64,
     /// 最近水位微调量（ppm，正=加速消费排空高水位）。
     pub drift_adjust_ppm: i32,
+    /// 当前自适应目标水位（ms）：局域网 100，抖动欠载后升档至最高 400。
+    pub target_buffer_ms: usize,
 }
 
 /// 固定目标水位抗抖动缓冲。
@@ -91,6 +116,10 @@ pub struct AdaptiveJitterBuffer {
     resume_prebuffer_frames: usize,
     max_buffer_frames: usize,
     trim_target_frames: usize,
+    /// 自适应目标水位（帧）：欠载升档、稳定慢降，上下限见 ADAPT_*。
+    target_frames: usize,
+    /// 距上次欠载已稳定消费帧数（慢降计时）。
+    stable_consumed_frames: usize,
     fade_frames: usize,
     default_frame_samples_per_ch: usize,
     reorder_map: BTreeMap<i64, QueuedPacket>,
@@ -110,6 +139,10 @@ pub struct AdaptiveJitterBuffer {
     trim_scratch: Vec<f32>,
     /// 水位微调分数读位置余数，跨回调保留保证插值相位连续。
     frac_pos: f64,
+    /// 当前漂移调整量（斜坡平滑后），跨回调保留。
+    level_adj: f64,
+    /// 距上次渐进裁剪已消费帧数（裁剪冷却计时）。
+    consumed_since_trim: usize,
     stats: JitterBufferStats,
 }
 
@@ -153,6 +186,8 @@ impl AdaptiveJitterBuffer {
             max_buffer_frames,
             trim_target_frames,
             fade_frames,
+            target_frames: prebuffer_frames,
+            stable_consumed_frames: 0,
             default_frame_samples_per_ch: (sr * 20) / 1000,
             reorder_map: BTreeMap::new(),
             pcm_queue: VecDeque::with_capacity(max_buffer_frames * ch * 2),
@@ -170,7 +205,12 @@ impl AdaptiveJitterBuffer {
             decode_scratch: Vec::new(),
             trim_scratch: Vec::new(),
             frac_pos: 0.0,
-            stats: JitterBufferStats::default(),
+            level_adj: 0.0,
+            consumed_since_trim: usize::MAX / 2,
+            stats: JitterBufferStats {
+                target_buffer_ms: prebuffer_ms,
+                ..JitterBufferStats::default()
+            },
         }
     }
 
@@ -243,12 +283,49 @@ impl AdaptiveJitterBuffer {
         Ok(())
     }
 
-    /// 当前起播水位：首次 100ms，欠载恢复 60ms。
+    /// 当前起播水位：首次为自适应目标，欠载恢复为目标的 2/5（下限 60ms）。
     fn effective_prebuffer_frames(&self) -> usize {
         if self.has_decoded_any {
-            self.resume_prebuffer_frames
+            (self.target_frames * 2 / 5).clamp(self.resume_prebuffer_frames, self.target_frames)
         } else {
-            self.prebuffer_frames
+            self.target_frames
+        }
+    }
+
+    /// 当前过载上限：目标水位 + 初始迟滞（默认 140ms），随升档同步抬高，
+    /// 广域网深缓冲不被固定 240ms 上限裁掉。
+    fn effective_max_frames(&self) -> usize {
+        self.target_frames + (self.max_buffer_frames - self.prebuffer_frames)
+    }
+
+    /// 当前裁剪回落目标：目标水位 + 初始迟滞（默认 20ms）。
+    fn effective_trim_target_frames(&self) -> usize {
+        self.target_frames + (self.trim_target_frames - self.prebuffer_frames)
+    }
+
+    /// 欠载升档：当前深度扛不住抖动，目标 +50ms（上限 400ms）。
+    fn adapt_on_underrun(&mut self) {
+        let sr = self.sample_rate as usize;
+        let cap = sr * ADAPT_MAX_TARGET_MS / 1000;
+        self.target_frames = (self.target_frames + sr * ADAPT_STEP_UP_MS / 1000).min(cap);
+        self.stable_consumed_frames = 0;
+        self.stats.target_buffer_ms = self.target_frames * 1000 / sr;
+    }
+
+    /// 稳定慢降：连续消费 10 秒无欠载，目标 -10ms 回收延迟（下限初始值）。
+    fn adapt_on_stable(&mut self, consumed: usize) {
+        if self.target_frames <= self.prebuffer_frames {
+            return;
+        }
+        let sr = self.sample_rate as usize;
+        self.stable_consumed_frames = self.stable_consumed_frames.saturating_add(consumed);
+        if self.stable_consumed_frames >= sr * ADAPT_STABLE_MS / 1000 {
+            self.stable_consumed_frames = 0;
+            self.target_frames = self
+                .target_frames
+                .saturating_sub(sr * ADAPT_STEP_DOWN_MS / 1000)
+                .max(self.prebuffer_frames);
+            self.stats.target_buffer_ms = self.target_frames * 1000 / sr;
         }
     }
 
@@ -296,23 +373,26 @@ impl AdaptiveJitterBuffer {
             }
         }
 
-        // 极慢速水位微调：仅按当前水位与目标偏差算步长，死区内恒 1.0。
-        // 无 EMA/斜坡状态，行为完全可预测；±200ppm 只抵消时钟漂移，
-        // 突发积压交给过载裁剪，不靠变速硬排。
+        // 水位微调：按当前水位与自适应目标偏差算步长，死区内恒 1.0，
+        // ±5000ppm 斜坡平滑抵消时钟差与静音补帧过量生产。
         let step = if self.playing {
-            let err_ms = (self.buffered_pcm_frames() as f64 - self.prebuffer_frames as f64)
-                * 1000.0
+            let err_ms = (self.buffered_pcm_frames() as f64 - self.target_frames as f64) * 1000.0
                 / f64::from(self.sample_rate);
-            let adj = if err_ms.abs() <= LEVEL_DEADBAND_MS {
+            let target_adj = if err_ms.abs() <= LEVEL_DEADBAND_MS {
                 0.0
             } else {
                 ((err_ms.abs() - LEVEL_DEADBAND_MS) * LEVEL_GAIN_PER_MS)
                     .min(LEVEL_MAX_ADJUST)
                     .copysign(err_ms)
             };
-            self.stats.drift_adjust_ppm = (adj * 1.0e6) as i32;
-            1.0 + adj
+            // 斜坡平滑：调整量按本次消费时长限速逼近目标，防变调阶跃。
+            let dur_ms = requested_frames as f64 * 1000.0 / f64::from(self.sample_rate);
+            let max_delta = LEVEL_SLEW_PPM_PER_MS * dur_ms / 1.0e6;
+            self.level_adj += (target_adj - self.level_adj).clamp(-max_delta, max_delta);
+            self.stats.drift_adjust_ppm = (self.level_adj * 1.0e6) as i32;
+            1.0 + self.level_adj
         } else {
+            self.level_adj = 0.0;
             self.stats.drift_adjust_ppm = 0;
             1.0
         };
@@ -356,6 +436,7 @@ impl AdaptiveJitterBuffer {
                     self.playing = false;
                     underran = true;
                     self.stats.underrun_events += 1;
+                    self.adapt_on_underrun();
                     self.underrun_fade_start
                         .copy_from_slice(&self.last_output_frame);
                     self.underrun_fade_pos = 0;
@@ -377,6 +458,10 @@ impl AdaptiveJitterBuffer {
             }
         }
         let consumed = (src_pos.floor() as usize).min(self.buffered_pcm_frames());
+        self.consumed_since_trim = self.consumed_since_trim.saturating_add(consumed);
+        if !underran && consumed > 0 {
+            self.adapt_on_stable(consumed);
+        }
         if consumed > 0 {
             self.pcm_queue.drain(..consumed * ch);
         }
@@ -514,7 +599,7 @@ impl AdaptiveJitterBuffer {
     /// 裁剪频率极低且单次淡化后无阶跃。
     fn trim_overrun(&mut self) {
         let pcm_frames = self.buffered_pcm_frames();
-        if pcm_frames <= self.max_buffer_frames {
+        if pcm_frames <= self.effective_max_frames() {
             return;
         }
         let sr = self.sample_rate as usize;
@@ -522,9 +607,22 @@ impl AdaptiveJitterBuffer {
         if pcm_frames <= fade * 2 {
             return;
         }
-        let trim_frames = pcm_frames
-            .saturating_sub(self.trim_target_frames)
-            .min(pcm_frames - fade * 2);
+        // 未起播（初始预缓冲灌入过量）：拼接点在淡入前不可闻，一次对齐
+        // 到目标水位，避免开头连裁；播放中只许 20ms 小步渐进裁剪且
+        // 两次间隔至少消费 500ms，绝不一次丢上百毫秒造成爆音跳变。
+        let trim_frames = if self.playing {
+            if self.consumed_since_trim < sr * TRIM_COOLDOWN_CONSUMED_MS / 1000 {
+                return;
+            }
+            pcm_frames
+                .saturating_sub(self.effective_trim_target_frames())
+                .min(sr * TRIM_MAX_STEP_MS / 1000)
+                .min(pcm_frames - fade * 2)
+        } else {
+            pcm_frames
+                .saturating_sub(self.target_frames)
+                .min(pcm_frames - fade * 2)
+        };
         if trim_frames == 0 {
             return;
         }
@@ -544,6 +642,7 @@ impl AdaptiveJitterBuffer {
         for idx in 0..self.trim_scratch.len() {
             self.pcm_queue[idx] = self.trim_scratch[idx];
         }
+        self.consumed_since_trim = 0;
         self.stats.overrun_trim_events += 1;
         self.stats.overrun_trim_dropped_frames += trim_frames as u64;
     }

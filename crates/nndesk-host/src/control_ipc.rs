@@ -42,7 +42,7 @@ use tracing::warn;
 use crate::{
     cloud_sync::{HOST_ACCOUNT_SESSION_VAULT_KEY, StoredHostAccountSession},
     headless_host::{HeadlessHostRuntime, UNATTENDED_CHALLENGE_SECRET_VAULT_KEY},
-    host_prefs::{map_app_auth_mode_to_dto, map_dto_auth_mode},
+    host_prefs::{map_app_auth_mode_to_dto, map_dto_auth_mode, normalize_optional_text},
     shared_peer::{current_device_os, generate_pin_entropy, resolve_effective_device_name},
 };
 
@@ -647,6 +647,40 @@ async fn apply_config_patch_inner(
             prefs_dirty = true;
         }
     }
+    // 服务器地址/访问密钥与其它服务偏好同事务落盘：桌面保存或启动下发后，
+    // 服务单独重启、桌面未打开时也能凭持久化配置完成 relay 鉴权与云同步。
+    match &patch.server_url {
+        nndesk_infrastructure::PatchValue::Unchanged => {}
+        nndesk_infrastructure::PatchValue::Clear => {
+            if candidate_prefs.server_url.is_some() {
+                candidate_prefs.server_url = None;
+                prefs_dirty = true;
+            }
+        }
+        nndesk_infrastructure::PatchValue::Set(url) => {
+            let normalized = normalize_optional_text(Some(url));
+            if candidate_prefs.server_url != normalized {
+                candidate_prefs.server_url = normalized;
+                prefs_dirty = true;
+            }
+        }
+    }
+    match &patch.server_access_key {
+        nndesk_infrastructure::PatchValue::Unchanged => {}
+        nndesk_infrastructure::PatchValue::Clear => {
+            if candidate_prefs.server_access_key.is_some() {
+                candidate_prefs.server_access_key = None;
+                prefs_dirty = true;
+            }
+        }
+        nndesk_infrastructure::PatchValue::Set(key) => {
+            let normalized = normalize_optional_text(Some(key));
+            if candidate_prefs.server_access_key != normalized {
+                candidate_prefs.server_access_key = normalized;
+                prefs_dirty = true;
+            }
+        }
+    }
     if let Some(rev) = config_revision
         && rev > candidate_prefs.config_revision
     {
@@ -929,7 +963,7 @@ async fn apply_config_patch_inner(
     }
     drop(_session_op_guard);
 
-    // 服务器地址：未登录免登录心跳的目标地址（桌面端每次保存偏好都会重推）。
+    // 服务器地址：未登录免登录心跳的目标地址（已在上方同事务持久化，运行时立即热更新）。
     match &patch.server_url {
         nndesk_infrastructure::PatchValue::Unchanged => {}
         nndesk_infrastructure::PatchValue::Clear => {
@@ -944,7 +978,7 @@ async fn apply_config_patch_inner(
         }
     }
 
-    // 服务器访问密钥：运行时注入 API 客户端与中继 auth_token（桌面端每次保存偏好都会重推）。
+    // 服务器访问密钥：已在上方同事务持久化，运行时立即注入 API 客户端与中继 auth_token。
     match &patch.server_access_key {
         nndesk_infrastructure::PatchValue::Unchanged => {}
         nndesk_infrastructure::PatchValue::Clear => {

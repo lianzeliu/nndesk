@@ -236,13 +236,13 @@ fn jitter_buffer_resume_level_adjust_and_gap_skip() {
     jb.pop_samples(&mut out2, &mut dec).unwrap();
     assert!(out2.iter().any(|&x| x > 0.1), "60ms 恢复出声");
 
-    // 水位偏高时微调为正且 ≤200ppm；大缺口跳过不 PLC 爆发。
+    // 水位偏高时漂移补偿为正且 ≤5000ppm；大缺口跳过不 PLC 爆发。
     for seq in 103..=110u32 {
         jb.push_packet(seq, 20, &dc, &mut dec).unwrap();
     }
     jb.pop_samples(&mut out2, &mut dec).unwrap();
     let ppm = jb.stats().drift_adjust_ppm;
-    assert!((0..=200).contains(&ppm), "微调上限 200ppm，实际 {ppm}");
+    assert!((0..=5000).contains(&ppm), "补偿上限 5000ppm，实际 {ppm}");
     let plc_before = jb.stats().plc_concealed_frames;
     for seq in 210..=220u32 {
         jb.push_packet(seq, 20, &dc, &mut dec).unwrap();
@@ -301,4 +301,86 @@ fn jitter_buffer_steady_state_and_burst_no_clicks() {
     assert!(max_step < 0.16, "全程无拼接阶跃，最大步进 {max_step}");
     let buffered_ms = jb.buffered_pcm_frames() * 1000 / 48_000;
     assert!(buffered_ms <= 260, "水位受控，实际 {buffered_ms}ms");
+}
+
+/// 真机日志复现：生产比消费快 0.18%（1800ppm）持续 3 分钟，
+/// 漂移补偿应吸收过量生产，零硬裁剪、零欠载、水位不爬满。
+#[test]
+fn jitter_buffer_overproduction_1800ppm_no_hard_trim() {
+    let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
+    let mut dec = ExactFloatTestDecoder {
+        channels: 1,
+        last_sample: 0.0,
+    };
+    let dc = dc_packet(0.5);
+    let mut seq = 0u32;
+    for _ in 0..5 {
+        seq += 1;
+        jb.push_packet(seq, 20, &dc, &mut dec).unwrap();
+    }
+    let mut out = vec![0.0_f32; 960];
+    // 每消费 20ms，生产 20ms×1.0018：用累加器决定本轮是否多推一包。
+    let mut credit = 0.0_f64;
+    let mut max_buffered_ms = 0usize;
+    for _ in 0..9000 {
+        credit += 1.0018;
+        while credit >= 1.0 {
+            credit -= 1.0;
+            seq += 1;
+            jb.push_packet(seq, 20, &dc, &mut dec).unwrap();
+        }
+        jb.pop_samples(&mut out, &mut dec).unwrap();
+        max_buffered_ms = max_buffered_ms.max(jb.buffered_pcm_frames() * 1000 / 48_000);
+    }
+    let st = jb.stats();
+    assert_eq!(st.overrun_trim_events, 0, "3 分钟零硬裁剪 {st:?}");
+    assert_eq!(st.underrun_events, 0, "零欠载 {st:?}");
+    assert!(max_buffered_ms < 200, "水位峰值 {max_buffered_ms}ms");
+    assert!(
+        (1000..=3000).contains(&st.drift_adjust_ppm),
+        "平衡补偿约 1800ppm，实际 {}",
+        st.drift_adjust_ppm
+    );
+}
+
+/// 广域网抖动自适应：反复欠载时目标水位升档加深，稳定后慢降回收。
+#[test]
+fn jitter_buffer_adaptive_target_rises_on_underrun_and_decays() {
+    let dc = dc_packet(0.5);
+    let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
+    let mut dec = ExactFloatTestDecoder {
+        channels: 1,
+        last_sample: 0.0,
+    };
+    assert_eq!(jb.stats().target_buffer_ms, 100);
+    let mut seq = 0u32;
+    let mut out = vec![0.0_f32; 960];
+    // 三轮“供 200ms 后断供”模拟抖动欠载，每轮目标应升档。
+    for round in 0..3 {
+        for _ in 0..10 {
+            seq += 1;
+            jb.push_packet(seq, 20, &dc, &mut dec).unwrap();
+        }
+        // 消费 400ms，必然欠载。
+        for _ in 0..20 {
+            jb.pop_samples(&mut out, &mut dec).unwrap();
+        }
+        assert!(
+            jb.stats().target_buffer_ms >= 150 + round * 50,
+            "第 {round} 轮欠载后目标升档，实际 {}ms",
+            jb.stats().target_buffer_ms
+        );
+    }
+    let raised = jb.stats().target_buffer_ms;
+    // 稳定供/消费 12 秒无欠载，目标慢降但不低于 100ms。
+    for _ in 0..600 {
+        seq += 1;
+        jb.push_packet(seq, 20, &dc, &mut dec).unwrap();
+        jb.pop_samples(&mut out, &mut dec).unwrap();
+    }
+    let decayed = jb.stats().target_buffer_ms;
+    assert!(
+        decayed < raised && decayed >= 100,
+        "稳定后慢降 {raised} -> {decayed}ms"
+    );
 }

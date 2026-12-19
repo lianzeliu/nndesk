@@ -21,7 +21,9 @@ use nndesk_domain::{AccessMode, Device, DeviceStatus, StreamProfile};
 use crate::{
     console::{
         ConsoleNav, MainConsoleView, NoticeKind, controlled_view::count_unique_controller_devices,
+        quick_assist::effective_local_custom_alias,
     },
+    session::input_bridge::current_local_os,
     theme::{
         ThemeTokens,
         ui_popup::{menu_item_row, popup_surface},
@@ -121,7 +123,8 @@ pub fn render(
             view.active_nav == ConsoleNav::QuickAssist,
             theme,
             cx.listener(|view, _, _, cx| view.select_nav(ConsoleNav::QuickAssist, cx)),
-        ));
+        ))
+        .child(render_local_id_name_line(view, theme));
 
     let device_count_label = if remote_devices.is_empty() {
         None
@@ -248,6 +251,52 @@ pub fn render(
                 .child(primary_nav)
                 .child(device_section)
                 .child(other_section),
+        )
+        .into_any_element()
+}
+
+/// 左侧栏「快速连接」标题正下方（同一区块）：本机 ID 与电脑名称，与快速连接按钮合为一体，
+/// 完全按侧栏设备行样式——在线绿点 + OS 图标（Windows 四宫格）+ 两行文字
+/// （第一行 ID、第二行电脑名称小字灰色）。本机程序运行即在线，恒绿点。
+/// ID 与本机身份卡同源（`effective_local_custom_alias`，改 ID 后随快照刷新立即更新，
+/// 未设置显示「未设置」）；电脑名称取设置中的本机设备名称，空则回退「本机设备」。
+/// 只在此处展示一处，快速连接卡片内不再重复。
+fn render_local_id_name_line(view: &MainConsoleView, theme: ThemeTokens) -> AnyElement {
+    let local_alias = effective_local_custom_alias(view);
+    let id_display = if local_alias.trim().is_empty() {
+        "未设置".to_owned()
+    } else {
+        local_alias
+    };
+    let device_name = if view.settings_draft.device_name.trim().is_empty() {
+        "本机设备".to_owned()
+    } else {
+        view.settings_draft.device_name.trim().to_owned()
+    };
+    div()
+        .h(px(46.0))
+        .px(px(10.0))
+        .flex()
+        .items_center()
+        .gap(px(9.0))
+        .text_size(theme.text_sm)
+        .text_color(theme.foreground)
+        .child(status_dot(theme, true))
+        .child(os_badge(theme, current_local_os(), true))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(div().truncate().child(id_display))
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.subtle)
+                        .truncate()
+                        .child(device_name),
+                ),
         )
         .into_any_element()
 }

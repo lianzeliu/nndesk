@@ -182,6 +182,7 @@ pub(crate) fn spawn_viewer_audio_worker(
                                     / 48_000,
                                 buffered_ms,
                                 drift_ppm = stats.drift_adjust_ppm,
+                                target_ms = stats.target_buffer_ms,
                                 "远端音频播放诊断（近 5 秒增量）"
                             );
                             last_diag_at = Instant::now();
