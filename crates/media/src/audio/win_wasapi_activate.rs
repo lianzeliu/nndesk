@@ -458,14 +458,21 @@ unsafe fn parse_waveformat(
         return Err(AppError::Media("MixFormat 指针为空".to_owned()));
     }
     let wf = unsafe { ptr::read_unaligned(fmt_ptr) };
-    let (tag, bits) = (wf.wFormatTag, wf.wBitsPerSample);
-    if wf.nChannels == 0 || wf.nSamplesPerSec == 0 || wf.nBlockAlign == 0 {
+    let (tag, bits, channels, rate, block_align, cb_size) = (
+        wf.wFormatTag,
+        wf.wBitsPerSample,
+        wf.nChannels,
+        wf.nSamplesPerSec,
+        wf.nBlockAlign,
+        wf.cbSize,
+    );
+    if channels == 0 || rate == 0 || block_align == 0 {
         return Err(AppError::Media(format!(
             "WASAPI MixFormat 字段非法：channels={}, rate={}, block_align={}",
-            wf.nChannels, wf.nSamplesPerSec, wf.nBlockAlign
+            channels, rate, block_align
         )));
     }
-    let container_bytes = usize::from(wf.nBlockAlign) / usize::from(wf.nChannels);
+    let container_bytes = usize::from(block_align) / usize::from(channels);
     if container_bytes == 0 || usize::from(bits) > container_bytes * 8 {
         return Err(AppError::Media(format!(
             "WASAPI MixFormat 位深与容器不一致：bits={bits}, container_bytes={container_bytes}"
@@ -477,10 +484,10 @@ unsafe fn parse_waveformat(
         false
     } else if tag == WAVE_FORMAT_EXTENSIBLE_TAG {
         // WAVEFORMATEXTENSIBLE 扩展区为 22 字节；cbSize 不足时读 SubFormat 会越界。
-        if wf.cbSize < 22 {
+        if cb_size < 22 {
             return Err(AppError::Media(format!(
                 "WASAPI Extensible 格式 cbSize 过小：{}",
-                wf.cbSize
+                cb_size
             )));
         }
         let sub = unsafe { ptr::read_unaligned(fmt_ptr.cast::<WAVEFORMATEXTENSIBLE>()) }.SubFormat;
@@ -511,5 +518,5 @@ unsafe fn parse_waveformat(
             )));
         }
     };
-    Ok((wf.nSamplesPerSec, usize::from(wf.nChannels), encoding))
+    Ok((rate, usize::from(channels), encoding))
 }
