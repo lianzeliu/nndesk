@@ -186,8 +186,9 @@ impl SharedPlaybackState {
     ) -> Result<Self, AppError> {
         let dst_channels = dst_channels.max(1);
         let pipeline = Arc::new(Mutex::new(PlaybackPipeline::new(dst_rate, dst_channels)?));
-        // 环容量 1 秒设备样本（仅内存上界），水位目标 20ms：只吸收拉取线程
-        // 与声卡回调间的调度抖动，不额外堆延迟（抖动垫在队列侧 80ms）。
+        // 环容量 1 秒设备样本（仅内存上界），水位目标 40ms：吸收拉取线程
+        // 与声卡回调间的调度抖动（Windows 定时器粒度可达 15.6ms，20ms
+        // 水位一晚醒即欠载淡出爆音），抖动垫在队列侧 NetEq 目标水位。
         let ring = Arc::new(LockFreeAudioRingBuffer::with_min_capacity(
             dst_rate as usize * dst_channels,
         ));
@@ -306,8 +307,14 @@ impl Drop for SharedPlaybackState {
     }
 }
 
-/// 专用音频拉取线程：每 5ms 把抖动缓冲样本搬入环形缓冲并维持约 20ms 环水位。
-/// 解码/PLC/重采样全部在此线程（与网络推包线程短暂互斥），声卡回调永不等待。
+/// 专用音频拉取线程：每 10ms（与 NetEq tick 对齐）把抖动缓冲样本
+/// 搬入环形缓冲并维持约 40ms 环水位。解码/PLC/重采样全部在此线程
+/// （与网络推包线程短暂互斥），声卡回调永不等待。
+///
+/// 节奏约束：禁止裸 `sleep(5ms)`——Windows 默认定时器粒度约 15.6ms，
+/// 拉取会变成「突发连拉数块 + 长睡」，NetEq get_audio 节奏被扭曲
+/// （决策按 10ms 实时 tick 设计）、环水位锯齿到欠载淡出。改为固定
+/// 截止网格 + 混合等待（睡到截止前 1ms 再自旋），相位不漂移。
 fn audio_pull_loop(
     pipeline: Arc<Mutex<PlaybackPipeline>>,
     ring: Arc<LockFreeAudioRingBuffer>,
@@ -315,22 +322,44 @@ fn audio_pull_loop(
     dst_channels: usize,
     stop: Arc<AtomicBool>,
 ) {
-    let chunk_frames = ((dst_rate as usize * 5) / 1000).max(1);
-    let target_ring_samples = ((dst_rate as usize * 20) / 1000) * dst_channels;
+    let chunk_frames = ((dst_rate as usize * 10) / 1000).max(1);
+    let target_ring_samples = ((dst_rate as usize * 40) / 1000) * dst_channels;
     let mut scratch = vec![0.0_f32; chunk_frames * dst_channels];
+    let period = Duration::from_millis(10);
+    let mut next_deadline = Instant::now() + period;
     while !stop.load(Ordering::Acquire) {
-        if ring.available_read() < target_ring_samples {
+        // 环水位未达目标时立即续拉（起播攒水位），达标后等下一截止点。
+        while ring.available_read() < target_ring_samples && !stop.load(Ordering::Acquire) {
             {
                 let mut guard = pipeline.lock().unwrap_or_else(|p| p.into_inner());
                 guard.pop_device_samples(&mut scratch);
             }
             ring.push_slice(&scratch);
-            // 环水位未达目标时立即续拉（起播攒水位），达标后按 5ms 节奏。
-            if ring.available_read() >= target_ring_samples {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+        }
+        wait_until_deadline(next_deadline);
+        // 迟到超过一周期则网格重新对齐，绝不突发追赶。
+        let now = Instant::now();
+        next_deadline = if now >= next_deadline + period {
+            now + period
         } else {
-            std::thread::sleep(Duration::from_millis(5));
+            next_deadline + period
+        };
+    }
+}
+
+/// 混合等待到截止时刻：远期用 sleep 省 CPU，最后 1ms 自旋保精度，
+/// 绕开 Windows 定时器粒度把 10ms 节奏拉成 15.6ms 锯齿。
+fn wait_until_deadline(deadline: Instant) {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        let remaining = deadline - now;
+        if remaining > Duration::from_millis(2) {
+            std::thread::sleep(remaining - Duration::from_millis(1));
+        } else {
+            std::hint::spin_loop();
         }
     }
 }

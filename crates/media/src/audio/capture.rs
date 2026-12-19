@@ -26,7 +26,9 @@ use nndesk_application::{
 };
 use tracing::{debug, info, warn};
 
-use crate::audio::audio_dump::LevelMeter;
+use crate::audio::audio_dump::{
+    DumpKind, LevelMeter, SharedAudioDump, audio_dump_from_env, dump_decoded_pcm,
+};
 pub(crate) use crate::audio::cpal_stream::{
     HOTSWAP_FADE_IN_FRAMES_48K, RawPcmCaptureChunk, apply_hotswap_fade_in,
     build_raw_pcm_input_stream_from_device,
@@ -140,6 +142,9 @@ pub struct CpalAudioCapturer {
     /// 在进 Opus 前已坏，与主控解码侧峰值对照可定界爆音位置。
     level: LevelMeter,
     last_level_log_at: Instant,
+    /// 编码前诊断落盘：与主控解码后录音对照，爆音在编码前即
+    /// 采集/重采样问题，编码前干净而解码后有即 Opus 编解码问题。
+    capture_dump: SharedAudioDump,
 }
 
 // SAFETY: 底层 WASAPI 工作线程或已启动 `cpal::Stream` 均通过有界线程安全通道传输 PCM 块，析构时统一停止回收。
@@ -188,6 +193,11 @@ impl CpalAudioCapturer {
             channels: STREAM_AUDIO_CHANNELS,
             level: LevelMeter::new(),
             last_level_log_at: Instant::now(),
+            capture_dump: audio_dump_from_env(
+                STREAM_AUDIO_SAMPLE_RATE,
+                usize::from(STREAM_AUDIO_CHANNELS),
+                DumpKind::Capture,
+            ),
         })
     }
 
@@ -321,6 +331,7 @@ impl AudioCapturer for CpalAudioCapturer {
                     &mut self.fade_in_remaining,
                 );
                 self.level.observe(&chunk.samples);
+                dump_decoded_pcm(&self.capture_dump, &chunk.samples);
                 if self.last_level_log_at.elapsed() >= Duration::from_secs(5) {
                     let (peak, clip_samples, total_samples) = self.level.snapshot_and_reset();
                     if total_samples > 0 {

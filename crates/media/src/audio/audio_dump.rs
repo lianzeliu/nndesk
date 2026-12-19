@@ -1,6 +1,7 @@
-//! 解码后 PCM 诊断落盘：默认开启，把抖动缓冲（NetEq）之前的解码
-//! PCM 追加写成 exe 同目录 `.nndesk/audio-dump.wav`，用于离线区分
-//! 「源头/解码已坏」与「接收端时间伸缩/拼接坏」两类音质问题——
+//! PCM 诊断落盘：默认开启，三路对照写 exe 同目录 `.nndesk/`：
+//! 被控端编码前 `audio-dump-capture.wav`、主控端解码后 NetEq 前
+//! `audio-dump.wav`、NetEq 后 `audio-dump-out.wav`，用于离线区分
+//! 「采集已坏 / 编码坏 / 接收端时间伸缩拼接坏」三类音质问题——
 //! 爆音时所有缓冲计数完美，必须靠这份录音定界。环境变量
 //! `NNDESK_AUDIO_DUMP_WAV` 可覆盖：`0`/`false`/空关闭，`1`/`true`
 //! 默认路径，其他非空值按显式路径。单文件数据区上限 64MB
@@ -99,17 +100,56 @@ impl LevelMeter {
 /// 共享的 WAV 追加写句柄；`None` 表示未开启或已因失败停用。
 pub(crate) type SharedAudioDump = Arc<Mutex<Option<WavDump>>>;
 
-/// 默认路径落盘的进程级单例：多会话/重连新建播放器共用同一
-/// 写句柄，避免多实例并发追加同一文件写坏 WAV。
-static DEFAULT_DUMP: OnceLock<SharedAudioDump> = OnceLock::new();
+/// 落盘位置：三路对照定位爆音段（采集 / 解码 / NetEq 输出）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DumpKind {
+    /// 被控端编码前 PCM（采集+重采样后、Opus 前）。
+    Capture,
+    /// 主控端解码后、NetEq 前 PCM。
+    Decoded,
+    /// 主控端 NetEq 输出 PCM（进播放环之前）。
+    Output,
+}
+
+impl DumpKind {
+    /// 默认文件名（exe 同目录 `.nndesk/` 下）。
+    const fn file_name(self) -> &'static str {
+        match self {
+            Self::Capture => "audio-dump-capture.wav",
+            Self::Decoded => "audio-dump.wav",
+            Self::Output => "audio-dump-out.wav",
+        }
+    }
+
+    /// 显式路径派生后缀：解码路用原路径，其余在扩展名前插入标记，
+    /// 三路同开不互相覆盖（测试与手动指定路径时对照用）。
+    const fn explicit_suffix(self) -> &'static str {
+        match self {
+            Self::Capture => "-capture",
+            Self::Decoded => "",
+            Self::Output => "-out",
+        }
+    }
+}
+
+/// 默认路径落盘的进程级单例（每路一份）：多会话/重连新建播放器
+/// 共用同一写句柄，避免多实例并发追加同一文件写坏 WAV。
+static DEFAULT_DUMPS: [OnceLock<SharedAudioDump>; 3] =
+    [OnceLock::new(), OnceLock::new(), OnceLock::new()];
 
 /// 创建诊断落盘句柄：环境变量未设置时默认开启写默认路径；
 /// 显式路径各自独立（测试用），`0`/`false`/空关闭返回空句柄。
-pub(crate) fn audio_dump_from_env(sample_rate: u32, channels: usize) -> SharedAudioDump {
+pub(crate) fn audio_dump_from_env(
+    sample_rate: u32,
+    channels: usize,
+    kind: DumpKind,
+) -> SharedAudioDump {
     match std::env::var(DUMP_ENV_VAR) {
-        Err(_) => default_dump(sample_rate, channels),
-        Ok(value) => match dump_path_from_value(&value) {
-            Some(path) if is_default_dump_path(&path) => default_dump(sample_rate, channels),
+        Err(_) => default_dump(sample_rate, channels, kind),
+        Ok(value) => match dump_path_from_value(&value, kind) {
+            Some(path) if is_default_dump_path(&path, kind) => {
+                default_dump(sample_rate, channels, kind)
+            }
             Some(path) => Arc::new(Mutex::new(WavDump::open(path, sample_rate, channels))),
             None => Arc::new(Mutex::new(None)),
         },
@@ -117,36 +157,50 @@ pub(crate) fn audio_dump_from_env(sample_rate: u32, channels: usize) -> SharedAu
 }
 
 /// 返回默认路径落盘单例（首次调用时打开文件）。
-fn default_dump(sample_rate: u32, channels: usize) -> SharedAudioDump {
-    Arc::clone(DEFAULT_DUMP.get_or_init(|| {
-        let dump = default_dump_path().and_then(|path| WavDump::open(path, sample_rate, channels));
+fn default_dump(sample_rate: u32, channels: usize, kind: DumpKind) -> SharedAudioDump {
+    let slot = &DEFAULT_DUMPS[kind as usize];
+    Arc::clone(slot.get_or_init(|| {
+        let dump =
+            default_dump_path(kind).and_then(|path| WavDump::open(path, sample_rate, channels));
         Arc::new(Mutex::new(dump))
     }))
 }
 
-/// 默认落盘路径：exe 同目录 `.nndesk/audio-dump.wav`。
-fn default_dump_path() -> Option<PathBuf> {
+/// 默认落盘路径：exe 同目录 `.nndesk/<kind 文件名>`。
+fn default_dump_path(kind: DumpKind) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    Some(exe.parent()?.join(".nndesk").join("audio-dump.wav"))
+    Some(exe.parent()?.join(".nndesk").join(kind.file_name()))
 }
 
-/// 判断路径是否为默认落盘路径（走单例而非独立句柄）。
-fn is_default_dump_path(path: &PathBuf) -> bool {
-    default_dump_path().is_some_and(|default| &default == path)
+/// 判断路径是否为该路默认落盘路径（走单例而非独立句柄）。
+fn is_default_dump_path(path: &PathBuf, kind: DumpKind) -> bool {
+    default_dump_path(kind).is_some_and(|default| &default == path)
 }
 
 /// 解析环境变量取值：`1`/`true` 用 exe 同目录默认路径，其余非空值
-/// 按显式路径，空/`0`/`false` 关闭。取舍：诊断开关必须一眼可开，
-/// 又不能让误设的空值在工作目录乱写文件。
-fn dump_path_from_value(value: &str) -> Option<PathBuf> {
+/// 按显式路径（非解码路插入后缀派生），空/`0`/`false` 关闭。
+/// 取舍：诊断开关必须一眼可开，又不能让误设的空值在工作目录乱写。
+fn dump_path_from_value(value: &str, kind: DumpKind) -> Option<PathBuf> {
     let value = value.trim();
     if value.is_empty() || value == "0" || value.eq_ignore_ascii_case("false") {
         return None;
     }
     if value == "1" || value.eq_ignore_ascii_case("true") {
-        return default_dump_path();
+        return default_dump_path(kind);
     }
-    Some(PathBuf::from(value))
+    let path = PathBuf::from(value);
+    let suffix = kind.explicit_suffix();
+    if suffix.is_empty() {
+        return Some(path);
+    }
+    let stem = path.file_stem().map_or_else(
+        || "audio-dump".to_owned(),
+        |s| s.to_string_lossy().into_owned(),
+    );
+    let ext = path
+        .extension()
+        .map_or_else(|| "wav".to_owned(), |e| e.to_string_lossy().into_owned());
+    Some(path.with_file_name(format!("{stem}{suffix}.{ext}")))
 }
 
 /// WAV 追加写器：已有合法 WAV 时在数据区末尾续写（重连新建播放器
@@ -330,7 +384,7 @@ impl Drop for WavDump {
     }
 }
 
-/// 把解码 PCM 写入共享落盘句柄（未开启时仅一次锁检查）。
+/// 把一段 PCM 写入共享落盘句柄（未开启时仅一次锁检查）。
 pub(crate) fn dump_decoded_pcm(dump: &SharedAudioDump, pcm: &[f32]) {
     if pcm.is_empty() {
         return;

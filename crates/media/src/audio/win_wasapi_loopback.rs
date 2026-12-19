@@ -56,10 +56,12 @@ use crate::audio::{
 
 /// 采集工作线程有界停机等待上限。
 const WORKER_STOP_TIMEOUT: Duration = Duration::from_millis(500);
-/// 采集侧已分帧 PCM 块队列上限（10 × 10ms = 100ms）。
-/// 队列只在消费端（编码+发送）停滞时才积压；容量须能吸收发送侧数十毫秒抖动，
-/// 否则满队列丢弃的真实帧在序号上不留缺口，接收端无法用 FEC/PLC 救援。
-const MAX_QUEUED_PCM_CHUNKS: usize = 6;
+/// 采集侧已分帧 PCM 块队列上限（16 × 20ms = 320ms）。
+/// 队列只在消费端（编码+发送）停滞时才积压；容量须能吸收发送侧
+/// 数十毫秒抖动，否则满队列丢弃的真实帧在序号上不留缺口、接收端
+/// 无法用 FEC/PLC 救援，波形硬拼接即爆音。320ms 上界防停滞时
+/// 无限堆延迟，正常水位由诊断 queue_max_len 观测。
+const MAX_QUEUED_PCM_CHUNKS: usize = 16;
 /// 采集诊断计数周期输出间隔（区间内丢帧/不连续时 info 输出；
 /// 零包时 warn 输出——采集流已就绪却 10 秒无包是保活失效的直接证据，不得静默）。
 const DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(10);

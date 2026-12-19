@@ -22,10 +22,10 @@ use windows::{
         Media::Audio::{
             AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
             AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
-            AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
-            AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-            AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, IAudioCaptureClient, IAudioClient, IMMDevice,
-            IMMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+            AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+            IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
+            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX,
             WAVEFORMATEXTENSIBLE, eConsole, eRender,
         },
@@ -328,10 +328,13 @@ pub(crate) fn init_process_exclude_loopback(
         .map_err(|err| AppError::Media(format!("转换 ProcessLoopback IAudioClient 失败：{err}")))?;
 
     let target_fmt = build_float32_48k_stereo_waveformat();
+    // 不加 AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY：该标志选的是
+    // 低质量采样率转换（省 CPU），端点 44.1kHz 时转 48kHz 的混叠
+    // 听感即高频杂音/爆音；缺省走高品质 SRC，与端点环回本地
+    // sinc 路径音质对齐。
     let flags = AUDCLNT_STREAMFLAGS_LOOPBACK
         | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
     unsafe {
         audio_client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
@@ -405,10 +408,10 @@ pub(crate) fn init_endpoint_loopback(
             drop(audio_client);
             audio_client = activate_audio_client_on_device(endpoint)?;
             let target_fmt = build_float32_48k_stereo_waveformat();
+            // 同进程环回：不加 SRC_DEFAULT_QUALITY 低质量转换标志。
             let auto_flags = AUDCLNT_STREAMFLAGS_LOOPBACK
                 | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM;
             unsafe {
                 audio_client.Initialize(
                     AUDCLNT_SHAREMODE_SHARED,

@@ -3,7 +3,7 @@
 //!
 //! 决策模型（每 10ms tick）：Normal / Accelerate / PreemptiveExpand /
 //! Expand(PLC) / Merge，由相对延迟直方图（95 分位、指数遗忘）自适应
-//! 目标水位驱动，最低目标 80ms、上限 600ms。时钟差不靠连续变比率
+//! 目标水位驱动，最低目标 120ms、上限 600ms。时钟差不靠连续变比率
 //! 或周期删帧吸收：水位高于目标时才偶发 Accelerate（相关性对齐的
 //! WSOLA 整段压缩、重叠相加拼接），水位过低时 PreemptiveExpand
 //! 拉长，丢包 Expand 做音高同步 PLC，恢复 Merge 对齐拼接。
@@ -32,17 +32,20 @@ use neteq::{AudioFrame, Config, NetEq, Operation, RtpHeader, RtpPacketInfo, SdpA
 use nndesk_application::AppError;
 
 use super::audio_dump::{
-    LevelMeter, SharedAudioDump, SharedLevelMeter, audio_dump_from_env, dump_decoded_pcm,
+    DumpKind, LevelMeter, SharedAudioDump, SharedLevelMeter, audio_dump_from_env, dump_decoded_pcm,
 };
 
-/// 最低目标水位（80 ms）：NetEq `min_delay_ms`，局域网稳态水位下限，
-/// 也是直方图目标的地板，避免目标降到单包量级后抖动即欠载。
-pub const DEFAULT_PREBUFFER_MS: usize = 80;
+/// 最低目标水位（120 ms）：NetEq `min_delay_ms`，局域网稳态水位下限。
+/// 实测 80ms 时稳态水位约 110ms 长期高于目标，Accelerate 几乎每
+/// tick 被触发（每 5 秒数百次、实际移除仅数 ms，余为 NoStretch
+/// 空转拼接）；抬到 120ms 让目标贴近自然水位，Accelerate 只在
+/// 真积压时触发，代价固定多约 40ms 延迟，仍远低于深缓冲方案。
+pub const DEFAULT_PREBUFFER_MS: usize = 120;
 /// 目标水位上限（600 ms）：NetEq `max_delay_ms`，广域网抖动升档封顶。
 pub const DEFAULT_MAX_BUFFER_MS: usize = 600;
 /// 兼容保留：旧硬裁剪回落目标。NetEq 无硬裁剪，Accelerate 渐进回落
 /// 到直方图目标，此常量仅为对外 API 形态不变而保留。
-pub const DEFAULT_TRIM_TARGET_MS: usize = 80;
+pub const DEFAULT_TRIM_TARGET_MS: usize = 120;
 /// 兼容保留：旧 5ms 交叉淡化窗口。NetEq 时间伸缩/Expand/Merge 内部
 /// 自带相关性对齐与重叠相加淡化，此常量仅为对外 API 形态保留。
 pub const DECLICK_CROSSFADE_MS: usize = 5;
@@ -100,7 +103,7 @@ pub struct JitterBufferStats {
     pub gap_skipped_packets: u64,
     /// 暖机后累计时间伸缩净移除率折算的时钟差（ppm，正=生产快）。
     pub drift_adjust_ppm: i32,
-    /// 当前直方图自适应目标水位（ms），下限 80、上限 600。
+    /// 当前直方图自适应目标水位（ms），下限 120、上限 600。
     pub target_buffer_ms: usize,
     /// 解码后 PCM 窗口峰值（千分比满幅，1000=满幅）：自上次
     /// `stats()` 调用以来最大值，取后清零。缓冲计数完美仍爆音时
@@ -238,10 +241,14 @@ pub struct AdaptiveJitterBuffer {
     drift_ppm: i32,
     /// 解码后电平表（与适配解码器共享，stats 时快照清零）。
     level: SharedLevelMeter,
+    /// NetEq 输出诊断落盘（与解码前落盘对照定位拼接爆音）。
+    out_dump: SharedAudioDump,
+    /// NetEq tick 输出 f32 暂存（落盘与 FIFO 共用，避免逐样本分配）。
+    tick_scratch: Vec<f32>,
 }
 
 impl AdaptiveJitterBuffer {
-    /// 按采样率、声道与解码器创建 NetEq 接收端（目标下限 80ms）。
+    /// 按采样率、声道与解码器创建 NetEq 接收端（目标下限 120ms）。
     pub fn new(sample_rate: u32, channels: usize, decoder: Box<dyn JitterPacketDecoder>) -> Self {
         Self::with_watermarks(
             sample_rate,
@@ -267,7 +274,8 @@ impl AdaptiveJitterBuffer {
         let sr = sample_rate.max(8_000);
         let ch = channels.max(1);
         let _ = trim_target_ms;
-        let dump = audio_dump_from_env(sr, ch);
+        let dump = audio_dump_from_env(sr, ch, DumpKind::Decoded);
+        let out_dump = audio_dump_from_env(sr, ch, DumpKind::Output);
         let level: SharedLevelMeter = Arc::new(LevelMeter::new());
         let factory = NetEqDecoderFactory {
             pending: std::sync::Mutex::new(Some(decoder)),
@@ -312,6 +320,8 @@ impl AdaptiveJitterBuffer {
             drift_snapshot: (0, 0, 0),
             drift_ppm: 0,
             level,
+            out_dump,
+            tick_scratch: Vec::new(),
         }
     }
 
@@ -444,9 +454,13 @@ impl AdaptiveJitterBuffer {
                 break;
             }
             self.output_frames += tick_frames as u64;
-            for &sample in self.frame.data() {
-                self.fifo.push_back(f32::from(sample) / 32768.0);
-            }
+            self.tick_scratch.clear();
+            self.tick_scratch
+                .extend(self.frame.data().iter().map(|&s| f32::from(s) / 32768.0));
+            // NetEq 后落盘：与解码前录音对照，爆音只在出盘出现即
+            // 时间伸缩/拼接问题，两盘都有即采集/编码侧问题。
+            dump_decoded_pcm(&self.out_dump, &self.tick_scratch);
+            self.fifo.extend(self.tick_scratch.iter().copied());
             // 声道数与预期不符时（理论不发生）补齐/截断到 tick 帧长。
             let want = tick_frames * self.channels;
             let have = self.frame.data().len();

@@ -296,7 +296,7 @@ fn run_sim(rate: f64, ticks: u64, music: bool, burst_at: Option<u64>) -> SimResu
     }
 }
 
-/// 验证首包前填零、乱序重排后正常出声、目标水位下限 80ms。
+/// 验证首包前填零、乱序重排后正常出声、目标水位下限 120ms。
 #[test]
 fn jitter_buffer_startup_silence_and_reorder() {
     let mut jb = make_jb();
@@ -314,8 +314,8 @@ fn jitter_buffer_startup_silence_and_reorder() {
     jb.pop_samples(&mut out).unwrap();
     assert!(out.iter().any(|&x| x.abs() > 0.1), "重排后正常出声");
     assert!(
-        jb.stats().target_buffer_ms >= 80,
-        "目标水位下限 80ms，实际 {}",
+        jb.stats().target_buffer_ms >= 120,
+        "目标水位下限 120ms，实际 {}",
         jb.stats().target_buffer_ms
     );
 }
@@ -564,8 +564,9 @@ fn jitter_buffer_seq_discontinuity_reanchors() {
     assert!(out.iter().any(|&x| x.abs() > 0.1), "重置后继续出声");
 }
 
-/// 诊断落盘：`NNDESK_AUDIO_DUMP_WAV=<路径>` 时解码 PCM 写入 WAV，
-/// 析构后文件头合法且数据区非空。
+/// 诊断落盘：`NNDESK_AUDIO_DUMP_WAV=<路径>` 时解码前 PCM 写入
+/// 该路径、NetEq 后 PCM 写入派生 `-out` 路径，析构后两文件头
+/// 合法且数据区非空（三路对照定位爆音段的回归锁）。
 #[test]
 fn jitter_buffer_audio_dump_wav_env() {
     let path =
@@ -584,6 +585,17 @@ fn jitter_buffer_audio_dump_wav_env() {
         }
     }
     unsafe { std::env::remove_var("NNDESK_AUDIO_DUMP_WAV") };
+    let out_path = path.with_file_name(format!(
+        "{}-out.wav",
+        path.file_stem().unwrap().to_string_lossy()
+    ));
+    let out_bytes = std::fs::read(&out_path).expect("NetEq 后落盘文件应存在");
+    let _ = std::fs::remove_file(&out_path);
+    assert!(
+        out_bytes.len() > 44 && &out_bytes[0..4] == b"RIFF",
+        "NetEq 后 WAV 数据区非空，实际 {} 字节",
+        out_bytes.len()
+    );
     let bytes = std::fs::read(&path).expect("落盘文件应存在");
     let _ = std::fs::remove_file(&path);
     assert!(
