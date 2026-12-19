@@ -137,19 +137,28 @@ pub(super) fn init_assist_inputs(
     (target_input, credential_input, vec![target_sub, cred_sub])
 }
 
+/// 本机自定义 ID 权威值：已登录且完成过同步时以服务端为准（服务端为 null 即已被
+/// 强制转移走/未设置，显示未设置，绝不回退本地旧偏好）；未登录/未同步才回退本地偏好。
+pub(crate) fn effective_local_custom_alias(view: &MainConsoleView) -> String {
+    let account = &view.account_snapshot;
+    if account.signed_in && account.last_synced_at.is_some() {
+        return account
+            .local_custom_alias
+            .clone()
+            .filter(|alias| !alias.trim().is_empty())
+            .unwrap_or_default();
+    }
+    view.ui_prefs.custom_alias.clone()
+}
+
 /// 主页本机身份卡片：「本机 ID」标签 + 比正文大两档的加粗等宽 ID + 更改按钮，靠独立卡片区块显眼，
-/// 下方本机密码（无人值守密码）状态与更改入口。ID 数据优先登录同步到的服务端 alias，回退本地偏好。
+/// 下方本机密码（无人值守密码）状态与更改入口。ID 数据以服务端同步结果为准（含已被强制转移走的 null），未登录/未同步才回退本地偏好。
 fn render_local_identity_card(
     view: &MainConsoleView,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let local_alias = view
-        .account_snapshot
-        .local_custom_alias
-        .clone()
-        .filter(|alias| !alias.trim().is_empty())
-        .unwrap_or_else(|| view.ui_prefs.custom_alias.clone());
+    let local_alias = effective_local_custom_alias(view);
     let display = if local_alias.trim().is_empty() {
         "未设置".to_owned()
     } else {
@@ -245,18 +254,35 @@ fn save_alias_device_manually(view: &mut MainConsoleView, cx: &mut Context<MainC
             .background_executor()
             .spawn(async move {
                 let resolved = bridge.resolve_custom_id(&alias)?;
+                // 本账号已有该设备：不写入「其他设备」，回主线程提示已在本账号中。
+                if bridge
+                    .account_snapshot()
+                    .synced_endpoint_ids
+                    .iter()
+                    .any(|ep| ep == &resolved.endpoint_id)
+                {
+                    return Ok::<_, String>((false, resolved.alias));
+                }
                 bridge.save_custom_alias_device(&resolved)?;
-                Ok::<_, String>(resolved.alias)
+                Ok::<_, String>((true, resolved.alias))
             })
             .await;
         let _ = this.update(cx, |view, cx| {
             view.save_alias_device_busy = false;
             match result {
-                Ok(saved_alias) => {
+                Ok((true, saved_alias)) => {
                     view.refresh_snapshots(cx);
                     view.show_notice(
                         NoticeKind::Success,
                         format!("已保存「{}」到其他设备", saved_alias),
+                        cx,
+                    );
+                }
+                Ok((false, saved_alias)) => {
+                    view.refresh_snapshots(cx);
+                    view.show_notice(
+                        NoticeKind::Info,
+                        format!("「{}」已在本账号中，无需保存到其他设备", saved_alias),
                         cx,
                     );
                 }
@@ -360,27 +386,35 @@ fn submit_connection_target(
                     };
                     match view.bridge.open_session(req) {
                         Ok(()) => {
-                            // 自动保存走 SQLite 同步等待接口，必须投递后台执行器，
-                            // 在 GPUI 主线程同步调用会被主线程 I/O 安全拦截。
-                            let bridge_for_save = std::sync::Arc::clone(&view.bridge);
+                            // 本账号已有该设备：不自动保存到「其他设备」，分组保持「我的设备」。
                             let resolved_name = resolved.name.clone();
-                            cx.spawn(async move |this, cx| {
-                                let result = cx
-                                    .background_executor()
-                                    .spawn(async move {
-                                        bridge_for_save.save_custom_alias_device(&resolved)
-                                    })
-                                    .await;
-                                let _ = this.update(cx, |view, cx| match result {
-                                    Ok(()) => view.refresh_snapshots(cx),
-                                    Err(err) => view.show_notice(
-                                        NoticeKind::Error,
-                                        format!("保存到其他设备失败：{err}"),
-                                        cx,
-                                    ),
-                                });
-                            })
-                            .detach();
+                            let in_account = view
+                                .account_snapshot
+                                .synced_endpoint_ids
+                                .iter()
+                                .any(|ep| ep == &resolved.endpoint_id);
+                            if !in_account {
+                                // 自动保存走 SQLite 同步等待接口，必须投递后台执行器，
+                                // 在 GPUI 主线程同步调用会被主线程 I/O 安全拦截。
+                                let bridge_for_save = std::sync::Arc::clone(&view.bridge);
+                                cx.spawn(async move |this, cx| {
+                                    let result = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            bridge_for_save.save_custom_alias_device(&resolved)
+                                        })
+                                        .await;
+                                    let _ = this.update(cx, |view, cx| match result {
+                                        Ok(()) => view.refresh_snapshots(cx),
+                                        Err(err) => view.show_notice(
+                                            NoticeKind::Error,
+                                            format!("保存到其他设备失败：{err}"),
+                                            cx,
+                                        ),
+                                    });
+                                })
+                                .detach();
+                            }
                             view.record_recent_assist_target(&alias);
                             view.assist_error = None;
                             view.show_notice(

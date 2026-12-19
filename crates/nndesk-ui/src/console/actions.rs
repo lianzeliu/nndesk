@@ -157,6 +157,24 @@ impl MainConsoleView {
             self.account_snapshot = next_account;
             ui_changed = true;
         }
+        // 本机 ID 以服务端同步为准：已登录且同步过时，服务端 alias（含已被强制转移走的
+        // null）与本地偏好不一致就立即纠正偏好，不继续显示/保留旧 ID。
+        if self.account_snapshot.signed_in && self.account_snapshot.last_synced_at.is_some() {
+            let server_alias = self
+                .account_snapshot
+                .local_custom_alias
+                .clone()
+                .filter(|alias| !alias.trim().is_empty())
+                .unwrap_or_default();
+            if self.ui_prefs.custom_alias != server_alias {
+                let mut next_prefs = self.bridge.ui_preferences();
+                next_prefs.custom_alias = server_alias;
+                if self.bridge.save_ui_preferences(next_prefs).is_ok() {
+                    self.ui_prefs = self.bridge.ui_preferences();
+                    ui_changed = true;
+                }
+            }
+        }
         let next_update = self.bridge.update_status();
         let update_changed = next_update != self.update_status;
         if update_changed {

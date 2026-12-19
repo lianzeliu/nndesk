@@ -174,6 +174,17 @@ impl DesktopUiBridge {
             async move {
                 let ep = nndesk_domain::EndpointIdentity::parse(&resolved.endpoint_id)
                     .map_err(|err| format!("服务端返回的 EndpointId 非法：{err}"))?;
+                // 本账号同步集已有该设备：不写入「其他设备」地址簿（不给它打 custom_alias
+                // 标记、不改分组），静默跳过；手动保存的提示由 UI 层拦截负责。
+                if rt
+                    .account_sync
+                    .snapshot()
+                    .synced_endpoint_ids
+                    .iter()
+                    .any(|synced| synced == ep.as_str())
+                {
+                    return Ok(());
+                }
                 let now = chrono::Utc::now();
                 let existing = rt.cached_devices().into_iter().find(|dev| {
                     dev.custom_alias

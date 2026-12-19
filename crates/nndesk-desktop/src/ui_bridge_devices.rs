@@ -353,9 +353,18 @@ impl DesktopUiBridge {
         )
     }
 
-    /// 从设备簿移除设备并异步同步云端删除。
+    /// 从设备簿移除设备。仅当设备在本账号同步集（「我的设备」）时才同步删服务端设备；
+    /// 「其他设备」条目只删本地记录，绝不同步删除/解绑对方自定义 ID。
     pub(super) fn remove_device_impl(&self, device_id: DeviceId) -> Result<(), String> {
         let target_ep = self.device_endpoint_str(device_id);
+        let sync_delete = !target_ep.is_empty()
+            && self
+                .runtime
+                .account_sync
+                .snapshot()
+                .synced_endpoint_ids
+                .iter()
+                .any(|ep| ep == &target_ep);
         if is_real_gui_thread() {
             let mut list = self.runtime.cached_devices();
             list.retain(|d| d.id != device_id);
@@ -363,7 +372,7 @@ impl DesktopUiBridge {
             let rt = Arc::clone(&self.runtime);
             self.runtime.runtime_handle.spawn(async move {
                 let _ = rt.directory.delete_device(device_id).await;
-                if !target_ep.is_empty() {
+                if sync_delete {
                     rt.account_sync.sync_device_delete_best_effort(target_ep);
                 }
                 let _ = rt
@@ -382,7 +391,7 @@ impl DesktopUiBridge {
                     .await
                     .map(|_| ())
                     .map_err(|e| e.to_string())?;
-                if !target_ep.is_empty() {
+                if sync_delete {
                     rt.account_sync.sync_device_delete_best_effort(target_ep);
                 }
                 if let Ok(fresh) = rt.directory.list_merged_devices().await {

@@ -374,12 +374,7 @@ impl MainConsoleView {
             );
             return;
         }
-        let current = self
-            .account_snapshot
-            .local_custom_alias
-            .clone()
-            .filter(|alias| !alias.trim().is_empty())
-            .unwrap_or_else(|| self.ui_prefs.custom_alias.clone());
+        let current = crate::console::quick_assist::effective_local_custom_alias(self);
         self.change_alias_input.update(cx, |state, cx| {
             state.set_value(current, window, cx);
             state.select_all(window, cx);
