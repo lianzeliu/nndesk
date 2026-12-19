@@ -200,6 +200,8 @@ pub struct MainConsoleView {
     pub(crate) server_probe_busy: bool,
     pub(crate) server_probe_note: Option<(bool, String)>,
     pub(crate) unattended_password_input: Entity<InputState>,
+    /// 主页「更改」本机密码（无人值守密码）弹层的输入框（掩码）。
+    pub(crate) home_unattended_password_input: Entity<InputState>,
     /// 本机是否已配置固定无人值守密码（0ms 快照投影，不返回密码明文）。
     pub(crate) unattended_password_configured: bool,
     /// 正在等待最终回执的操作元数据；`None` 表示没有挂起的密码操作。
@@ -361,6 +363,11 @@ impl MainConsoleView {
                         unattended_password_configured,
                     ),
                 )
+                .masked(true)
+        });
+        let home_unattended_password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("无人值守密码（至少 6 位）")
                 .masked(true)
         });
         let unattended_pwd_sub = cx.subscribe_in(
@@ -535,6 +542,7 @@ impl MainConsoleView {
             server_probe_busy: false,
             server_probe_note: None,
             unattended_password_input,
+            home_unattended_password_input,
             unattended_password_configured,
             unattended_password_pending: None,
             unattended_placeholder_dirty: false,

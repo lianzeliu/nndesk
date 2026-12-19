@@ -65,8 +65,8 @@ pub fn render(
                         .text_color(theme.muted)
                         .child("输入自定义 ID 经自建服务器解析连接，或粘贴分享口令自动拆填票据与验证码"),
                 )
-                .child(render_local_custom_alias_row(view, theme, cx)),
         )
+        .child(render_local_identity_card(view, theme, cx))
         .child(render_focus_connect_card(view, theme, cx))
         .child(
             div()
@@ -137,8 +137,9 @@ pub(super) fn init_assist_inputs(
     (target_input, credential_input, vec![target_sub, cred_sub])
 }
 
-/// 主页本机自定义 ID 显示行：数据优先登录同步到的服务端 alias，回退本地偏好；旁带「更改」按钮。
-fn render_local_custom_alias_row(
+/// 主页本机身份卡片：「本机 ID」标签 + 比正文大两档的加粗等宽 ID + 更改按钮，靠独立卡片区块显眼，
+/// 下方本机密码（无人值守密码）状态与更改入口。ID 数据优先登录同步到的服务端 alias，回退本地偏好。
+fn render_local_identity_card(
     view: &MainConsoleView,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
@@ -154,32 +155,68 @@ fn render_local_custom_alias_row(
     } else {
         local_alias
     };
-    div()
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .pt(px(4.0))
+    let password_state = if view.unattended_password_configured {
+        "已设置"
+    } else {
+        "未设置"
+    };
+    crate::theme::ui_surface::panel_card(theme)
+        .gap(px(10.0))
         .child(
             div()
                 .text_size(theme.text_sm)
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(theme.muted)
-                .child("本机自定义 ID："),
+                .child("本机 ID"),
         )
         .child(
             div()
-                .text_size(theme.text_body)
-                .font_weight(FontWeight::SEMIBOLD)
-                .font_family(ThemeTokens::mono_font_family())
-                .text_color(theme.foreground)
-                .child(display),
+                .flex()
+                .items_center()
+                .gap(px(16.0))
+                .child(
+                    div()
+                        .text_size(px(22.0))
+                        .line_height(gpui_kit::relative(1.2))
+                        .font_weight(FontWeight::BOLD)
+                        .font_family(ThemeTokens::mono_font_family())
+                        .text_color(theme.foreground)
+                        .child(display),
+                )
+                .child(
+                    Button::new("home-change-custom-alias")
+                        .label("更改")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.open_change_custom_alias_modal(window, cx);
+                        })),
+                ),
         )
         .child(
-            Button::new("home-change-custom-alias")
-                .small()
-                .label("更改")
-                .on_click(cx.listener(|view, _, window, cx| {
-                    view.open_change_custom_alias_modal(window, cx);
-                })),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .text_size(theme.text_sm)
+                        .text_color(theme.muted)
+                        .child("本机密码："),
+                )
+                .child(
+                    div()
+                        .text_size(theme.text_body)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child(password_state),
+                )
+                .child(
+                    Button::new("home-change-unattended-password")
+                        .small()
+                        .label("更改")
+                        .on_click(cx.listener(|view, _, window, cx| {
+                            view.open_change_unattended_password_modal(window, cx);
+                        })),
+                ),
         )
         .into_any_element()
 }

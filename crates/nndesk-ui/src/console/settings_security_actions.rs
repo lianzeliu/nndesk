@@ -72,6 +72,16 @@ pub(crate) fn finish_unattended_password_operation(
             view.unattended_password_input.update(cx, |state, cx| {
                 state.set_value(String::new(), window, cx);
             });
+            view.home_unattended_password_input.update(cx, |state, cx| {
+                state.set_value(String::new(), window, cx);
+            });
+            // 主页更改本机密码弹层保存成功后自动关闭。
+            if matches!(
+                view.active_modal,
+                Some(crate::console::modals::ConsoleModal::ChangeUnattendedPassword)
+            ) {
+                view.close_modal(cx);
+            }
         }
         sync_unattended_password_placeholder(view, window, cx);
         if cleared {
@@ -110,6 +120,32 @@ impl MainConsoleView {
             return;
         }
         let pwd = self.unattended_password_input.read(cx).value().to_string();
+        let trimmed = pwd.trim();
+        if trimmed.is_empty() {
+            self.show_notice(NoticeKind::Info, "请输入至少 6 位无人值守密码", cx);
+            return;
+        }
+        if trimmed.chars().count() < 6 {
+            self.show_notice(NoticeKind::Error, "无人值守密码长度至少需要 6 位", cx);
+            return;
+        }
+        self.submit_unattended_password_operation(pwd, false, window, cx);
+    }
+
+    /// 主页更改本机密码弹层提交：校验规则与设置页一致（至少 6 位），复用同一保存事务。
+    pub(crate) fn submit_home_unattended_password(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.unattended_password_pending.is_some() {
+            return;
+        }
+        let pwd = self
+            .home_unattended_password_input
+            .read(cx)
+            .value()
+            .to_string();
         let trimmed = pwd.trim();
         if trimmed.is_empty() {
             self.show_notice(NoticeKind::Info, "请输入至少 6 位无人值守密码", cx);

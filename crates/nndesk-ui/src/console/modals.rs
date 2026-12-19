@@ -73,6 +73,8 @@ pub(crate) enum ConsoleModal {
     ForceCustomAlias {
         alias: String,
     },
+    /// 主页更改本机密码（无人值守密码）输入弹层（复用设置页保存逻辑）。
+    ChangeUnattendedPassword,
 }
 
 /// 判断模态框是否为高危动作二次确认弹窗，复用统一对话框焦点围栏与 Escape 焦点归还路径。
@@ -130,9 +132,9 @@ pub(crate) fn modal_input_scope(modal: &ConsoleModal) -> ModalInputScope {
         | ConsoleModal::ConfirmPowerAction { .. }
         | ConsoleModal::ConfirmDisableHostService
         | ConsoleModal::ConfirmClearUnattendedPassword { .. } => ModalInputScope::None,
-        ConsoleModal::ChangeCustomAlias | ConsoleModal::ForceCustomAlias { .. } => {
-            ModalInputScope::Rename
-        }
+        ConsoleModal::ChangeCustomAlias
+        | ConsoleModal::ForceCustomAlias { .. }
+        | ConsoleModal::ChangeUnattendedPassword => ModalInputScope::Rename,
     }
 }
 
@@ -222,6 +224,7 @@ fn modal_kind(modal: &ConsoleModal) -> &'static str {
         ConsoleModal::ConfirmClearUnattendedPassword { .. } => "ConfirmClearUnattendedPassword",
         ConsoleModal::ChangeCustomAlias => "ChangeCustomAlias",
         ConsoleModal::ForceCustomAlias { .. } => "ForceCustomAlias",
+        ConsoleModal::ChangeUnattendedPassword => "ChangeUnattendedPassword",
     }
 }
 
@@ -292,6 +295,7 @@ impl MainConsoleView {
             ConsoleModal::ForceCustomAlias {
                 alias: "home-pc".to_owned(),
             },
+            ConsoleModal::ChangeUnattendedPassword,
         ]
         .iter()
         .map(modal_focus_policy)
@@ -382,6 +386,24 @@ impl MainConsoleView {
         });
         self.active_modal = Some(ConsoleModal::ChangeCustomAlias);
         let input_focus = self.change_alias_input.read(cx).focus_handle(cx);
+        self.begin_modal_focus(&input_focus, window, cx);
+        cx.notify();
+    }
+
+    /// 打开主页更改本机密码（无人值守密码）弹层：清空输入并聚焦，保存复用设置页逻辑。
+    pub(crate) fn open_change_unattended_password_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.home_unattended_password_input.update(cx, |state, cx| {
+            state.set_value(String::new(), window, cx);
+        });
+        self.active_modal = Some(ConsoleModal::ChangeUnattendedPassword);
+        let input_focus = self
+            .home_unattended_password_input
+            .read(cx)
+            .focus_handle(cx);
         self.begin_modal_focus(&input_focus, window, cx);
         cx.notify();
     }
@@ -995,6 +1017,53 @@ pub fn render_console_modal(
                 )
                 .into_any_element()
         }
+        ConsoleModal::ChangeUnattendedPassword => popup_surface(theme, px(384.0))
+            .p(px(18.0))
+            .gap(px(12.0))
+            .child(render_modal_header(
+                theme,
+                IconName::Pencil,
+                theme.accent,
+                "更改本机密码",
+                "modal-change-password-close",
+                cx,
+            ))
+            .child(
+                div()
+                    .text_size(theme.text_xs)
+                    .text_color(theme.muted)
+                    .child("无人值守密码至少 6 位，对方凭本机 ID 与此密码连接。"),
+            )
+            .child(Input::new(&view.home_unattended_password_input))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .pt(px(4.0))
+                    .child(
+                        Button::new("modal-change-password-cancel")
+                            .small()
+                            .label("取消")
+                            .on_click(cx.listener(|view, _, _, cx| view.close_modal(cx))),
+                    )
+                    .child(
+                        Button::new("modal-change-password-save")
+                            .primary()
+                            .small()
+                            .disabled(view.unattended_password_pending.is_some())
+                            .label(if view.unattended_password_pending.is_some() {
+                                "保存中…"
+                            } else {
+                                "保存"
+                            })
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.submit_home_unattended_password(window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element(),
     };
 
     let focus_policy = modal_focus_policy(modal);
