@@ -158,6 +158,7 @@ pub fn configure_host_controlled_banner_window(window: &gpui_kit::Window) {
             if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
                 tracing::warn!("为被控悬浮胶囊窗设置 WDA_EXCLUDEFROMCAPTURE 防录屏标志失败");
             }
+            strip_banner_window_border(hwnd);
             clear_banner_window_region(hwnd);
         }
     }
@@ -168,6 +169,79 @@ pub fn configure_host_controlled_banner_window(window: &gpui_kit::Window) {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = window;
+    }
+}
+
+/// 去掉被控悬浮窗的方形边框线：透明已生效后，Win11 DWM 仍给窗口画
+/// 1px 边框与阴影（GPUI PopUp 窗口样式为 0 即 WS_OVERLAPPED），收起/展开
+/// 都能看到方框描边。剥掉边框类样式位，并用 DWM 属性关掉边框色与
+/// 非客户区渲染（连带阴影），只留圆点/胶囊本身。幂等：每秒 tick 重复
+/// 调用时样式无变化则不触发 FRAMECHANGED，避免重绘闪烁。
+#[cfg(windows)]
+fn strip_banner_window_border(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::{
+        Graphics::Dwm::{
+            DWMNCRP_DISABLED, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_NCRENDERING_POLICY,
+            DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
+        },
+        UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SWP_NOZORDER, SetWindowLongW, SetWindowPos, WS_BORDER, WS_CAPTION,
+            WS_DLGFRAME, WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_EX_WINDOWEDGE, WS_THICKFRAME,
+        },
+    };
+
+    // SAFETY: hwnd 已由调用方核验存活且归属当前进程；样式读写与 DWM
+    // 属性设置均为该窗口自身的装饰配置，不影响客户区绘制与命中。
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        let border_bits = WS_BORDER | WS_DLGFRAME | WS_THICKFRAME | WS_CAPTION;
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let ex_border_bits = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE;
+        let mut changed = false;
+        if style & border_bits != 0 {
+            SetWindowLongW(hwnd, GWL_STYLE, (style & !border_bits) as i32);
+            changed = true;
+        }
+        if ex_style & ex_border_bits != 0 {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, (ex_style & !ex_border_bits) as i32);
+            changed = true;
+        }
+        if changed {
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+        // Win11 边框色设为无色；旧系统不支持该属性时返回错误，忽略即可。
+        let border_color = DWMWA_COLOR_NONE;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            (&raw const border_color).cast(),
+            std::mem::size_of_val(&border_color) as u32,
+        );
+        // 关非客户区渲染：DWM 不再画边框与投影，只剩客户区自绘内容。
+        let nc_policy = DWMNCRP_DISABLED;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_NCRENDERING_POLICY as u32,
+            (&raw const nc_policy).cast(),
+            std::mem::size_of_val(&nc_policy) as u32,
+        );
+        // 不让 DWM 给窗口套圆角裁剪，胶囊圆角由 GPUI 自绘抗锯齿。
+        let corner = DWMWCP_DONOTROUND;
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&raw const corner).cast(),
+            std::mem::size_of_val(&corner) as u32,
+        );
     }
 }
 
