@@ -384,3 +384,77 @@ fn jitter_buffer_adaptive_target_rises_on_underrun_and_decays() {
         "稳定后慢降 {raised} -> {decayed}ms"
     );
 }
+
+/// 真机日志复现二：水位稳、零裁剪零欠载，但 drift_ppm 在 0~1500 间
+/// 大幅跳变（包相位锯齿推拉步长）致 20 余秒后爆音。PI 平滑后
+/// 5 秒窗口 drift 变化应受限、平衡点近乎恒定。
+#[test]
+fn jitter_buffer_drift_smooth_under_packet_phase_jitter() {
+    let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
+    let mut dec = ExactFloatTestDecoder {
+        channels: 1,
+        last_sample: 0.0,
+    };
+    let dc = dc_packet(0.5);
+    let mut seq = 0u32;
+    for _ in 0..6 {
+        seq += 1;
+        jb.push_packet(seq, 20, &dc, &mut dec).unwrap();
+    }
+    // 5ms 拉取节奏、20ms 包到达相位错开 + 生产快 600ppm（日志平衡点量级）：
+    // 瞬时水位呈 ±20ms 锯齿，旧控制器 drift 随之大幅跳变。
+    let mut out = vec![0.0_f32; 240];
+    let mut credit = 0.0_f64;
+    let mut drift_samples: Vec<i32> = Vec::new();
+    for tick in 0..(240 * 90) {
+        credit += 0.25015; // 每 5ms 生产 0.25015 包 = 快 600ppm
+        while credit >= 1.0 {
+            credit -= 1.0;
+            seq += 1;
+            jb.push_packet(seq, 20, &dc, &mut dec).unwrap();
+        }
+        jb.pop_samples(&mut out, &mut dec).unwrap();
+        if tick % 1000 == 999 {
+            drift_samples.push(jb.stats().drift_adjust_ppm);
+        }
+    }
+    let st = jb.stats();
+    assert_eq!(st.overrun_trim_events, 0, "零裁剪 {st:?}");
+    assert_eq!(st.underrun_events, 0, "零欠载 {st:?}");
+    // 30 秒后（第 6 个 5 秒采样起）drift 5 秒变化率受限且近乎恒定。
+    for w in drift_samples[6..].windows(2) {
+        assert!(
+            (w[1] - w[0]).abs() <= 250,
+            "drift 5 秒变化受限，采样 {drift_samples:?}"
+        );
+    }
+    let tail = &drift_samples[drift_samples.len() - 6..];
+    let spread = tail.iter().max().unwrap() - tail.iter().min().unwrap();
+    assert!(spread <= 300, "平衡点 drift 近乎恒定，尾部 {tail:?}");
+}
+
+/// 初始灌入对齐：连接瞬间整批 backlog 灌入只保留最新目标水位，
+/// 起播前静默丢弃不计裁剪事件（旧版开头 trims=5 丢 760ms）。
+#[test]
+fn jitter_buffer_initial_burst_aligns_without_trim_events() {
+    let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
+    let mut dec = ExactFloatTestDecoder {
+        channels: 1,
+        last_sample: 0.0,
+    };
+    let dc = dc_packet(0.5);
+    // 一次灌入 1 秒 backlog（50 包），期间不拉取。
+    for seq in 1..=50u32 {
+        jb.push_packet(seq, 20, &dc, &mut dec).unwrap();
+    }
+    let buffered_ms = jb.buffered_pcm_frames() * 1000 / 48_000;
+    assert!(
+        buffered_ms <= 120,
+        "初始对齐到目标附近，实际 {buffered_ms}ms"
+    );
+    assert_eq!(jb.stats().overrun_trim_events, 0, "起播前不计裁剪");
+    let mut out = vec![0.0_f32; 960];
+    jb.pop_samples(&mut out, &mut dec).unwrap();
+    assert!(out.iter().any(|&x| x > 0.1), "对齐后正常起播");
+    assert_eq!(jb.stats().overrun_trim_events, 0);
+}
