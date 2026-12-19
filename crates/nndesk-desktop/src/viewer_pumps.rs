@@ -402,6 +402,11 @@ pub(crate) async fn start_viewer_pipelines(
     tasks.push(tokio::spawn(async move {
         // 音频播放队列溢出丢包计数：旧实现 try_send 失败静默丢弃，卡顿无从定位。
         let mut audio_queue_dropped: u64 = 0;
+        // 音频包被丢弃的原因每会话各警告一次：未启用/音量为 0、无播放线程、
+        // 播放线程已死都曾静默 continue，用户只听到无声、日志毫无痕迹。
+        let mut audio_drop_warned_disabled = false;
+        let mut audio_drop_warned_no_worker = false;
+        let mut audio_drop_warned_disconnected = false;
         loop {
             let pkt = tokio::select! {
                 _ = c_dgram.cancelled() => break,
@@ -419,33 +424,59 @@ pub(crate) async fn start_viewer_pipelines(
                     payload,
                 } => {
                     let volume = session_dgram.audio_volume();
-                    if !session_dgram.audio_enabled.load(Ordering::Relaxed)
-                        || volume <= f32::EPSILON
-                    {
-                        continue;
-                    }
-                    if let Some(tx) = &audio_tx
-                        && tx
-                            .try_send(ViewerAudioCommand::Frame(
-                                AudioFrame {
-                                    seq,
-                                    timestamp_us,
-                                    sample_rate: nndesk_media::STREAM_AUDIO_SAMPLE_RATE,
-                                    channels,
-                                    frame_ms,
-                                    payload,
-                                },
-                                volume,
-                            ))
-                            .is_err()
-                    {
-                        audio_queue_dropped += 1;
-                        if audio_queue_dropped % 100 == 1 {
+                    let audio_enabled = session_dgram.audio_enabled.load(Ordering::Relaxed);
+                    if !audio_enabled || !volume.is_finite() || volume <= f32::EPSILON {
+                        if !audio_drop_warned_disabled {
+                            audio_drop_warned_disabled = true;
                             tracing::warn!(
-                                dropped = audio_queue_dropped,
-                                "主控音频播放队列已满丢弃音频包（累计计数），播放线程可能被饿死"
+                                audio_enabled,
+                                volume,
+                                enable_audio_playback = session_dgram.enable_audio_playback,
+                                "收到远端音频包但本地音频未启用或音量约为 0，已丢弃（本会话仅提示一次）"
                             );
                         }
+                        continue;
+                    }
+                    match &audio_tx {
+                        None => {
+                            if !audio_drop_warned_no_worker {
+                                audio_drop_warned_no_worker = true;
+                                tracing::warn!(
+                                    enable_audio_playback = session_dgram.enable_audio_playback,
+                                    "收到远端音频包但音频播放线程未启动（audio_tx 为空），已丢弃（本会话仅提示一次）"
+                                );
+                            }
+                        }
+                        Some(tx) => match tx.try_send(ViewerAudioCommand::Frame(
+                            AudioFrame {
+                                seq,
+                                timestamp_us,
+                                sample_rate: nndesk_media::STREAM_AUDIO_SAMPLE_RATE,
+                                channels,
+                                frame_ms,
+                                payload,
+                            },
+                            volume,
+                        )) {
+                            Ok(()) => {}
+                            Err(crossbeam_channel::TrySendError::Full(_)) => {
+                                audio_queue_dropped += 1;
+                                if audio_queue_dropped % 100 == 1 {
+                                    tracing::warn!(
+                                        dropped = audio_queue_dropped,
+                                        "主控音频播放队列已满丢弃音频包（累计计数），播放线程可能被饿死"
+                                    );
+                                }
+                            }
+                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+                                if !audio_drop_warned_disconnected {
+                                    audio_drop_warned_disconnected = true;
+                                    tracing::error!(
+                                        "音频播放线程已退出（通道已断开，线程 spawn 失败或已崩溃），远端音频包被丢弃，本会话将无声（本会话仅提示一次）"
+                                    );
+                                }
+                            }
+                        },
                     }
                 }
                 DatagramPacket::TelemetryPong {

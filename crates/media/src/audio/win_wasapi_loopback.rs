@@ -60,7 +60,8 @@ const WORKER_STOP_TIMEOUT: Duration = Duration::from_millis(500);
 /// 队列只在消费端（编码+发送）停滞时才积压；容量须能吸收发送侧数十毫秒抖动，
 /// 否则满队列丢弃的真实帧在序号上不留缺口，接收端无法用 FEC/PLC 救援。
 const MAX_QUEUED_PCM_CHUNKS: usize = 6;
-/// 采集诊断计数周期输出间隔（仅在区间内出现丢帧/不连续/补帧时输出，避免刷屏）。
+/// 采集诊断计数周期输出间隔（区间内丢帧/不连续时 info 输出；
+/// 零包时 warn 输出——采集流已就绪却 10 秒无包是保活失效的直接证据，不得静默）。
 const DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(10);
 
 /// 采集线程向编码器交付的 10ms 48kHz 双声道浮点块。
@@ -196,6 +197,11 @@ pub(crate) struct WasapiLoopbackStream {
 
 impl WasapiLoopbackStream {
     /// 启动指向默认渲染端点（`endpoint_id = None`）或指定 WASAPI Endpoint ID 的环回采集线程。
+    ///
+    /// 约束：初始化等待上限 2 秒；超时后只再有界等待采集线程退出
+    /// （`WORKER_STOP_TIMEOUT`），仍未退出则分离（detach）该线程并返回
+    /// `Timeout` 让上层重试——无界 `join` 会把调用方（发送泵）一并卡死。
+    /// 分离的线程已收到 stop 置位，初始化一旦返回便会在进入采集循环前退出。
     pub fn start(
         endpoint_id: Option<&str>,
         invalidated: Arc<AtomicBool>,
@@ -238,11 +244,18 @@ impl WasapiLoopbackStream {
                 Err(err)
             }
             Err(_) => {
+                warn!("初始化 Windows WASAPI Loopback 超时（2 秒），有界等待采集线程退出");
                 stop.store(true, Ordering::Release);
-                unsafe {
-                    let _ = SetEvent(HANDLE(stop_event_raw as *mut c_void));
+                if !worker.is_finished() {
+                    unsafe {
+                        let _ = SetEvent(HANDLE(stop_event_raw as *mut c_void));
+                    }
                 }
-                let _ = worker.join();
+                if !join_worker_bounded(worker, WORKER_STOP_TIMEOUT) {
+                    warn!(
+                        "WASAPI Loopback 采集线程初始化超时后未在有界时间内退出，已分离（detach）并返回超时让上层重试"
+                    );
+                }
                 Err(AppError::Timeout(
                     "初始化 Windows WASAPI Loopback 超时".to_owned(),
                 ))
@@ -283,7 +296,32 @@ impl Drop for WasapiLoopbackStream {
     }
 }
 
+/// 有界等待采集线程退出：期限内退出则 `join` 回收并返回 `true`，
+/// 超时则 drop 句柄分离（detach）线程并返回 `false`，绝不无界阻塞调用方。
+///
+/// 约束：调用前须已置位 stop 并触发停止事件，分离的线程在当前阻塞点
+/// 返回后会自行退出并关闭其独占的停止事件句柄，不泄漏句柄所有权。
+fn join_worker_bounded(worker: JoinHandle<()>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !worker.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(2));
+    }
+    if worker.is_finished() {
+        let _ = worker.join();
+        true
+    } else {
+        // 不 join、任 JoinHandle 在函数返回时被 drop 即 detach：
+        // 线程继续运行至 stop 生效后自行退出。
+        false
+    }
+}
+
 /// 独立 MTA 线程执行 WASAPI Loopback 初始化、静默保活与 10ms 连续采集循环。
+///
+/// 失败可见性约束：保活建立失败、保活泵送失败（限频）、`GetBuffer` 失败、
+/// 诊断周期零包都必须留 `warn`，不得静默吞错——保活死或采集零包时
+/// 静音段无包可发，整场无声且无日志将无从定位。循环退出以 `info`
+/// 记录原因（stop / device_invalidated / 具体错误）。
 fn run_wasapi_loopback_worker(
     target_endpoint_id: Option<String>,
     stop_event: OwnedHandle,
@@ -325,7 +363,9 @@ fn run_wasapi_loopback_worker(
     let keep_alive = match SilentRenderKeepAlive::start(&render_endpoint) {
         Ok(ka) => Some(ka),
         Err(err) => {
-            debug!("未能建立 WASAPI 静默保活渲染流，无声段由发送泵节拍补静音兜底：{err}");
+            warn!(
+                "未能建立 WASAPI 静默保活渲染流：静音段环回可能零包、整场无声（发送泵补静音只能兜底时间线）：{err}"
+            );
             None
         }
     };
@@ -344,7 +384,7 @@ fn run_wasapi_loopback_worker(
         match init_process_exclude_loopback(capture_event.0) {
             Ok(cap) => Ok((WasapiLoopbackMode::ProcessExcludeSelf, cap)),
             Err(proc_err) => {
-                debug!("Process Loopback 不可用，平滑回退常规端点 Loopback：{proc_err}");
+                info!("ProcessExclude Loopback 不可用，回退 EndpointLoopback 采集路径：{proc_err}");
                 init_endpoint_loopback(&render_endpoint, capture_event.0)
                     .map(|cap| (WasapiLoopbackMode::EndpointLoopback, cap))
             }
@@ -395,6 +435,11 @@ fn run_wasapi_loopback_worker(
     let mut pending = Vec::with_capacity(frame_samples * 4);
     let mut diagnostics = CaptureDiagnostics::default();
     let mut diagnostics_deadline = Instant::now() + DIAGNOSTICS_INTERVAL;
+    // 循环退出原因：默认外部 stop，失效/错误路径在 break 前覆盖，退出时 info 记录。
+    let mut exit_reason = "stop";
+    // 静默保活泵送失败限频状态：每 10 秒最多一条 warn，期间失败次数累计上报。
+    let mut keep_alive_last_warn: Option<Instant> = None;
+    let mut keep_alive_suppressed_errors: u64 = 0;
 
     while !stop.load(Ordering::Acquire) {
         let wait_rc = unsafe { WaitForSingleObject(capture_event.0, 10) };
@@ -409,10 +454,27 @@ fn run_wasapi_loopback_worker(
 
         if let Some(ka) = &keep_alive
             && let Err(err) = ka.pump_silence()
-            && err.code() == AUDCLNT_E_DEVICE_INVALIDATED
         {
-            invalidated.store(true, Ordering::Release);
-            break;
+            if err.code() == AUDCLNT_E_DEVICE_INVALIDATED {
+                invalidated.store(true, Ordering::Release);
+                exit_reason = "device_invalidated";
+                break;
+            }
+            // 非失效错误不得静默忽略：保活泵送持续失败 = 静音段环回零包 =
+            // 整场无声。限频 warn（10 秒一条）并累计被抑制的失败次数。
+            keep_alive_suppressed_errors += 1;
+            let now = Instant::now();
+            if keep_alive_last_warn
+                .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(10))
+            {
+                warn!(
+                    hresult = format!("{:#010x}", err.code().0 as u32),
+                    suppressed_errors = keep_alive_suppressed_errors,
+                    "WASAPI 静默保活 pump_silence 失败（限频输出）：保活失效时静音段可能零包、整场无声：{err}"
+                );
+                keep_alive_last_warn = Some(now);
+                keep_alive_suppressed_errors = 0;
+            }
         }
 
         let mut captured_any = false;
@@ -420,10 +482,17 @@ fn run_wasapi_loopback_worker(
             let packet_frames = match unsafe { cap.capture_client.GetNextPacketSize() } {
                 Ok(n) => n,
                 Err(err) => {
-                    if err.code() == AUDCLNT_E_DEVICE_INVALIDATED {
+                    let device_invalidated = err.code() == AUDCLNT_E_DEVICE_INVALIDATED;
+                    if device_invalidated {
                         invalidated.store(true, Ordering::Release);
+                        exit_reason = "device_invalidated";
+                    } else {
+                        exit_reason = "get_next_packet_size_error";
                     }
-                    warn!("WASAPI GetNextPacketSize 异常，触发热重绑：{err}");
+                    warn!(
+                        hresult = format!("{:#010x}", err.code().0 as u32),
+                        device_invalidated, "WASAPI GetNextPacketSize 异常，触发热重绑：{err}"
+                    );
                     stop.store(true, Ordering::Release);
                     break;
                 }
@@ -445,9 +514,19 @@ fn run_wasapi_loopback_worker(
                     None,
                 )
             } {
-                if err.code() == AUDCLNT_E_DEVICE_INVALIDATED {
+                let device_invalidated = err.code() == AUDCLNT_E_DEVICE_INVALIDATED;
+                if device_invalidated {
                     invalidated.store(true, Ordering::Release);
+                    exit_reason = "device_invalidated";
+                } else {
+                    exit_reason = "get_buffer_error";
                 }
+                warn!(
+                    hresult = format!("{:#010x}", err.code().0 as u32),
+                    device_invalidated,
+                    packet_frames,
+                    "WASAPI GetBuffer 失败，停止采集并触发热重绑：{err}"
+                );
                 stop.store(true, Ordering::Release);
                 break;
             }
@@ -483,6 +562,7 @@ fn run_wasapi_loopback_worker(
                 resampler.process(&raw_f32, &mut resampled);
                 pending.extend_from_slice(&resampled);
                 if !drain_pending_chunks(&mut pending, frame_samples, &tx, &mut diagnostics) {
+                    exit_reason = "receiver_disconnected";
                     stop.store(true, Ordering::Release);
                     break;
                 }
@@ -498,7 +578,14 @@ fn run_wasapi_loopback_worker(
         }
 
         if Instant::now() >= diagnostics_deadline {
-            if diagnostics.has_anomaly() {
+            if diagnostics.packets == 0 {
+                warn!(
+                    wait_timeouts = diagnostics.wait_timeouts,
+                    spurious_wakeups = diagnostics.spurious_wakeups,
+                    keep_alive_present = keep_alive.is_some(),
+                    "WASAPI 环回采集最近 10 秒零包：采集流已就绪但无数据包（静默保活可能已失效或端点无渲染活动），静音段将整场无声"
+                );
+            } else if diagnostics.has_anomaly() {
                 diagnostics.log("最近 10 秒");
             }
             diagnostics = CaptureDiagnostics::default();
@@ -509,6 +596,12 @@ fn run_wasapi_loopback_worker(
     if diagnostics.has_anomaly() {
         diagnostics.log("退出前区间");
     }
+    info!(
+        exit_reason,
+        device_invalidated = invalidated.load(Ordering::Acquire),
+        ?mode,
+        "WASAPI 环回采集循环退出"
+    );
     unsafe {
         let _ = cap.audio_client.Stop();
     }

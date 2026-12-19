@@ -52,6 +52,10 @@ struct PlaybackPipeline {
     resampled_scratch: Vec<f32>,
     device_fifo: VecDeque<f32>,
     direct_48k_stereo: bool,
+    /// `pop_samples` 解码错误累计次数（填零保活的同时限频留日志，避免静默无声无从定位）。
+    decode_error_count: u64,
+    /// 上次输出解码错误警告的时刻（限频用，拉取线程约 5ms 一拉，逐次打日志会刷屏）。
+    last_decode_error_warn_at: Option<Instant>,
 }
 
 impl PlaybackPipeline {
@@ -79,6 +83,8 @@ impl PlaybackPipeline {
             resampled_scratch: Vec::with_capacity(RESAMPLE_PULL_FRAMES_48K * safe_ch * 2),
             device_fifo: VecDeque::with_capacity(RESAMPLE_PULL_FRAMES_48K * safe_ch * 4),
             direct_48k_stereo,
+            decode_error_count: 0,
+            last_decode_error_warn_at: None,
         })
     }
 
@@ -88,21 +94,39 @@ impl PlaybackPipeline {
             .push_packet(frame.seq, frame.frame_ms, &frame.payload, &mut self.decoder)
     }
 
+    /// 记录一次拉取解码错误：填零保活不变，但累计计数并限频（至多每 5 秒一条）警告，
+    /// 避免解码器持续报错时静默输出全零样本、日志却毫无痕迹。
+    fn note_decode_error(&mut self, err: &AppError) {
+        self.decode_error_count = self.decode_error_count.saturating_add(1);
+        let now = Instant::now();
+        let due = self
+            .last_decode_error_warn_at
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(5));
+        if due {
+            self.last_decode_error_warn_at = Some(now);
+            warn!(
+                decode_errors = self.decode_error_count,
+                "音频拉取解码失败，已填零样本保活（累计计数，限频提示）：{err}"
+            );
+        }
+    }
+
     /// 弹出已对齐到声卡原生采样率与声道的平滑无爆音浮点样本写入 `dst`。
     fn pop_device_samples(&mut self, dst: &mut [f32]) {
         if self.direct_48k_stereo {
-            if self.jitter.pop_samples(dst, &mut self.decoder).is_err() {
+            if let Err(err) = self.jitter.pop_samples(dst, &mut self.decoder) {
+                self.note_decode_error(&err);
                 dst.fill(0.0);
             }
             return;
         }
 
         while self.device_fifo.len() < dst.len() {
-            if self
+            if let Err(err) = self
                 .jitter
                 .pop_samples(&mut self.pull_48k_scratch, &mut self.decoder)
-                .is_err()
             {
+                self.note_decode_error(&err);
                 self.pull_48k_scratch.fill(0.0);
             }
             self.resampler
@@ -137,6 +161,9 @@ struct SharedPlaybackState {
     reference_tap: Option<Arc<AudioRenderReferenceTap>>,
     stop_audio_thread: Arc<AtomicBool>,
     audio_thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// 声卡回调已渲染的帧数（每声道一帧计一）：回调停摆时该计数冻结，
+    /// 上层据此区分“没收到帧”与“收到帧但声卡没在播”的静默失败。
+    render_callback_frames: AtomicU64,
     /// 回调欠载淡出状态（仅回调线程访问，经 Mutex 仅为满足 Sync，实际无竞争）。
     callback_fade: Mutex<CallbackFade>,
 }
@@ -186,6 +213,7 @@ impl SharedPlaybackState {
             reference_tap,
             stop_audio_thread,
             audio_thread: Mutex::new(Some(audio_thread)),
+            render_callback_frames: AtomicU64::new(0),
             callback_fade: Mutex::new(CallbackFade {
                 last_frame: vec![0.0; dst_channels],
                 fade_start: vec![0.0; dst_channels],
@@ -196,7 +224,12 @@ impl SharedPlaybackState {
     }
 
     /// 声卡回调填充：只从无锁环取样，欠载 5ms 淡出归零，应用增益并旁路 AEC 参考。
+    /// 每次回调先累计渲染帧数供上层诊断回调是否停摆（无锁原子自增，不阻塞实时回调）。
     fn render_into_f32(&self, dst: &mut [f32]) {
+        self.render_callback_frames.fetch_add(
+            (dst.len() / self.dst_channels.max(1)) as u64,
+            Ordering::Relaxed,
+        );
         let muted = self.muted.load(Ordering::Relaxed);
         let volume = f32::from_bits(self.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
         let ch = self.dst_channels;
@@ -244,6 +277,16 @@ impl SharedPlaybackState {
         if let Some(tap) = &self.reference_tap {
             tap.push_rendered_interleaved(dst, self.dst_rate, self.dst_channels);
         }
+    }
+
+    /// 音频拉取线程是否已结束：正常运行期它只在 `Drop` 置停止标志后退出，
+    /// 存活期间已结束即线程异常死亡（panic 等），样本再也送不到声卡，必须上报而非静默吞帧。
+    fn audio_pull_thread_finished(&self) -> bool {
+        self.audio_thread
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|handle| handle.is_finished())
     }
 }
 
@@ -438,6 +481,12 @@ impl CpalAudioPlayer {
         guard.jitter.buffered_pcm_frames() * 1000 / STREAM_AUDIO_SAMPLE_RATE as usize
     }
 
+    /// 返回声卡回调自本播放状态创建以来已渲染的帧数（供周期诊断增量与回调停摆检测；
+    /// 热切换/热重绑换新状态后计数归零，调用方须同步重置诊断基线）。
+    pub fn render_callback_frames(&self) -> u64 {
+        self.state.render_callback_frames.load(Ordering::Relaxed)
+    }
+
     /// 返回内部 sinc 变比率抗抖动统计快照（供监控与测试校验）。
     pub fn jitter_stats(&self) -> JitterBufferStats {
         self.state
@@ -510,13 +559,22 @@ impl CpalAudioPlayer {
 }
 
 impl AudioPlayer for CpalAudioPlayer {
+    /// 推入一帧远端音频：播放流不存在（失效且热重绑未成功）或音频拉取线程已结束时
+    /// 必须返回 `Err` 触发上层重建播放器，严禁静默 `Ok` 吞帧造成无声且无日志；
+    /// 仅空载荷/零声道/零采样率的无效帧按丢弃处理返回 `Ok`，避免单帧异常引发重建风暴。
     fn play(&mut self, frame: &AudioFrame) -> Result<(), AppError> {
         self.maybe_rebind_stream();
-        if self.stream.is_none()
-            || frame.payload.is_empty()
-            || frame.channels == 0
-            || frame.sample_rate == 0
-        {
+        if self.stream.is_none() {
+            return Err(AppError::Media(
+                "音频播放流不存在（设备失效且热重绑未成功），需重建播放器".to_owned(),
+            ));
+        }
+        if self.state.audio_pull_thread_finished() {
+            return Err(AppError::Media(
+                "音频拉取线程已结束，样本无法送达声卡，需重建播放器".to_owned(),
+            ));
+        }
+        if frame.payload.is_empty() || frame.channels == 0 || frame.sample_rate == 0 {
             return Ok(());
         }
         let mut guard = self
