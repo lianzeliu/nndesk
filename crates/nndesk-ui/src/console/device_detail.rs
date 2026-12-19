@@ -9,12 +9,12 @@ use gpui_kit::{
     AnyElement, Context, MouseButton, SharedString, assets::IconName, div, prelude::*, px,
 };
 use nndesk_application::RemotePowerAction;
-use nndesk_domain::{DeviceId, DeviceStatus};
+use nndesk_domain::{Device, DeviceId, DeviceStatus};
 
 use crate::{
     console::{
         MainConsoleView, NoticeKind, device_hero::render_hero_card, modals::ConsoleModal,
-        quick_apps::render_quick_apps_section,
+        quick_apps::render_quick_apps_section, sidebar::create_shortcut_for_device,
     },
     theme::{
         ThemeTokens,
@@ -113,13 +113,14 @@ pub fn render_device_detail(
 
 /// 渲染设备指挥卡右上角 `⋮` 按钮的干净三项上下文菜单（`刷新状态` / `重命名` / `删除设备`）。
 pub(crate) fn render_device_context_menu(
-    device_id: DeviceId,
+    device: Device,
     device_name: String,
     active_sessions: usize,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let delete_disabled = active_sessions > 0;
+    let device_id = device.id;
     let rename_name = device_name.clone();
 
     div()
@@ -129,7 +130,7 @@ pub(crate) fn render_device_context_menu(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
         .child(
-            popup_surface(theme, px(176.0))
+            popup_surface(theme, px(196.0))
                 .child(
                     menu_item_row(
                         "dev-menu-refresh",
@@ -159,6 +160,21 @@ pub(crate) fn render_device_context_menu(
                     .on_click(cx.listener(move |view, _, window, cx| {
                         view.device_menu_open = false;
                         view.open_rename_modal(device_id, &rename_name, window, cx);
+                    })),
+                )
+                .child(
+                    menu_item_row(
+                        "dev-menu-shortcut",
+                        theme,
+                        IconName::Link2,
+                        "创建桌面快捷方式",
+                        None,
+                        false,
+                        false,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.device_menu_open = false;
+                        create_shortcut_for_device(view, &device, cx);
                     })),
                 )
                 .child(popup_divider(theme))

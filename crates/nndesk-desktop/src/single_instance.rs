@@ -34,6 +34,8 @@ use lock::{
 
 const IPC_FILE_NAME: &str = "nndesk-desktop.instance.ipc";
 const CMD_FOCUS_PREFIX: &str = "FOCUS ";
+/// 次实例转发桌面快捷方式连接目标的 IPC 后缀：`FOCUS <token> CONNECT <目标>`。
+const CMD_CONNECT_MARKER: &str = " CONNECT ";
 const REPLY_OK: &str = "OK";
 const REPLY_SHUTTING_DOWN: &str = "SHUTTING_DOWN";
 const MAX_IPC_LINE_BYTES: usize = 256;
@@ -92,7 +94,10 @@ struct ListenerSharedState {
 /// 唤醒投递的显式单向状态机：由同一把互斥锁保护，杜绝退出瞬间误把唤醒缓冲当成“启动中”。
 #[derive(Debug)]
 enum WakeupLifecycle {
-    Starting { pending_focus: bool },
+    Starting {
+        pending_focus: bool,
+        pending_connect: Option<String>,
+    },
     Ready(Sender<WindowCommand>),
     ShuttingDown,
 }
@@ -112,15 +117,20 @@ enum WakeupAttempt {
 }
 
 impl SingleInstanceGuard {
-    /// 以默认超时尝试获取指定数据目录的单实例锁；若已有实例运行则自动唤醒其主控制台窗口。
-    pub fn acquire_or_activate(data_root: &Path) -> io::Result<SingleInstanceOutcome> {
-        Self::acquire_or_activate_with_timeout(data_root, DEFAULT_ACQUIRE_TIMEOUT)
+    /// 以默认超时尝试获取指定数据目录的单实例锁；若已有实例运行则自动唤醒其主控制台窗口，
+    /// 并把桌面快捷方式的 `--connect` 目标（如有）转发给已有实例自动连接。
+    pub fn acquire_or_activate(
+        data_root: &Path,
+        connect_target: Option<&str>,
+    ) -> io::Result<SingleInstanceOutcome> {
+        Self::acquire_or_activate_with_timeout(data_root, DEFAULT_ACQUIRE_TIMEOUT, connect_target)
     }
 
     /// 以显式超时尝试获取指定数据目录的单实例锁（供生产入口与快速确定性集成测试复用）。
     pub fn acquire_or_activate_with_timeout(
         data_root: &Path,
         timeout: Duration,
+        connect_target: Option<&str>,
     ) -> io::Result<SingleInstanceOutcome> {
         fs::create_dir_all(data_root)?;
         let scope_key = instance_scope_key(data_root);
@@ -133,7 +143,7 @@ impl SingleInstanceGuard {
                     .map(SingleInstanceOutcome::Primary);
             }
 
-            match try_wake_existing_instance(&ipc_path) {
+            match try_wake_existing_instance(&ipc_path, connect_target) {
                 WakeupAttempt::Activated { primary_pid } => {
                     return Ok(SingleInstanceOutcome::ActivatedExisting { primary_pid });
                 }
@@ -155,27 +165,33 @@ impl SingleInstanceGuard {
 
     /// 绑定 GPUI 窗口命令通道，并立即回放启动阶段尚未就绪时缓冲的早期唤醒请求。
     pub fn attach_window_command_sender(&self, sender: Sender<WindowCommand>) {
-        let should_focus = {
+        let (should_focus, pending_connect) = {
             let mut guard = self
                 .state
                 .lifecycle
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            match &*guard {
-                WakeupLifecycle::Starting { pending_focus } => {
-                    let pending = *pending_focus;
+            match &mut *guard {
+                WakeupLifecycle::Starting {
+                    pending_focus,
+                    pending_connect,
+                } => {
+                    let pending = (*pending_focus, pending_connect.take());
                     *guard = WakeupLifecycle::Ready(sender.clone());
                     pending
                 }
                 WakeupLifecycle::Ready(_) => {
                     *guard = WakeupLifecycle::Ready(sender.clone());
-                    false
+                    (false, None)
                 }
-                WakeupLifecycle::ShuttingDown => false,
+                WakeupLifecycle::ShuttingDown => (false, None),
             }
         };
         if should_focus {
             let _ = sender.send(WindowCommand::FocusConsoleWindow);
+        }
+        if let Some(target) = pending_connect {
+            let _ = sender.send(WindowCommand::ConnectTarget(target));
         }
     }
 
@@ -211,6 +227,7 @@ impl SingleInstanceGuard {
             stop: AtomicBool::new(false),
             lifecycle: Mutex::new(WakeupLifecycle::Starting {
                 pending_focus: false,
+                pending_connect: None,
             }),
         });
         let thread_state = Arc::clone(&state);
@@ -360,15 +377,22 @@ fn run_wakeup_listener(
         let Some(line) = read_bounded_line(&stream) else {
             continue;
         };
-        let Some(provided_token) = line.trim().strip_prefix(CMD_FOCUS_PREFIX) else {
+        let Some(rest) = line.trim().strip_prefix(CMD_FOCUS_PREFIX) else {
             continue;
+        };
+        // 令牌后可带 ` CONNECT <目标>`（桌面快捷方式转发）；目标为 alias/EndpointId，无空格。
+        let (provided_token, connect_target) = match rest.split_once(CMD_CONNECT_MARKER) {
+            Some((token, target)) if !target.trim().is_empty() => {
+                (token, Some(target.trim().to_owned()))
+            }
+            _ => (rest, None),
         };
         if !constant_time_eq(provided_token.as_bytes(), expected_token.as_bytes()) {
             warn!("忽略携带无效令牌的本机单实例唤醒请求");
             continue;
         }
 
-        let reply = if dispatch_focus_request(&state) {
+        let reply = if dispatch_focus_request(&state, connect_target) {
             REPLY_OK
         } else {
             REPLY_SHUTTING_DOWN
@@ -379,18 +403,29 @@ fn run_wakeup_listener(
 }
 
 /// 在单锁状态机内原子处理唤醒请求：返回 `true` 表示已投递或已缓冲，返回 `false` 表示主实例已进入退出阶段。
-fn dispatch_focus_request(state: &ListenerSharedState) -> bool {
+fn dispatch_focus_request(state: &ListenerSharedState, connect_target: Option<String>) -> bool {
     let mut guard = state
         .lifecycle
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     match &mut *guard {
-        WakeupLifecycle::Starting { pending_focus } => {
+        WakeupLifecycle::Starting {
+            pending_focus,
+            pending_connect,
+        } => {
             *pending_focus = true;
+            if connect_target.is_some() {
+                *pending_connect = connect_target;
+            }
             true
         }
         WakeupLifecycle::Ready(tx) => {
-            if tx.send(WindowCommand::FocusConsoleWindow).is_ok() {
+            let focus_ok = tx.send(WindowCommand::FocusConsoleWindow).is_ok();
+            let connect_ok = match connect_target {
+                Some(target) => tx.send(WindowCommand::ConnectTarget(target)).is_ok(),
+                None => true,
+            };
+            if focus_ok && connect_ok {
                 true
             } else {
                 // 若 GPUI 接收端已先于 `begin_shutdown()` 销毁，自动收敛至 `ShuttingDown`，绝不谎报 `OK`。
@@ -403,7 +438,7 @@ fn dispatch_focus_request(state: &ListenerSharedState) -> bool {
 }
 
 /// 次实例尝试连接已有主实例并请求前置其主控制台窗口。
-fn try_wake_existing_instance(ipc_path: &Path) -> WakeupAttempt {
+fn try_wake_existing_instance(ipc_path: &Path, connect_target: Option<&str>) -> WakeupAttempt {
     let Some(record) = read_ipc_record(ipc_path) else {
         return WakeupAttempt::Unavailable;
     };
@@ -418,7 +453,14 @@ fn try_wake_existing_instance(ipc_path: &Path) -> WakeupAttempt {
     // 否则系统前台锁会拦截后台主实例弹窗，仅闪烁任务栏图标而不真正前置。
     grant_foreground_activation_permission(record.pid);
 
-    if writeln!(stream, "{CMD_FOCUS_PREFIX}{}", record.token).is_err() || stream.flush().is_err() {
+    let request = match connect_target {
+        Some(target) => format!(
+            "{CMD_FOCUS_PREFIX}{}{CMD_CONNECT_MARKER}{target}",
+            record.token
+        ),
+        None => format!("{CMD_FOCUS_PREFIX}{}", record.token),
+    };
+    if writeln!(stream, "{request}").is_err() || stream.flush().is_err() {
         return WakeupAttempt::Unavailable;
     }
 

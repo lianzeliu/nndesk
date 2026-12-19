@@ -51,6 +51,7 @@ pub(super) fn render_device_command_card(
 
     let cta_cluster = render_command_cta_cluster(
         CommandCtaSpec {
+            device: device.clone(),
             device_id,
             device_name: menu_device_name,
             online,
@@ -188,6 +189,7 @@ pub(super) fn render_device_command_card(
 
 /// 顶部设备指挥卡右侧 CTA 渲染参数集合。
 struct CommandCtaSpec {
+    device: Device,
     device_id: nndesk_domain::DeviceId,
     device_name: String,
     online: bool,
@@ -373,7 +375,7 @@ fn render_command_cta_cluster(
                                     .anchor(Anchor::TopRight)
                                     .snap_to_window_with_margin(px(8.0))
                                     .child(render_device_context_menu(
-                                        device_id,
+                                        spec.device.clone(),
                                         spec.device_name,
                                         spec.active_sessions,
                                         theme,

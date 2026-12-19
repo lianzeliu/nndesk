@@ -335,6 +335,11 @@ impl MainConsoleView {
         self.select_nav(ConsoleNav::Settings, cx);
     }
 
+    /// 桌面快捷方式 `--connect <目标>` 入口（冷启动或单实例转发）：切快速连接页并自动发起连接。
+    pub fn connect_to_shortcut_target(&mut self, target: &str, cx: &mut Context<Self>) {
+        crate::console::quick_assist::connect_to_shortcut_target(self, target, cx);
+    }
+
     /// 供桌面被控置顶胶囊点击「详情」或侧栏折叠卡片点击时直达主控台「本机被控中」展开视图。
     pub fn open_being_controlled_view(&mut self, cx: &mut Context<Self>) {
         self.active_modal = None;

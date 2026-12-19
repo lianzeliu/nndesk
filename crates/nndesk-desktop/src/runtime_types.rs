@@ -80,6 +80,8 @@ pub enum WindowCommand {
         session_id: SessionId,
     },
     FocusConsoleWindow,
+    /// 桌面快捷方式 `--connect <自定义 ID 或 EndpointId>`：前置主控制台并自动发起连接。
+    ConnectTarget(String),
     OpenConsoleShortcutSettings,
     RefreshConsoleSnapshots,
     /// 后台配置同步的最终结果，携带本次 desired revision 供 UI 精确恢复错误。

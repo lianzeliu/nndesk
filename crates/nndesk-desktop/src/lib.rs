@@ -7,6 +7,7 @@ pub mod acceptance_capturer;
 pub mod account_sync;
 mod app_catalog;
 pub mod desktop_prefs;
+mod desktop_shortcut;
 pub mod device_hygiene;
 pub mod file_browser_client;
 pub mod host_bulk;
@@ -61,7 +62,7 @@ const SHUTDOWN_BUDGET: Duration = Duration::from_secs(6);
 
 /// 初始化结构化日志、校验单实例锁并唤醒已有实例、持有 Windows 安装器检测互斥体、
 /// 启动 Tokio 与六层组合根、运行原生 GPUI 窗口并在退出时执行有界优雅回收。
-pub fn run() {
+pub fn run(connect_target: Option<String>) {
     init_tracing();
 
     let layout = match DataDirLayout::resolve_default() {
@@ -74,7 +75,10 @@ pub fn run() {
 
     // 在拉起 Tokio、打开 SQLite 与绑定 Iroh 之前最先执行单实例裁决：
     // 若同数据目录已有实例在运行，直接交接前台激活权并唤醒已有主控制台后安静退出，彻底杜绝双进程抢占。
-    let single_instance = match SingleInstanceGuard::acquire_or_activate(layout.root()) {
+    let single_instance = match SingleInstanceGuard::acquire_or_activate(
+        layout.root(),
+        connect_target.as_deref(),
+    ) {
         Ok(SingleInstanceOutcome::Primary(guard)) => guard,
         Ok(SingleInstanceOutcome::ActivatedExisting { primary_pid }) => {
             info!(
@@ -92,24 +96,28 @@ pub fn run() {
         Err(err) => {
             warn!("初始化单实例保护失败，降级继续启动：{err}");
             // 仅在极端文件系统异常时降级继续，避免阻断用户正常启动。
-            return run_without_single_instance(layout);
+            return run_without_single_instance(layout, connect_target);
         }
     };
 
-    if !run_as_primary(layout, Some(single_instance)) {
+    if !run_as_primary(layout, Some(single_instance), connect_target) {
         std::process::exit(1);
     }
 }
 
 /// 极端异常回退路径：当无法在数据目录创建单实例 IPC 文件时仍允许主程序运行。
-fn run_without_single_instance(layout: DataDirLayout) {
-    if !run_as_primary(layout, None) {
+fn run_without_single_instance(layout: DataDirLayout, connect_target: Option<String>) {
+    if !run_as_primary(layout, None, connect_target) {
         std::process::exit(1);
     }
 }
 
 /// 作为唯一主实例执行组合根启动、原生 GPUI 事件循环与有界优雅退出回收（返回 `false` 表示启动失败）。
-fn run_as_primary(layout: DataDirLayout, single_instance: Option<SingleInstanceGuard>) -> bool {
+fn run_as_primary(
+    layout: DataDirLayout,
+    single_instance: Option<SingleInstanceGuard>,
+    connect_target: Option<String>,
+) -> bool {
     let _installer_mutex_guard =
         nndesk_infrastructure::updater::acquire_windows_installer_app_mutex();
 
@@ -146,6 +154,12 @@ fn run_as_primary(layout: DataDirLayout, single_instance: Option<SingleInstanceG
 
     if let Some(guard) = &single_instance {
         guard.attach_window_command_sender(desktop_runtime.window_command_sender());
+    }
+    // 桌面快捷方式冷启动：窗口命令通道就绪后投递连接目标，GPUI 命令泵处理时自动发起连接。
+    if let Some(target) = connect_target {
+        let _ = desktop_runtime
+            .window_command_sender()
+            .send(runtime::WindowCommand::ConnectTarget(target));
     }
 
     info!(

@@ -172,6 +172,10 @@ impl UiAppBridge for DesktopUiBridge {
         self.save_custom_alias_device_impl(resolved)
     }
 
+    fn create_desktop_shortcut(&self, name: &str, target: &str) -> Result<String, String> {
+        crate::desktop_shortcut::create_desktop_shortcut(name, target)
+    }
+
     fn set_custom_alias(&self, alias: &str) -> Result<(), nndesk_ui::SetCustomAliasError> {
         self.set_custom_alias_impl(alias)
     }

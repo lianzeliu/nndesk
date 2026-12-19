@@ -218,6 +218,8 @@ pub struct MainConsoleView {
     pub(crate) hidden_finished_transfers: HashSet<TransferId>,
     pub(crate) device_menu_open: bool,
     pub(crate) more_actions_open: bool,
+    /// 侧栏设备右键菜单当前展开的设备（`None` 表示未展开）。
+    pub(crate) sidebar_context_device: Option<DeviceId>,
     pub(crate) active_modal: Option<modals::ConsoleModal>,
     pub(crate) rename_device_input: Entity<InputState>,
     pub(crate) rename_error: Option<String>,
@@ -557,6 +559,7 @@ impl MainConsoleView {
             hidden_finished_transfers: HashSet::new(),
             device_menu_open: false,
             more_actions_open: false,
+            sidebar_context_device: None,
             active_modal: None,
             rename_device_input,
             rename_error: None,

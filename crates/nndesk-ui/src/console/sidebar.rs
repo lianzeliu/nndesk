@@ -9,22 +9,60 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight, SharedString,
+    Anchor, AnyElement, Context, FontWeight, MouseButton, SharedString, anchored,
     assets::IconName,
     component::{Icon, Sizable as _},
-    div,
+    deferred, div,
     prelude::*,
     px,
 };
 use nndesk_domain::{Device, DeviceStatus};
 
 use crate::{
-    console::{ConsoleNav, MainConsoleView, controlled_view::count_unique_controller_devices},
+    console::{
+        ConsoleNav, MainConsoleView, NoticeKind, controlled_view::count_unique_controller_devices,
+    },
     theme::{
         ThemeTokens,
+        ui_popup::{menu_item_row, popup_surface},
         ui_surface::{os_badge, status_dot},
     },
 };
+
+/// 为指定设备创建桌面快捷方式：目标优先自定义 ID（alias），无 alias 用 EndpointId；
+/// 创建涉及 COM 与磁盘 I/O，整段投递后台执行器，结果回主线程提示。
+pub(crate) fn create_shortcut_for_device(
+    view: &mut MainConsoleView,
+    device: &Device,
+    cx: &mut Context<MainConsoleView>,
+) {
+    let name = device.name.clone();
+    let target = device
+        .custom_alias
+        .clone()
+        .filter(|alias| !alias.trim().is_empty())
+        .unwrap_or_else(|| device.endpoint_id.as_str().to_owned());
+    let bridge = std::sync::Arc::clone(&view.bridge);
+    cx.spawn(async move |this, cx| {
+        let result = cx
+            .background_executor()
+            .spawn(async move { bridge.create_desktop_shortcut(&name, &target) })
+            .await;
+        let _ = this.update(cx, |view, cx| match result {
+            Ok(path) => view.show_notice(
+                NoticeKind::Success,
+                format!("已创建桌面快捷方式：{path}"),
+                cx,
+            ),
+            Err(err) => view.show_notice(
+                NoticeKind::Error,
+                format!("创建桌面快捷方式失败：{err}"),
+                cx,
+            ),
+        });
+    })
+    .detach();
+}
 
 /// 左侧栏顶层主导航固定标签顺序（极简直达：仅保留「快速连接」，不含冗余列表、收藏与设置），
 /// 供外置测试核验导航信息架构。
@@ -113,6 +151,7 @@ pub fn render(
                     device,
                     selected,
                     active_sessions,
+                    view.sidebar_context_device == Some(device.id),
                     theme,
                     cx,
                 ));
@@ -166,6 +205,7 @@ pub fn render(
                     device,
                     selected,
                     active_sessions,
+                    view.sidebar_context_device == Some(device.id),
                     theme,
                     cx,
                 ));
@@ -302,11 +342,13 @@ fn section_group_header(
         .into_any_element()
 }
 
-/// 渲染单台设备侧栏导航项：在线/离线点、原创几何 OS 图标、设备名与活跃连接数小角标。
+/// 渲染单台设备侧栏导航项：在线/离线点、原创几何 OS 图标、设备名与活跃连接数小角标；
+/// 右键展开上下文菜单（创建桌面快捷方式），菜单锚定在该行下方。
 fn device_nav_item(
     device: &Device,
     selected: bool,
     active_sessions: usize,
+    context_open: bool,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
@@ -314,6 +356,7 @@ fn device_nav_item(
     let online = device.status == DeviceStatus::Online;
     let label = SharedString::from(device.name.clone());
     let stable_id = SharedString::from(format!("sidebar-device-{}", device.id));
+    let menu_device = device.clone();
 
     div()
         .id(stable_id)
@@ -338,9 +381,62 @@ fn device_nav_item(
         .when(!selected, |item| {
             item.hover(move |style| style.bg(theme.hover))
         })
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |view, _, _, cx| {
+                view.sidebar_context_device = Some(device_id);
+                cx.notify();
+            }),
+        )
         .on_click(cx.listener(move |view, _, _, cx| {
+            view.sidebar_context_device = None;
             view.select_nav(ConsoleNav::Device(device_id), cx);
         }))
+        .when(context_open, |item| {
+            item.child(
+                div().absolute().top_full().left(px(10.0)).child(
+                    deferred(
+                        anchored()
+                            .anchor(Anchor::TopLeft)
+                            .snap_to_window_with_margin(px(8.0))
+                            .child(
+                                div()
+                                    .id("sidebar-device-context-menu")
+                                    .pt(px(4.0))
+                                    .occlude()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                                    .child(
+                                        popup_surface(theme, px(196.0)).child(
+                                            menu_item_row(
+                                                "sidebar-dev-menu-shortcut",
+                                                theme,
+                                                IconName::Link2,
+                                                "创建桌面快捷方式",
+                                                None,
+                                                false,
+                                                false,
+                                            )
+                                            .on_click(
+                                                cx.listener(move |view, _, _, cx| {
+                                                    view.sidebar_context_device = None;
+                                                    create_shortcut_for_device(
+                                                        view,
+                                                        &menu_device,
+                                                        cx,
+                                                    );
+                                                }),
+                                            ),
+                                        ),
+                                    ),
+                            ),
+                    )
+                    .with_priority(1),
+                ),
+            )
+        })
         .child(status_dot(theme, online))
         .child(os_badge(theme, device.os, online))
         .child(div().flex_1().min_w_0().truncate().child(label))

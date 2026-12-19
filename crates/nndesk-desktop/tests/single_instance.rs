@@ -25,6 +25,7 @@ fn duplicate_launch_in_same_data_dir_activates_existing_primary_and_delivers_foc
     let primary = match SingleInstanceGuard::acquire_or_activate_with_timeout(
         dir.path(),
         Duration::from_secs(2),
+        None,
     )
     .expect("首次获取单实例锁不应失败")
     {
@@ -35,9 +36,12 @@ fn duplicate_launch_in_same_data_dir_activates_existing_primary_and_delivers_foc
     let (tx, rx) = unbounded();
     primary.attach_window_command_sender(tx);
 
-    let second =
-        SingleInstanceGuard::acquire_or_activate_with_timeout(dir.path(), Duration::from_secs(2))
-            .expect("二次启动探测不应返回 IO 错误");
+    let second = SingleInstanceGuard::acquire_or_activate_with_timeout(
+        dir.path(),
+        Duration::from_secs(2),
+        None,
+    )
+    .expect("二次启动探测不应返回 IO 错误");
 
     match second {
         SingleInstanceOutcome::ActivatedExisting { primary_pid } => {
@@ -67,6 +71,7 @@ fn early_wakeup_before_window_channel_attached_is_buffered_and_replayed() {
     let primary = match SingleInstanceGuard::acquire_or_activate_with_timeout(
         dir.path(),
         Duration::from_secs(2),
+        None,
     )
     .expect("首次获取单实例锁")
     {
@@ -75,9 +80,12 @@ fn early_wakeup_before_window_channel_attached_is_buffered_and_replayed() {
     };
 
     // 模拟主实例仍在 DesktopRuntime::start() 初始化、尚未绑定 GPUI 窗口命令通道时收到重复启动。
-    let second =
-        SingleInstanceGuard::acquire_or_activate_with_timeout(dir.path(), Duration::from_secs(2))
-            .expect("初始化期二次启动唤醒不应失败");
+    let second = SingleInstanceGuard::acquire_or_activate_with_timeout(
+        dir.path(),
+        Duration::from_secs(2),
+        None,
+    )
+    .expect("初始化期二次启动唤醒不应失败");
     assert!(matches!(
         second,
         SingleInstanceOutcome::ActivatedExisting { .. }
@@ -98,6 +106,7 @@ fn shutdown_handoff_allows_relaunch_to_take_over_after_primary_exits() {
     let primary = match SingleInstanceGuard::acquire_or_activate_with_timeout(
         dir.path(),
         Duration::from_secs(2),
+        None,
     )
     .expect("首次获取单实例锁")
     {
@@ -112,9 +121,12 @@ fn shutdown_handoff_allows_relaunch_to_take_over_after_primary_exits() {
         drop(primary);
     });
 
-    let relaunched =
-        SingleInstanceGuard::acquire_or_activate_with_timeout(dir.path(), Duration::from_secs(3))
-            .expect("退出交接期间重启探测不应失败");
+    let relaunched = SingleInstanceGuard::acquire_or_activate_with_timeout(
+        dir.path(),
+        Duration::from_secs(3),
+        None,
+    )
+    .expect("退出交接期间重启探测不应失败");
 
     releaser.join().expect("旧实例释放线程应正常结束");
 
@@ -131,12 +143,18 @@ fn distinct_data_directories_do_not_collide_for_isolated_acceptance_runs() {
     let dir_a = TempDir::new().expect("创建隔离目录 A");
     let dir_b = TempDir::new().expect("创建隔离目录 B");
 
-    let guard_a =
-        SingleInstanceGuard::acquire_or_activate_with_timeout(dir_a.path(), Duration::from_secs(2))
-            .expect("获取目录 A 单实例锁");
-    let guard_b =
-        SingleInstanceGuard::acquire_or_activate_with_timeout(dir_b.path(), Duration::from_secs(2))
-            .expect("获取目录 B 单实例锁");
+    let guard_a = SingleInstanceGuard::acquire_or_activate_with_timeout(
+        dir_a.path(),
+        Duration::from_secs(2),
+        None,
+    )
+    .expect("获取目录 A 单实例锁");
+    let guard_b = SingleInstanceGuard::acquire_or_activate_with_timeout(
+        dir_b.path(),
+        Duration::from_secs(2),
+        None,
+    )
+    .expect("获取目录 B 单实例锁");
 
     assert!(matches!(guard_a, SingleInstanceOutcome::Primary(_)));
     assert!(matches!(guard_b, SingleInstanceOutcome::Primary(_)));
@@ -156,6 +174,7 @@ fn stale_ipc_file_is_replaced_cleanly_by_new_primary() {
     let primary = match SingleInstanceGuard::acquire_or_activate_with_timeout(
         dir.path(),
         Duration::from_secs(2),
+        None,
     )
     .expect("存在脏 .ipc 文件时仍应成功获取锁")
     {
@@ -166,9 +185,12 @@ fn stale_ipc_file_is_replaced_cleanly_by_new_primary() {
     let (tx, rx) = unbounded();
     primary.attach_window_command_sender(tx);
 
-    let second =
-        SingleInstanceGuard::acquire_or_activate_with_timeout(dir.path(), Duration::from_secs(2))
-            .expect("二次启动应使用新写入的有效 .ipc 唤醒主实例");
+    let second = SingleInstanceGuard::acquire_or_activate_with_timeout(
+        dir.path(),
+        Duration::from_secs(2),
+        None,
+    )
+    .expect("二次启动应使用新写入的有效 .ipc 唤醒主实例");
     assert!(matches!(
         second,
         SingleInstanceOutcome::ActivatedExisting { .. }
@@ -185,6 +207,7 @@ fn forged_token_over_loopback_is_rejected_without_focusing_window() {
     let primary = match SingleInstanceGuard::acquire_or_activate_with_timeout(
         dir.path(),
         Duration::from_secs(2),
+        None,
     )
     .expect("获取主实例锁")
     {
@@ -222,6 +245,7 @@ fn dropped_window_receiver_auto_transitions_to_shutting_down_and_hands_off_clean
     let primary = match SingleInstanceGuard::acquire_or_activate_with_timeout(
         dir.path(),
         Duration::from_secs(2),
+        None,
     )
     .expect("首次获取单实例锁")
     {
@@ -239,9 +263,12 @@ fn dropped_window_receiver_auto_transitions_to_shutting_down_and_hands_off_clean
         drop(primary);
     });
 
-    let relaunched =
-        SingleInstanceGuard::acquire_or_activate_with_timeout(dir.path(), Duration::from_secs(3))
-            .expect("临界退出窗口内的二次启动探测不应失败");
+    let relaunched = SingleInstanceGuard::acquire_or_activate_with_timeout(
+        dir.path(),
+        Duration::from_secs(3),
+        None,
+    )
+    .expect("临界退出窗口内的二次启动探测不应失败");
     releaser.join().expect("旧实例释放线程应正常结束");
 
     assert!(
@@ -256,6 +283,7 @@ fn shutting_down_primary_reads_authenticated_request_and_replies_without_reset()
     let primary = match SingleInstanceGuard::acquire_or_activate_with_timeout(
         dir.path(),
         Duration::from_secs(2),
+        None,
     )
     .expect("获取主实例锁")
     {
@@ -317,4 +345,45 @@ fn scope_key_is_stable_and_normalizes_trailing_separators() {
         let upper = std::path::PathBuf::from(base.to_string_lossy().to_uppercase());
         assert_eq!(instance_scope_key(base), instance_scope_key(&upper));
     }
+}
+
+#[test]
+fn duplicate_launch_with_connect_target_forwards_connect_command_to_primary() {
+    let dir = TempDir::new().expect("创建临时数据目录");
+    let primary = match SingleInstanceGuard::acquire_or_activate_with_timeout(
+        dir.path(),
+        Duration::from_secs(2),
+        None,
+    )
+    .expect("首次获取单实例锁")
+    {
+        SingleInstanceOutcome::Primary(guard) => guard,
+        other => panic!("首次启动必须成为 Primary，实际得到：{other:?}"),
+    };
+    let (tx, rx) = unbounded();
+    primary.attach_window_command_sender(tx);
+
+    // 模拟双击桌面快捷方式：已有实例运行时 --connect 目标应转发给主实例自动连接。
+    let second = SingleInstanceGuard::acquire_or_activate_with_timeout(
+        dir.path(),
+        Duration::from_secs(2),
+        Some("123"),
+    )
+    .expect("带连接目标的二次启动探测不应失败");
+    assert!(matches!(
+        second,
+        SingleInstanceOutcome::ActivatedExisting { .. }
+    ));
+
+    let focus = rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("主实例应先收到前置窗口命令");
+    assert!(matches!(focus, WindowCommand::FocusConsoleWindow));
+    let connect = rx
+        .recv_timeout(Duration::from_secs(1))
+        .expect("主实例应收到转发的连接目标命令");
+    assert!(
+        matches!(connect, WindowCommand::ConnectTarget(ref target) if target == "123"),
+        "转发目标必须是快捷方式的自定义 ID"
+    );
 }

@@ -403,6 +403,18 @@ fn handle_window_command(
             cx.activate(true);
             focus_or_reopen_console_window(desktop_runtime, registry, quitting, tray_active, cx);
         }
+        WindowCommand::ConnectTarget(target) => {
+            activate_console_and_run(
+                desktop_runtime,
+                registry,
+                quitting,
+                tray_active,
+                cx,
+                move |v, cx| {
+                    v.connect_to_shortcut_target(&target, cx);
+                },
+            );
+        }
         WindowCommand::OpenConsoleShortcutSettings => {
             activate_console_and_run(
                 desktop_runtime,

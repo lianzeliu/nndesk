@@ -262,6 +262,11 @@ pub trait UiAppBridge: Send + Sync {
     fn save_custom_alias_device(&self, _resolved: &ResolvedCustomId) -> Result<(), String> {
         Ok(())
     }
+    /// 在系统桌面创建指向本程序的快捷方式（参数 `--connect <target>`，双击快速连接该主机）；
+    /// 返回生成的快捷方式文件路径。非 Windows 平台默认不支持。
+    fn create_desktop_shortcut(&self, _name: &str, _target: &str) -> Result<String, String> {
+        Err("当前平台不支持创建桌面快捷方式".to_owned())
+    }
     /// 设置本机自定义 ID（alias）：登录状态下同步到服务端；409 占用返回 Conflict 供 UI 弹验证码框。
     fn set_custom_alias(&self, _alias: &str) -> Result<(), SetCustomAliasError> {
         Err(SetCustomAliasError::Other(

@@ -305,7 +305,32 @@ pub(crate) fn submit_assist_connection(
         None
     };
 
-    // 自定义 ID：先经自建服务器解析（带访问密钥、无需登录），成功后保存到「其他设备」并连接。
+    submit_connection_target(view, parsed_target, credential, cx);
+}
+
+/// 快捷方式 `--connect <目标>` 入口：切到快速连接页并复用同一连接逻辑
+/// （自定义 ID 先经服务端解析，EndpointId/票据直接连接；无凭证时同账号信任或由对端校验）。
+pub(crate) fn connect_to_shortcut_target(
+    view: &mut MainConsoleView,
+    target: &str,
+    cx: &mut Context<MainConsoleView>,
+) {
+    let (parsed_target, parsed_pin) = parse_assist_share_input(target);
+    if parsed_target.is_empty() {
+        return;
+    }
+    view.select_nav(crate::console::ConsoleNav::QuickAssist, cx);
+    submit_connection_target(view, parsed_target, parsed_pin, cx);
+}
+
+/// 连接核心：自定义 ID 先经自建服务器解析（带访问密钥、无需登录），成功后保存到「其他设备」并连接；
+/// EndpointId/票据直接经桥接发起会话。快速连接提交与桌面快捷方式共用。
+fn submit_connection_target(
+    view: &mut MainConsoleView,
+    parsed_target: String,
+    credential: Option<String>,
+    cx: &mut Context<MainConsoleView>,
+) {
     if is_custom_alias_like(&parsed_target) {
         let alias = parsed_target.clone();
         let bridge = std::sync::Arc::clone(&view.bridge);
