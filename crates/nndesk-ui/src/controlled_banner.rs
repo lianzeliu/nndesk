@@ -26,7 +26,7 @@ use crate::{
 };
 
 /// 收起态圆点窗边长（逻辑像素）：默认只显示小圆点，不占屏幕。
-pub const BANNER_COLLAPSED_SIZE: f32 = 36.0;
+pub const BANNER_COLLAPSED_SIZE: f32 = 16.0;
 /// 展开态胶囊窗宽度（逻辑像素）。
 pub const BANNER_EXPANDED_WIDTH: f32 = 388.0;
 /// 展开态胶囊窗高度（逻辑像素）。
@@ -149,8 +149,7 @@ impl Render for HostControlledBannerView {
         let expand_cb = Arc::clone(&self.on_expand_console);
 
         if !self.expanded {
-            // 收起态：视觉只显示 12px 小圆点，但整个 36px 透明热区都可点击
-            // 展开详情，避免圆点太小难以点中。
+            // 收起态：窗口即 16px 圆点本身，热区与视觉一致，不超出圆点。
             return WindowDragRegion::new("nndesk-host-controlled-banner")
                 .allow_double_click(false)
                 .size_full()
@@ -168,8 +167,8 @@ impl Render for HostControlledBannerView {
                         }))
                         .child(
                             div()
-                                .w(px(12.0))
-                                .h(px(12.0))
+                                .w(px(BANNER_COLLAPSED_SIZE))
+                                .h(px(BANNER_COLLAPSED_SIZE))
                                 .flex_shrink_0()
                                 .rounded_full()
                                 .bg(gpui_kit::rgb(0x22c55e)),
