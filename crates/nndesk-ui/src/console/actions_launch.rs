@@ -45,37 +45,50 @@ impl MainConsoleView {
             profile,
             preferred_display_id,
         };
-        match self.bridge.open_session(req) {
-            Ok(()) => {
-                let count = self.bridge.active_session_count(&device_id);
-                self.active_session_counts.insert(device_id, count);
-                let mode_text = match access_mode {
-                    AccessMode::FullControl => "远控会话",
-                    AccessMode::ViewOnly => "观看模式会话",
-                };
-                self.show_notice(
-                    NoticeKind::Success,
-                    format!("正在打开 {} 的{}", device.name, mode_text),
-                    cx,
-                );
-                cx.spawn(async move |this, cx| {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(600))
-                        .await;
-                    let _ = this.update(cx, |view, cx| {
-                        if view.session_launching_for == Some(device_id) {
-                            view.session_launching_for = None;
-                            cx.notify();
-                        }
-                    });
-                })
-                .detach();
-            }
-            Err(err) => {
-                self.session_launching_for = None;
-                self.show_notice(NoticeKind::Error, err, cx);
-            }
-        }
+        let device_name = device.name.clone();
+        // 「其他设备」的 alias 设备重连时桥接内要先向服务端重新解析并回写本地库，
+        // 是同步等待网络/磁盘的调用，必须整段放后台执行器，否则被 GPUI 主线程
+        // I/O 安全拦截；普通设备走同一路径只是多一次线程投递。
+        let bridge = Arc::clone(&self.bridge);
+        cx.spawn(async move |this, cx| {
+            let bridge_for_open = Arc::clone(&bridge);
+            let result = cx
+                .background_executor()
+                .spawn(async move { bridge_for_open.open_session(req) })
+                .await;
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(()) => {
+                    let count = view.bridge.active_session_count(&device_id);
+                    view.active_session_counts.insert(device_id, count);
+                    let mode_text = match access_mode {
+                        AccessMode::FullControl => "远控会话",
+                        AccessMode::ViewOnly => "观看模式会话",
+                    };
+                    view.show_notice(
+                        NoticeKind::Success,
+                        format!("正在打开 {} 的{}", device_name, mode_text),
+                        cx,
+                    );
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(600))
+                            .await;
+                        let _ = this.update(cx, |view, cx| {
+                            if view.session_launching_for == Some(device_id) {
+                                view.session_launching_for = None;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
+                Err(err) => {
+                    view.session_launching_for = None;
+                    view.show_notice(NoticeKind::Error, err, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// 在后台线程拉起指定设备的独立原生远程终端窗口（未建链时自动按需建立轻量 Plane 0+3 会话，绝不阻塞 UI）。

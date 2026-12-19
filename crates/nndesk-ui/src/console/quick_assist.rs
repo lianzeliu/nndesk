@@ -202,30 +202,29 @@ fn save_alias_device_manually(view: &mut MainConsoleView, cx: &mut Context<MainC
     view.assist_error = None;
     cx.notify();
     cx.spawn(async move |this, cx| {
-        let alias_for_resolve = alias.clone();
-        let bridge_for_resolve = std::sync::Arc::clone(&bridge);
-        let resolved = cx
+        // 解析（网络）与保存（SQLite）都走桥接的同步等待接口，必须整段在后台执行器跑；
+        // 回到 GPUI 主线程再同步调用会被主线程 I/O 安全拦截。
+        let result = cx
             .background_executor()
-            .spawn(async move { bridge_for_resolve.resolve_custom_id(&alias_for_resolve) })
+            .spawn(async move {
+                let resolved = bridge.resolve_custom_id(&alias)?;
+                bridge.save_custom_alias_device(&resolved)?;
+                Ok::<_, String>(resolved.alias)
+            })
             .await;
         let _ = this.update(cx, |view, cx| {
             view.save_alias_device_busy = false;
-            match resolved {
-                Ok(resolved) => match view.bridge.save_custom_alias_device(&resolved) {
-                    Ok(()) => {
-                        view.refresh_snapshots(cx);
-                        view.show_notice(
-                            NoticeKind::Success,
-                            format!("已保存「{}」到其他设备", alias),
-                            cx,
-                        );
-                    }
-                    Err(err) => {
-                        view.assist_error = Some(format!("保存到其他设备失败：{err}"));
-                    }
-                },
+            match result {
+                Ok(saved_alias) => {
+                    view.refresh_snapshots(cx);
+                    view.show_notice(
+                        NoticeKind::Success,
+                        format!("已保存「{}」到其他设备", saved_alias),
+                        cx,
+                    );
+                }
                 Err(err) => {
-                    view.assist_error = Some(err);
+                    view.assist_error = Some(format!("保存到其他设备失败：{err}"));
                 }
             }
             cx.notify();
@@ -299,20 +298,32 @@ pub(crate) fn submit_assist_connection(
                     };
                     match view.bridge.open_session(req) {
                         Ok(()) => {
-                            if let Err(err) = view.bridge.save_custom_alias_device(&resolved) {
-                                view.show_notice(
-                                    NoticeKind::Error,
-                                    format!("保存到其他设备失败：{err}"),
-                                    cx,
-                                );
-                            } else {
-                                view.refresh_snapshots(cx);
-                            }
+                            // 自动保存走 SQLite 同步等待接口，必须投递后台执行器，
+                            // 在 GPUI 主线程同步调用会被主线程 I/O 安全拦截。
+                            let bridge_for_save = std::sync::Arc::clone(&view.bridge);
+                            let resolved_name = resolved.name.clone();
+                            cx.spawn(async move |this, cx| {
+                                let result = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        bridge_for_save.save_custom_alias_device(&resolved)
+                                    })
+                                    .await;
+                                let _ = this.update(cx, |view, cx| match result {
+                                    Ok(()) => view.refresh_snapshots(cx),
+                                    Err(err) => view.show_notice(
+                                        NoticeKind::Error,
+                                        format!("保存到其他设备失败：{err}"),
+                                        cx,
+                                    ),
+                                });
+                            })
+                            .detach();
                             view.record_recent_assist_target(&alias);
                             view.assist_error = None;
                             view.show_notice(
                                 NoticeKind::Success,
-                                format!("正在连接 {}（{}）…", resolved.name, alias),
+                                format!("正在连接 {}（{}）…", resolved_name, alias),
                                 cx,
                             );
                         }
