@@ -70,11 +70,15 @@ impl OpusAudioEncoder {
     /// 不再出现 VBR 突发大包与视频流量抢占时的成串丢弃。DTX 必须关闭：
     /// 系统音频安静段会被 DTX 压成 1 字节包，起音被吃、与 PLC 波形硬拼接爆音。
     pub fn new_system_stereo() -> Result<Self, AppError> {
+        // 实测（audio_quality_probe）：opus1 在 InbandFec::On 且
+        // packet_loss_perc>0 时编码波形严重失真（SNR 约 2.5dB、峰值冲顶），
+        // 听感即音质差+爆音。局域网丢包靠 PLC 隐藏足够，FEC 与丢包
+        // 预期必须同时关闭，回归测试锁死往返 SNR。
         Self::new_with_options(
             2,
             OPUS_STEREO_DEFAULT_BITRATE_BPS,
             Application::Audio,
-            10,
+            0,
             false,
             Signal::Music,
         )
@@ -88,7 +92,7 @@ impl OpusAudioEncoder {
             1,
             OPUS_MONO_DEFAULT_BITRATE_BPS,
             Application::RestrictedLowDelay,
-            15,
+            0,
             true,
             Signal::Voice,
         )
@@ -137,9 +141,9 @@ impl OpusAudioEncoder {
             .set_complexity(9)
             .map_err(|err| AppError::Media(format!("设置 Opus 编码复杂度失败：{err}")))?;
         inner.set_signal(signal);
-        // 注意：RestrictedLowDelay 为 CELT-only，包内无 SILK LBRR，FEC 开关在此模式下
-        // 不产生冗余数据，丢包靠解码端 PLC；保留开启以便应用模式切换时自动生效。
-        inner.set_inband_fec(InbandFec::On);
+        // 带内 FEC 必须关闭：实测 opus1 在 FEC 开 + 丢包预期 >0 时
+        // 编码严重失真（见 new_system_stereo 注释）；丢包靠解码端 PLC。
+        inner.set_inband_fec(InbandFec::Off);
         // 系统音频恒定码率：包大小恒定、发送节奏均匀；麦克风语音保留 VBR 省带宽。
         inner.set_vbr(channels == 1);
         inner.set_dtx(dtx_enabled);

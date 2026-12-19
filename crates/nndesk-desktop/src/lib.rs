@@ -63,8 +63,6 @@ const SHUTDOWN_BUDGET: Duration = Duration::from_secs(6);
 /// 初始化结构化日志、校验单实例锁并唤醒已有实例、持有 Windows 安装器检测互斥体、
 /// 启动 Tokio 与六层组合根、运行原生 GPUI 窗口并在退出时执行有界优雅回收。
 pub fn run(connect_target: Option<String>) {
-    init_tracing();
-
     let layout = match DataDirLayout::resolve_default() {
         Ok(layout) => layout,
         Err(err) => {
@@ -72,6 +70,7 @@ pub fn run(connect_target: Option<String>) {
             std::process::exit(1);
         }
     };
+    init_tracing(layout.root());
 
     // 在拉起 Tokio、打开 SQLite 与绑定 Iroh 之前最先执行单实例裁决：
     // 若同数据目录已有实例在运行，直接交接前台激活权并唤醒已有主控制台后安静退出，彻底杜绝双进程抢占。
@@ -194,12 +193,39 @@ fn run_as_primary(
     true
 }
 
-/// 初始化默认 `tracing-subscriber` 环境日志过滤（优先读取 `RUST_LOG`，默认 `info`）。
-fn init_tracing() {
+/// 初始化日志：优先读取 `RUST_LOG`（默认 `info`），同时落文件到
+/// `<配置根>/logs/nndesk.log`（GUI 程序无控制台，诊断日志必须可导出；
+/// 超过 5MB 启动时轮转一份 `.old`）。文件打开失败回退控制台。
+fn init_tracing(config_root: &std::path::Path) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
+    let log_dir = config_root.join("logs");
+    let log_path = log_dir.join("nndesk.log");
+    let file = std::fs::create_dir_all(&log_dir).ok().and_then(|()| {
+        if std::fs::metadata(&log_path).is_ok_and(|m| m.len() > 5 * 1024 * 1024) {
+            let _ = std::fs::rename(&log_path, log_dir.join("nndesk.log.old"));
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+            .ok()
+    });
+    match file {
+        Some(file) => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_target(false)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .try_init();
+            info!(path = %log_path.display(), "NNDesk 日志文件已启用");
+        }
+        None => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_target(false)
+                .try_init();
+        }
+    }
 }

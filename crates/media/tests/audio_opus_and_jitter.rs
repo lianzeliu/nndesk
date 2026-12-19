@@ -1,5 +1,5 @@
 //! 重写版音频管线回归测试：
-//! - 系统音频 20ms 帧 / `Application::Audio` / 128kbps CBR / 真带内 FEC，麦克风 10ms；
+//! - 系统音频 20ms 帧 / `Application::Audio` / 128kbps CBR / FEC 关闭（opus1 FEC+丢包预期失真），麦克风 10ms；
 //! - 固定目标水位抖动缓冲（100ms 起播 / 60ms 恢复 / 240ms 过载丢最旧帧淡化）；
 //! - 极慢速水位微调（±200ppm）吸收时钟漂移，无复杂状态机；
 //! - 欠载/恢复/裁剪边界 5~10ms 交叉淡化无阶跃。
@@ -34,7 +34,8 @@ fn system_opus_20ms_audio_roundtrip_and_mic_10ms() {
     let mut stereo_dec = OpusAudioDecoder::new(2).expect("立体声解码器");
     assert_eq!(stereo_enc.application(), Application::Audio);
     assert_eq!(stereo_enc.bitrate_bps(), OPUS_STEREO_DEFAULT_BITRATE_BPS);
-    assert!(stereo_enc.is_inband_fec_enabled());
+    // opus1 在 FEC 开 + 丢包预期 >0 时编码严重失真（SNR 约 2.5dB），必须关闭。
+    assert!(!stereo_enc.is_inband_fec_enabled());
     assert!(!stereo_enc.is_dtx_enabled());
     assert_eq!(SYSTEM_AUDIO_FRAME_MS, 20);
     assert_eq!(SYSTEM_FRAME_SAMPLES_PER_CHANNEL, 960);

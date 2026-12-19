@@ -41,8 +41,36 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// 初始化默认 `info` 级别（支持 `RUST_LOG` 覆写）的结构化日志订阅器。
+/// 初始化日志：默认 `info`（支持 `RUST_LOG` 覆写），同时落文件到
+/// 服务数据根 `logs/nndesk-host.log`（服务进程无控制台，采集诊断
+/// 必须可导出；超过 5MB 启动时轮转一份 `.old`），失败回退控制台。
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    let log_path = nndesk_infrastructure::DataDirLayout::resolve_windows_service_default()
+        .ok()
+        .map(|layout| layout.root().join("logs").join("nndesk-host.log"));
+    let file = log_path.as_ref().and_then(|path| {
+        let dir = path.parent()?;
+        std::fs::create_dir_all(dir).ok()?;
+        if std::fs::metadata(path).is_ok_and(|m| m.len() > 5 * 1024 * 1024) {
+            let _ = std::fs::rename(path, dir.join("nndesk-host.log.old"));
+        }
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok()
+    });
+    match file {
+        Some(file) => {
+            let _ = tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_ansi(false)
+                .with_writer(std::sync::Mutex::new(file))
+                .try_init();
+        }
+        None => {
+            let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+        }
+    }
 }

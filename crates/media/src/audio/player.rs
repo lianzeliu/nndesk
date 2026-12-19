@@ -563,8 +563,18 @@ fn build_playback_stream(
     let supported = device
         .default_output_config()
         .map_err(|err| AppError::Media(format!("获取音频输出设备配置失败：{err}")))?;
+    // 优先 48kHz 输出免重采样：设备默认常为 44.1kHz，48k 解码再重采样
+    // 回 44.1k 是音质损失与爆音来源之一；同声道数、F32 优先。
+    let supported = prefer_48k_output_config(&device, supported);
     let sample_format = supported.sample_format();
     let stream_config: StreamConfig = supported.into();
+    info!(
+        rate = stream_config.sample_rate,
+        channels = stream_config.channels,
+        format = ?sample_format,
+        target = target_device.unwrap_or("<default>"),
+        "远端音频播放流已构建（实际声卡格式）"
+    );
     let state = Arc::new(SharedPlaybackState::new(
         stream_config.sample_rate,
         usize::from(stream_config.channels),
@@ -581,4 +591,46 @@ fn build_playback_stream(
         move |data| state_for_cb.render_into_f32(data),
     )?;
     Ok((stream, state))
+}
+
+/// 在设备支持范围内优先选 48kHz 输出配置（同声道数优先、F32 优先），
+/// 无 48kHz 时沿用默认配置走高质量 sinc 重采样。
+fn prefer_48k_output_config(
+    device: &cpal::Device,
+    default: cpal::SupportedStreamConfig,
+) -> cpal::SupportedStreamConfig {
+    if default.sample_rate() == STREAM_AUDIO_SAMPLE_RATE {
+        return default;
+    }
+    let Ok(configs) = device.supported_output_configs() else {
+        return default;
+    };
+    let default_channels = default.channels();
+    let mut best: Option<cpal::SupportedStreamConfigRange> = None;
+    let mut best_score = -1i32;
+    for range in configs {
+        if range.min_sample_rate() > STREAM_AUDIO_SAMPLE_RATE
+            || range.max_sample_rate() < STREAM_AUDIO_SAMPLE_RATE
+        {
+            continue;
+        }
+        let mut score = 0i32;
+        if range.channels() == default_channels {
+            score += 4;
+        }
+        if range.sample_format() == cpal::SampleFormat::F32 {
+            score += 2;
+        }
+        if range.channels() == STREAM_AUDIO_CHANNELS as u16 {
+            score += 1;
+        }
+        if score > best_score {
+            best_score = score;
+            best = Some(range);
+        }
+    }
+    match best {
+        Some(range) => range.with_sample_rate(STREAM_AUDIO_SAMPLE_RATE),
+        None => default,
+    }
 }

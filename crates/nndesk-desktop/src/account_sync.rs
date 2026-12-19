@@ -632,8 +632,8 @@ impl AccountSyncManager {
                 self.note_local_alias_changed(&alias_owned);
             })
             .map_err(|err| {
-            if err.status == Some(403) {
-                "服务器验证码错误，或服务端未启用访问密钥（--access-key）".to_owned()
+                if err.status == Some(403) {
+                    "服务器验证码错误，或服务端未启用访问密钥（--access-key）".to_owned()
                 } else {
                     err.message
                 }
