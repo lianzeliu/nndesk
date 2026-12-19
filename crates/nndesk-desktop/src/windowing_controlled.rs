@@ -166,7 +166,7 @@ pub(super) fn sync_incoming_host_banner(
                     app.update(|cx| sync_incoming_host_banner(rt_close, &reg_close, cx));
                     break;
                 }
-                // 每秒按当前尺寸重设窗口区域，兜底尺寸切换时序竞态。
+                // 每秒刷新置顶/防录屏属性并清掉可能残留的旧窗口区域。
                 let _ = target_handle.update(app, |_, window, _| {
                     configure_host_controlled_banner_window(window);
                 });

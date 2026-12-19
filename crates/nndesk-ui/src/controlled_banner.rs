@@ -26,7 +26,7 @@ use crate::{
 };
 
 /// 收起态圆点窗边长（逻辑像素）：默认只显示小圆点，不占屏幕。
-pub const BANNER_COLLAPSED_SIZE: f32 = 28.0;
+pub const BANNER_COLLAPSED_SIZE: f32 = 36.0;
 /// 展开态胶囊窗宽度（逻辑像素）。
 pub const BANNER_EXPANDED_WIDTH: f32 = 388.0;
 /// 展开态胶囊窗高度（逻辑像素）。
@@ -100,7 +100,7 @@ impl HostControlledBannerView {
         }
         // 尺寸变化后强制整窗重绘，清理透明区域的重绘残留（右侧蓝色溢出）。
         window.refresh();
-        // 通知桌面层按新尺寸重设窗口区域裁剪（Windows 透明兜底）。
+        // 通知桌面层同步悬浮窗状态（置顶/防录屏属性刷新）。
         (self.on_layout_changed)();
         cx.notify();
     }
@@ -149,25 +149,31 @@ impl Render for HostControlledBannerView {
         let expand_cb = Arc::clone(&self.on_expand_console);
 
         if !self.expanded {
-            // 收起态：只显示一个可点击小圆点，点击展开详情。
+            // 收起态：视觉只显示 12px 小圆点，但整个 36px 透明热区都可点击
+            // 展开详情，避免圆点太小难以点中。
             return WindowDragRegion::new("nndesk-host-controlled-banner")
                 .allow_double_click(false)
                 .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
                 .child(
                     div()
                         .id("host-controlled-banner-dot")
-                        .w(px(12.0))
-                        .h(px(12.0))
-                        .rounded_full()
-                        .bg(gpui_kit::rgb(0x22c55e))
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .cursor_pointer()
                         .titlebar_interactive()
                         .on_click(cx.listener(|view, _, window, cx| {
                             view.toggle_expanded(window, cx);
-                        })),
+                        }))
+                        .child(
+                            div()
+                                .w(px(12.0))
+                                .h(px(12.0))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(gpui_kit::rgb(0x22c55e)),
+                        ),
                 );
         }
 
