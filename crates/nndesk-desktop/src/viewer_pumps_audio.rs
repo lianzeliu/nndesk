@@ -69,6 +69,7 @@ pub(crate) fn spawn_viewer_audio_worker(
             let mut last_diag_at = Instant::now();
             let mut last_diag_stats = nndesk_media::JitterBufferStats::default();
             let mut last_diag_callback_frames: u64 = 0;
+            let mut last_diag_ring_underruns: (u64, u64) = (0, 0);
             // 预创建播放器：声卡打开耗时与建连/首帧到达并行，避免首帧到达后
             // 才打开设备、失败再叠加退避造成数秒无声。
             if try_open_player(
@@ -84,6 +85,7 @@ pub(crate) fn spawn_viewer_audio_worker(
                     &mut last_diag_at,
                     &mut last_diag_stats,
                     &mut last_diag_callback_frames,
+                                &mut last_diag_ring_underruns,
                 );
             }
             loop {
@@ -141,6 +143,7 @@ pub(crate) fn spawn_viewer_audio_worker(
                                 &mut last_diag_at,
                                 &mut last_diag_stats,
                                 &mut last_diag_callback_frames,
+                                &mut last_diag_ring_underruns,
                             );
                             if drain_pending(player.as_mut().expect("播放器已就绪"), &mut pending)
                             {
@@ -178,6 +181,7 @@ pub(crate) fn spawn_viewer_audio_worker(
                                     &mut last_diag_at,
                                     &mut last_diag_stats,
                                     &mut last_diag_callback_frames,
+                                &mut last_diag_ring_underruns,
                                 );
                             }
                         } else {
@@ -217,6 +221,7 @@ pub(crate) fn spawn_viewer_audio_worker(
                                 &mut last_diag_at,
                                 &mut last_diag_stats,
                                 &mut last_diag_callback_frames,
+                                &mut last_diag_ring_underruns,
                             );
                         }
                         // 当前帧先入待播队列再统一灌入：播放器未就绪时自然积压
@@ -260,6 +265,7 @@ pub(crate) fn spawn_viewer_audio_worker(
                             let stats = p.jitter_stats();
                             let buffered_ms = p.jitter_buffered_ms();
                             let callback_frames = p.render_callback_frames();
+                            let (ring_underrun_events, ring_underrun_frames) = p.ring_underruns();
                             let received_delta = stats
                                 .received_packets
                                 .saturating_sub(last_diag_stats.received_packets);
@@ -294,11 +300,18 @@ pub(crate) fn spawn_viewer_audio_worker(
                                 drift_ppm = stats.drift_adjust_ppm,
                                 target_ms = stats.target_buffer_ms,
                                 render_callback_frames = callback_delta,
+                                decoded_peak_milli = stats.decoded_peak_milli,
+                                decoded_clip_samples = stats.decoded_clip_samples,
+                                ring_underrun_events = ring_underrun_events
+                                    .saturating_sub(last_diag_ring_underruns.0),
+                                ring_underrun_frames = ring_underrun_frames
+                                    .saturating_sub(last_diag_ring_underruns.1),
                                 "远端音频播放诊断（近 5 秒增量）"
                             );
                             last_diag_at = Instant::now();
                             last_diag_stats = stats;
                             last_diag_callback_frames = callback_frames;
+                            last_diag_ring_underruns = (ring_underrun_events, ring_underrun_frames);
                             // 收到帧但声卡回调帧数零增量：播放流已停摆（设备失效/
                             // 流被暂停却无错误上报），继续灌帧只会静默无声，必须重建。
                             if received_delta > 0 && callback_delta == 0 {
@@ -369,12 +382,17 @@ fn reset_diag_baseline(
     last_diag_at: &mut Instant,
     last_diag_stats: &mut nndesk_media::JitterBufferStats,
     last_diag_callback_frames: &mut u64,
+    last_diag_ring_underruns: &mut (u64, u64),
 ) {
     *last_diag_at = Instant::now();
     *last_diag_stats = nndesk_media::JitterBufferStats::default();
     *last_diag_callback_frames = player
         .as_ref()
         .map(|p| p.render_callback_frames())
+        .unwrap_or_default();
+    *last_diag_ring_underruns = player
+        .as_ref()
+        .map(|p| p.ring_underruns())
         .unwrap_or_default();
 }
 

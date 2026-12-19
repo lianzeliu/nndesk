@@ -31,7 +31,9 @@ use neteq::api::audio_decoder::{AudioDecoder, AudioDecoderFactory, SpeechType};
 use neteq::{AudioFrame, Config, NetEq, Operation, RtpHeader, RtpPacketInfo, SdpAudioFormat};
 use nndesk_application::AppError;
 
-use super::audio_dump::{SharedAudioDump, audio_dump_from_env, dump_decoded_pcm};
+use super::audio_dump::{
+    LevelMeter, SharedAudioDump, SharedLevelMeter, audio_dump_from_env, dump_decoded_pcm,
+};
 
 /// 最低目标水位（80 ms）：NetEq `min_delay_ms`，局域网稳态水位下限，
 /// 也是直方图目标的地板，避免目标降到单包量级后抖动即欠载。
@@ -100,6 +102,12 @@ pub struct JitterBufferStats {
     pub drift_adjust_ppm: i32,
     /// 当前直方图自适应目标水位（ms），下限 80、上限 600。
     pub target_buffer_ms: usize,
+    /// 解码后 PCM 窗口峰值（千分比满幅，1000=满幅）：自上次
+    /// `stats()` 调用以来最大值，取后清零。缓冲计数完美仍爆音时
+    /// 峰值贴满/削波多即源头 PCM 本身已坏。
+    pub decoded_peak_milli: u32,
+    /// 解码后 PCM 窗口削波样本数（|样本|>=0.999），取后清零。
+    pub decoded_clip_samples: u64,
 }
 
 /// 把自有 f32 解码器适配为 NetEq 的 i16 `AudioDecoder`：载荷首字节
@@ -112,6 +120,7 @@ struct NetEqDecoderAdapter {
     sample_rate: u32,
     channels: usize,
     dump: SharedAudioDump,
+    level: SharedLevelMeter,
     scratch: Vec<f32>,
 }
 
@@ -137,6 +146,7 @@ impl AudioDecoder for NetEqDecoderAdapter {
             return -1;
         }
         dump_decoded_pcm(&self.dump, &self.scratch);
+        self.level.observe(&self.scratch);
         let want_frames = self.sample_rate as usize * usize::from(frame_ms) / 1000;
         let want = want_frames * self.channels;
         let n = want.min(decoded.len());
@@ -180,6 +190,7 @@ struct NetEqDecoderFactory {
     sample_rate: u32,
     channels: usize,
     dump: SharedAudioDump,
+    level: SharedLevelMeter,
 }
 
 impl AudioDecoderFactory for NetEqDecoderFactory {
@@ -191,6 +202,7 @@ impl AudioDecoderFactory for NetEqDecoderFactory {
             sample_rate: self.sample_rate,
             channels: self.channels,
             dump: Arc::clone(&self.dump),
+            level: Arc::clone(&self.level),
             scratch: Vec::new(),
         }))
     }
@@ -224,6 +236,8 @@ pub struct AdaptiveJitterBuffer {
     output_frames: u64,
     drift_snapshot: (u64, u64, u64),
     drift_ppm: i32,
+    /// 解码后电平表（与适配解码器共享，stats 时快照清零）。
+    level: SharedLevelMeter,
 }
 
 impl AdaptiveJitterBuffer {
@@ -254,11 +268,13 @@ impl AdaptiveJitterBuffer {
         let ch = channels.max(1);
         let _ = trim_target_ms;
         let dump = audio_dump_from_env(sr, ch);
+        let level: SharedLevelMeter = Arc::new(LevelMeter::new());
         let factory = NetEqDecoderFactory {
             pending: std::sync::Mutex::new(Some(decoder)),
             sample_rate: sr,
             channels: ch,
             dump,
+            level: Arc::clone(&level),
         };
         let config = Config {
             sample_rate_hz: sr as i32,
@@ -295,12 +311,15 @@ impl AdaptiveJitterBuffer {
             output_frames: 0,
             drift_snapshot: (0, 0, 0),
             drift_ppm: 0,
+            level,
         }
     }
 
-    /// 返回累计统计快照（NetEq lifetime 与本地计数合并映射）。
+    /// 返回累计统计快照（NetEq lifetime 与本地计数合并映射）；
+    /// 解码电平为自上次调用以来的窗口峰值/削波数，取后清零。
     pub fn stats(&self) -> JitterBufferStats {
         let lifetime = self.neteq.lifetime_statistics();
+        let (peak, clip_samples, _total) = self.level.snapshot_and_reset();
         let tick_frames = (self.sample_rate as u64 * TICK_MS as u64 / 1000).max(1);
         JitterBufferStats {
             received_packets: self.received_packets,
@@ -314,6 +333,8 @@ impl AdaptiveJitterBuffer {
             gap_skipped_packets: self.gap_skipped_packets,
             drift_adjust_ppm: self.drift_ppm,
             target_buffer_ms: self.neteq.target_delay_ms().max(0) as usize,
+            decoded_peak_milli: (peak * 1000.0).round() as u32,
+            decoded_clip_samples: clip_samples,
         }
     }
 

@@ -159,6 +159,10 @@ struct SharedPlaybackState {
     /// 声卡回调已渲染的帧数（每声道一帧计一）：回调停摆时该计数冻结，
     /// 上层据此区分“没收到帧”与“收到帧但声卡没在播”的静默失败。
     render_callback_frames: AtomicU64,
+    /// 声卡回调环欠载事件数与欠载帧数：NetEq 计数完美仍爆音时，
+    /// 若此计数增长，爆音在拉取线程调度/环水位而非缓冲层。
+    ring_underrun_events: AtomicU64,
+    ring_underrun_frames: AtomicU64,
     /// 回调欠载淡出状态（仅回调线程访问，经 Mutex 仅为满足 Sync，实际无竞争）。
     callback_fade: Mutex<CallbackFade>,
 }
@@ -209,6 +213,8 @@ impl SharedPlaybackState {
             stop_audio_thread,
             audio_thread: Mutex::new(Some(audio_thread)),
             render_callback_frames: AtomicU64::new(0),
+            ring_underrun_events: AtomicU64::new(0),
+            ring_underrun_frames: AtomicU64::new(0),
             callback_fade: Mutex::new(CallbackFade {
                 last_frame: vec![0.0; dst_channels],
                 fade_start: vec![0.0; dst_channels],
@@ -230,6 +236,9 @@ impl SharedPlaybackState {
         let ch = self.dst_channels;
         let got = self.ring.pop_slice(dst);
         if got < dst.len() {
+            self.ring_underrun_events.fetch_add(1, Ordering::Relaxed);
+            self.ring_underrun_frames
+                .fetch_add(((dst.len() - got) / ch.max(1)) as u64, Ordering::Relaxed);
             // 环欠载（拉取线程/网络停顿）：从最后样本 5ms 线性淡出，严禁硬归零阶跃。
             let mut fade = self.callback_fade.lock().unwrap_or_else(|p| p.into_inner());
             if fade.fade_pos >= fade.fade_frames {
@@ -480,6 +489,14 @@ impl CpalAudioPlayer {
     /// 热切换/热重绑换新状态后计数归零，调用方须同步重置诊断基线）。
     pub fn render_callback_frames(&self) -> u64 {
         self.state.render_callback_frames.load(Ordering::Relaxed)
+    }
+
+    /// 返回声卡回调环欠载（事件数, 欠载帧数）累计（供诊断增量）。
+    pub fn ring_underruns(&self) -> (u64, u64) {
+        (
+            self.state.ring_underrun_events.load(Ordering::Relaxed),
+            self.state.ring_underrun_frames.load(Ordering::Relaxed),
+        )
     }
 
     /// 返回内部 NetEq 抗抖动统计快照（供监控与测试校验）。

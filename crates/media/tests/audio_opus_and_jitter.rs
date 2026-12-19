@@ -596,3 +596,28 @@ fn jitter_buffer_audio_dump_wav_env() {
     let data_len = u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) as usize;
     assert!(data_len > 0 && 44 + data_len <= bytes.len(), "头尺寸回填");
 }
+
+/// 解码电平诊断：满幅信号峰值贴满且削波计数非零，stats 取后清零。
+#[test]
+fn jitter_buffer_decoded_level_peak_and_clip() {
+    let mut enc = OpusAudioEncoder::new_system_stereo().expect("系统编码器");
+    let mut packet = Vec::new();
+    let pcm = vec![1.0_f32; SYSTEM_FRAME_SAMPLES_PER_CHANNEL * 2];
+    let mut jb = make_jb();
+    let mut out = vec![0.0_f32; 960];
+    for seq in 1..=60u32 {
+        enc.encode_20ms_frame(&pcm, &mut packet).expect("编码");
+        jb.push_packet(seq, 20, &packet).unwrap();
+        jb.pop_samples(&mut out).unwrap();
+    }
+    let stats = jb.stats();
+    assert!(
+        stats.decoded_peak_milli >= 990,
+        "满幅峰值应贴满，实际 {}",
+        stats.decoded_peak_milli
+    );
+    assert!(stats.decoded_clip_samples > 0, "满幅应计削波样本");
+    let cleared = jb.stats();
+    assert_eq!(cleared.decoded_clip_samples, 0, "stats 取后削波清零");
+    assert_eq!(cleared.decoded_peak_milli, 0, "stats 取后峰值清零");
+}
