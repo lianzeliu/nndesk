@@ -1,19 +1,18 @@
-//! 简单稳健的固定目标水位抗抖动缓冲（重写版，对齐 RustDesk 式管线）：
-//! 1. 20ms 帧、固定目标缓冲 100ms 起播，欠载恢复 60ms，最高 240ms；
-//! 2. `seq` 有序重排窗口吸收乱序/重复，丢包优先带内 FEC、无则原生 PLC，
-//!    大缺口直接跳过对齐，不生成 PLC 爆发；
-//! 3. 水位漂移补偿 PI 控制：水位误差 6 秒低通 + 积分学习时钟差 +
-//!    慢斜坡，平衡点附近步长近乎恒定（真机实测瞬时水位含 ±20ms
-//!    包相位锯齿，旧高增益快斜坡让步长在 0~1500ppm 间反复推拉调制爆音）；
-//!    突发积压靠
-//!    过载渐进小步裁剪（单次 ≤20ms + 10ms 交叉淡化），
-//!    不再有 EMA/斜坡/扩展变速等复杂状态机——旧版多层修补互相耦合，
-//!    周期性爆音始终无法根除，故整体换成可预测的简单模型；
-//! 4. 欠载/恢复边界 5ms 线性淡入淡出，任意拼接点无阶跃；
-//! 5. 目标水位自适应（对齐 RustDesk 大缓冲抗抖动策略但有界）：欠载说明
-//!    当前深度扛不住网络抖动，目标 +50ms 升档（上限 400ms）；连续稳定
-//!    消费 10 秒无欠载则 -10ms 慢降回 100ms，局域网低延迟、广域网
-//!    自动加深，不靠固定 100ms 硬扛抖动反复欠载。
+//! Moonlight 发送定速 + NetEq-lite 接收模型（推倒重写版）：
+//! 1. 发送端严格 20ms 节拍发包、超时补静音帧（见发送泵），生产节奏稳；
+//! 2. 接收端小固定垫起播（目标 80ms），声卡侧 1:1 取样；
+//! 3. 时钟差不用变速重采样（线性插值比率摆动会调制高频产生杂音），
+//!    改 WSOLA：水位偏离目标时删/插一个音高周期并交叉淡化，
+//!    改时长不改音高，拼接点相位对齐无爆音步进；
+//! 4. 广域网抖动自适应：欠载即目标水位 +50ms（上限 250ms），
+//!    连续 10 秒无欠载慢降 10ms 回 80ms，局域网低延迟、广域网稳；
+//! 5. 欠载 5ms 淡出、恢复 5ms 淡入；丢包 PLC（FEC 已关，见编码器），
+//!    大缺口直接跳过对齐；突发积压超硬上限丢弃回落目标并淡化。
+//!
+//! 预期延迟：局域网水位约 80ms，广域网升档至 150~250ms。
+//! 诊断统计保留 buffered/trims/underruns，`drift_adjust_ppm` 为
+//! WSOLA 净删/插速率估算（正=删周期加速消费），`target_buffer_ms`
+//! 为当前自适应目标。
 //!
 //! @author kongweiguang
 
@@ -21,17 +20,16 @@ use std::collections::{BTreeMap, VecDeque};
 
 use nndesk_application::AppError;
 
-/// 起播预缓冲/目标水位（100 ms = 5 × 20ms 帧）：局域网抖动绰绰有余，
-/// 总延迟（采集 20 + 编码前瞻 + 缓冲 100 + 声卡）仍 < 200ms。
-pub const DEFAULT_PREBUFFER_MS: usize = 100;
-/// 最高允许缓冲水位（240 ms），超出丢最旧帧回落到裁剪目标并交叉淡化。
-pub const DEFAULT_MAX_BUFFER_MS: usize = 240;
-/// 过载裁剪回落目标水位（120 ms），留迟滞避免边界反复裁剪。
-pub const DEFAULT_TRIM_TARGET_MS: usize = 120;
-/// 欠载/恢复防爆音线性淡入淡出窗口（5 ms = 48kHz 下 240 samples/ch）。
+/// 起播预缓冲/初始目标水位（80 ms = 4 × 20ms 帧）：局域网小垫低延迟。
+pub const DEFAULT_PREBUFFER_MS: usize = 80;
+/// PCM 队列容量上限（600 ms）：只作内存上界，实际水位由硬上限丢弃约束。
+pub const DEFAULT_MAX_BUFFER_MS: usize = 600;
+/// 丢弃回落目标水位（80 ms，与初始目标一致；自适应升档后按当前目标回落）。
+pub const DEFAULT_TRIM_TARGET_MS: usize = 80;
+/// 欠载/恢复/丢弃拼接防爆音交叉淡化窗口（5 ms = 48kHz 下 240 samples/ch）。
 pub const DECLICK_CROSSFADE_MS: usize = 5;
-/// 欠载后恢复起播水位（60 ms = 3 帧）：停顿不被放大成百毫秒空洞。
-pub const DEFAULT_RESUME_PREBUFFER_MS: usize = 60;
+/// 欠载恢复起播水位下限（48 ms）：实际取当前目标的 3/5 与此下限较大者。
+pub const DEFAULT_RESUME_PREBUFFER_MS: usize = 48;
 /// 乱序重排窗口最大包数（8 × 20ms = 160ms）。
 const MAX_REORDER_WINDOW_PACKETS: usize = 8;
 /// 断流时最多连续 PLC 帧数（2 × 20ms），随后淡出归零等恢复水位。
@@ -40,41 +38,25 @@ const MAX_CONSECUTIVE_EMPTY_PLC_FRAMES: usize = 2;
 const MAX_GAP_CONCEAL_PACKETS: i64 = 4;
 /// 序号重置重锚定阈值。
 const SEQ_RESET_THRESHOLD: i32 = 120;
-/// 水位漂移补偿 PI 控制参数。真机日志两轮定案（2026-12-19）：
-/// 1. 生产比消费快约 0.18%（1800ppm），旧 ±200ppm 上限排不掉，
-///    水位爬满硬裁爆音——上限须放宽到 ±5000ppm；
-/// 2. 放宽后水位稳住、零裁剪，但 drift_ppm 在 0~1500 间大幅跳变、
-///    20 余秒后仍爆音：瞬时水位含 20ms 包到达相位锯齿，旧增益
-///    120ppm/ms + 10ppm/ms 快斜坡让消费步长被反复推拉，线性插值
-///    变速调制高频成分即杂音。故改 PI：水位误差先过 6 秒低通滤除
-///    包相位锯齿，比例项只做阻尼，积分项学习并保持时钟差（平衡点
-///    误差回死区、步长近乎恒定），输出再经慢斜坡限速。
-const LEVEL_DEADBAND_MS: f64 = 10.0;
-const LEVEL_MAX_ADJUST: f64 = 0.005;
-/// 水位误差低通时间常数（ms）：滤除 20ms 包相位锯齿与回调相位抖动。
-const LEVEL_ERR_EMA_TAU_MS: f64 = 6_000.0;
-/// 比例增益（ppm/ms 误差）：只提供阻尼，不承担稳态时钟差。
-const LEVEL_KP_PPM_PER_MS: f64 = 60.0;
-/// 积分增益（ppm/(ms·s)）：误差持续 30ms 时约 30ppm/s 爬升，
-/// 数十秒学会 1800ppm 时钟差，期间多余水位由缓冲深度吸收。
-const LEVEL_KI_PPM_PER_MS_S: f64 = 1.0;
-/// 漂移调整量斜坡限幅（ppm/ms）：100ppm/s，平衡点附近近乎恒定，
-/// 杜绝步长推拉调制；5000ppm 全程约 50 秒到位。
-const LEVEL_SLEW_PPM_PER_MS: f64 = 0.1;
-/// 播放中单次渐进裁剪上限（ms）与两次裁剪最小间隔（已消费 ms）：
-/// 绝不一次丢上百毫秒，20ms 小步 + 交叉淡化听感只是极短跳过。
-const TRIM_MAX_STEP_MS: usize = 20;
-const TRIM_COOLDOWN_CONSUMED_MS: usize = 500;
-/// 过载裁剪交叉淡化时长（ms）。
-const TRIM_CROSSFADE_MS: usize = 10;
-/// 自适应目标水位：欠载升档步长/上限、稳定慢降步长/周期。
-/// RustDesk 用 3 秒环形缓冲 + 12 秒统计周期丢弃硬扛抖动与时钟差，
-/// 代价是延迟可达数百毫秒且丢弃靠淡化兜底；这里保留有界水位 +
-/// 漂移补偿，只借鉴“深度随抖动自适应”：欠载即加深、稳定即回收。
-const ADAPT_MAX_TARGET_MS: usize = 400;
-const ADAPT_STEP_UP_MS: usize = 50;
-const ADAPT_STEP_DOWN_MS: usize = 10;
-const ADAPT_STABLE_MS: usize = 10_000;
+/// 自适应目标水位上限（250 ms）：广域网抖动升档封顶，延迟有界。
+const TARGET_MAX_MS: usize = 250;
+/// 欠载一次目标升档步长（50 ms）：快速加深扛抖动。
+const TARGET_RAISE_STEP_MS: usize = 50;
+/// 稳定慢降步长（10 ms）：网络变好后逐步回收延迟。
+const TARGET_DECAY_STEP_MS: usize = 10;
+/// 稳定慢降评估间隔（连续消费 10 秒无欠载才降一档）。
+const TARGET_DECAY_PERIOD_MS: usize = 10_000;
+/// WSOLA 触发水位偏差（15 ms）：偏差内不调整，防包相位锯齿误触发。
+const WSOLA_TRIGGER_MARGIN_MS: usize = 15;
+/// WSOLA 两次调整最小间隔（已消费 50 ms）：单周期约 2.5~15ms，
+/// 最大调整速率远超 ±1800ppm 时钟差，又不连续拼接。
+const WSOLA_COOLDOWN_MS: usize = 50;
+/// WSOLA 音高周期搜索范围（2.5~15 ms，覆盖约 67~400Hz 基频）。
+const WSOLA_MIN_PERIOD_MS_X10: usize = 25;
+const WSOLA_MAX_PERIOD_MS: usize = 15;
+/// 硬上限丢弃触发余量：水位超当前目标 +200ms 立即丢弃回落，
+/// 断流后整批 backlog 不把延迟拖到秒级。
+const HARD_DROP_MARGIN_MS: usize = 200;
 
 /// 供抖动缓冲驱动的解码策略接口（真 Opus FEC/PLC 及测试解码器）。
 pub trait JitterPacketDecoder {
@@ -114,24 +96,22 @@ pub struct JitterBufferStats {
     pub overrun_trim_events: u64,
     pub overrun_trim_dropped_frames: u64,
     pub gap_skipped_packets: u64,
-    /// 最近水位微调量（ppm，正=加速消费排空高水位）。
+    /// WSOLA 净删/插速率估算（ppm，正=删周期、负=插周期）。
     pub drift_adjust_ppm: i32,
-    /// 当前自适应目标水位（ms）：局域网 100，抖动欠载后升档至最高 400。
+    /// 当前自适应目标水位（ms）：初始 80，欠载升档至多 250。
     pub target_buffer_ms: usize,
 }
 
-/// 固定目标水位抗抖动缓冲。
+/// 小垫 + WSOLA 抗抖动队列：1:1 取样、删/插音高周期调时长、欠载淡化。
 pub struct AdaptiveJitterBuffer {
     sample_rate: u32,
     channels: usize,
+    /// 起播/目标水位（帧）。
     prebuffer_frames: usize,
+    /// 欠载恢复起播水位（帧）。
     resume_prebuffer_frames: usize,
+    /// 队列容量上界（帧）。
     max_buffer_frames: usize,
-    trim_target_frames: usize,
-    /// 自适应目标水位（帧）：欠载升档、稳定慢降，上下限见 ADAPT_*。
-    target_frames: usize,
-    /// 距上次欠载已稳定消费帧数（慢降计时）。
-    stable_consumed_frames: usize,
     fade_frames: usize,
     default_frame_samples_per_ch: usize,
     reorder_map: BTreeMap<i64, QueuedPacket>,
@@ -149,23 +129,23 @@ pub struct AdaptiveJitterBuffer {
     resume_fade_pos: usize,
     decode_scratch: Vec<f32>,
     trim_scratch: Vec<f32>,
-    /// 水位微调分数读位置余数，跨回调保留保证插值相位连续。
-    frac_pos: f64,
-    /// 当前漂移调整量（斜坡平滑后），跨回调保留。
-    level_adj: f64,
-    /// 水位误差低通值（ms），滤除包相位锯齿后供 PI 控制。
-    level_err_ema_ms: f64,
-    /// PI 积分项（ppm）：学习并保持两端时钟差，欠载恢复不丢失。
-    level_integral_ppm: f64,
-    /// 是否曾经起播：起播前积压对齐不可闻，不计裁剪事件。
+    /// 是否曾经起播：起播前积压对齐不可闻，不计丢弃事件。
     ever_played: bool,
-    /// 距上次渐进裁剪已消费帧数（裁剪冷却计时）。
-    consumed_since_trim: usize,
+    /// 当前自适应目标水位（ms），80..=250。
+    target_ms: usize,
+    /// 距上次 WSOLA 调整已消费帧数（冷却计时）。
+    consumed_since_wsola: usize,
+    /// 距上次欠载已消费帧数（稳定慢降计时）。
+    consumed_since_underrun: usize,
+    /// WSOLA 净删帧数（删为正、插为负），供 drift ppm 估算。
+    wsola_net_deleted_frames: i64,
+    /// 累计已消费帧数，供 drift ppm 估算分母。
+    total_consumed_frames: u64,
     stats: JitterBufferStats,
 }
 
 impl AdaptiveJitterBuffer {
-    /// 按采样率与声道创建默认缓冲（100ms 目标 / 240ms 上限 / 5ms 淡化）。
+    /// 按采样率与声道创建默认小垫缓冲（80ms 目标 / 600ms 容量 / 5ms 淡化）。
     pub fn new(sample_rate: u32, channels: usize) -> Self {
         Self::with_watermarks(
             sample_rate,
@@ -176,7 +156,7 @@ impl AdaptiveJitterBuffer {
         )
     }
 
-    /// 按自定义水位毫秒数创建（单测可调参）。
+    /// 按自定义水位毫秒数创建（单测可调参）：目标、容量、丢弃回落目标。
     pub fn with_watermarks(
         sample_rate: u32,
         channels: usize,
@@ -192,23 +172,17 @@ impl AdaptiveJitterBuffer {
             ((sr * DEFAULT_RESUME_PREBUFFER_MS) / 1000).clamp(fade_frames, prebuffer_frames);
         let max_buffer_frames =
             ((sr * max_buffer_ms) / 1000).max(prebuffer_frames + fade_frames * 2);
-        let trim_target_frames = ((sr * trim_target_ms) / 1000).clamp(
-            prebuffer_frames,
-            max_buffer_frames.saturating_sub(fade_frames),
-        );
+        let _ = trim_target_ms;
         Self {
             sample_rate: sr as u32,
             channels: ch,
             prebuffer_frames,
             resume_prebuffer_frames,
             max_buffer_frames,
-            trim_target_frames,
             fade_frames,
-            target_frames: prebuffer_frames,
-            stable_consumed_frames: 0,
             default_frame_samples_per_ch: (sr * 20) / 1000,
             reorder_map: BTreeMap::new(),
-            pcm_queue: VecDeque::with_capacity(max_buffer_frames * ch * 2),
+            pcm_queue: VecDeque::with_capacity(max_buffer_frames * ch),
             anchor_raw_seq: None,
             anchor_unwrapped: 0,
             expected_seq: None,
@@ -222,12 +196,12 @@ impl AdaptiveJitterBuffer {
             resume_fade_pos: fade_frames,
             decode_scratch: Vec::new(),
             trim_scratch: Vec::new(),
-            frac_pos: 0.0,
-            level_adj: 0.0,
-            level_err_ema_ms: 0.0,
-            level_integral_ppm: 0.0,
             ever_played: false,
-            consumed_since_trim: usize::MAX / 2,
+            target_ms: prebuffer_ms.clamp(1, TARGET_MAX_MS),
+            consumed_since_wsola: usize::MAX / 2,
+            consumed_since_underrun: 0,
+            wsola_net_deleted_frames: 0,
+            total_consumed_frames: 0,
             stats: JitterBufferStats {
                 target_buffer_ms: prebuffer_ms,
                 ..JitterBufferStats::default()
@@ -250,7 +224,7 @@ impl AdaptiveJitterBuffer {
         self.pcm_queue.len() / self.channels
     }
 
-    /// 推入一包网络音频帧：乱序重排、按序解码、过载丢最旧帧淡化裁剪。
+    /// 推入一包网络音频帧：乱序重排、按序解码、积压超硬上限丢弃回落。
     pub fn push_packet<D: JitterPacketDecoder>(
         &mut self,
         seq: u32,
@@ -297,56 +271,25 @@ impl AdaptiveJitterBuffer {
             self.conceal_or_advance_one(decoder)?;
             self.drain_in_order_packets(decoder)?;
         }
-        if self.playing || self.total_available_frames() >= self.effective_prebuffer_frames() {
-            self.drain_in_order_packets(decoder)?;
-            self.trim_overrun();
-        }
+        // 到包即按序解码入队列，起播门控只在 pop 侧判定，避免重排窗口
+        // 先被撑爆触发假 PLC 丢首包。
+        self.drain_in_order_packets(decoder)?;
+        self.enforce_level_cap();
         Ok(())
     }
 
-    /// 当前起播水位：首次为自适应目标，欠载恢复为目标的 2/5（下限 60ms）。
+    /// 当前目标水位帧数（自适应目标毫秒换算）。
+    fn target_frames(&self) -> usize {
+        (self.sample_rate as usize * self.target_ms / 1000).max(self.fade_frames)
+    }
+
+    /// 当前起播水位：首次为当前目标，欠载恢复为目标 3/5（下限 48ms），
+    /// 缩短静音空洞又不至于刚恢复就再欠载。
     fn effective_prebuffer_frames(&self) -> usize {
-        if self.has_decoded_any {
-            (self.target_frames * 2 / 5).clamp(self.resume_prebuffer_frames, self.target_frames)
+        if self.ever_played {
+            (self.target_frames() * 3 / 5).max(self.resume_prebuffer_frames)
         } else {
-            self.target_frames
-        }
-    }
-
-    /// 当前过载上限：目标水位 + 初始迟滞（默认 140ms），随升档同步抬高，
-    /// 广域网深缓冲不被固定 240ms 上限裁掉。
-    fn effective_max_frames(&self) -> usize {
-        self.target_frames + (self.max_buffer_frames - self.prebuffer_frames)
-    }
-
-    /// 当前裁剪回落目标：目标水位 + 初始迟滞（默认 20ms）。
-    fn effective_trim_target_frames(&self) -> usize {
-        self.target_frames + (self.trim_target_frames - self.prebuffer_frames)
-    }
-
-    /// 欠载升档：当前深度扛不住抖动，目标 +50ms（上限 400ms）。
-    fn adapt_on_underrun(&mut self) {
-        let sr = self.sample_rate as usize;
-        let cap = sr * ADAPT_MAX_TARGET_MS / 1000;
-        self.target_frames = (self.target_frames + sr * ADAPT_STEP_UP_MS / 1000).min(cap);
-        self.stable_consumed_frames = 0;
-        self.stats.target_buffer_ms = self.target_frames * 1000 / sr;
-    }
-
-    /// 稳定慢降：连续消费 10 秒无欠载，目标 -10ms 回收延迟（下限初始值）。
-    fn adapt_on_stable(&mut self, consumed: usize) {
-        if self.target_frames <= self.prebuffer_frames {
-            return;
-        }
-        let sr = self.sample_rate as usize;
-        self.stable_consumed_frames = self.stable_consumed_frames.saturating_add(consumed);
-        if self.stable_consumed_frames >= sr * ADAPT_STABLE_MS / 1000 {
-            self.stable_consumed_frames = 0;
-            self.target_frames = self
-                .target_frames
-                .saturating_sub(sr * ADAPT_STEP_DOWN_MS / 1000)
-                .max(self.prebuffer_frames);
-            self.stats.target_buffer_ms = self.target_frames * 1000 / sr;
+            self.target_frames()
         }
     }
 
@@ -364,7 +307,9 @@ impl AdaptiveJitterBuffer {
         }
     }
 
-    /// 弹出交错样本填充 `dst`：起播门控、FEC/PLC、欠载/恢复淡化、极慢速水位微调。
+    /// 弹出交错样本填充 `dst`：起播门控、PLC、WSOLA 删/插周期、
+    /// 1:1 原样取样、欠载/恢复淡化。无变速重采样，输出波形与
+    /// 解码 PCM 一致（WSOLA 周期与淡化窗口除外）。
     pub fn pop_samples<D: JitterPacketDecoder>(
         &mut self,
         dst: &mut [f32],
@@ -392,55 +337,22 @@ impl AdaptiveJitterBuffer {
                 self.resume_fade_start
                     .copy_from_slice(&self.last_output_frame);
                 self.resume_fade_pos = 0;
+                self.consumed_since_underrun = 0;
             }
         }
 
-        // 水位微调 PI 控制：误差低通滤除包相位锯齿，比例项阻尼、
-        // 积分项保持时钟差，输出慢斜坡限速——平衡点步长近乎恒定，
-        // 不再被瞬时水位反复推拉调制爆音。
-        let step = if self.playing {
-            let err_ms = (self.buffered_pcm_frames() as f64 - self.target_frames as f64) * 1000.0
-                / f64::from(self.sample_rate);
-            let dur_ms = requested_frames as f64 * 1000.0 / f64::from(self.sample_rate);
-            let alpha = 1.0 - (-dur_ms / LEVEL_ERR_EMA_TAU_MS).exp();
-            self.level_err_ema_ms += (err_ms - self.level_err_ema_ms) * alpha;
-            let ema = self.level_err_ema_ms;
-            if ema.abs() > LEVEL_DEADBAND_MS {
-                self.level_integral_ppm = (self.level_integral_ppm
-                    + ema * LEVEL_KI_PPM_PER_MS_S * dur_ms / 1000.0)
-                    .clamp(-LEVEL_MAX_ADJUST * 1.0e6, LEVEL_MAX_ADJUST * 1.0e6);
-            }
-            let prop_ppm = if ema.abs() <= LEVEL_DEADBAND_MS {
-                0.0
-            } else {
-                (ema.abs() - LEVEL_DEADBAND_MS) * LEVEL_KP_PPM_PER_MS * ema.signum()
-            };
-            let target_adj = ((prop_ppm + self.level_integral_ppm) / 1.0e6)
-                .clamp(-LEVEL_MAX_ADJUST, LEVEL_MAX_ADJUST);
-            // 慢斜坡：调整量按本次消费时长限速逼近目标（100ppm/s）。
-            let max_delta = LEVEL_SLEW_PPM_PER_MS * dur_ms / 1.0e6;
-            self.level_adj += (target_adj - self.level_adj).clamp(-max_delta, max_delta);
-            self.stats.drift_adjust_ppm = (self.level_adj * 1.0e6) as i32;
-            1.0 + self.level_adj
-        } else {
-            // 未起播/欠载：积分保留已学时钟差，误差低通重置为当前误差，
-            // 恢复起播不带陈旧误差推拉步长。
-            self.level_err_ema_ms = (self.buffered_pcm_frames() as f64 - self.target_frames as f64)
-                * 1000.0
-                / f64::from(self.sample_rate);
-            1.0
-        };
+        if self.playing {
+            self.wsola_adjust_level();
+        }
 
-        let mut src_pos = self.frac_pos;
+        let mut read_idx = 0usize;
         let mut underran = false;
         for frame_idx in 0..requested_frames {
-            if self.playing && self.buffered_pcm_frames() <= src_pos.floor() as usize + 1 {
+            if self.playing && read_idx >= self.buffered_pcm_frames() {
                 self.replenish_when_empty(decoder)?;
             }
             let out_base = frame_idx * ch;
-            let src_idx = src_pos.floor() as usize;
-            if self.playing && src_idx < self.buffered_pcm_frames() {
-                let frac = (src_pos - src_idx as f64) as f32;
+            if self.playing && read_idx < self.buffered_pcm_frames() {
                 let fade_alpha = if self.resume_fade_pos < self.fade_frames {
                     let a = (self.resume_fade_pos + 1) as f32 / self.fade_frames as f32;
                     self.resume_fade_pos += 1;
@@ -448,15 +360,8 @@ impl AdaptiveJitterBuffer {
                 } else {
                     None
                 };
-                let has_next = src_idx + 1 < self.buffered_pcm_frames();
                 for c in 0..ch {
-                    let a = self.pcm_queue[src_idx * ch + c];
-                    let raw = if frac > 0.0 && has_next {
-                        let b = self.pcm_queue[(src_idx + 1) * ch + c];
-                        a + (b - a) * frac
-                    } else {
-                        a
-                    };
+                    let raw = self.pcm_queue[read_idx * ch + c];
                     let smoothed = match fade_alpha {
                         Some(alpha) => self.resume_fade_start[c] * (1.0 - alpha) + raw * alpha,
                         None => raw,
@@ -464,16 +369,19 @@ impl AdaptiveJitterBuffer {
                     dst[out_base + c] = smoothed;
                     self.last_output_frame[c] = smoothed;
                 }
-                src_pos += step;
+                read_idx += 1;
             } else {
                 if self.playing {
                     self.playing = false;
                     underran = true;
                     self.stats.underrun_events += 1;
-                    self.adapt_on_underrun();
                     self.underrun_fade_start
                         .copy_from_slice(&self.last_output_frame);
                     self.underrun_fade_pos = 0;
+                    self.consumed_since_underrun = 0;
+                    // 广域网抖动自适应：欠载即升档加深目标水位。
+                    self.target_ms = (self.target_ms + TARGET_RAISE_STEP_MS).min(TARGET_MAX_MS);
+                    self.stats.target_buffer_ms = self.target_ms;
                 }
                 if self.underrun_fade_pos < self.fade_frames {
                     let gain = 1.0 - (self.underrun_fade_pos + 1) as f32 / self.fade_frames as f32;
@@ -491,23 +399,216 @@ impl AdaptiveJitterBuffer {
                 }
             }
         }
-        let consumed = (src_pos.floor() as usize).min(self.buffered_pcm_frames());
-        self.consumed_since_trim = self.consumed_since_trim.saturating_add(consumed);
-        if !underran && consumed > 0 {
-            self.adapt_on_stable(consumed);
+        if read_idx > 0 {
+            self.pcm_queue.drain(..read_idx * ch);
         }
-        if consumed > 0 {
-            self.pcm_queue.drain(..consumed * ch);
-        }
-        self.frac_pos = if underran || !self.playing {
-            0.0
-        } else {
-            src_pos - consumed as f64
-        };
         for rem in &mut dst[requested_frames * ch..] {
             *rem = 0.0;
         }
+
+        self.consumed_since_wsola = self.consumed_since_wsola.saturating_add(read_idx);
+        self.total_consumed_frames += read_idx as u64;
+        if self.total_consumed_frames > 0 {
+            self.stats.drift_adjust_ppm = (self.wsola_net_deleted_frames * 1_000_000
+                / self.total_consumed_frames as i64)
+                as i32;
+        }
+        // 稳定慢降：连续消费 10 秒无欠载，目标水位降一档回收延迟。
+        if self.playing && !underran {
+            self.consumed_since_underrun = self.consumed_since_underrun.saturating_add(read_idx);
+            let decay_period = (self.sample_rate as usize * TARGET_DECAY_PERIOD_MS / 1000).max(1);
+            if self.consumed_since_underrun >= decay_period {
+                self.consumed_since_underrun = 0;
+                let floor_ms = (self.prebuffer_frames * 1000 / self.sample_rate as usize).max(1);
+                if self.target_ms > floor_ms {
+                    self.target_ms = self
+                        .target_ms
+                        .saturating_sub(TARGET_DECAY_STEP_MS)
+                        .max(floor_ms);
+                    self.stats.target_buffer_ms = self.target_ms;
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// WSOLA 水位调整：水位偏离目标超 15ms 且冷却已过时，
+    /// 删（偏高）或插（偏低）一个音高周期调时长，不改音高。
+    /// 操作点选在队列约 20ms 处（避开即将播放的样本），
+    /// 拼接点 5ms 交叉淡化，相位对齐无爆音步进。
+    fn wsola_adjust_level(&mut self) {
+        let sr = self.sample_rate as usize;
+        let cooldown = sr * WSOLA_COOLDOWN_MS / 1000;
+        if self.consumed_since_wsola < cooldown {
+            return;
+        }
+        let level = self.buffered_pcm_frames();
+        let target = self.target_frames();
+        let margin = sr * WSOLA_TRIGGER_MARGIN_MS / 1000;
+        let delete = if level > target + margin {
+            true
+        } else if level + margin < target && level > sr * 40 / 1000 {
+            false
+        } else {
+            return;
+        };
+        let period = self.detect_pitch_period_frames();
+        if period == 0 {
+            return;
+        }
+        // 操作点：队列前约 20ms 之后，且保证其后有足够样本做淡化。
+        let pos = (sr * 20 / 1000).min(level.saturating_sub(period + self.fade_frames + 1));
+        if level <= pos + period + self.fade_frames {
+            return;
+        }
+        let ch = self.channels;
+        let fade = self.fade_frames;
+        let mut pcm: Vec<f32> = self.pcm_queue.iter().copied().collect();
+        if delete {
+            // 删一个周期：pos 处与 pos+period 处交叉淡化后拼接。
+            for f in 0..fade {
+                let alpha = (f + 1) as f32 / (fade + 1) as f32;
+                for c in 0..ch {
+                    let a = pcm[(pos + f) * ch + c];
+                    let b = pcm[(pos + period + f) * ch + c];
+                    pcm[(pos + period + f) * ch + c] = a * (1.0 - alpha) + b * alpha;
+                }
+            }
+            pcm.drain(pos * ch..(pos + period) * ch);
+            self.wsola_net_deleted_frames += period as i64;
+        } else {
+            // 插一个周期：复制 pos 前一周期插入，首尾交叉淡化。
+            let segment: Vec<f32> = pcm[(pos - period.min(pos)) * ch..pos * ch].to_vec();
+            let seg_frames = segment.len() / ch;
+            if seg_frames == 0 {
+                return;
+            }
+            let tail: Vec<f32> = pcm[pos * ch..].to_vec();
+            pcm.truncate(pos * ch);
+            // 插入段前 fade 与原 pos 前文淡化衔接由周期相位保证，
+            // 插入段尾与后续音频交叉淡化。
+            let mut inserted = segment;
+            for f in 0..fade.min(seg_frames) {
+                let alpha = (f + 1) as f32 / (fade + 1) as f32;
+                let idx = seg_frames - fade.min(seg_frames) + f;
+                for c in 0..ch {
+                    let a = inserted[idx * ch + c];
+                    let b = tail[f * ch + c];
+                    inserted[idx * ch + c] = a * (1.0 - alpha) + b * alpha;
+                }
+            }
+            pcm.extend(inserted);
+            pcm.extend(tail);
+            self.wsola_net_deleted_frames -= seg_frames as i64;
+        }
+        self.pcm_queue = pcm.into_iter().collect();
+        self.consumed_since_wsola = 0;
+    }
+
+    /// 自相关估计音高周期（帧）：队列约 20ms 处取 20ms 窗口，
+    /// 滞后 2.5~15ms 归一化相关最高者；无明显周期（静音/噪声）
+    /// 返回固定 5ms，删/插靠交叉淡化兜底。
+    fn detect_pitch_period_frames(&self) -> usize {
+        let sr = self.sample_rate as usize;
+        let ch = self.channels;
+        let level = self.buffered_pcm_frames();
+        let start = (sr * 20 / 1000).min(level / 3);
+        let window = sr * 20 / 1000;
+        let min_lag = (sr * WSOLA_MIN_PERIOD_MS_X10 / 10_000).max(1);
+        let max_lag = sr * WSOLA_MAX_PERIOD_MS / 1000;
+        if level < start + window + max_lag {
+            return sr * 5 / 1000;
+        }
+        // 先混单声道缓存，避免自相关内层重复索引交错队列。
+        let mono: Vec<f32> = (0..window + max_lag)
+            .map(|i| {
+                (0..ch)
+                    .map(|c| self.pcm_queue[(start + i) * ch + c])
+                    .sum::<f32>()
+                    / ch as f32
+            })
+            .collect();
+        let energy: f32 = mono[..window].iter().map(|v| v * v).sum();
+        if energy < 1e-6 {
+            return sr * 5 / 1000;
+        }
+        let mut best_lag = sr * 5 / 1000;
+        let mut best_corr = 0.0_f32;
+        for lag in min_lag..=max_lag {
+            let mut corr = 0.0_f32;
+            let mut energy2 = 0.0_f32;
+            for i in 0..window {
+                let a = mono[i];
+                let b = mono[i + lag];
+                corr += a * b;
+                energy2 += b * b;
+            }
+            let norm = corr / (energy.sqrt() * energy2.sqrt()).max(1e-9);
+            if norm > best_corr {
+                best_corr = norm;
+                best_lag = lag;
+            }
+        }
+        if best_corr < 0.6 {
+            sr * 5 / 1000
+        } else {
+            best_lag
+        }
+    }
+
+    /// 积压硬上限：起播前静默对齐到目标（不计丢弃）；起播后水位超
+    /// 当前目标 +200ms 立即丢弃回落目标并交叉淡化。
+    fn enforce_level_cap(&mut self) {
+        let pcm_frames = self.buffered_pcm_frames();
+        if !self.ever_played {
+            // 连接瞬间 backlog 整批灌入（远超目标）只保留最新目标水位，
+            // 旧帧在淡入前静默丢弃，不计丢弃事件、不做交叉淡化；
+            // 正常起播 overshoot 一两包不触发，避免吃掉首包内容。
+            let align_trigger = self.target_frames() + self.sample_rate as usize / 10;
+            if pcm_frames <= align_trigger {
+                return;
+            }
+            let excess = pcm_frames.saturating_sub(self.target_frames());
+            if excess > 0 {
+                self.pcm_queue.drain(..excess * self.channels);
+            }
+            return;
+        }
+        let hard_trigger =
+            self.target_frames() + self.sample_rate as usize * HARD_DROP_MARGIN_MS / 1000;
+        if pcm_frames > hard_trigger || pcm_frames > self.max_buffer_frames {
+            let remove = pcm_frames.saturating_sub(self.target_frames());
+            self.drop_oldest_with_crossfade(remove);
+        }
+    }
+
+    /// 丢弃队列最旧 `remove_frames` 帧：前 5ms 与丢弃后音频交叉淡化，
+    /// 拼接点无阶跃；实际移除帧数计入丢弃统计。
+    fn drop_oldest_with_crossfade(&mut self, remove_frames: usize) {
+        let ch = self.channels;
+        let fade = self.fade_frames;
+        let pcm_frames = self.buffered_pcm_frames();
+        // 淡化需要丢弃段之后保留 fade 帧作混合目标，移除量据此封顶。
+        let remove = remove_frames.min(pcm_frames.saturating_sub(fade));
+        if remove == 0 || pcm_frames <= fade {
+            return;
+        }
+        self.trim_scratch.clear();
+        let denom = (fade + 1) as f32;
+        for f in 0..fade {
+            let alpha = (f + 1) as f32 / denom;
+            for c in 0..ch {
+                let a = self.pcm_queue[f * ch + c];
+                let b = self.pcm_queue[(remove + f) * ch + c];
+                self.trim_scratch.push(a * (1.0 - alpha) + b * alpha);
+            }
+        }
+        self.pcm_queue.drain(..remove * ch);
+        for idx in 0..self.trim_scratch.len() {
+            self.pcm_queue[idx] = self.trim_scratch[idx];
+        }
+        self.stats.overrun_trim_events += 1;
+        self.stats.overrun_trim_dropped_frames += remove as u64;
     }
 
     /// `u32` 序号展开为单调 `i64`，发送端大幅重置时重锚定。
@@ -626,69 +727,5 @@ impl AdaptiveJitterBuffer {
         self.expected_seq = Some(exp + 1);
         self.consecutive_plc += 1;
         Ok(())
-    }
-
-    /// 过载裁剪：水位超上限时丢最旧帧回落目标，拼接点 10ms 交叉淡化。
-    /// 只在真正积压（>240ms）时触发，正常漂移由极慢速微调吸收，
-    /// 裁剪频率极低且单次淡化后无阶跃。
-    fn trim_overrun(&mut self) {
-        let pcm_frames = self.buffered_pcm_frames();
-        // 未起播（初始预缓冲灌入过量）：拼接点在淡入前不可闻，一次对齐
-        // 到目标水位，避免开头连裁；播放中只许 20ms 小步渐进裁剪且
-        // 两次间隔至少消费 500ms，绝不一次丢上百毫秒造成爆音跳变。
-        if !self.ever_played {
-            // 初始灌入对齐：起播前积压（连接瞬间 backlog/缓存帧整批灌入）
-            // 只保留最新目标水位，旧帧在淡入前静默丢弃，不计裁剪事件、
-            // 不做交叉淡化——旧版逐包跨 240ms 反复触发裁剪统计，
-            // 开头 trims=5 丢 760ms 且拼接点可能落在起播后可闻。
-            let excess = pcm_frames.saturating_sub(self.target_frames);
-            if excess > 0 {
-                self.pcm_queue.drain(..excess * self.channels);
-            }
-            return;
-        }
-        if pcm_frames <= self.effective_max_frames() {
-            return;
-        }
-        let sr = self.sample_rate as usize;
-        let fade = (sr * TRIM_CROSSFADE_MS / 1000).max(1);
-        if pcm_frames <= fade * 2 {
-            return;
-        }
-        let trim_frames = if self.playing {
-            if self.consumed_since_trim < sr * TRIM_COOLDOWN_CONSUMED_MS / 1000 {
-                return;
-            }
-            pcm_frames
-                .saturating_sub(self.effective_trim_target_frames())
-                .min(sr * TRIM_MAX_STEP_MS / 1000)
-                .min(pcm_frames - fade * 2)
-        } else {
-            pcm_frames
-                .saturating_sub(self.target_frames)
-                .min(pcm_frames - fade * 2)
-        };
-        if trim_frames == 0 {
-            return;
-        }
-        let ch = self.channels;
-        let b_offset = (fade + trim_frames) * ch;
-        let denom = (fade + 1) as f32;
-        self.trim_scratch.clear();
-        for f in 0..fade {
-            let alpha = (f + 1) as f32 / denom;
-            for c in 0..ch {
-                let a = self.pcm_queue[f * ch + c];
-                let b = self.pcm_queue[b_offset + f * ch + c];
-                self.trim_scratch.push(a * (1.0 - alpha) + b * alpha);
-            }
-        }
-        self.pcm_queue.drain(..(fade + trim_frames) * ch);
-        for idx in 0..self.trim_scratch.len() {
-            self.pcm_queue[idx] = self.trim_scratch[idx];
-        }
-        self.consumed_since_trim = 0;
-        self.stats.overrun_trim_events += 1;
-        self.stats.overrun_trim_dropped_frames += trim_frames as u64;
     }
 }

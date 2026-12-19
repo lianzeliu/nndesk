@@ -1,9 +1,9 @@
 //! 跨平台系统环回音频采集器与工厂：
 //! - Windows 优先走原生 `WasapiLoopbackStream`（支持 Win10 20348+ 进程树排除环回、静默渲染保活、
-//!   `AUDCLNT_BUFFERFLAGS_SILENT` 清零与 10ms 超时主动补零静音帧）；
+//!   `AUDCLNT_BUFFERFLAGS_SILENT` 清零；静音补帧由发送泵节拍统一负责，采集层不补）；
 //! - 彻底铲除无默认输出设备时回退打开 `default_input_device` 偷采物理麦克风的高危隐私缺陷，
 //!   无输出设备时仅尝试绑定已安装虚拟扬声器，否则明确返回无播放设备状态；
-//! - 输出统一经 `OpusAudioEncoder::new_system_stereo()` 编码为 48kHz 双声道 10ms 超低延迟真 Opus 帧，
+//! - 输出统一经 `OpusAudioEncoder::new_system_stereo()` 编码为 48kHz 双声道 20ms 真 Opus 帧，
 //!   并支持按设备 ID/名称精确选择与会话中免停机热切换。
 //!
 //! @author kongweiguang

@@ -111,25 +111,38 @@ pub fn render(
         .filter(|device| device.status == DeviceStatus::Online)
         .count();
 
-    // 快速连接按钮与本机设备行融为一体：同属一个灰色圆角容器（选中底色/悬停底色
-    // 由容器统一承担），按钮行在上、本机行在下，不再白底分离。
+    // 快速连接按钮与本机设备行融为一体：同属一个灰色圆角容器，按钮行在上、
+    // 本机行在下，不再白底分离。整块容器的选中底色、悬停回显、手型指针与点击
+    // 导航统一由容器承担，两个子行只做纯视觉展示——任意区域（标题行、本机行、
+    // 图标与留白）悬停都有底色变化、点击都进入「本机信息-连接」。
+    // 注意：GPUI 的 hover/on_click 依赖带 id 的有状态元素跟踪鼠标状态，容器
+    // 必须有 id，否则 hover 样式永不触发（此前容器无 id 且点击只绑在标题行，
+    // 表现为整块无悬停回显、本机行点不动）。
+    // 悬停底色：未选中用 hover 令牌（与设备行一致）；已选中在 selected 基础上
+    // 再加深一档到 border_strong（浅/深色下都比 selected 更醒目），既保留选中
+    // 语义又给出明确回显。
     let quick_assist_selected = view.active_nav == ConsoleNav::QuickAssist;
     let primary_nav = div()
+        .id("sidebar-nav-quick-assist")
         .flex()
         .flex_col()
         .mb(px(16.0))
         .rounded(theme.radius_ctrl)
+        .cursor_pointer()
         .when(quick_assist_selected, |item| item.bg(theme.selected))
-        .when(!quick_assist_selected, |item| {
-            item.hover(move |style| style.bg(theme.hover))
+        .hover(move |style| {
+            style.bg(if quick_assist_selected {
+                theme.border_strong
+            } else {
+                theme.hover
+            })
         })
+        .on_click(cx.listener(|view, _, _, cx| view.select_nav(ConsoleNav::QuickAssist, cx)))
         .child(primary_nav_item(
-            "sidebar-nav-quick-assist",
             IconName::Link2,
             "本机信息-连接",
             quick_assist_selected,
             theme,
-            cx.listener(|view, _, _, cx| view.select_nav(ConsoleNav::QuickAssist, cx)),
         ))
         .child(render_local_id_name_line(view, theme));
 
@@ -267,7 +280,9 @@ pub fn render(
 /// （第一行 ID、第二行电脑名称小字灰色）。本机程序运行即在线，恒绿点。
 /// ID 与本机身份卡同源（`effective_local_custom_alias`，改 ID 后随快照刷新立即更新，
 /// 未设置显示「未设置」）；电脑名称取设置中的本机设备名称，空则回退「本机设备」。
-/// 只在此处展示一处，快速连接卡片内不再重复。
+/// 只在此处展示一处，快速连接卡片内不再重复。本行是纯视觉子行（无 id、无点击
+/// 处理），悬停回显与点击导航由外层整块容器统一承担，点本行任意位置同样进入
+/// 「本机信息-连接」。
 fn render_local_id_name_line(view: &MainConsoleView, theme: ThemeTokens) -> AnyElement {
     let local_alias = effective_local_custom_alias(view);
     let id_display = if local_alias.trim().is_empty() {
@@ -597,29 +612,26 @@ fn device_nav_item(
         .into_any_element()
 }
 
-/// 渲染顶层扁平主导航项（`快速连接`）的按钮行：圆角底色由外层容器统一承担
-/// （与本机设备行融为一体），本行只保留指针手型与选中字重/图标色。
+/// 渲染顶层扁平主导航项（`快速连接`）的标题行：纯视觉子行，不带 id、不绑
+/// 点击、不设指针——圆角底色、悬停回显、手型指针与点击导航全由外层容器统一
+/// 承担（与本机设备行融为一整块可点区域），本行只保留选中字重/图标色。
+/// 若在此再绑 on_click，点标题行会与容器点击冒泡叠加触发两次导航。
 fn primary_nav_item(
-    id: &'static str,
     icon: IconName,
     title: &'static str,
     selected: bool,
     theme: ThemeTokens,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> AnyElement {
     div()
-        .id(id)
         .relative()
         .h(theme.metrics.nav_item_height)
         .px(px(10.0))
-        .cursor_pointer()
         .flex()
         .items_center()
         .gap(px(9.0))
         .text_size(theme.text_sm)
         .text_color(theme.foreground)
         .when(selected, |item| item.font_weight(FontWeight::SEMIBOLD))
-        .on_click(on_click)
         .child(Icon::new(icon).small().text_color(if selected {
             theme.accent
         } else {

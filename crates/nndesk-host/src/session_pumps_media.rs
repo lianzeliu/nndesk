@@ -16,14 +16,15 @@ use std::{
 use nndesk_application::{
     AppError, CodecCapabilities, ControlMessage, HostSessionOrchestrator, SessionTopologySyncState,
     StreamNegotiation,
-    ports::media::{DisplayInfo, EncoderConfig, InputInjector},
+    ports::media::{AudioFrame, DisplayInfo, EncoderConfig, InputInjector},
     resolve_h264_profile_hint,
 };
 use nndesk_domain::{SessionId, StreamProfile, VideoCodecKind};
 use nndesk_media::{
-    AudioCapturerFactory, CaptureFactory, EffectiveVideoFormat, FrameBufferPool, HostMediaConfig,
-    HostMediaRunner, audio_startup_retry_backoff, capture::is_display_resolution_drifted,
-    has_audio_capture_endpoint,
+    AudioCapturerFactory, AudioSendPacer, CaptureFactory, EffectiveVideoFormat, FrameBufferPool,
+    HostMediaConfig, HostMediaRunner, STREAM_AUDIO_CHANNELS, SYSTEM_AUDIO_FRAME_MS,
+    audio_startup_retry_backoff, capture::is_display_resolution_drifted,
+    has_audio_capture_endpoint, system_silence_opus_payload,
 };
 use nndesk_protocol::{DatagramPacket, DisplayDescriptor};
 use nndesk_transport::{AbrConfig, AbrController, IrohPeerTransport};
@@ -606,6 +607,42 @@ fn observe_output_device<'a>(
     (device, changed)
 }
 
+/// 发送一帧已定速的音频包并维护首帧与连续失败计数。
+///
+/// 设计约束：首包发送失败多为通道未就绪的瞬时竞态，丢帧计数继续，
+/// 严禁退出泵导致整场无声；会话真断开由取消令牌收尾。
+async fn send_paced_audio_frame(
+    webrtc_slot: &WebRtcSessionSlot,
+    peer_audio: &Arc<IrohPeerTransport>,
+    pkt: &DatagramPacket,
+    first_frame_sent: &mut bool,
+    consecutive_send_failures: &mut u64,
+    pump_started_at: Instant,
+) {
+    match webrtc_slot.send_datagram_prefer_p2p(peer_audio, pkt).await {
+        Ok(()) => {
+            if !*first_frame_sent {
+                *first_frame_sent = true;
+                info!(
+                    elapsed_ms = pump_started_at.elapsed().as_millis(),
+                    "远端音频首帧已发送"
+                );
+            }
+            *consecutive_send_failures = 0;
+        }
+        Err(err) => {
+            *consecutive_send_failures += 1;
+            if *consecutive_send_failures == 1 || (*consecutive_send_failures).is_multiple_of(100) {
+                warn!(
+                    consecutive_send_failures = *consecutive_send_failures,
+                    elapsed_ms = pump_started_at.elapsed().as_millis(),
+                    "发送远端音频帧失败，丢帧继续重试：{err}"
+                );
+            }
+        }
+    }
+}
+
 /// 每轮采集共用同一设备变更订阅，以覆盖配置采集器及异步发送数据报期间的热切换。
 ///
 /// 启动可靠性约束：建连初期端点未就绪、采集器创建失败、首包发送失败均为
@@ -622,6 +659,19 @@ pub(super) fn spawn_audio_tx_task(
     tokio::spawn(async move {
         let pump_started_at = Instant::now();
         let mut first_frame_sent = false;
+        // 发送定速：严格 20ms 节拍发包，提前帧等节拍、超时补静音（见 AudioSendPacer）。
+        // 静音模板只生成一次；生成失败时降级为只定速不补帧，序号缺口留给接收端 PLC。
+        let mut pacer =
+            AudioSendPacer::new(Duration::from_millis(u64::from(SYSTEM_AUDIO_FRAME_MS)));
+        let silence_payload = match system_silence_opus_payload() {
+            Ok(payload) => Some(payload),
+            Err(err) => {
+                warn!("生成静音补帧模板失败，发送泵降级为只定速不补帧：{err}");
+                None
+            }
+        };
+        let mut last_channels = STREAM_AUDIO_CHANNELS;
+        let mut last_frame_ms = SYSTEM_AUDIO_FRAME_MS;
         let mut consecutive_failures: u32 = 0;
         loop {
             if session_cancel.is_cancelled() {
@@ -728,51 +778,160 @@ pub(super) fn spawn_audio_tx_task(
                 }
             });
 
+            // 采集器每轮重建后节拍重新锚定，线上序号跨重建连续。
+            pacer.reset_beat();
+            let mut pending: Option<AudioFrame> = None;
             let mut consecutive_send_failures: u64 = 0;
-            loop {
+            'paced: loop {
                 if !audio_enabled.load(Ordering::SeqCst) {
                     break;
                 }
-                tokio::select! {
-                    _ = audio_stop.cancelled() => break,
-                    _ = &mut changed => break,
-                    maybe = rx.recv() => match maybe {
-                        Some(frame) => {
+                if pending.is_some() {
+                    // 提前到达的帧持有到节拍点再发，不突发；等待期间仍响应取消与设备变更。
+                    let Some(deadline) = pacer.next_deadline() else {
+                        break;
+                    };
+                    let wait = deadline.saturating_sub(pump_started_at.elapsed());
+                    tokio::select! {
+                        _ = audio_stop.cancelled() => break 'paced,
+                        _ = &mut changed => break 'paced,
+                        _ = tokio::time::sleep(wait) => {}
+                    }
+                    let frame = pending.take().expect("pending 已确认存在");
+                    match pacer.take_real_frame(
+                        pump_started_at.elapsed(),
+                        frame.seq,
+                        frame.timestamp_us,
+                    ) {
+                        Some(seq) => {
                             let pkt = DatagramPacket::OpusAudio {
-                                seq: frame.seq,
+                                seq,
                                 timestamp_us: frame.timestamp_us,
                                 channels: frame.channels,
                                 frame_ms: frame.frame_ms,
                                 payload: frame.payload,
                             };
-                            // 首包发送失败多为通道未就绪的瞬时竞态：丢帧计数继续，
-                            // 严禁退出泵导致整场无声；会话真断开由 session_cancel 收尾。
-                            match webrtc_slot.send_datagram_prefer_p2p(&peer_audio, &pkt).await {
-                                Ok(()) => {
-                                    if !first_frame_sent {
-                                        first_frame_sent = true;
-                                        info!(
-                                            elapsed_ms = pump_started_at.elapsed().as_millis(),
-                                            "远端音频首帧已发送"
-                                        );
+                            send_paced_audio_frame(
+                                &webrtc_slot,
+                                &peer_audio,
+                                &pkt,
+                                &mut first_frame_sent,
+                                &mut consecutive_send_failures,
+                                pump_started_at,
+                            )
+                            .await;
+                        }
+                        None => pending = Some(frame),
+                    }
+                    continue;
+                }
+                match pacer.next_deadline() {
+                    None => {
+                        // 首帧未到不补静音：阻塞等真实帧锚定节拍，避免采集未就绪时先发静音。
+                        tokio::select! {
+                            _ = audio_stop.cancelled() => break 'paced,
+                            _ = &mut changed => break 'paced,
+                            maybe = rx.recv() => match maybe {
+                                Some(frame) => {
+                                    last_channels = frame.channels;
+                                    last_frame_ms = frame.frame_ms;
+                                    if let Some(seq) = pacer.take_real_frame(
+                                        pump_started_at.elapsed(),
+                                        frame.seq,
+                                        frame.timestamp_us,
+                                    ) {
+                                        let pkt = DatagramPacket::OpusAudio {
+                                            seq,
+                                            timestamp_us: frame.timestamp_us,
+                                            channels: frame.channels,
+                                            frame_ms: frame.frame_ms,
+                                            payload: frame.payload,
+                                        };
+                                        send_paced_audio_frame(
+                                            &webrtc_slot,
+                                            &peer_audio,
+                                            &pkt,
+                                            &mut first_frame_sent,
+                                            &mut consecutive_send_failures,
+                                            pump_started_at,
+                                        )
+                                        .await;
                                     }
-                                    consecutive_send_failures = 0;
                                 }
-                                Err(err) => {
-                                    consecutive_send_failures += 1;
-                                    if consecutive_send_failures == 1
-                                        || consecutive_send_failures % 100 == 0
-                                    {
-                                        warn!(
-                                            consecutive_send_failures,
-                                            elapsed_ms = pump_started_at.elapsed().as_millis(),
-                                            "发送远端音频帧失败，丢帧继续重试：{err}"
-                                        );
+                                None => break 'paced,
+                            },
+                        }
+                    }
+                    Some(deadline) => {
+                        let wait = deadline.saturating_sub(pump_started_at.elapsed());
+                        tokio::select! {
+                            biased;
+                            _ = audio_stop.cancelled() => break 'paced,
+                            _ = &mut changed => break 'paced,
+                            maybe = rx.recv() => match maybe {
+                                Some(frame) => {
+                                    last_channels = frame.channels;
+                                    last_frame_ms = frame.frame_ms;
+                                    match pacer.take_real_frame(
+                                        pump_started_at.elapsed(),
+                                        frame.seq,
+                                        frame.timestamp_us,
+                                    ) {
+                                        Some(seq) => {
+                                            let pkt = DatagramPacket::OpusAudio {
+                                                seq,
+                                                timestamp_us: frame.timestamp_us,
+                                                channels: frame.channels,
+                                                frame_ms: frame.frame_ms,
+                                                payload: frame.payload,
+                                            };
+                                            send_paced_audio_frame(
+                                                &webrtc_slot,
+                                                &peer_audio,
+                                                &pkt,
+                                                &mut first_frame_sent,
+                                                &mut consecutive_send_failures,
+                                                pump_started_at,
+                                            )
+                                            .await;
+                                        }
+                                        None => pending = Some(frame),
                                     }
+                                }
+                                None => break 'paced,
+                            },
+                            _ = tokio::time::sleep(wait) => {
+                                // 节拍点无帧补静音，保持序号与时间线连续；
+                                // 模板不可用或帧格式非系统立体声时只推进节拍不消耗序号。
+                                let now = pump_started_at.elapsed();
+                                match silence_payload.as_ref().filter(|_| {
+                                    last_channels == STREAM_AUDIO_CHANNELS
+                                        && last_frame_ms == SYSTEM_AUDIO_FRAME_MS
+                                }) {
+                                    Some(template) => {
+                                        if let Some(stamp) = pacer.take_silence_frame(now) {
+                                            let pkt = DatagramPacket::OpusAudio {
+                                                seq: stamp.seq,
+                                                timestamp_us: stamp.timestamp_us,
+                                                channels: last_channels,
+                                                frame_ms: last_frame_ms,
+                                                payload: template.clone(),
+                                            };
+                                            send_paced_audio_frame(
+                                                &webrtc_slot,
+                                                &peer_audio,
+                                                &pkt,
+                                                &mut first_frame_sent,
+                                                &mut consecutive_send_failures,
+                                                pump_started_at,
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                    None => pacer.skip_beat(now),
                                 }
                             }
                         }
-                        None => break,
                     }
                 }
             }

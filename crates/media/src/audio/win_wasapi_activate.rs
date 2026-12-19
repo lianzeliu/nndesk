@@ -89,8 +89,7 @@ pub(crate) struct ActivatedLoopbackCapture {
     pub src_rate: u32,
     pub src_channels: usize,
     pub encoding: WasapiSampleEncoding,
-    /// 设备默认周期（毫秒，向上取整）；查询失败为 `None`。
-    /// 采集循环据此推导静音补帧判定间隙，保证正常包周期内永不误补静音。
+    /// 设备默认周期（毫秒，向上取整）；查询失败为 `None`，仅作诊断日志。
     pub device_period_ms: Option<u64>,
 }
 
@@ -108,7 +107,7 @@ fn query_device_period_ms(audio_client: &IAudioClient) -> Option<u64> {
     if default_period_hns <= 0 {
         return None;
     }
-    // 周期单位为 100ns；向上取整避免把 10.5ms 周期低估为 10ms 而误判静音。
+    // 周期单位为 100ns，向上取整为毫秒。
     Some(((default_period_hns as u64) + 9_999) / 10_000)
 }
 

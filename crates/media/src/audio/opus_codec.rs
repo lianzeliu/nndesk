@@ -256,6 +256,23 @@ impl OpusAudioEncoder {
     }
 }
 
+/// 生成系统音频 20ms 立体声静音 Opus 载荷模板，供发送泵节拍点无帧时补帧。
+///
+/// 设计意图：补帧发生在泵层、没有采集编码器可用，故预先用与系统音频
+/// 完全相同的编码参数（`Audio` 模式、128kbps CBR、关 DTX）编码一帧
+/// 全零 PCM 作为模板反复发送；每帧都是合法独立 Opus 包，解码端按正常
+/// 帧解出静音而非走 PLC。先喂数帧静音让编码器进入稳态再取模板，
+/// 避免首帧的编码器初始状态在真实音频后拼接出可闻瞬态。
+pub fn system_silence_opus_payload() -> Result<Vec<u8>, AppError> {
+    let mut encoder = OpusAudioEncoder::new_system_stereo()?;
+    let silence = vec![0.0_f32; SYSTEM_FRAME_SAMPLES_PER_CHANNEL * 2];
+    let mut payload = Vec::new();
+    for _ in 0..4 {
+        encoder.encode_20ms_frame(&silence, &mut payload)?;
+    }
+    Ok(payload)
+}
+
 /// 真 Opus 超低延迟音频解码器（支持单/双声道自适应解包、In-band FEC 纠错恢复与原生 PLC 插值）。
 pub struct OpusAudioDecoder {
     inner: Box<OpusDecoder>,

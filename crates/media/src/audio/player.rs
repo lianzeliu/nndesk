@@ -1,5 +1,5 @@
-//! 主控端与被控端虚拟麦注入共用的超低延迟自适应音频播放器（`CpalAudioPlayer`）：
-//! 1. 内置 `AdaptiveJitterBuffer`（`seq` 有序重排、`60ms` 起播预缓冲、`200ms` 动态裁剪）+
+//! 主控端与被控端虚拟麦注入共用的小垫 WSOLA 音频播放器（`CpalAudioPlayer`）：
+//! 1. 内置 `AdaptiveJitterBuffer`（`seq` 有序重排、80ms 目标水位小垫、WSOLA 删/插周期、欠载升档至 250ms，1:1 取样）+
 //!    真 Opus 解码器（支持 In-band FEC 与丢包原生 PLC 隐藏）；
 //! 2. 任何缓冲欠载、恢复起播或超限裁剪边界强制执行 **5ms（48kHz 下 240 samples/ch）线性交叉淡入淡出**，
 //!    彻底根除网络抖动噼啪爆音；
@@ -43,7 +43,7 @@ use crate::audio::{
 /// 48kHz 到非标准声卡采样率重采样每次拉取的步进帧数（5ms = 240 frames/ch @ 48kHz）。
 const RESAMPLE_PULL_FRAMES_48K: usize = 240;
 
-/// 受互斥锁保护的自适应抗抖动解码与有状态重采样核心。
+/// 受互斥锁保护的 WSOLA 抗抖动解码与固定采样率转换核心。
 struct PlaybackPipeline {
     jitter: AdaptiveJitterBuffer,
     decoder: PlayerPacketDecoder,
@@ -82,7 +82,7 @@ impl PlaybackPipeline {
         })
     }
 
-    /// 推入到达的网络音频包（自动重排、Opus 解码与 200ms 水位交叉淡化裁剪）。
+    /// 推入到达的网络音频包（自动重排、Opus 解码入小垫缓冲，积压超硬上限交叉淡化丢弃）。
     fn push_frame(&mut self, frame: &AudioFrame) -> Result<(), AppError> {
         self.jitter
             .push_packet(frame.seq, frame.frame_ms, &frame.payload, &mut self.decoder)
@@ -160,9 +160,10 @@ impl SharedPlaybackState {
     ) -> Result<Self, AppError> {
         let dst_channels = dst_channels.max(1);
         let pipeline = Arc::new(Mutex::new(PlaybackPipeline::new(dst_rate, dst_channels)?));
-        // 环容量 500ms 设备样本，水位目标 60ms：回调与拉取线程双向吸收调度抖动。
+        // 环容量 1 秒设备样本（仅内存上界），水位目标 20ms：只吸收拉取线程
+        // 与声卡回调间的调度抖动，不额外堆延迟（抖动垫在队列侧 80ms）。
         let ring = Arc::new(LockFreeAudioRingBuffer::with_min_capacity(
-            (dst_rate as usize / 2) * dst_channels,
+            dst_rate as usize * dst_channels,
         ));
         let stop_audio_thread = Arc::new(AtomicBool::new(false));
         let audio_thread = {
@@ -258,7 +259,7 @@ impl Drop for SharedPlaybackState {
     }
 }
 
-/// 专用音频拉取线程：每 5ms 把抖动缓冲样本搬入环形缓冲并维持约 60ms 环水位。
+/// 专用音频拉取线程：每 5ms 把抖动缓冲样本搬入环形缓冲并维持约 20ms 环水位。
 /// 解码/PLC/重采样全部在此线程（与网络推包线程短暂互斥），声卡回调永不等待。
 fn audio_pull_loop(
     pipeline: Arc<Mutex<PlaybackPipeline>>,
@@ -268,7 +269,7 @@ fn audio_pull_loop(
     stop: Arc<AtomicBool>,
 ) {
     let chunk_frames = ((dst_rate as usize * 5) / 1000).max(1);
-    let target_ring_samples = ((dst_rate as usize * 60) / 1000) * dst_channels;
+    let target_ring_samples = ((dst_rate as usize * 20) / 1000) * dst_channels;
     let mut scratch = vec![0.0_f32; chunk_frames * dst_channels];
     while !stop.load(Ordering::Acquire) {
         if ring.available_read() < target_ring_samples {
@@ -287,7 +288,7 @@ fn audio_pull_loop(
     }
 }
 
-/// 基于 `cpal`、真 Opus 自适应 JitterBuffer 与设备热切换监听的低延迟音频播放器。
+/// 基于 `cpal`、真 Opus WSOLA JitterBuffer 与设备热切换监听的固定比率音频播放器。
 pub struct CpalAudioPlayer {
     stream: Option<Stream>,
     state: Arc<SharedPlaybackState>,
@@ -427,7 +428,7 @@ impl CpalAudioPlayer {
         self.state.reference_tap.clone()
     }
 
-    /// 返回当前抖动缓冲内已解码 PCM 的水位（毫秒，供周期诊断日志观察欠载/漂移趋势）。
+    /// 返回当前抖动缓冲内已解码 PCM 的水位（毫秒，供周期诊断日志观察水位/丢弃/欠载）。
     pub fn jitter_buffered_ms(&self) -> usize {
         let guard = self
             .state
@@ -437,7 +438,7 @@ impl CpalAudioPlayer {
         guard.jitter.buffered_pcm_frames() * 1000 / STREAM_AUDIO_SAMPLE_RATE as usize
     }
 
-    /// 返回内部自适应抗抖动缓冲统计快照（供监控与测试校验）。
+    /// 返回内部 WSOLA 抗抖动统计快照（供监控与测试校验）。
     pub fn jitter_stats(&self) -> JitterBufferStats {
         self.state
             .pipeline

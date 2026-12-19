@@ -2,10 +2,11 @@
 //! 协调 `win_wasapi_activate` 完成进程排除环回或端点环回初始化，运行事件驱动循环，
 //! 执行 `AUDCLNT_BUFFERFLAGS_SILENT` 脏样本强制清零与静默保活泵送。
 //!
-//! 节奏约束（见 `capture_pacing`）：静音补帧必须带迟滞——持续无包达到数个设备周期
-//! 才判定真静音，严禁以一帧（10ms）为阈值把静音拼进真实音频流并使产出速率超过
-//! 实时、挤爆有界队列丢真实帧。采集线程以 MMCSS「Pro Audio」高优先级运行，
-//! 避免被视频编码等负载延迟唤醒超过 40ms 环形缓冲导致驱动覆盖数据。
+//! 节奏约束（见 `send_pacing`）：时间线所有权在发送泵——泵严格按 20ms 节拍
+//! 发包、无帧补静音。采集层严禁再补静音（真静音补帧或设备位置间隙补帧），
+//! 否则同一段空洞被补两次、时间线被拉长、延迟单调累积；采集层只交付
+//! 真实包，空洞与不连续仅计数诊断。采集线程以 MMCSS「Pro Audio」高优先级
+//! 运行，避免被视频编码等负载延迟唤醒超过 40ms 环形缓冲导致驱动覆盖数据。
 //!
 //! @author kongweiguang
 
@@ -44,11 +45,7 @@ use windows::{
 };
 
 use crate::audio::{
-    POSITION_GAP_FILL_MAX_MS, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE,
-    SYSTEM_AUDIO_FRAME_MS,
-    capture_pacing::{
-        DevicePositionTracker, SilenceFillPlanner, position_gap_fill_frames, silence_fill_min_gap,
-    },
+    STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE, SYSTEM_AUDIO_FRAME_MS,
     resampler::StatefulResampler,
     samples_per_frame,
     win_wasapi_activate::{
@@ -158,10 +155,6 @@ struct CaptureDiagnostics {
     spurious_wakeups: u64,
     /// 等待事件超时的次数。
     wait_timeouts: u64,
-    /// 静音补帧规划器补入的帧数（每声道）。
-    silence_filled_frames: u64,
-    /// 设备位置间隙补入的静音帧数（每声道）。
-    position_gap_filled_frames: u64,
     /// 驱动报告 DATA_DISCONTINUITY 的次数（缓冲被覆盖/时间线断裂）。
     discontinuity_events: u64,
     /// 有界队列满被丢弃的 10ms 块数（真实音频丢失，序号不留缺口）。
@@ -171,12 +164,9 @@ struct CaptureDiagnostics {
 }
 
 impl CaptureDiagnostics {
-    /// 区间内是否存在值得输出诊断的异常（丢帧/不连续/补帧）。
+    /// 区间内是否存在值得输出诊断的异常（丢帧/不连续）。
     const fn has_anomaly(&self) -> bool {
-        self.queue_dropped_chunks > 0
-            || self.discontinuity_events > 0
-            || self.silence_filled_frames > 0
-            || self.position_gap_filled_frames > 0
+        self.queue_dropped_chunks > 0 || self.discontinuity_events > 0
     }
 
     /// 以结构化字段输出一行诊断日志。
@@ -186,8 +176,6 @@ impl CaptureDiagnostics {
             captured_frames = self.captured_frames,
             spurious_wakeups = self.spurious_wakeups,
             wait_timeouts = self.wait_timeouts,
-            silence_filled_frames = self.silence_filled_frames,
-            position_gap_filled_frames = self.position_gap_filled_frames,
             discontinuity_events = self.discontinuity_events,
             queue_dropped_chunks = self.queue_dropped_chunks,
             queue_max_len = self.queue_max_len,
@@ -337,7 +325,7 @@ fn run_wasapi_loopback_worker(
     let keep_alive = match SilentRenderKeepAlive::start(&render_endpoint) {
         Ok(ka) => Some(ka),
         Err(err) => {
-            debug!("未能建立 WASAPI 静默保活渲染流，依赖带迟滞的静音补帧兜底：{err}");
+            debug!("未能建立 WASAPI 静默保活渲染流，无声段由发送泵节拍补静音兜底：{err}");
             None
         }
     };
@@ -381,15 +369,12 @@ fn run_wasapi_loopback_worker(
         return;
     }
 
-    let silence_min_gap =
-        silence_fill_min_gap(cap.device_period_ms, u64::from(SYSTEM_AUDIO_FRAME_MS));
     info!(
         ?mode,
         src_rate = cap.src_rate,
         src_channels = cap.src_channels,
         encoding = ?cap.encoding,
         device_period_ms = cap.device_period_ms,
-        silence_fill_min_gap_ms = silence_min_gap.as_millis(),
         "Windows 原生 WASAPI Loopback 采集流已就绪"
     );
     let _ = init_tx.send(Ok(mode));
@@ -408,15 +393,6 @@ fn run_wasapi_loopback_worker(
     let mut raw_f32 = Vec::with_capacity(frame_samples * 2);
     let mut resampled = Vec::with_capacity(frame_samples * 2);
     let mut pending = Vec::with_capacity(frame_samples * 4);
-    let frame_interval = Duration::from_millis(u64::from(SYSTEM_AUDIO_FRAME_MS));
-    let frame_frames = frame_samples / usize::from(STREAM_AUDIO_CHANNELS);
-    let max_position_gap_fill_frames =
-        (u64::from(STREAM_AUDIO_SAMPLE_RATE) * POSITION_GAP_FILL_MAX_MS) / 1000;
-    let mut last_audio_activity = Instant::now();
-    let mut silence_planner = SilenceFillPlanner::new(frame_interval, silence_min_gap);
-    let mut position_tracker = DevicePositionTracker::new();
-    // 自上个真实包以来静音补帧已覆盖的帧数（每声道），用于位置间隙补帧时去重。
-    let mut silence_filled_since_packet: u64 = 0;
     let mut diagnostics = CaptureDiagnostics::default();
     let mut diagnostics_deadline = Instant::now() + DIAGNOSTICS_INTERVAL;
 
@@ -480,32 +456,12 @@ fn run_wasapi_loopback_worker(
                 captured_any = true;
                 diagnostics.packets += 1;
                 diagnostics.captured_frames += u64::from(num_frames);
-                // 设备位置间隙：驱动覆盖/时间线断裂时按间隙补静音保持时间线速率，
-                // 扣除静音补帧已覆盖部分，避免双重补帧拉长时间线挤爆队列。
-                let gap_frames = position_tracker.observe(device_position, u64::from(num_frames));
-                let discontinuous =
-                    (flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32)) != 0;
-                if discontinuous {
+                // 数据不连续（驱动覆盖/时间线断裂）只计数诊断：缺失时长由
+                // 发送泵在节拍点补静音覆盖，采集层再补会双重拉长时间线。
+                if (flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32)) != 0 {
                     diagnostics.discontinuity_events += 1;
-                    // 间隙帧数为源采样率口径，pending 为 48kHz 口径，先换算再去重。
-                    let gap_dst_frames = gap_frames
-                        .saturating_mul(u64::from(STREAM_AUDIO_SAMPLE_RATE))
-                        / u64::from(cap.src_rate.max(1));
-                    let fill_frames = position_gap_fill_frames(
-                        gap_dst_frames,
-                        silence_filled_since_packet,
-                        max_position_gap_fill_frames,
-                    );
-                    if fill_frames > 0 {
-                        diagnostics.position_gap_filled_frames += fill_frames;
-                        pending.resize(
-                            pending.len()
-                                + (fill_frames as usize) * usize::from(STREAM_AUDIO_CHANNELS),
-                            0.0,
-                        );
-                    }
                 }
-                silence_filled_since_packet = 0;
+                let _ = device_position;
 
                 let total_src_samples = (num_frames as usize) * cap.src_channels;
                 raw_f32.clear();
@@ -535,31 +491,10 @@ fn run_wasapi_loopback_worker(
             }
         }
 
-        if captured_any {
-            last_audio_activity = Instant::now();
-            silence_planner.on_captured_packet();
-        } else {
-            if wait_rc == WAIT_OBJECT_0 {
-                diagnostics.spurious_wakeups += 1;
-            }
-            // 带迟滞的真静音补帧：持续无包达到数个设备周期才开始补，补齐后
-            // 按帧长连续补。正常播放期间（包周期与唤醒抖动范围内）恒不补帧，
-            // 杜绝把静音拼进真实音频并使产出速率超过实时。
-            let now = Instant::now();
-            let plan = silence_planner.plan(now.saturating_duration_since(last_audio_activity));
-            if plan.frames > 0 {
-                diagnostics.silence_filled_frames += (plan.frames * frame_frames) as u64;
-                silence_filled_since_packet += (plan.frames * frame_frames) as u64;
-                pending.resize(pending.len() + plan.frames * frame_samples, 0.0);
-                if plan.resync_clock {
-                    last_audio_activity = now;
-                } else {
-                    last_audio_activity += frame_interval * (plan.frames as u32);
-                }
-                if !drain_pending_chunks(&mut pending, frame_samples, &tx, &mut diagnostics) {
-                    break;
-                }
-            }
+        // 无包时不补静音：真静音空洞由发送泵按 20ms 节拍补帧，
+        // 采集层补帧会与泵层重复、把时间线拉长。
+        if !captured_any && wait_rc == WAIT_OBJECT_0 {
+            diagnostics.spurious_wakeups += 1;
         }
 
         if Instant::now() >= diagnostics_deadline {

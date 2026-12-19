@@ -1,7 +1,7 @@
 //! 超低延迟音频子系统：
 //! - 真 Opus 10ms（`RestrictedLowDelay` + In-band FEC + 原生 PLC）编解码；
 //! - 跨回调有状态相位连续重采样器（`StatefulResampler`）与无锁 SPSC 环形缓冲（`LockFreeAudioRingBuffer`）；
-//! - 自适应抗抖动缓冲（`60ms` 预缓冲 / `200ms` 裁剪）与强制 `5ms`（240 samples/ch）线性交叉淡化防爆音；
+//! - 小垫 WSOLA 抗抖动（80ms 目标水位、欠载升档至 250ms，删/插音高周期调时长）与强制 `5ms`（240 samples/ch）交叉淡化防爆音；
 //! - 桌面特性（`desktop`）下进一步启用 Windows WASAPI Process Loopback、CPAL 流管理与纯 Rust WebRTC AEC3。
 //!
 //! @author kongweiguang
@@ -10,7 +10,6 @@
 pub mod aec;
 #[cfg(feature = "desktop")]
 pub mod capture;
-pub mod capture_pacing;
 #[cfg(feature = "desktop")]
 pub(crate) mod cpal_stream;
 #[cfg(feature = "desktop")]
@@ -27,6 +26,7 @@ pub mod opus_codec;
 pub mod player;
 pub mod resampler;
 pub mod ring_buffer;
+pub mod send_pacing;
 #[cfg(all(feature = "desktop", windows))]
 pub(crate) mod win_wasapi_activate;
 #[cfg(all(feature = "desktop", windows))]
@@ -38,11 +38,6 @@ pub mod win_wasapi_notify;
 
 #[cfg(feature = "desktop")]
 pub use aec::{AudioRenderReferenceTap, MicrophoneAecProcessor, default_playback_reference_tap};
-pub use capture_pacing::{
-    DevicePositionTracker, POSITION_GAP_FILL_MAX_MS, SILENCE_FILL_MAX_CATCHUP_FRAMES,
-    SILENCE_FILL_MIN_GAP_CEIL_MS, SILENCE_FILL_MIN_GAP_FLOOR_MS, SilenceFillPlan,
-    SilenceFillPlanner, position_gap_fill_frames, silence_fill_min_gap,
-};
 #[cfg(feature = "desktop")]
 pub use devices::{
     AudioDeviceBrief, AudioDeviceInfo, PairedVirtualMicRoute, VirtualAudioFamily,
@@ -64,9 +59,11 @@ pub use opus_codec::{
     OPUS_MONO_DEFAULT_BITRATE_BPS, OPUS_MONO_MAX_BITRATE_BPS, OPUS_MONO_MIN_BITRATE_BPS,
     OPUS_STEREO_DEFAULT_BITRATE_BPS, OPUS_STEREO_MAX_BITRATE_BPS, OPUS_STEREO_MIN_BITRATE_BPS,
     OpusAudioDecoder, OpusAudioEncoder, SYSTEM_AUDIO_FRAME_MS, SYSTEM_FRAME_SAMPLES_PER_CHANNEL,
+    system_silence_opus_payload,
 };
 pub use resampler::{StatefulResampler, resample_and_remix_f32};
 pub use ring_buffer::LockFreeAudioRingBuffer;
+pub use send_pacing::{AudioSendPacer, SilenceFrameStamp};
 
 use std::{
     sync::{
