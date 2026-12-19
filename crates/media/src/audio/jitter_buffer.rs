@@ -25,6 +25,23 @@ const MAX_REORDER_WINDOW_PACKETS: usize = 16;
 const MAX_CONSECUTIVE_EMPTY_PLC_FRAMES: usize = 2;
 /// 序号跳变重锚定阈值：若发送端重绑重置序号导致偏移超过该窗口，立即重锚定而非死锁丢包。
 const SEQ_RESET_THRESHOLD: i32 = 120;
+/// 欠载后恢复起播的预缓冲水位（30 ms）：首次起播仍用 60 ms 吸收建连抖动，
+/// 欠载（多为源端静音停发或短时调度停顿）后若仍等满 60 ms 才出声，
+/// 每次停顿都被放大成 60 ms 以上可闻空洞；30 ms（3 包）+ 5 ms 淡入足够衔接，
+/// 缺口再由时钟漂移微调以 ≤0.25% 变速在数秒内无感补回目标水位。
+pub const DEFAULT_RESUME_PREBUFFER_MS: usize = 30;
+/// 单次缺口最多用 FEC/PLC 隐藏的包数；缺口超过该值（>160 ms 连续丢失或静音期
+/// 序号跳变）直接跳过丢失区间对齐到最早到达包，避免在推包/回调锁内一次性
+/// 生成上百帧 PLC（既阻塞声卡回调造成爆音，又把真实音频挤到裁剪区丢弃）。
+const MAX_GAP_CONCEAL_PACKETS: i64 = 16;
+/// 时钟漂移微调死区（ms）：缓冲水位偏离目标在此范围内不调速，避免恒定音高抖动。
+const DRIFT_DEADBAND_MS: f64 = 4.0;
+/// 时钟漂移微调增益：水位每偏离目标 1 ms（死区外）调整 100 ppm 消费速率。
+/// 典型声卡晶振偏差 ±50~100 ppm 只需水位偏离目标约 5 ms 即可完全抵消；
+/// 若无补偿，100 ppm 会让 60 ms 缓冲在约 600 s 后欠载（或涨满触发裁剪）一次。
+const DRIFT_GAIN_PER_MS: f64 = 1.0e-4;
+/// 时钟漂移微调上限（0.25% ≈ 4 音分，听感不可辨），同时决定欠载后水位恢复速度上限。
+const DRIFT_MAX_ADJUST: f64 = 0.0025;
 
 /// 供 `AdaptiveJitterBuffer` 驱动的音频帧解码策略接口（支持真 Opus FEC/PLC 及测试解码器）。
 pub trait JitterPacketDecoder {
@@ -65,6 +82,10 @@ pub struct JitterBufferStats {
     pub plc_concealed_frames: u64,
     pub underrun_events: u64,
     pub overrun_trim_events: u64,
+    /// 因缺口过大（>16 包）被直接跳过的丢失包数（未做 PLC 隐藏）。
+    pub gap_skipped_packets: u64,
+    /// 最近一次时钟漂移微调量（ppm，正=加速消费以排空过高水位，负=减速以补回水位）。
+    pub drift_adjust_ppm: i32,
 }
 
 /// 自适应抗抖动缓冲与 5ms 交叉淡入淡出防爆音器。
@@ -72,6 +93,7 @@ pub struct AdaptiveJitterBuffer {
     sample_rate: u32,
     channels: usize,
     prebuffer_frames: usize,
+    resume_prebuffer_frames: usize,
     max_buffer_frames: usize,
     trim_target_frames: usize,
     fade_frames: usize,
@@ -93,6 +115,9 @@ pub struct AdaptiveJitterBuffer {
     resume_fade_start: Vec<f32>,
     resume_fade_pos: usize,
     decode_scratch: Vec<f32>,
+    trim_scratch: Vec<f32>,
+    /// 时钟漂移微调的分数源帧读位置（`[0, 1)`），跨回调保留保证变速相位连续。
+    drift_frac: f64,
     stats: JitterBufferStats,
 }
 
@@ -120,6 +145,8 @@ impl AdaptiveJitterBuffer {
         let ch = channels.max(1);
         let fade_frames = ((sr * DECLICK_CROSSFADE_MS) / 1000).max(1);
         let prebuffer_frames = ((sr * prebuffer_ms) / 1000).max(fade_frames);
+        let resume_prebuffer_frames =
+            ((sr * DEFAULT_RESUME_PREBUFFER_MS) / 1000).clamp(fade_frames, prebuffer_frames);
         let max_buffer_frames =
             ((sr * max_buffer_ms) / 1000).max(prebuffer_frames + fade_frames * 2);
         let trim_target_frames = ((sr * trim_target_ms) / 1000).clamp(
@@ -132,6 +159,7 @@ impl AdaptiveJitterBuffer {
             sample_rate: sr as u32,
             channels: ch,
             prebuffer_frames,
+            resume_prebuffer_frames,
             max_buffer_frames,
             trim_target_frames,
             fade_frames,
@@ -150,6 +178,8 @@ impl AdaptiveJitterBuffer {
             resume_fade_start: vec![0.0; ch],
             resume_fade_pos: fade_frames,
             decode_scratch: Vec::with_capacity(default_frame_samples_per_ch * ch * 2),
+            trim_scratch: Vec::with_capacity(fade_frames * ch),
+            drift_frac: 0.0,
             stats: JitterBufferStats::default(),
         }
     }
@@ -217,22 +247,52 @@ impl AdaptiveJitterBuffer {
                 ((self.sample_rate as usize) * usize::from(frame_ms) / 1000).max(1);
         }
 
+        // 缺口过大时先跳过丢失区间，再对小缺口做 FEC/PLC 隐藏，封顶单次隐藏帧数。
+        self.skip_huge_gap();
         // 若乱序窗口积压超出容量上限，强制推进填补缺失序号并消费最早包。
         while self.reorder_map.len() > MAX_REORDER_WINDOW_PACKETS {
             self.conceal_or_advance_one(decoder)?;
             self.drain_in_order_packets(decoder)?;
         }
 
-        // 仅当已处于播放态或已攒满 20ms 起播预缓冲水位时才解码出窗，为预缓冲期首包乱序留足重排窗口。
-        if self.playing || self.total_available_frames() >= self.prebuffer_frames {
+        // 仅当已处于播放态或已攒满起播预缓冲水位时才解码出窗，为预缓冲期首包乱序留足重排窗口。
+        if self.playing || self.total_available_frames() >= self.effective_prebuffer_frames() {
             self.drain_in_order_packets(decoder)?;
             self.trim_overrun_with_crossfade();
         }
         Ok(())
     }
 
+    /// 当前应使用的起播预缓冲帧数：首次起播用完整水位，欠载恢复用较小的恢复水位。
+    fn effective_prebuffer_frames(&self) -> usize {
+        if self.has_decoded_any {
+            self.resume_prebuffer_frames
+        } else {
+            self.prebuffer_frames
+        }
+    }
+
+    /// 若期望序号与重排窗口最早包之间缺口超过可隐藏上限，直接跳过丢失区间：
+    /// 这类大缺口来自静音期停发后序号跳变、静音/音量为零期间跳过解码或连续丢包，
+    /// 逐包 PLC 只会生成一段假音频并长时间占用播放锁，跳过后真实音频立即衔接。
+    fn skip_huge_gap(&mut self) {
+        let (Some(exp), Some((&smallest, _))) =
+            (self.expected_seq, self.reorder_map.first_key_value())
+        else {
+            return;
+        };
+        if smallest - exp > MAX_GAP_CONCEAL_PACKETS {
+            self.stats.gap_skipped_packets += (smallest - exp) as u64;
+            self.expected_seq = Some(smallest);
+            self.consecutive_plc = 0;
+        }
+    }
+
     /// 弹出交错 `f32` 播放样本填充 `dst`：
-    /// 自动执行 20ms 预缓冲门控、丢包 FEC/PLC 实时补偿，以及欠载/起播 5ms 线性交叉淡入淡出。
+    /// 自动执行预缓冲门控（首次 60ms / 欠载恢复 30ms）、丢包 FEC/PLC 实时补偿、
+    /// 欠载/起播 5ms 线性交叉淡入淡出，以及按缓冲水位微调消费速率（±0.25% 上限）
+    /// 的时钟漂移补偿，使发送端采集时钟与本地声卡时钟的 ppm 级偏差不再周期性
+    /// 把缓冲推向欠载或裁剪边界。
     pub fn pop_samples<D: JitterPacketDecoder>(
         &mut self,
         dst: &mut [f32],
@@ -243,17 +303,19 @@ impl AdaptiveJitterBuffer {
         }
         let ch = self.channels;
         let requested_frames = dst.len() / ch;
+        let gate_frames = self.effective_prebuffer_frames();
         if self.playing {
+            self.skip_huge_gap();
             self.drain_in_order_packets(decoder)?;
-        } else if self.total_available_frames() >= self.prebuffer_frames {
+        } else if self.total_available_frames() >= gate_frames {
             // 起播预缓冲门控达标：先按最小连续序号排干有序包，不足时再推进填补乱序缺口。
+            self.skip_huge_gap();
             self.drain_in_order_packets(decoder)?;
-            while self.buffered_pcm_frames() < self.prebuffer_frames && !self.reorder_map.is_empty()
-            {
+            while self.buffered_pcm_frames() < gate_frames && !self.reorder_map.is_empty() {
                 self.conceal_or_advance_one(decoder)?;
                 self.drain_in_order_packets(decoder)?;
             }
-            if self.buffered_pcm_frames() >= self.prebuffer_frames {
+            if self.buffered_pcm_frames() >= gate_frames {
                 self.playing = true;
                 self.resume_fade_start
                     .copy_from_slice(&self.last_output_frame);
@@ -261,13 +323,38 @@ impl AdaptiveJitterBuffer {
             }
         }
 
+        // 按当前水位与目标水位（首次预缓冲量）的偏差计算本回调的消费步长：
+        // 水位偏高加速消费排空，偏低减速消费补回；死区内步长严格为 1.0 不改波形。
+        let step = if self.playing {
+            let err_ms = (self.buffered_pcm_frames() as f64 - self.prebuffer_frames as f64)
+                * 1000.0
+                / f64::from(self.sample_rate);
+            let adj = if err_ms.abs() <= DRIFT_DEADBAND_MS {
+                0.0
+            } else {
+                ((err_ms.abs() - DRIFT_DEADBAND_MS) * DRIFT_GAIN_PER_MS)
+                    .min(DRIFT_MAX_ADJUST)
+                    .copysign(err_ms)
+            };
+            self.stats.drift_adjust_ppm = (adj * 1.0e6) as i32;
+            1.0 + adj
+        } else {
+            1.0
+        };
+
+        // 分数源帧读位置：整段回调内只索引不弹出，结束时一次性 drain 已消费整数帧，
+        // 避免逐样本 pop_front 的环形队列开销；插值仅在步长偏离 1.0 时改变波形。
+        let mut src_pos = self.drift_frac;
+        let mut underran = false;
         for frame_idx in 0..requested_frames {
-            if self.playing && self.buffered_pcm_frames() == 0 {
+            if self.playing && self.buffered_pcm_frames() <= src_pos.floor() as usize + 1 {
                 self.replenish_when_empty(decoder)?;
             }
 
             let out_base = frame_idx * ch;
-            if self.playing && self.pcm_queue.len() >= ch {
+            let src_idx = src_pos.floor() as usize;
+            if self.playing && src_idx < self.buffered_pcm_frames() {
+                let frac = (src_pos - src_idx as f64) as f32;
                 let fade_in_alpha = if self.resume_fade_pos < self.fade_frames {
                     let a = (self.resume_fade_pos + 1) as f32 / (self.fade_frames as f32);
                     self.resume_fade_pos += 1;
@@ -276,8 +363,15 @@ impl AdaptiveJitterBuffer {
                     None
                 };
 
+                let has_next = src_idx + 1 < self.buffered_pcm_frames();
                 for c in 0..ch {
-                    let raw = self.pcm_queue.pop_front().unwrap_or(0.0);
+                    let a = self.pcm_queue[src_idx * ch + c];
+                    let raw = if frac > 0.0 && has_next {
+                        let b = self.pcm_queue[(src_idx + 1) * ch + c];
+                        a + (b - a) * frac
+                    } else {
+                        a
+                    };
                     let smoothed = match fade_in_alpha {
                         Some(alpha) => self.resume_fade_start[c] * (1.0 - alpha) + raw * alpha,
                         None => raw,
@@ -285,10 +379,12 @@ impl AdaptiveJitterBuffer {
                     dst[out_base + c] = smoothed;
                     self.last_output_frame[c] = smoothed;
                 }
+                src_pos += step;
             } else {
                 // 处于预缓冲等待或刚进入欠载：执行严格 5ms（240 帧）线性衰减至 0.0，严禁硬阶跃归零。
                 if self.playing {
                     self.playing = false;
+                    underran = true;
                     self.stats.underrun_events += 1;
                     self.underrun_fade_start
                         .copy_from_slice(&self.last_output_frame);
@@ -311,6 +407,18 @@ impl AdaptiveJitterBuffer {
                 }
             }
         }
+
+        // 一次性移除本回调已消费的整数帧，保留分数余数供下一回调无缝续读；
+        // 欠载后读位置归零，恢复起播从新缓冲队首开始。
+        let consumed = (src_pos.floor() as usize).min(self.buffered_pcm_frames());
+        if consumed > 0 {
+            self.pcm_queue.drain(..consumed * ch);
+        }
+        self.drift_frac = if underran || !self.playing {
+            0.0
+        } else {
+            src_pos - consumed as f64
+        };
 
         // 处理非整声道倍数的尾部残余槽位（正常声卡缓冲恒为声道整数倍）。
         for rem in &mut dst[requested_frames * ch..] {
@@ -382,8 +490,15 @@ impl AdaptiveJitterBuffer {
         decoder: &mut D,
     ) -> Result<(), AppError> {
         if !self.reorder_map.is_empty() {
-            self.conceal_or_advance_one(decoder)?;
+            // 先跳过大缺口并排干已到达的有序包；只有期望包确实缺失时才做 FEC/PLC 隐藏，
+            // 避免对刚跳过缺口后已到达的真实包误生成一帧隐藏音频并错位序号。
+            self.skip_huge_gap();
+            let before = self.buffered_pcm_frames();
             self.drain_in_order_packets(decoder)?;
+            if self.buffered_pcm_frames() == before {
+                self.conceal_or_advance_one(decoder)?;
+                self.drain_in_order_packets(decoder)?;
+            }
             return Ok(());
         }
 
@@ -455,8 +570,9 @@ impl AdaptiveJitterBuffer {
         let b_offset_samples = (fade + trim_frames) * ch;
         let denom = (fade + 1) as f32;
 
-        // 将队首段 `A[0..fade]` 与跳跃后的段 `B[fade + trim_frames .. 2*fade + trim_frames]` 线性交叉混合写入临时缓冲。
-        let mut blended = Vec::with_capacity(fade * ch);
+        // 将队首段 `A[0..fade]` 与跳跃后的段 `B[fade + trim_frames .. 2*fade + trim_frames]`
+        // 线性交叉混合写入复用暂存（推包路径与声卡回调共用同一把锁，禁止此处堆分配）。
+        self.trim_scratch.clear();
         for f in 0..fade {
             let alpha = ((f + 1) as f32) / denom;
             let a_base = f * ch;
@@ -464,15 +580,15 @@ impl AdaptiveJitterBuffer {
             for c in 0..ch {
                 let sample_a = self.pcm_queue[a_base + c];
                 let sample_b = self.pcm_queue[b_base + c];
-                blended.push(sample_a * (1.0 - alpha) + sample_b * alpha);
+                self.trim_scratch
+                    .push(sample_a * (1.0 - alpha) + sample_b * alpha);
             }
         }
 
-        // 移除已参与混合的 `A + 裁剪区 + B`（共 `2*fade + trim_frames` 帧），再将融合后的 `fade` 帧压回队首，净裁掉 `fade + trim_frames` 帧？
-        // 注意：移除 `fade + trim_frames` 帧并用 `blended` 原地覆盖新的队首 `fade` 帧，即可精确净裁掉 `trim_frames` 帧！
+        // 移除 `fade + trim_frames` 帧并用融合段原地覆盖新的队首 `fade` 帧，精确净裁掉 `trim_frames` 帧。
         self.pcm_queue.drain(..(fade + trim_frames) * ch);
-        for (idx, val) in blended.into_iter().enumerate() {
-            self.pcm_queue[idx] = val;
+        for idx in 0..self.trim_scratch.len() {
+            self.pcm_queue[idx] = self.trim_scratch[idx];
         }
         self.stats.overrun_trim_events += 1;
     }

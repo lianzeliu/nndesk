@@ -9,7 +9,7 @@ use std::{
 
 use nndesk_application::ports::media::{AudioFrame, AudioPlayer};
 use nndesk_media::{CpalAudioPlayer, audio::AudioRenderReferenceTap};
-use tracing::warn;
+use tracing::{info, warn};
 
 /// 投递至独立音频播放线程的控制与音频帧指令。
 pub enum ViewerAudioCommand {
@@ -30,9 +30,16 @@ pub(crate) fn spawn_viewer_audio_worker(
     let _ = std::thread::Builder::new()
         .name("nndesk-viewer-audio".to_owned())
         .spawn(move || {
+            // 音频工作线程与视频解码/渲染线程竞争 CPU 时若被饿死，32 包队列溢出即丢包卡顿；
+            // 与媒体管线线程一致提升至高于普通优先级（Windows 上同时初始化 COM 套间）。
+            nndesk_media::pipeline::elevate_current_thread_priority();
             let mut selected_device = initial_device;
             let mut player: Option<CpalAudioPlayer> = None;
             let mut last_open_attempt: Option<Instant> = None;
+            // 周期诊断：每 5 秒输出一次抖动缓冲增量计数与水位，定位卡顿发生在
+            // 网络丢包（late/gap）、欠载、PLC 还是时钟漂移（drift_ppm 长期贴边）。
+            let mut last_diag_at = Instant::now();
+            let mut last_diag_stats = nndesk_media::JitterBufferStats::default();
             while let Ok(cmd) = rx.recv() {
                 match cmd {
                     ViewerAudioCommand::SelectOutputDevice(next_dev) => {
@@ -68,6 +75,37 @@ pub(crate) fn spawn_viewer_audio_worker(
                             if p.play(&frame).is_err() {
                                 player = None;
                                 last_open_attempt = Some(Instant::now());
+                            } else if last_diag_at.elapsed() >= Duration::from_secs(5) {
+                                let stats = p.jitter_stats();
+                                let buffered_ms = p.jitter_buffered_ms();
+                                info!(
+                                    received = stats
+                                        .received_packets
+                                        .saturating_sub(last_diag_stats.received_packets),
+                                    late_dropped = stats
+                                        .late_dropped_packets
+                                        .saturating_sub(last_diag_stats.late_dropped_packets),
+                                    gap_skipped = stats
+                                        .gap_skipped_packets
+                                        .saturating_sub(last_diag_stats.gap_skipped_packets),
+                                    fec = stats
+                                        .fec_recovered_frames
+                                        .saturating_sub(last_diag_stats.fec_recovered_frames),
+                                    plc = stats
+                                        .plc_concealed_frames
+                                        .saturating_sub(last_diag_stats.plc_concealed_frames),
+                                    underruns = stats
+                                        .underrun_events
+                                        .saturating_sub(last_diag_stats.underrun_events),
+                                    trims = stats
+                                        .overrun_trim_events
+                                        .saturating_sub(last_diag_stats.overrun_trim_events),
+                                    buffered_ms,
+                                    drift_ppm = stats.drift_adjust_ppm,
+                                    "远端音频播放诊断（近 5 秒增量）"
+                                );
+                                last_diag_at = Instant::now();
+                                last_diag_stats = stats;
                             }
                         }
                     }

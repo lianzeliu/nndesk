@@ -1,6 +1,11 @@
 //! Windows 原生 WASAPI Loopback 实时采集工作线程：
-//! 协调 `win_wasapi_activate` 完成进程排除环回或端点环回初始化，运行 10ms 事件驱动循环，
-//! 执行 `AUDCLNT_BUFFERFLAGS_SILENT` 脏样本强制清零、静默保活泵送与 10ms 超时主动补零帧。
+//! 协调 `win_wasapi_activate` 完成进程排除环回或端点环回初始化，运行事件驱动循环，
+//! 执行 `AUDCLNT_BUFFERFLAGS_SILENT` 脏样本强制清零与静默保活泵送。
+//!
+//! 节奏约束（见 `capture_pacing`）：静音补帧必须带迟滞——持续无包达到数个设备周期
+//! 才判定真静音，严禁以一帧（10ms）为阈值把静音拼进真实音频流并使产出速率超过
+//! 实时、挤爆有界队列丢真实帧。采集线程以 MMCSS「Pro Audio」高优先级运行，
+//! 避免被视频编码等负载延迟唤醒超过 40ms 环形缓冲导致驱动覆盖数据。
 //!
 //! @author kongweiguang
 
@@ -22,21 +27,27 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, S_FALSE, S_OK, WAIT_OBJECT_0},
         Media::Audio::{
-            AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, IMMDeviceEnumerator,
-            MMDeviceEnumerator,
+            AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+            AUDCLNT_E_DEVICE_INVALIDATED, IMMDeviceEnumerator, MMDeviceEnumerator,
         },
         System::{
             Com::{
                 CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
             },
-            Threading::{CreateEventW, SetEvent, WaitForSingleObject},
+            Threading::{
+                AVRT_PRIORITY_HIGH, AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
+                AvSetMmThreadPriority, CreateEventW, SetEvent, WaitForSingleObject,
+            },
         },
     },
     core::PCWSTR,
 };
 
 use crate::audio::{
-    OPUS_AUDIO_FRAME_MS, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE,
+    OPUS_AUDIO_FRAME_MS, POSITION_GAP_FILL_MAX_MS, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE,
+    capture_pacing::{
+        DevicePositionTracker, SilenceFillPlanner, position_gap_fill_frames, silence_fill_min_gap,
+    },
     resampler::StatefulResampler,
     samples_per_frame,
     win_wasapi_activate::{
@@ -47,8 +58,12 @@ use crate::audio::{
 
 /// 采集工作线程有界停机等待上限。
 const WORKER_STOP_TIMEOUT: Duration = Duration::from_millis(500);
-/// 采集侧已分帧 PCM 块队列上限（6 × 10ms = 60ms）。
-const MAX_QUEUED_PCM_CHUNKS: usize = 6;
+/// 采集侧已分帧 PCM 块队列上限（10 × 10ms = 100ms）。
+/// 队列只在消费端（编码+发送）停滞时才积压；容量须能吸收发送侧数十毫秒抖动，
+/// 否则满队列丢弃的真实帧在序号上不留缺口，接收端无法用 FEC/PLC 救援。
+const MAX_QUEUED_PCM_CHUNKS: usize = 10;
+/// 采集诊断计数周期输出间隔（仅在区间内出现丢帧/不连续/补帧时输出，避免刷屏）。
+const DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(10);
 
 /// 采集线程向编码器交付的 10ms 48kHz 双声道浮点块。
 pub(crate) struct CapturedPcmChunk {
@@ -86,6 +101,98 @@ impl Drop for MtaGuard {
         if self.0 {
             unsafe { CoUninitialize() };
         }
+    }
+}
+
+/// MMCSS「Pro Audio」线程特性守卫：采集线程以高优先级运行并在退出时还原。
+///
+/// 设计意图：WASAPI 环形缓冲仅 40ms，采集线程若以普通优先级被视频编码等负载
+/// 延迟唤醒超过缓冲时长，驱动将覆盖未读数据（置 DATA_DISCONTINUITY），
+/// 表现为与网络无关的卡顿拼接。注册失败不阻断采集，仅失去优先级保障。
+struct MmcssGuard(Option<HANDLE>);
+
+impl MmcssGuard {
+    /// 为当前线程注册 MMCSS「Pro Audio」特性并提升至高优先级。
+    fn register_pro_audio() -> Self {
+        let task_name: Vec<u16> = "Pro Audio"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut task_index: u32 = 0;
+        match unsafe {
+            AvSetMmThreadCharacteristicsW(PCWSTR(task_name.as_ptr()), &raw mut task_index)
+        } {
+            Ok(handle) => {
+                if let Err(err) = unsafe { AvSetMmThreadPriority(handle, AVRT_PRIORITY_HIGH) } {
+                    debug!("设置 WASAPI 采集线程 MMCSS 高优先级失败：{err}");
+                }
+                Self(Some(handle))
+            }
+            Err(err) => {
+                debug!("注册 WASAPI 采集线程 MMCSS 特性失败，继续以普通优先级运行：{err}");
+                Self(None)
+            }
+        }
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            unsafe {
+                let _ = AvRevertMmThreadCharacteristics(handle);
+            }
+        }
+    }
+}
+
+/// 采集循环诊断计数（按区间统计，周期输出后清零）。
+#[derive(Clone, Copy, Default)]
+struct CaptureDiagnostics {
+    /// 收到的数据包数。
+    packets: u64,
+    /// 收到的源帧数（每声道样本数）。
+    captured_frames: u64,
+    /// 事件唤醒但无包可读的次数（唤醒与包就绪竞态的观测指标）。
+    spurious_wakeups: u64,
+    /// 等待事件超时的次数。
+    wait_timeouts: u64,
+    /// 静音补帧规划器补入的帧数（每声道）。
+    silence_filled_frames: u64,
+    /// 设备位置间隙补入的静音帧数（每声道）。
+    position_gap_filled_frames: u64,
+    /// 驱动报告 DATA_DISCONTINUITY 的次数（缓冲被覆盖/时间线断裂）。
+    discontinuity_events: u64,
+    /// 有界队列满被丢弃的 10ms 块数（真实音频丢失，序号不留缺口）。
+    queue_dropped_chunks: u64,
+    /// 观测到的队列水位峰值（块数）。
+    queue_max_len: usize,
+}
+
+impl CaptureDiagnostics {
+    /// 区间内是否存在值得输出诊断的异常（丢帧/不连续/补帧）。
+    const fn has_anomaly(&self) -> bool {
+        self.queue_dropped_chunks > 0
+            || self.discontinuity_events > 0
+            || self.silence_filled_frames > 0
+            || self.position_gap_filled_frames > 0
+    }
+
+    /// 以结构化字段输出一行诊断日志。
+    fn log(&self, context: &str) {
+        info!(
+            packets = self.packets,
+            captured_frames = self.captured_frames,
+            spurious_wakeups = self.spurious_wakeups,
+            wait_timeouts = self.wait_timeouts,
+            silence_filled_frames = self.silence_filled_frames,
+            position_gap_filled_frames = self.position_gap_filled_frames,
+            discontinuity_events = self.discontinuity_events,
+            queue_dropped_chunks = self.queue_dropped_chunks,
+            queue_max_len = self.queue_max_len,
+            queue_capacity = MAX_QUEUED_PCM_CHUNKS,
+            "WASAPI 环回采集诊断（{context}）"
+        );
     }
 }
 
@@ -196,6 +303,7 @@ fn run_wasapi_loopback_worker(
     tx: Sender<CapturedPcmChunk>,
     init_tx: Sender<Result<WasapiLoopbackMode, AppError>>,
 ) {
+    let _mmcss = MmcssGuard::register_pro_audio();
     let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let _mta = MtaGuard(hr == S_OK || hr == S_FALSE);
     if hr != S_OK && hr != S_FALSE {
@@ -228,7 +336,7 @@ fn run_wasapi_loopback_worker(
     let keep_alive = match SilentRenderKeepAlive::start(&render_endpoint) {
         Ok(ka) => Some(ka),
         Err(err) => {
-            debug!("未能建立 WASAPI 静默保活渲染流，依赖 10ms 超时补零兜底：{err}");
+            debug!("未能建立 WASAPI 静默保活渲染流，依赖带迟滞的静音补帧兜底：{err}");
             None
         }
     };
@@ -272,11 +380,15 @@ fn run_wasapi_loopback_worker(
         return;
     }
 
+    let silence_min_gap =
+        silence_fill_min_gap(cap.device_period_ms, u64::from(OPUS_AUDIO_FRAME_MS));
     info!(
         ?mode,
         src_rate = cap.src_rate,
         src_channels = cap.src_channels,
         encoding = ?cap.encoding,
+        device_period_ms = cap.device_period_ms,
+        silence_fill_min_gap_ms = silence_min_gap.as_millis(),
         "Windows 原生 WASAPI Loopback 采集流已就绪"
     );
     let _ = init_tx.send(Ok(mode));
@@ -296,7 +408,16 @@ fn run_wasapi_loopback_worker(
     let mut resampled = Vec::with_capacity(frame_samples * 2);
     let mut pending = Vec::with_capacity(frame_samples * 4);
     let frame_interval = Duration::from_millis(u64::from(OPUS_AUDIO_FRAME_MS));
+    let frame_frames = frame_samples / usize::from(STREAM_AUDIO_CHANNELS);
+    let max_position_gap_fill_frames =
+        (u64::from(STREAM_AUDIO_SAMPLE_RATE) * POSITION_GAP_FILL_MAX_MS) / 1000;
     let mut last_audio_activity = Instant::now();
+    let mut silence_planner = SilenceFillPlanner::new(frame_interval, silence_min_gap);
+    let mut position_tracker = DevicePositionTracker::new();
+    // 自上个真实包以来静音补帧已覆盖的帧数（每声道），用于位置间隙补帧时去重。
+    let mut silence_filled_since_packet: u64 = 0;
+    let mut diagnostics = CaptureDiagnostics::default();
+    let mut diagnostics_deadline = Instant::now() + DIAGNOSTICS_INTERVAL;
 
     while !stop.load(Ordering::Acquire) {
         let wait_rc =
@@ -305,6 +426,9 @@ fn run_wasapi_loopback_worker(
             || unsafe { WaitForSingleObject(stop_event.0, 0) } == WAIT_OBJECT_0
         {
             break;
+        }
+        if wait_rc != WAIT_OBJECT_0 {
+            diagnostics.wait_timeouts += 1;
         }
 
         if let Some(ka) = &keep_alive
@@ -335,9 +459,15 @@ fn run_wasapi_loopback_worker(
             let mut data_ptr: *mut u8 = ptr::null_mut();
             let mut num_frames: u32 = 0;
             let mut flags: u32 = 0;
+            let mut device_position: u64 = 0;
             if let Err(err) = unsafe {
-                cap.capture_client
-                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                cap.capture_client.GetBuffer(
+                    &mut data_ptr,
+                    &mut num_frames,
+                    &mut flags,
+                    Some(&raw mut device_position),
+                    None,
+                )
             } {
                 if err.code() == AUDCLNT_E_DEVICE_INVALIDATED {
                     invalidated.store(true, Ordering::Release);
@@ -348,6 +478,35 @@ fn run_wasapi_loopback_worker(
 
             if num_frames > 0 {
                 captured_any = true;
+                diagnostics.packets += 1;
+                diagnostics.captured_frames += u64::from(num_frames);
+                // 设备位置间隙：驱动覆盖/时间线断裂时按间隙补静音保持时间线速率，
+                // 扣除静音补帧已覆盖部分，避免双重补帧拉长时间线挤爆队列。
+                let gap_frames = position_tracker.observe(device_position, u64::from(num_frames));
+                let discontinuous =
+                    (flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32)) != 0;
+                if discontinuous {
+                    diagnostics.discontinuity_events += 1;
+                    // 间隙帧数为源采样率口径，pending 为 48kHz 口径，先换算再去重。
+                    let gap_dst_frames = gap_frames
+                        .saturating_mul(u64::from(STREAM_AUDIO_SAMPLE_RATE))
+                        / u64::from(cap.src_rate.max(1));
+                    let fill_frames = position_gap_fill_frames(
+                        gap_dst_frames,
+                        silence_filled_since_packet,
+                        max_position_gap_fill_frames,
+                    );
+                    if fill_frames > 0 {
+                        diagnostics.position_gap_filled_frames += fill_frames;
+                        pending.resize(
+                            pending.len()
+                                + (fill_frames as usize) * usize::from(STREAM_AUDIO_CHANNELS),
+                            0.0,
+                        );
+                    }
+                }
+                silence_filled_since_packet = 0;
+
                 let total_src_samples = (num_frames as usize) * cap.src_channels;
                 raw_f32.clear();
                 let is_silent =
@@ -367,7 +526,7 @@ fn run_wasapi_loopback_worker(
 
                 resampler.process(&raw_f32, &mut resampled);
                 pending.extend_from_slice(&resampled);
-                if !drain_pending_chunks(&mut pending, frame_samples, &tx) {
+                if !drain_pending_chunks(&mut pending, frame_samples, &tx, &mut diagnostics) {
                     stop.store(true, Ordering::Release);
                     break;
                 }
@@ -378,26 +537,43 @@ fn run_wasapi_loopback_worker(
 
         if captured_any {
             last_audio_activity = Instant::now();
-        } else if wait_rc != WAIT_OBJECT_0 || last_audio_activity.elapsed() >= frame_interval {
-            // 远端无程序发声时按 10ms 单调时钟主动补齐静音帧，根治静音断流。
+            silence_planner.on_captured_packet();
+        } else {
+            if wait_rc == WAIT_OBJECT_0 {
+                diagnostics.spurious_wakeups += 1;
+            }
+            // 带迟滞的真静音补帧：持续无包达到数个设备周期才开始补，补齐后
+            // 按帧长连续补。正常播放期间（包周期与唤醒抖动范围内）恒不补帧，
+            // 杜绝把静音拼进真实音频并使产出速率超过实时。
             let now = Instant::now();
-            let mut catchup = 0usize;
-            while now.saturating_duration_since(last_audio_activity) >= frame_interval
-                && catchup < 4
-            {
-                last_audio_activity += frame_interval;
-                catchup += 1;
-                pending.resize(pending.len() + frame_samples, 0.0);
+            let plan = silence_planner.plan(now.saturating_duration_since(last_audio_activity));
+            if plan.frames > 0 {
+                diagnostics.silence_filled_frames += (plan.frames * frame_frames) as u64;
+                silence_filled_since_packet += (plan.frames * frame_frames) as u64;
+                pending.resize(pending.len() + plan.frames * frame_samples, 0.0);
+                if plan.resync_clock {
+                    last_audio_activity = now;
+                } else {
+                    last_audio_activity += frame_interval * (plan.frames as u32);
+                }
+                if !drain_pending_chunks(&mut pending, frame_samples, &tx, &mut diagnostics) {
+                    break;
+                }
             }
-            if now.saturating_duration_since(last_audio_activity) >= frame_interval {
-                last_audio_activity = now;
+        }
+
+        if Instant::now() >= diagnostics_deadline {
+            if diagnostics.has_anomaly() {
+                diagnostics.log("最近 10 秒");
             }
-            if !drain_pending_chunks(&mut pending, frame_samples, &tx) {
-                break;
-            }
+            diagnostics = CaptureDiagnostics::default();
+            diagnostics_deadline = Instant::now() + DIAGNOSTICS_INTERVAL;
         }
     }
 
+    if diagnostics.has_anomaly() {
+        diagnostics.log("退出前区间");
+    }
     unsafe {
         let _ = cap.audio_client.Stop();
     }
@@ -452,19 +628,32 @@ fn decode_wasapi_buffer_to_f32(
 }
 
 /// 从暂存缓冲按 `10ms` 定长切片发送到有界通道；消费端断开时返回 `false`。
+///
+/// 约束：
+/// - 队列满时丢弃新块以保低延迟，但必须计数——丢弃的真实帧在消费端序号上
+///   不留缺口，接收端 FEC/PLC 无法救援，丢帧频率是定位卡顿的关键证据；
+/// - 一次排空多块时按积压帧数回溯时间戳，避免整簇帧共用同一时刻戳。
 fn drain_pending_chunks(
     pending: &mut Vec<f32>,
     frame_samples: usize,
     tx: &Sender<CapturedPcmChunk>,
+    diagnostics: &mut CaptureDiagnostics,
 ) -> bool {
     while pending.len() >= frame_samples {
         let samples: Vec<f32> = pending.drain(..frame_samples).collect();
+        let queued_behind = (pending.len() / frame_samples) as u64;
         let chunk = CapturedPcmChunk {
             samples,
-            timestamp_us: now_unix_micros(),
+            timestamp_us: now_unix_micros()
+                .saturating_sub(queued_behind * u64::from(OPUS_AUDIO_FRAME_MS) * 1000),
         };
+        diagnostics.queue_max_len = diagnostics.queue_max_len.max(tx.len());
         match tx.try_send(chunk) {
-            Ok(()) | Err(TrySendError::Full(_)) => {}
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                diagnostics.queue_dropped_chunks += 1;
+                diagnostics.queue_max_len = MAX_QUEUED_PCM_CHUNKS;
+            }
             Err(TrySendError::Disconnected(_)) => return false,
         }
     }

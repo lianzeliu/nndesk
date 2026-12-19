@@ -18,7 +18,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -112,6 +112,10 @@ pub struct WebRtcHostBridge {
     reliable_cmd_tx: mpsc::Sender<ReliableBridgeCmd>,
     teardown: tokio::sync::watch::Sender<Option<String>>,
     media_cmd_tx: mpsc::Sender<MediaBridgeCmd>,
+    /// 音频 Datagram 独立优先队列：与视频帧共用 media 队列时，IDR 突发可把
+    /// 128 深队列填满，音频被静默丢弃或排队数百毫秒；独立队列由事件循环优先消费。
+    audio_cmd_tx: mpsc::Sender<Vec<u8>>,
+    audio_queue_dropped: Arc<AtomicU64>,
     started_at: Instant,
     initial_hold_duration: Duration,
     srflx_candidate: Option<SocketAddr>,
@@ -163,6 +167,8 @@ impl WebRtcHostBridge {
         let (reliable_cmd_tx, reliable_cmd_rx) = mpsc::channel(RELIABLE_COMMAND_CHANNEL_CAPACITY);
         let (teardown, teardown_rx) = tokio::sync::watch::channel(None);
         let (media_cmd_tx, media_cmd_rx) = mpsc::channel(config.command_queue_capacity.max(32));
+        let (audio_cmd_tx, audio_cmd_rx) = mpsc::channel(64);
+        let audio_queue_dropped = Arc::new(AtomicU64::new(0));
         let hard_terminated = Arc::new(AtomicBool::new(false));
         let ctrl_ready = Arc::new(AtomicBool::new(false));
         let media_ready = Arc::new(AtomicBool::new(false));
@@ -183,13 +189,14 @@ impl WebRtcHostBridge {
             pframe_locks: Arc::clone(&pframe_locks),
             ice_stats: Arc::clone(&ice_stats),
             on_idr_needed: Arc::clone(&on_display_idr_needed),
+            audio_sctp_dropped: Arc::new(AtomicU64::new(0)),
             soft_fallback_timeout: config.soft_fallback_timeout,
             hard_timeout: config.hard_negotiation_timeout,
         };
         tokio::spawn(run_webrtc_host_loop(
             rtc,
             sockets,
-            (reliable_cmd_rx, media_cmd_rx),
+            (reliable_cmd_rx, media_cmd_rx, audio_cmd_rx),
             signal_out_tx,
             inbound_tx,
             loop_shared,
@@ -200,6 +207,8 @@ impl WebRtcHostBridge {
                 teardown,
                 reliable_cmd_tx,
                 media_cmd_tx,
+                audio_cmd_tx,
+                audio_queue_dropped,
                 started_at,
                 initial_hold_duration: config.initial_hold_duration,
                 srflx_candidate,
@@ -414,15 +423,28 @@ impl WebRtcHostBridge {
     }
 
     /// 尝试通过 `nndesk-media` 发送音频或输入 Datagram（15KiB 自动分片）；未就绪返回 `Ok(false)`。
+    ///
+    /// 音频走独立优先队列且事件循环优先于视频命令消费；队列满时必须如实返回
+    /// `Ok(false)` 让上层回退 QUIC Plane 1 发送，严禁吞掉 `try_send` 错误后
+    /// 谎报成功（旧实现如此，视频突发填满共用队列时音频被静默丢弃且无任何日志）。
     pub fn try_send_datagram(&self, packet: &DatagramPacket) -> Result<bool, AppError> {
         if !self.is_media_ready() {
             return Ok(false);
         }
         let encoded = packet.to_bytes()?;
-        let _ = self
-            .media_cmd_tx
-            .try_send(MediaBridgeCmd::SendAudioDatagram(encoded));
-        Ok(true)
+        match self.audio_cmd_tx.try_send(encoded) {
+            Ok(()) => Ok(true),
+            Err(_) => {
+                let dropped = self.audio_queue_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                if dropped % 100 == 1 {
+                    tracing::warn!(
+                        dropped,
+                        "WebRTC 音频优先队列已满，本包回退 QUIC 发送（累计回退计数）"
+                    );
+                }
+                Ok(false)
+            }
+        }
     }
 
     /// 尝试通过 `nndesk-media`（`ordered=false, maxRetransmits=0`）发送视频帧：

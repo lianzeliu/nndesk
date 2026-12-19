@@ -8,7 +8,7 @@ use std::{
     net::SocketAddr,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -76,6 +76,7 @@ pub(crate) struct LoopSharedState {
     pub(crate) pframe_locks: Arc<StdMutex<DisplayPframeLockTable>>,
     pub(crate) ice_stats: Arc<StdMutex<SharedIceStats>>,
     pub(crate) on_idr_needed: DisplayIdrNeededCallback,
+    pub(crate) audio_sctp_dropped: Arc<AtomicU64>,
     pub(crate) soft_fallback_timeout: Duration,
     pub(crate) hard_timeout: Duration,
 }
@@ -91,9 +92,10 @@ struct UdpDatagram {
 pub(crate) async fn run_webrtc_host_loop(
     mut rtc: Rtc,
     sockets: Vec<BoundIceSocket>,
-    (mut reliable_cmd_rx, mut media_cmd_rx): (
+    (mut reliable_cmd_rx, mut media_cmd_rx, mut audio_cmd_rx): (
         mpsc::Receiver<ReliableBridgeCmd>,
         mpsc::Receiver<MediaBridgeCmd>,
+        mpsc::Receiver<Vec<u8>>,
     ),
     signal_out_tx: mpsc::Sender<ControlMessage>,
     inbound_tx: mpsc::Sender<WebRtcInboundEvent>,
@@ -404,6 +406,17 @@ pub(crate) async fn run_webrtc_host_loop(
                         }
                     }
                 }
+            }
+            Some(raw_audio) = audio_cmd_rx.recv() => {
+                // 音频优先于可靠/视频命令消费：10ms 一包的小音频绝不能排在
+                // IDR 分片或文件块后面，否则抖动缓冲看到的是成串迟到包。
+                handle_media_cmd(
+                    MediaBridgeCmd::SendAudioDatagram(raw_audio),
+                    &mut rtc,
+                    media_cid,
+                    &mut next_msg_id,
+                    &shared,
+                );
             }
             rcmd = reliable_cmd_rx.recv() => {
                 let Some(rcmd) = rcmd else { break 'outer None; };

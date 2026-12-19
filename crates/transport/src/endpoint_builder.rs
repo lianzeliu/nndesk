@@ -34,7 +34,12 @@ use crate::{
 const RELAY_QAD_PROBE_TIMEOUT: Duration = Duration::from_millis(600);
 
 pub(crate) const POLICY_SWAP_CLOSE_BUDGET: Duration = Duration::from_secs(3);
-const DATAGRAM_BUFFER_BYTES: usize = 256 * 1024;
+const DATAGRAM_RECEIVE_BUFFER_BYTES: usize = 256 * 1024;
+/// Datagram 发送队列上限：Plane 1 只承载鼠标/音频/遥测等时效性数据，
+/// noq 在队列满时丢最旧包。256KiB 队列在拥塞窗口被视频流占满时可积压
+/// 上千个 10ms 音频包（数秒陈旧音频排队后才轮到发送，接收端只能整段丢弃）；
+/// 64KiB 仍可容纳约 300 个音频包吸收正常突发，同时让丢旧保新更早生效。
+const DATAGRAM_SEND_BUFFER_BYTES: usize = 64 * 1024;
 const CONNECTION_RECEIVE_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 const CONNECTION_SEND_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 const STREAM_RECEIVE_WINDOW_BYTES: u32 = 2 * 1024 * 1024;
@@ -354,8 +359,8 @@ pub(crate) fn base_quic_transport_config_builder() -> QuicTransportConfigBuilder
         .receive_window(VarInt::from_u32(CONNECTION_RECEIVE_WINDOW_BYTES))
         .send_window(CONNECTION_SEND_WINDOW_BYTES)
         .stream_receive_window(VarInt::from_u32(STREAM_RECEIVE_WINDOW_BYTES))
-        .datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_BYTES))
-        .datagram_send_buffer_size(DATAGRAM_BUFFER_BYTES)
+        .datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER_BYTES))
+        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_BYTES)
         .max_concurrent_uni_streams(VarInt::from_u32(MAX_CONCURRENT_UNI_STREAMS))
         .max_concurrent_bidi_streams(VarInt::from_u32(MAX_CONCURRENT_BIDI_STREAMS))
         .keep_alive_interval(Duration::from_secs(5));

@@ -29,6 +29,12 @@ use crate::{
     viewer_session::LiveViewerSession,
 };
 
+/// 其他设备状态立即刷新信号：窗口聚焦时唤醒 30s 周期刷新任务马上跑一轮。
+fn other_devices_refresh_notify() -> &'static tokio::sync::Notify {
+    static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
 /// 待按提交顺序串行落盘的核心设置任务；在 GUI 主线程同步入队以保证严格 FIFO 顺序。
 pub(crate) struct PendingSettingsSave {
     pub(crate) draft: AppSettings,
@@ -809,6 +815,11 @@ impl DesktopRuntime {
         });
     }
 
+    /// 立即刷新一次其他设备在线状态（窗口聚焦/打开设备列表时调用）。
+    pub fn trigger_other_devices_status_refresh() {
+        other_devices_refresh_notify().notify_one();
+    }
+
     /// 其他设备在线状态定期刷新：每 30s 用 alias 调服务端 resolve 刷新
     /// online/endpoint 并回写本地库与缓存。服务端 online 依赖对方免登录心跳
     /// 续期 last_seen；对方未发心跳时 resolve 仍可能报离线。
@@ -817,7 +828,11 @@ impl DesktopRuntime {
         self.runtime_handle.spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(30));
             loop {
-                interval.tick().await;
+                // 首轮立即刷新；窗口聚焦经 trigger 立即再刷，周期保持 30s。
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = other_devices_refresh_notify().notified() => {}
+                }
                 let synced = rt.account_sync.snapshot().synced_endpoint_ids;
                 let targets: Vec<(DeviceId, String)> = rt
                     .cached_devices()

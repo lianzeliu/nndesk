@@ -298,9 +298,24 @@ pub(crate) fn handle_media_cmd(
 ) {
     match cmd {
         MediaBridgeCmd::SendAudioDatagram(raw) => {
+            // 音频包仅约 200B，绝不能因视频把 SCTP 缓冲推过 1MiB 背压线就被丢弃
+            // （旧实现如此：画面一忙声音成串丢失，接收端只能 PLC/欠载）。
+            // 仅当缓冲接近 SCTP 硬上限、写入必然失败时才丢弃并计数告警；
+            // 排队延迟由接收端抖动缓冲的裁剪/跳过逻辑兜底，好过直接丢包。
+            let buffered = media_cid
+                .and_then(|cid| rtc.channel(cid))
+                .map_or(usize::MAX, |mut ch| ch.buffered_amount());
+            if buffered > WEBRTC_SCTP_MAX_BUFFERED_BYTES.saturating_sub(256 * 1024) {
+                let dropped = shared.audio_sctp_dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                if dropped % 100 == 1 {
+                    warn!(
+                        dropped,
+                        buffered, "WebRTC SCTP 缓冲接近上限，丢弃音频包（累计计数）"
+                    );
+                }
+                return;
+            }
             if let Some(cid) = media_cid
-                && let Some(mut ch) = rtc.channel(cid)
-                && ch.buffered_amount() <= WEBRTC_MEDIA_BACKPRESSURE_BYTES
                 && let Ok(chunks) =
                     split_webrtc_message(WebRtcChannelKind::AudioDatagram, *next_msg_id, &raw)
             {

@@ -308,3 +308,119 @@ fn adaptive_jitter_buffer_reorders_and_enforces_5ms_declick_on_underrun_and_over
         "200ms 水位裁剪边界必须经 5ms (240 samples) 线性交叉融合，严禁出现 1.50 硬切阶跃（实测最大步进 {max_trim_step}）"
     );
 }
+
+/// 验证时钟漂移微调：消费端声卡比发送端慢/快约 2000ppm（每 10ms 包少/多消费
+/// 1 帧）时，水位应收敛在目标附近而非单调涨满裁剪或排空欠载。
+/// 无补偿时 3000 包（30 秒）会累积 3000 帧（62.5ms）偏差，必然触发裁剪或欠载。
+#[test]
+fn jitter_buffer_drift_compensation_absorbs_clock_skew() {
+    let payload = pack_f32_payload(&vec![0.5_f32; 480]);
+    for pop_frames in [479usize, 481] {
+        let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
+        let mut dec = ExactFloatTestDecoder {
+            channels: 1,
+            last_sample: 0.0,
+        };
+        let mut seq = 1u32;
+        // 先攒满 60ms 预缓冲并起播。
+        for _ in 0..6 {
+            jb.push_packet(seq, 10, &payload, &mut dec).unwrap();
+            seq += 1;
+        }
+        let mut out = vec![0.0_f32; pop_frames];
+        jb.pop_samples(&mut out, &mut dec).unwrap();
+        for _ in 0..3000 {
+            jb.push_packet(seq, 10, &payload, &mut dec).unwrap();
+            seq += 1;
+            jb.pop_samples(&mut out, &mut dec).unwrap();
+        }
+        let buffered_ms = jb.buffered_pcm_frames() * 1000 / 48_000;
+        assert!(
+            (20..=110).contains(&buffered_ms),
+            "pop={pop_frames} 时水位应收敛在目标附近，实际 {buffered_ms}ms"
+        );
+        assert_eq!(
+            jb.stats().underrun_events,
+            0,
+            "pop={pop_frames} 时漂移补偿应避免欠载"
+        );
+        assert_eq!(
+            jb.stats().overrun_trim_events,
+            0,
+            "pop={pop_frames} 时漂移补偿应避免水位裁剪"
+        );
+        assert_ne!(
+            jb.stats().drift_adjust_ppm,
+            0,
+            "pop={pop_frames} 时应处于持续微调状态"
+        );
+    }
+}
+
+/// 验证欠载后快速恢复：首次起播需 60ms，断流欠载后只需 30ms 即可恢复出声，
+/// 避免源端静音停发/短时停顿被放大成 60ms 以上可闻空洞。
+#[test]
+fn jitter_buffer_resumes_after_underrun_with_30ms() {
+    let payload = pack_f32_payload(&vec![0.5_f32; 480]);
+    let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
+    let mut dec = ExactFloatTestDecoder {
+        channels: 1,
+        last_sample: 0.0,
+    };
+    for seq in 1..=6u32 {
+        jb.push_packet(seq, 10, &payload, &mut dec).unwrap();
+    }
+    // 读空 60ms + PLC + 欠载衰减，进入断流态。
+    let mut out = vec![0.0_f32; 480 * 12];
+    jb.pop_samples(&mut out, &mut dec).unwrap();
+    assert!(jb.stats().underrun_events >= 1);
+
+    // 恢复供包仅 30ms（3 包）即应恢复出声（尾部样本非零）。
+    for seq in 100..=102u32 {
+        jb.push_packet(seq, 10, &payload, &mut dec).unwrap();
+    }
+    let mut out2 = vec![0.0_f32; 480];
+    jb.pop_samples(&mut out2, &mut dec).unwrap();
+    assert!(
+        out2.iter().any(|&x| x > 0.1),
+        "欠载后攒满 30ms 应恢复出声，实际最大值 {}",
+        out2.iter().copied().fold(0.0_f32, f32::max)
+    );
+}
+
+/// 验证大缺口跳过：序号跳变 100 包（静音期停发/静音期间跳过解码）时直接对齐
+/// 最早到达包，不一次性生成上百帧 PLC 阻塞播放锁，也不把真实音频挤入裁剪区。
+#[test]
+fn jitter_buffer_skips_huge_gap_without_plc_burst() {
+    let payload = pack_f32_payload(&vec![0.5_f32; 480]);
+    let mut jb = AdaptiveJitterBuffer::new(48_000, 1);
+    let mut dec = ExactFloatTestDecoder {
+        channels: 1,
+        last_sample: 0.0,
+    };
+    for seq in 1..=6u32 {
+        jb.push_packet(seq, 10, &payload, &mut dec).unwrap();
+    }
+    let mut out = vec![0.0_f32; 480];
+    jb.pop_samples(&mut out, &mut dec).unwrap();
+    let plc_before = jb.stats().plc_concealed_frames;
+
+    // 序号从 7 跳到 107 起连续供包 20 包（超过乱序窗口，旧实现会逐包 PLC 追赶）。
+    for seq in 107..=126u32 {
+        jb.push_packet(seq, 10, &payload, &mut dec).unwrap();
+    }
+    assert!(
+        jb.stats().gap_skipped_packets >= 100,
+        "大缺口应被计数跳过，实际 {}",
+        jb.stats().gap_skipped_packets
+    );
+    assert!(
+        jb.stats().plc_concealed_frames - plc_before <= 16,
+        "大缺口不得生成 PLC 爆发，实际新增 {} 帧",
+        jb.stats().plc_concealed_frames - plc_before
+    );
+    // 真实音频应已解码入队可正常播放。
+    let mut out2 = vec![0.0_f32; 480];
+    jb.pop_samples(&mut out2, &mut dec).unwrap();
+    assert!(out2.iter().any(|&x| x > 0.1), "跳过缺口后真实音频应可播放");
+}

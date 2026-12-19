@@ -3,14 +3,21 @@
 //! - 默认启用 `Application::RestrictedLowDelay`（算法前瞻仅 `2.5 ms`），彻底终结过去每秒 200 包裸 PCM16
 //!   占用 `1.56 Mbps` 的带宽浪费；
 //! - 系统立体声默认 `112 kbps`（`96~128 kbps`）、麦克风单声道默认 `56 kbps`（`48~64 kbps`）；
-//! - 开启带内前向纠错（`InbandFec::On`）与预期丢包率提示，解码端原生支持 FEC 恢复与空包 PLC 插值隐藏。
+//! - 系统音频严禁开启 DTX：桌面/音乐音频的安静段与停顿会被 DTX 压成 1 字节包，
+//!   解码端只能按丢包 PLC 隐藏、起音瞬态被吃掉，表现为断续与爆音；且本链路本就
+//!   每 10ms 固定发包，DTX 省不下包数。DTX 仅保留给麦克风语音；
+//! - 带内前向纠错（`InbandFec::On`）仅在 SILK/Hybrid 帧真正携带 LBRR 数据；
+//!   `RestrictedLowDelay` 为 CELT-only，包内并无 FEC 冗余，丢包实际靠解码端
+//!   原生 PLC 隐藏——保留开关是为应用模式切换时自动生效，不可误以为已有 FEC 保护。
 //!
 //! @author kongweiguang
 
 use std::num::NonZeroU32;
 
 use nndesk_application::AppError;
-use opus1::{Application, Bitrate, Channels, InbandFec, OpusDecoder, OpusEncoder, SampleRate};
+use opus1::{
+    Application, Bitrate, Channels, InbandFec, OpusDecoder, OpusEncoder, SampleRate, Signal,
+};
 
 use crate::audio::jitter_buffer::JitterPacketDecoder;
 #[cfg(feature = "desktop")]
@@ -48,32 +55,66 @@ pub struct OpusAudioEncoder {
 }
 
 impl OpusAudioEncoder {
-    /// 创建被控端系统音频立体声超低延迟编码器（`RestrictedLowDelay`, 48kHz, 2ch, 112kbps, In-band FEC）。
+    /// 创建被控端系统音频立体声超低延迟编码器（`RestrictedLowDelay`, 48kHz, 2ch, 112kbps）。
+    ///
+    /// 约束：DTX 必须关闭、信号类型固定为 `Music`。系统音频包含音乐/视频安静段与
+    /// 停顿，DTX 会在 200ms 无活动后把帧压成 1 字节包，解码端按丢包 PLC 隐藏，
+    /// 起音被吃、停顿后首帧与 PLC 衰减波形硬拼接；本链路每 10ms 固定发包，
+    /// DTX 也不减少包数，没有任何收益。
     pub fn new_system_stereo() -> Result<Self, AppError> {
-        Self::new_with_application(
+        Self::new_with_options(
             2,
             OPUS_STEREO_DEFAULT_BITRATE_BPS,
             Application::RestrictedLowDelay,
             10,
+            false,
+            Signal::Music,
         )
     }
 
-    /// 创建主控端麦克风单声道超低延迟编码器（`RestrictedLowDelay`, 48kHz, 1ch, 56kbps, In-band FEC）。
+    /// 创建主控端麦克风单声道超低延迟编码器（`RestrictedLowDelay`, 48kHz, 1ch, 56kbps）。
+    ///
+    /// 麦克风为语音且存在长静音，保留 DTX 降低静音段包体积，信号类型固定为 `Voice`。
     pub fn new_microphone_mono() -> Result<Self, AppError> {
-        Self::new_with_application(
+        Self::new_with_options(
             1,
             OPUS_MONO_DEFAULT_BITRATE_BPS,
             Application::RestrictedLowDelay,
             15,
+            true,
+            Signal::Voice,
         )
     }
 
     /// 创建指定声道、比特率与应用模式的 48kHz Opus 编码器（支持测试 VoIP SILK 带内 LBRR FEC 与超低延迟 CELT）。
+    ///
+    /// 默认关闭 DTX（与 libopus 默认一致）；需要 DTX 的调用方应走内部选项显式开启，
+    /// 避免系统音频路径被默认打开的 DTX 悄悄改坏。
     pub fn new_with_application(
         channels: u8,
         bitrate_bps: u32,
         application: Application,
         expected_loss_perc: u8,
+    ) -> Result<Self, AppError> {
+        Self::new_with_options(
+            channels,
+            bitrate_bps,
+            application,
+            expected_loss_perc,
+            false,
+            Signal::Auto,
+        )
+    }
+
+    /// 创建带 DTX 与信号类型选项的 48kHz Opus 编码器（复杂度固定 9，与 libopus 默认一致；
+    /// 实测纯 Rust 编码 10ms 立体声帧约 0.1ms，复杂度不是卡顿来源，不以音质换这点 CPU）。
+    fn new_with_options(
+        channels: u8,
+        bitrate_bps: u32,
+        application: Application,
+        expected_loss_perc: u8,
+        dtx_enabled: bool,
+        signal: Signal,
     ) -> Result<Self, AppError> {
         let opus_ch = parse_opus_channels(channels)?;
         let clamped_bps = clamp_bitrate_for_channels(channels, bitrate_bps);
@@ -84,9 +125,14 @@ impl OpusAudioEncoder {
         );
         let nz_bps = NonZeroU32::new(clamped_bps).unwrap_or(NonZeroU32::MIN);
         inner.set_bitrate(Bitrate::BitsPerSecond(nz_bps));
+        inner
+            .set_complexity(9)
+            .map_err(|err| AppError::Media(format!("设置 Opus 编码复杂度失败：{err}")))?;
+        inner.set_signal(signal);
+        // 注意：RestrictedLowDelay 为 CELT-only，包内无 SILK LBRR，FEC 开关在此模式下
+        // 不产生冗余数据，丢包靠解码端 PLC；保留开启以便应用模式切换时自动生效。
         inner.set_inband_fec(InbandFec::On);
-        // 启用 Opus DTX（不连续传输）：远端静音/无声时段将 10ms 帧自动压为 1~2B 舒适噪声包，显著降低空闲网络与解码 CPU 占用。
-        inner.set_dtx(true);
+        inner.set_dtx(dtx_enabled);
         inner
             .set_packet_loss_perc(expected_loss_perc.min(100))
             .map_err(|err| AppError::Media(format!("设置 Opus 丢包率预期失败：{err}")))?;

@@ -310,6 +310,16 @@ impl CpalAudioPlayer {
         self.state.reference_tap.clone()
     }
 
+    /// 返回当前抖动缓冲内已解码 PCM 的水位（毫秒，供周期诊断日志观察欠载/漂移趋势）。
+    pub fn jitter_buffered_ms(&self) -> usize {
+        let guard = self
+            .state
+            .pipeline
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.jitter.buffered_pcm_frames() * 1000 / STREAM_AUDIO_SAMPLE_RATE as usize
+    }
+
     /// 返回内部自适应抗抖动缓冲统计快照（供监控与测试校验）。
     pub fn jitter_stats(&self) -> JitterBufferStats {
         self.state

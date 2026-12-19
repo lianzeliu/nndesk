@@ -7,7 +7,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use cpal::{
@@ -16,12 +16,17 @@ use cpal::{
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use nndesk_application::AppError;
-use tracing::warn;
+use tracing::{info, warn};
 
-use crate::audio::{STREAM_AUDIO_SAMPLE_RATE, StatefulResampler, is_stream_device_invalidated};
+use crate::audio::{
+    OPUS_AUDIO_FRAME_MS, STREAM_AUDIO_SAMPLE_RATE, StatefulResampler, is_stream_device_invalidated,
+};
 
-/// 有界原始 10ms PCM 采集块队列上限（6 帧 × 10ms = 60ms）。
-const MAX_QUEUED_RAW_PCM_CHUNKS: usize = 6;
+/// 有界原始 10ms PCM 采集块队列上限（10 帧 × 10ms = 100ms，与 WASAPI 原生路径一致；
+/// 队列仅在消费端停滞时积压，容量须吸收发送侧数十毫秒抖动，避免丢真实帧）。
+const MAX_QUEUED_RAW_PCM_CHUNKS: usize = 10;
+/// 采集丢帧诊断输出最小间隔（回调线程内限频，避免刷屏）。
+const DROP_DIAGNOSTICS_INTERVAL: Duration = Duration::from_secs(10);
 /// 热切换采集设备后的 5ms（48kHz 下 240 帧/声道）线性淡入长度，消除不同声卡 ADC 直流偏置跳变咔哒声。
 pub(crate) const HOTSWAP_FADE_IN_FRAMES_48K: usize = 240;
 
@@ -83,8 +88,22 @@ pub(crate) fn build_raw_pcm_input_stream_from_device(
         }
     };
 
-    let mut acc =
-        StatefulCaptureAccumulator::new(tx, src_rate, src_channels, dst_channels, frame_samples);
+    info!(
+        stream = stream_label,
+        src_rate,
+        src_channels,
+        dst_channels,
+        sample_format = ?sample_format,
+        "cpal 采集流已构建（源格式与重采样目标）"
+    );
+    let mut acc = StatefulCaptureAccumulator::new(
+        tx,
+        src_rate,
+        src_channels,
+        dst_channels,
+        frame_samples,
+        stream_label,
+    );
     let stream = match sample_format {
         SampleFormat::F32 => device.build_input_stream(
             stream_config,
@@ -243,6 +262,11 @@ struct StatefulCaptureAccumulator {
     frame_samples: usize,
     resampled_scratch: Vec<f32>,
     pending: Vec<f32>,
+    stream_label: &'static str,
+    /// 区间内队列满丢弃的块数与队列水位峰值（周期诊断输出后清零）。
+    dropped_chunks: u64,
+    queue_max_len: usize,
+    last_diagnostics_at: Instant,
 }
 
 impl StatefulCaptureAccumulator {
@@ -253,6 +277,7 @@ impl StatefulCaptureAccumulator {
         src_channels: usize,
         dst_channels: usize,
         frame_samples: usize,
+        stream_label: &'static str,
     ) -> Self {
         Self {
             tx,
@@ -265,23 +290,50 @@ impl StatefulCaptureAccumulator {
             frame_samples,
             resampled_scratch: Vec::with_capacity(frame_samples * 2),
             pending: Vec::with_capacity(frame_samples * 4),
+            stream_label,
+            dropped_chunks: 0,
+            queue_max_len: 0,
+            last_diagnostics_at: Instant::now(),
         }
     }
 
     /// 将回调输入样本有状态重采样至 48kHz 目标声道，切出定长 10ms 帧投递至消费线程。
+    ///
+    /// 约束：队列满时丢弃新块保低延迟，但必须计数并限频输出——丢弃的真实帧在
+    /// 消费端序号上不留缺口，接收端 FEC/PLC 无法救援，静默丢帧会把卡顿根因藏起来。
+    /// 一次排空多块时按积压帧数回溯时间戳，避免整簇帧共用同一时刻戳。
     fn push_f32(&mut self, input: &[f32]) {
         self.resampler.process(input, &mut self.resampled_scratch);
         self.pending.extend_from_slice(&self.resampled_scratch);
 
         while self.pending.len() >= self.frame_samples {
             let samples: Vec<f32> = self.pending.drain(..self.frame_samples).collect();
+            let queued_behind = (self.pending.len() / self.frame_samples) as u64;
             let chunk = RawPcmCaptureChunk {
                 samples,
-                timestamp_us: now_unix_micros(),
+                timestamp_us: now_unix_micros()
+                    .saturating_sub(queued_behind * u64::from(OPUS_AUDIO_FRAME_MS) * 1000),
             };
+            self.queue_max_len = self.queue_max_len.max(self.tx.len());
             if let Err(TrySendError::Full(_)) = self.tx.try_send(chunk) {
-                // 队列已满说明消费端繁忙，丢弃单块维持低延迟。
+                self.dropped_chunks += 1;
+                self.queue_max_len = MAX_QUEUED_RAW_PCM_CHUNKS;
             }
+        }
+
+        if self.dropped_chunks > 0
+            && self.last_diagnostics_at.elapsed() >= DROP_DIAGNOSTICS_INTERVAL
+        {
+            warn!(
+                stream = self.stream_label,
+                dropped_chunks = self.dropped_chunks,
+                queue_max_len = self.queue_max_len,
+                queue_capacity = MAX_QUEUED_RAW_PCM_CHUNKS,
+                "cpal 采集队列满丢弃真实音频帧（消费端停滞）"
+            );
+            self.dropped_chunks = 0;
+            self.queue_max_len = 0;
+            self.last_diagnostics_at = Instant::now();
         }
     }
 }

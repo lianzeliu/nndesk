@@ -371,11 +371,16 @@ fn open_loopback_backend(
             ));
         };
 
-        if let Ok(wasapi_stream) = crate::audio::win_wasapi_loopback::WasapiLoopbackStream::start(
+        match crate::audio::win_wasapi_loopback::WasapiLoopbackStream::start(
             resolved_endpoint_id.as_deref(),
             Arc::clone(&invalidated),
         ) {
-            return Ok(LoopbackBackend::Wasapi(wasapi_stream));
+            Ok(wasapi_stream) => return Ok(LoopbackBackend::Wasapi(wasapi_stream)),
+            Err(err) => {
+                // 必须留痕：静默回退 cpal 会掩盖原生 WASAPI 链路故障，
+                // 排查声音卡顿时无从判断实际走的是哪条采集路径。
+                warn!("原生 WASAPI Loopback 启动失败，回退 cpal 环回采集：{err}");
+            }
         }
     }
 

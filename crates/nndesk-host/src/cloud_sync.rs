@@ -18,7 +18,7 @@ use nndesk_application::{
     HostSessionOrchestrator,
     ports::{
         storage::SecretVault,
-        transport::{RelayPolicy, TransportEndpoint},
+        transport::{DEFAULT_SERVER_URL, RelayPolicy, TransportEndpoint},
     },
 };
 use nndesk_domain::{AccessMode, AccessPolicy, EndpointIdentity, TrustRecord};
@@ -33,7 +33,7 @@ use nndesk_transport::{CustomRelayHint, IrohTransportEndpoint};
 #[path = "cloud_sync_session.rs"]
 mod session;
 pub use session::{StoredHostAccountSession, extract_startup_custom_relay_hint};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -81,8 +81,11 @@ pub struct HostCloudSyncManager {
     /// 串行化有效访问策略重算与对 `orchestrator` 的发布，避免乱序覆盖。
     policy_apply_lock: Mutex<()>,
     heartbeat_cancel: AsyncMutex<Option<CancellationToken>>,
-    /// 桌面端下发的自建服务器地址（未登录免登录心跳用）。
+    /// 桌面端下发的自建服务器地址（未登录免登录心跳用）；默认预填自建服务器，
+    /// 服务单独重启、桌面未打开时也能立即发免登录心跳，不等桌面下发。
     server_url: Mutex<Option<String>>,
+    /// 免登录心跳立即触发信号：服务器地址热更新后不等下一个 30s 周期。
+    unauth_heartbeat_notify: Arc<Notify>,
     coalesced_sync: Mutex<CoalescedCloudSync>,
     /// 单调递增的会话变更代次：每次外部/内部主动写入或清除会话时递增，
     /// 供启动异步 `restore_saved_session` 跨 `.await` 核验并发竞态（DEFECT-08）。
@@ -102,6 +105,7 @@ impl HostCloudSyncManager {
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
         *self.server_url.lock().unwrap_or_else(|p| p.into_inner()) = normalized;
+        self.unauth_heartbeat_notify.notify_one();
     }
 
     /// 构造云端同步器（尚未发起网络请求，调用 `restore_saved_session` 或 `apply_session` 启动心跳）。
@@ -130,7 +134,8 @@ impl HostCloudSyncManager {
             session_op_lock: AsyncMutex::new(()),
             policy_apply_lock: Mutex::new(()),
             heartbeat_cancel: AsyncMutex::new(None),
-            server_url: Mutex::new(None),
+            server_url: Mutex::new(Some(DEFAULT_SERVER_URL.to_owned())),
+            unauth_heartbeat_notify: Arc::new(Notify::new()),
             coalesced_sync: Mutex::new(CoalescedCloudSync::default()),
             session_generation: AtomicU64::new(0),
         });
@@ -630,7 +635,11 @@ impl HostCloudSyncManager {
         self.runtime_handle.spawn(async move {
             let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
             loop {
-                interval.tick().await;
+                // 首个 tick 立即触发；地址热更新经 Notify 立即再发一次，不等满 30s。
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = mgr.unauth_heartbeat_notify.notified() => {}
+                }
                 if mgr.has_session() {
                     continue;
                 }

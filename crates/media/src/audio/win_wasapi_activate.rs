@@ -89,6 +89,27 @@ pub(crate) struct ActivatedLoopbackCapture {
     pub src_rate: u32,
     pub src_channels: usize,
     pub encoding: WasapiSampleEncoding,
+    /// 设备默认周期（毫秒，向上取整）；查询失败为 `None`。
+    /// 采集循环据此推导静音补帧判定间隙，保证正常包周期内永不误补静音。
+    pub device_period_ms: Option<u64>,
+}
+
+/// 查询音频客户端设备默认周期并换算为毫秒（向上取整）；失败返回 `None` 不阻断采集。
+fn query_device_period_ms(audio_client: &IAudioClient) -> Option<u64> {
+    let mut default_period_hns: i64 = 0;
+    let mut minimum_period_hns: i64 = 0;
+    unsafe {
+        audio_client.GetDevicePeriod(
+            Some(&raw mut default_period_hns),
+            Some(&raw mut minimum_period_hns),
+        )
+    }
+    .ok()?;
+    if default_period_hns <= 0 {
+        return None;
+    }
+    // 周期单位为 100ns；向上取整避免把 10.5ms 周期低估为 10ms 而误判静音。
+    Some(((default_period_hns as u64) + 9_999) / 10_000)
 }
 
 pub(crate) use crate::audio::win_wasapi_keepalive::SilentRenderKeepAlive;
@@ -331,12 +352,14 @@ pub(crate) fn init_process_exclude_loopback(
                 "ProcessLoopback GetService(IAudioCaptureClient) 失败：{err}"
             ))
         })?;
+    let device_period_ms = query_device_period_ms(&audio_client);
     Ok(ActivatedLoopbackCapture {
         audio_client,
         capture_client,
         src_rate: STREAM_AUDIO_SAMPLE_RATE,
         src_channels: usize::from(STREAM_AUDIO_CHANNELS),
         encoding: WasapiSampleEncoding::Float32,
+        device_period_ms,
     })
 }
 
@@ -345,7 +368,7 @@ pub(crate) fn init_endpoint_loopback(
     endpoint: &IMMDevice,
     capture_event: HANDLE,
 ) -> Result<ActivatedLoopbackCapture, AppError> {
-    let audio_client = activate_audio_client_on_device(endpoint)?;
+    let mut audio_client = activate_audio_client_on_device(endpoint)?;
     let target_fmt = build_float32_48k_stereo_waveformat();
     let auto_flags = AUDCLNT_STREAMFLAGS_LOOPBACK
         | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
@@ -370,6 +393,11 @@ pub(crate) fn init_endpoint_loopback(
             WasapiSampleEncoding::Float32,
         )
     } else {
+        // IAudioClient::Initialize 只允许调用一次：自动转换初始化失败后在同一
+        // client 上二次 Initialize 会被驱动拒绝（已初始化/状态错误），回退路径
+        // 形同虚设。必须释放旧 client 并在端点上重新激活一个全新的。
+        drop(audio_client);
+        audio_client = activate_audio_client_on_device(endpoint)?;
         let mix_ptr = unsafe { audio_client.GetMixFormat() }
             .map_err(|err| AppError::Media(format!("GetMixFormat 失败：{err}")))?;
         let parsed = unsafe { parse_waveformat(mix_ptr) };
@@ -393,12 +421,14 @@ pub(crate) fn init_endpoint_loopback(
         .map_err(|err| AppError::Media(format!("端点 Loopback SetEventHandle 失败：{err}")))?;
     let capture_client: IAudioCaptureClient = unsafe { audio_client.GetService() }
         .map_err(|err| AppError::Media(format!("获取 IAudioCaptureClient 失败：{err}")))?;
+    let device_period_ms = query_device_period_ms(&audio_client);
     Ok(ActivatedLoopbackCapture {
         audio_client,
         capture_client,
         src_rate,
         src_channels,
         encoding,
+        device_period_ms,
     })
 }
 
@@ -416,6 +446,11 @@ const fn build_float32_48k_stereo_waveformat() -> WAVEFORMATEX {
 }
 
 /// 解析非对齐 packed `WAVEFORMATEX` / `WAVEFORMATEXTENSIBLE` 获取采样率、声道数与样本编码。
+///
+/// 关键约束：样本在缓冲中的实际步长由容器字节数（`nBlockAlign / nChannels`）决定，
+/// 而非有效位深 `wBitsPerSample`。常见声卡 MixFormat 为 24 有效位装在 32 位容器里
+/// （`wBitsPerSample=24`、`nBlockAlign=声道×4`，左对齐），若按 24 位紧凑打包
+/// （每样本 3 字节）解码，声道与样本将整体错位，输出为爆音噪声。
 unsafe fn parse_waveformat(
     fmt_ptr: *const WAVEFORMATEX,
 ) -> Result<(u32, usize, WasapiSampleEncoding), AppError> {
@@ -424,37 +459,57 @@ unsafe fn parse_waveformat(
     }
     let wf = unsafe { ptr::read_unaligned(fmt_ptr) };
     let (tag, bits) = (wf.wFormatTag, wf.wBitsPerSample);
-    let encoding = match (tag, bits) {
-        (WAVE_FORMAT_IEEE_FLOAT_TAG, 32) => WasapiSampleEncoding::Float32,
-        (t, 16) if u32::from(t) == WAVE_FORMAT_PCM => WasapiSampleEncoding::Pcm16,
-        (t, 24) if u32::from(t) == WAVE_FORMAT_PCM => WasapiSampleEncoding::Pcm24Packed,
-        (t, 32) if u32::from(t) == WAVE_FORMAT_PCM => WasapiSampleEncoding::Pcm32,
-        (WAVE_FORMAT_EXTENSIBLE_TAG, 32 | 24 | 16) => {
-            let sub =
-                unsafe { ptr::read_unaligned(fmt_ptr.cast::<WAVEFORMATEXTENSIBLE>()) }.SubFormat;
-            if sub == SUBTYPE_IEEE_FLOAT && bits == 32 {
-                WasapiSampleEncoding::Float32
-            } else if sub == SUBTYPE_PCM && bits == 16 {
-                WasapiSampleEncoding::Pcm16
-            } else if sub == SUBTYPE_PCM && bits == 24 {
-                WasapiSampleEncoding::Pcm24Packed
-            } else if sub == SUBTYPE_PCM && bits == 32 {
-                WasapiSampleEncoding::Pcm32
-            } else {
-                return Err(AppError::Media(format!(
-                    "不支持的 WASAPI Extensible 子格式：bits={bits}"
-                )));
-            }
+    if wf.nChannels == 0 || wf.nSamplesPerSec == 0 || wf.nBlockAlign == 0 {
+        return Err(AppError::Media(format!(
+            "WASAPI MixFormat 字段非法：channels={}, rate={}, block_align={}",
+            wf.nChannels, wf.nSamplesPerSec, wf.nBlockAlign
+        )));
+    }
+    let container_bytes = usize::from(wf.nBlockAlign) / usize::from(wf.nChannels);
+    if container_bytes == 0 || usize::from(bits) > container_bytes * 8 {
+        return Err(AppError::Media(format!(
+            "WASAPI MixFormat 位深与容器不一致：bits={bits}, container_bytes={container_bytes}"
+        )));
+    }
+    let is_float = if tag == WAVE_FORMAT_IEEE_FLOAT_TAG {
+        true
+    } else if u32::from(tag) == WAVE_FORMAT_PCM {
+        false
+    } else if tag == WAVE_FORMAT_EXTENSIBLE_TAG {
+        // WAVEFORMATEXTENSIBLE 扩展区为 22 字节；cbSize 不足时读 SubFormat 会越界。
+        if wf.cbSize < 22 {
+            return Err(AppError::Media(format!(
+                "WASAPI Extensible 格式 cbSize 过小：{}",
+                wf.cbSize
+            )));
         }
+        let sub = unsafe { ptr::read_unaligned(fmt_ptr.cast::<WAVEFORMATEXTENSIBLE>()) }.SubFormat;
+        if sub == SUBTYPE_IEEE_FLOAT {
+            true
+        } else if sub == SUBTYPE_PCM {
+            false
+        } else {
+            return Err(AppError::Media(format!(
+                "不支持的 WASAPI Extensible 子格式：bits={bits}"
+            )));
+        }
+    } else {
+        return Err(AppError::Media(format!(
+            "不支持的 WASAPI 格式：tag={tag}, bits={bits}"
+        )));
+    };
+    // 按容器步长选解码器：24 有效位装 32 位容器（左对齐）与 Pcm32 解码等价；
+    // 只有容器恰为 3 字节时才是紧凑打包的 24 位。
+    let encoding = match (is_float, container_bytes) {
+        (true, 4) => WasapiSampleEncoding::Float32,
+        (false, 2) => WasapiSampleEncoding::Pcm16,
+        (false, 3) => WasapiSampleEncoding::Pcm24Packed,
+        (false, 4) => WasapiSampleEncoding::Pcm32,
         _ => {
             return Err(AppError::Media(format!(
-                "不支持的 WASAPI 格式：tag={tag}, bits={bits}"
+                "不支持的 WASAPI 样本容器：float={is_float}, bits={bits}, container_bytes={container_bytes}"
             )));
         }
     };
-    Ok((
-        wf.nSamplesPerSec,
-        usize::from(wf.nChannels).max(1),
-        encoding,
-    ))
+    Ok((wf.nSamplesPerSec, usize::from(wf.nChannels), encoding))
 }

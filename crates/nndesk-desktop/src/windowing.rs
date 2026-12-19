@@ -400,6 +400,8 @@ fn handle_window_command(
             }
         }
         WindowCommand::FocusConsoleWindow => {
+            // 窗口聚焦立即刷新其他设备在线状态，不等 30s 周期。
+            DesktopRuntime::trigger_other_devices_status_refresh();
             cx.activate(true);
             focus_or_reopen_console_window(desktop_runtime, registry, quitting, tray_active, cx);
         }

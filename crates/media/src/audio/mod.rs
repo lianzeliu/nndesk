@@ -10,6 +10,7 @@
 pub mod aec;
 #[cfg(feature = "desktop")]
 pub mod capture;
+pub mod capture_pacing;
 #[cfg(feature = "desktop")]
 pub(crate) mod cpal_stream;
 #[cfg(feature = "desktop")]
@@ -37,6 +38,11 @@ pub mod win_wasapi_notify;
 
 #[cfg(feature = "desktop")]
 pub use aec::{AudioRenderReferenceTap, MicrophoneAecProcessor, default_playback_reference_tap};
+pub use capture_pacing::{
+    DevicePositionTracker, POSITION_GAP_FILL_MAX_MS, SILENCE_FILL_MAX_CATCHUP_FRAMES,
+    SILENCE_FILL_MIN_GAP_CEIL_MS, SILENCE_FILL_MIN_GAP_FLOOR_MS, SilenceFillPlan,
+    SilenceFillPlanner, position_gap_fill_frames, silence_fill_min_gap,
+};
 #[cfg(feature = "desktop")]
 pub use devices::{
     AudioDeviceBrief, AudioDeviceInfo, PairedVirtualMicRoute, VirtualAudioFamily,
@@ -49,7 +55,7 @@ pub use devices::{
 };
 pub use jitter_buffer::{
     AdaptiveJitterBuffer, DECLICK_CROSSFADE_MS, DEFAULT_MAX_BUFFER_MS, DEFAULT_PREBUFFER_MS,
-    DEFAULT_TRIM_TARGET_MS, JitterBufferStats, JitterPacketDecoder,
+    DEFAULT_RESUME_PREBUFFER_MS, DEFAULT_TRIM_TARGET_MS, JitterBufferStats, JitterPacketDecoder,
 };
 #[cfg(feature = "desktop")]
 pub use mic::CpalMicrophoneCapturer;

@@ -400,6 +400,8 @@ pub(crate) async fn start_viewer_pipelines(
     let c_dgram = cancel.clone();
     let session_dgram = Arc::clone(session);
     tasks.push(tokio::spawn(async move {
+        // 音频播放队列溢出丢包计数：旧实现 try_send 失败静默丢弃，卡顿无从定位。
+        let mut audio_queue_dropped: u64 = 0;
         loop {
             let pkt = tokio::select! {
                 _ = c_dgram.cancelled() => break,
@@ -422,18 +424,28 @@ pub(crate) async fn start_viewer_pipelines(
                     {
                         continue;
                     }
-                    if let Some(tx) = &audio_tx {
-                        let _ = tx.try_send(ViewerAudioCommand::Frame(
-                            AudioFrame {
-                                seq,
-                                timestamp_us,
-                                sample_rate: nndesk_media::STREAM_AUDIO_SAMPLE_RATE,
-                                channels,
-                                frame_ms,
-                                payload,
-                            },
-                            volume,
-                        ));
+                    if let Some(tx) = &audio_tx
+                        && tx
+                            .try_send(ViewerAudioCommand::Frame(
+                                AudioFrame {
+                                    seq,
+                                    timestamp_us,
+                                    sample_rate: nndesk_media::STREAM_AUDIO_SAMPLE_RATE,
+                                    channels,
+                                    frame_ms,
+                                    payload,
+                                },
+                                volume,
+                            ))
+                            .is_err()
+                    {
+                        audio_queue_dropped += 1;
+                        if audio_queue_dropped % 100 == 1 {
+                            tracing::warn!(
+                                dropped = audio_queue_dropped,
+                                "主控音频播放队列已满丢弃音频包（累计计数），播放线程可能被饿死"
+                            );
+                        }
                     }
                 }
                 DatagramPacket::TelemetryPong {

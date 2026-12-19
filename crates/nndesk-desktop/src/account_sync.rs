@@ -141,6 +141,8 @@ pub struct AccountSyncManager {
     pub(crate) heartbeat_cancel: AsyncMutex<Option<CancellationToken>>,
     /// 偏好中的自建服务器地址（未登录免登录心跳用）。
     pub(crate) preferred_server_url: Mutex<Option<String>>,
+    /// 免登录心跳立即触发信号：地址热更新/绑定 ID 后不等下一个 30s 周期。
+    pub(crate) unauth_heartbeat_notify: Arc<tokio::sync::Notify>,
     /// 单调递增的登录会话代次；仅在 `session_op_lock` 保护下切换会话或清理时推进，
     /// 防止旧登录/心跳/预检任务收到的延迟 `401 unauthorized` 误清空更新的登录态。
     pub(crate) session_generation: AtomicU64,
@@ -186,6 +188,7 @@ impl AccountSyncManager {
             policy_apply_lock: Mutex::new(()),
             heartbeat_cancel: AsyncMutex::new(None),
             preferred_server_url: Mutex::new(None),
+            unauth_heartbeat_notify: Arc::new(tokio::sync::Notify::new()),
             session_generation: AtomicU64::new(0),
             session_op_lock: AsyncMutex::new(()),
         });
@@ -368,6 +371,12 @@ impl AccountSyncManager {
             .preferred_server_url
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = normalized;
+        self.unauth_heartbeat_notify.notify_one();
+    }
+
+    /// 立即触发一次免登录心跳（绑定自定义 ID 成功后调用，在线态秒级生效）。
+    pub fn trigger_unauth_heartbeat(&self) {
+        self.unauth_heartbeat_notify.notify_one();
     }
 
     /// 免登录心跳常驻任务（仅单进程模式；服务委派模式由被控服务自己发）：
@@ -380,7 +389,11 @@ impl AccountSyncManager {
         self.runtime_handle.spawn(async move {
             let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
             loop {
-                interval.tick().await;
+                // 首个 tick 立即触发；地址热更新/绑定后经 Notify 立即再发，不等满 30s。
+                tokio::select! {
+                    _ = interval.tick() => {}
+                    _ = mgr.unauth_heartbeat_notify.notified() => {}
+                }
                 let signed_in = mgr
                     .state
                     .lock()
@@ -498,7 +511,10 @@ impl AccountSyncManager {
                     None,
                 )
                 .await
-                .map(|_| ())
+                .map(|_| {
+                    // 绑定成功立即发一次免登录心跳，在线态秒级生效。
+                    self.trigger_unauth_heartbeat();
+                })
                 .map_err(|err| match err.status {
                     Some(409) => nndesk_ui::SetCustomAliasError::Conflict(err.message),
                     Some(403) => nndesk_ui::SetCustomAliasError::Other(
@@ -775,7 +791,10 @@ impl AccountSyncManager {
     /// 退出登录（服务委派安全时序）：
     /// 0. 先立即清空内存会话、推进代次并撤销动态同账号信任（即使 Vault 删除失败也不会保留权限）；
     /// 1. 串行删除本地加密 Vault 会话凭据并在失败时写入注销墓碑，删除失败必须向上传播而非静默成功；
-    /// 2. 委派模式下趁捕获的旧 Bearer 清理纯主控记录；服务清除必须重新持锁并核对注销代次，绝不能迟到的旧请求清空新登录；
+    /// 2. 趁捕获的旧 Bearer 清理本机全部服务端设备记录（桌面 V + 委派服务 H）：带 alias 的
+    ///    服务端降级为无主行保留 ID 解析，其余真删；否则 H 行残留在账号列表里，主控端同步
+    ///    集每轮重建仍包含它，登出机器永远卡在「我的设备」回不到「其他设备」；
+    ///    服务清除必须重新持锁并核对注销代次，绝不能迟到的旧请求清空新登录；
     /// 3. 最后调用一次 `/api/v1/auth/logout` 尽力吊销令牌（远端失败仅记录日志，不影响本地注销结果）。
     pub async fn logout(&self) -> Result<(), String> {
         let (active, expected_gen) = {
@@ -792,15 +811,31 @@ impl AccountSyncManager {
         let logout_gen = expected_gen.wrapping_add(1);
         let may_clear_service = !matches!(&clear_result, Ok(false));
         if let Some(sess) = active {
-            if let Some(ref svc) = self.service_host {
-                let viewer_id = self.endpoint.local_endpoint_id();
-                if let Err(err) = self
-                    .api
-                    .delete_device(&sess.server_url, &sess.token, viewer_id.as_str())
-                    .await
-                {
-                    debug!("退出登录清理桌面纯主控节点记录失败（继续注销）：{err}");
+            // 清理本机全部服务端设备记录：桌面 V 与委派服务 H 都要删（带 alias 的服务端
+            // 降级无主行保留解析）。只删 V 时 H 行残留在账号列表，主控端同步集重建后
+            // 仍含该 endpoint，分组一直归「我的设备」。代次已推进说明新登录已发生，
+            // 旧注销放弃服务端清理，避免误删新会话刚登记的记录。
+            if may_clear_service
+                && self.session_generation.load(Ordering::SeqCst) == logout_gen
+            {
+                let mut self_ids = vec![self.endpoint.local_endpoint_id()];
+                if let Some(ref svc) = self.service_host {
+                    let host_id = svc.endpoint_id();
+                    if !self_ids.contains(&host_id) {
+                        self_ids.push(host_id);
+                    }
                 }
+                for self_id in self_ids {
+                    if let Err(err) = self
+                        .api
+                        .delete_device(&sess.server_url, &sess.token, self_id.as_str())
+                        .await
+                    {
+                        debug!("退出登录清理本机服务端设备记录失败（继续注销）：{err}");
+                    }
+                }
+            }
+            if let Some(ref svc) = self.service_host {
                 if may_clear_service {
                     // DELETE 可能跨越新登录。重新取得 `session_op_lock` 后再次核对代次，
                     // 并在整个 IPC 期间持锁，确保清除只作用于本次已撤销的旧会话。
