@@ -8,7 +8,7 @@
 use chrono::{DateTime, Utc};
 use nndesk_application::ports::{
     storage::{AppSettings, ThemePreference},
-    transport::RelayPolicy,
+    transport::{DEFAULT_SERVER_URL, RelayPolicy},
 };
 use nndesk_domain::{
     AccessMode, AccessPolicy, ChromaSubsampling, ColorDepth, EndpointIdentity, PinRotationPolicy,
@@ -53,6 +53,9 @@ pub(crate) enum ThemePreferenceDto {
 }
 
 /// Iroh 中继策略 DTO。
+///
+/// `DefaultN0` 与 `Disabled` 仅保留反序列化兼容：旧配置读入时迁移为默认自建服务器
+/// `Custom`，新写入永不产生这两个变体（n0 公共中继与「仅直连」选项均已移除）。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum RelayPolicyDto {
@@ -231,7 +234,8 @@ impl SettingsDocumentDto {
             default_profile: self.default_profile.into_domain().map_err(&corrupt)?,
             access_policy: self.access_policy.into_domain().map_err(&corrupt)?,
             launch_on_startup: self.launch_on_startup,
-            enable_lan_discovery: self.enable_lan_discovery,
+            // 局域网 mDNS 发现已移除：旧配置即使为 true 也强制关闭。
+            enable_lan_discovery: false,
         };
         validate_app_settings(&settings).map_err(|err| corrupt(err.to_string()))?;
         Ok(settings)
@@ -261,9 +265,11 @@ impl From<ThemePreferenceDto> for ThemePreference {
 impl From<&RelayPolicy> for RelayPolicyDto {
     fn from(value: &RelayPolicy) -> Self {
         match value {
-            RelayPolicy::DefaultN0 => Self::DefaultN0,
             RelayPolicy::Custom(urls) => Self::Custom { urls: urls.clone() },
-            RelayPolicy::Disabled => Self::Disabled,
+            // 内部残留的 Disabled 落盘时直接写成默认自建服务器，永不写回「仅直连」。
+            RelayPolicy::Disabled => Self::Custom {
+                urls: vec![DEFAULT_SERVER_URL.to_owned()],
+            },
         }
     }
 }
@@ -271,9 +277,9 @@ impl From<&RelayPolicy> for RelayPolicyDto {
 impl From<RelayPolicyDto> for RelayPolicy {
     fn from(value: RelayPolicyDto) -> Self {
         match value {
-            RelayPolicyDto::DefaultN0 => Self::DefaultN0,
+            RelayPolicyDto::DefaultN0 => Self::default(),
             RelayPolicyDto::Custom { urls } => Self::Custom(urls),
-            RelayPolicyDto::Disabled => Self::Disabled,
+            RelayPolicyDto::Disabled => Self::default(),
         }
     }
 }

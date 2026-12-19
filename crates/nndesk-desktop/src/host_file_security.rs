@@ -2,8 +2,8 @@
 //!
 //! 根因设计（#86 P0-6 / P0-7 / P0-8 / P0-9）：
 //! - 区分 `TrustedOwner`（同账号免密 `TrustedPeerKey` / 无人值守自控）与 `AssistPin`（临时 6 位协助 PIN）；
-//! - 硬性拉黑 NNDesk 自身 `DataDirLayout`（`vault.toml`、`vault.key`、`settings.toml`、`devices.sqlite` 等）
-//!   及操作系统敏感目录，兼容隔离集成测试将 `download_dir` 置于 `config_root/downloads` 的布局；
+//! - 仅硬性拉黑 NNDesk 自身 `DataDirLayout`（`vault.toml`、`vault.key`、`settings.toml`、`devices.sqlite` 等密钥凭证目录），
+//!   其余文件系统全盘可访问；兼容隔离集成测试将 `download_dir` 置于 `config_root/downloads` 的布局；
 //! - 构造绑定跨进程共享受控账本路径的 `HostViewportFitController`（`OwnerKind::UserWorker`）并在生产冷启动执行残留自愈。
 //!
 //! @author kongweiguang

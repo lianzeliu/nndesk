@@ -103,44 +103,12 @@ impl DesktopUiBridge {
             let (ready, path_summary, detail_tooltip) = match policy {
                 RelayPolicy::Disabled => (
                     true,
-                    "系统服务就绪 · 仅局域网直连".to_owned(),
+                    "系统服务就绪 · 仅直连".to_owned(),
                     format!(
                         "Windows 后台系统服务在线（支持息屏唤醒/锁屏解锁/UAC）\n已禁用公网中继\n本机 EndpointId：{}",
                         endpoint_id.as_str()
                     ),
                 ),
-                RelayPolicy::DefaultN0 => {
-                    if snap.relay_connected {
-                        let host = snap.relay_url.as_deref().unwrap_or("N0 默认中继");
-                        (
-                            true,
-                            "系统服务就绪 · N0 中继已连".to_owned(),
-                            format!(
-                                "Windows 后台系统服务在线（支持息屏唤醒/锁屏解锁/UAC）\n公网 N0 中继已连通：{host}（直连候选 {} 个）\n点击复制本机 EndpointId：{}",
-                                snap.observed_public_addrs,
-                                endpoint_id.as_str()
-                            ),
-                        )
-                    } else if let Some(err) = snap.relay_last_error {
-                        (
-                            false,
-                            "系统服务 · N0 中继未连通".to_owned(),
-                            format!(
-                                "后台系统服务在线，但未能连接 N0 公共中继：{err}\n本机 EndpointId：{}",
-                                endpoint_id.as_str()
-                            ),
-                        )
-                    } else {
-                        (
-                            true,
-                            "系统服务就绪 · 连接 N0 中继…".to_owned(),
-                            format!(
-                                "Windows 后台系统服务在线，正在连接 N0 中继\n本机 EndpointId：{}",
-                                endpoint_id.as_str()
-                            ),
-                        )
-                    }
-                }
                 RelayPolicy::Custom(_) => {
                     if snap.relay_connected {
                         let host = snap.relay_url.as_deref().unwrap_or("自定义中继");
@@ -197,44 +165,12 @@ impl DesktopUiBridge {
         let (ready, path_summary, detail_tooltip) = match policy {
             RelayPolicy::Disabled => (
                 true,
-                "P2P 就绪 · 仅局域网直连".to_owned(),
+                "P2P 就绪 · 仅直连".to_owned(),
                 format!(
-                    "已禁用公网中继（仅局域网直连）\n本机 EndpointId：{}",
+                    "已禁用公网中继（仅直连）\n本机 EndpointId：{}",
                     endpoint_id.as_str()
                 ),
             ),
-            RelayPolicy::DefaultN0 => {
-                if relay.connected {
-                    let host = relay.home_relay_url.as_deref().unwrap_or("N0 默认中继");
-                    (
-                        true,
-                        "P2P 就绪 · N0 中继已连".to_owned(),
-                        format!(
-                            "公网 N0 中继已连通：{host}（已探测公网直连候选 {} 个）\n点击复制本机 EndpointId：{}",
-                            relay.observed_public_addrs,
-                            endpoint_id.as_str()
-                        ),
-                    )
-                } else if let Some(err) = relay.last_error {
-                    (
-                        false,
-                        "N0 中继未连通 · 仅局域网".to_owned(),
-                        format!(
-                            "未能连接海外默认 N0 公共中继：{err}\n跨家庭网建议在「设置 → 网络」改用自建中继\n本机 EndpointId：{}",
-                            endpoint_id.as_str()
-                        ),
-                    )
-                } else {
-                    (
-                        false,
-                        "正在连接 N0 公共中继…".to_owned(),
-                        format!(
-                            "正在后台探测海外 N0 公共中继\n本机 EndpointId：{}",
-                            endpoint_id.as_str()
-                        ),
-                    )
-                }
-            }
             RelayPolicy::Custom(_) => {
                 if relay.connected {
                     let host = relay.home_relay_url.as_deref().unwrap_or("自定义中继");

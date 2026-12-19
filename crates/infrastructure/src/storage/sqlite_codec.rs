@@ -34,6 +34,7 @@ pub(crate) struct RawDeviceRow {
     pub default_profile_json: String,
     pub notes: Option<String>,
     pub last_app_tab: String,
+    pub custom_alias: Option<String>,
 }
 
 /// 持久化前再次校验设备名称、WoL、默认画质与每个预设，防止绕过领域构造函数写入脏数据。
@@ -115,7 +116,7 @@ pub(crate) fn load_device_rows_with_filter(
     let sql = format!(
         "SELECT id, name, endpoint_id, os, status, discovery_source, favorite,
                 lan_addresses_json, last_seen_at, created_at, updated_at,
-                wol_mac, wol_broadcast_addr, wol_port, default_profile_json, notes, last_app_tab
+                wol_mac, wol_broadcast_addr, wol_port, default_profile_json, notes, last_app_tab, custom_alias
          FROM devices
          {where_clause}
          ORDER BY favorite DESC, name COLLATE NOCASE ASC, id ASC"
@@ -143,6 +144,7 @@ pub(crate) fn load_device_rows_with_filter(
             default_profile_json: row.get(14)?,
             notes: row.get(15)?,
             last_app_tab: row.get(16)?,
+            custom_alias: row.get(17)?,
         })
     };
 
@@ -318,6 +320,7 @@ fn decode_device_row(
         presets,
         quick_apps,
         notes: row.notes,
+        custom_alias: row.custom_alias,
     })
 }
 

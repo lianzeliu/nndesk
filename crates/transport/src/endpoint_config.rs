@@ -16,6 +16,8 @@ pub struct EndpointConfig {
     pub oob_timing: crate::p2p_upgrade_actor::OobUpgradeTimingConfig,
     pub secret_key: Option<[u8; 32]>,
     pub relay_policy: RelayPolicy,
+    /// 自建服务器访问密钥，建 endpoint 时作为 iroh relay `auth_token` 发送；为空表示服务器未启用密钥。
+    pub relay_auth_token: Option<String>,
     pub custom_relay_hint: CustomRelayHint,
     pub proxy_url: Option<String>,
     pub accept_incoming: bool,
@@ -35,12 +37,13 @@ impl Default for EndpointConfig {
         Self {
             secret_key: None,
             oob_timing: Default::default(),
-            relay_policy: RelayPolicy::DefaultN0,
+            relay_policy: RelayPolicy::default(),
+            relay_auth_token: None,
             custom_relay_hint: CustomRelayHint::default(),
             proxy_url: None,
             accept_incoming: true,
             accept_standalone_app: false,
-            enable_mdns: true,
+            enable_mdns: false,
             online_timeout: DEFAULT_ONLINE_TIMEOUT,
             strict_online_check: false,
             enable_domestic_stun_probe: true,
@@ -57,6 +60,7 @@ impl EndpointConfig {
         Self {
             secret_key: None,
             relay_policy: RelayPolicy::Disabled,
+            relay_auth_token: None,
             oob_timing: Default::default(),
             custom_relay_hint: CustomRelayHint::default(),
             proxy_url: None,
@@ -78,7 +82,15 @@ impl EndpointConfig {
         self
     }
 
-    /// 指定启动时的三态中继策略。
+    /// 指定自建服务器访问密钥（iroh relay `auth_token`）；空白折叠为 `None` 不发送。
+    pub fn with_relay_auth_token(mut self, token: Option<String>) -> Self {
+        self.relay_auth_token = token
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        self
+    }
+
+    /// 指定启动时的中继策略。
     pub fn with_relay_policy(mut self, policy: RelayPolicy) -> Self {
         self.relay_policy = policy;
         self
@@ -114,7 +126,7 @@ impl EndpointConfig {
         self
     }
 
-    /// 控制 `DefaultN0` 与 `Custom` 自建中继模式下是否执行国内 STUN 端口映射预探测。
+    /// 控制 `Custom` 自建中继模式下是否执行国内 STUN 端口映射预探测。
     pub fn with_domestic_stun_probe(mut self, enabled: bool) -> Self {
         self.enable_domestic_stun_probe = enabled;
         self

@@ -342,13 +342,14 @@ impl DesktopRuntime {
             "本机编解码器与显示器能力探测完成"
         );
 
-        let ep_config = build_startup_endpoint_config(
+        let mut ep_config = build_startup_endpoint_config(
             loopback_only,
             *endpoint_seed,
             settings.relay_policy.clone(),
             startup_relay_hint,
             service_host.is_some(),
         );
+        ep_config = ep_config.with_relay_auth_token(Some(ui_prefs.server_access_key.clone()));
         let endpoint = Arc::new(IrohTransportEndpoint::bind(ep_config).await?);
 
         let lan_discovery = init_lan_discovery(
@@ -464,7 +465,7 @@ impl DesktopRuntime {
             service_host: service_host.clone(),
         })
         .map_err(AppError::Internal)?;
-        account_sync.attach_settings_save_lock(Arc::clone(&settings_save_lock));
+        account_sync.set_server_access_key(Some(&ui_prefs.server_access_key));
 
         if service_host.is_none() {
             let sync_for_hook = Arc::clone(&account_sync);
@@ -566,7 +567,6 @@ impl DesktopRuntime {
             window_cmd_tx,
             window_cmd_rx: Mutex::new(Some(window_cmd_rx)),
         });
-        rt.account_sync.attach_desktop_runtime(&rt);
         rt.set_cached_devices(raw_initial_devices);
         Ok(rt)
     }

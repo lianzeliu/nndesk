@@ -29,7 +29,7 @@ use crate::{
 };
 
 /// 当前设备簿 SQLite schema 版本号；打开高于此版本的库文件必须拒绝写入以防降级破坏。
-pub const CURRENT_DEVICE_DB_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_DEVICE_DB_SCHEMA_VERSION: u32 = 4;
 
 #[path = "sqlite_apps.rs"]
 mod apps;
@@ -332,11 +332,11 @@ impl SqliteDeviceRepository {
                 "INSERT INTO devices (
                     id, name, endpoint_id, os, status, discovery_source, favorite,
                     lan_addresses_json, last_seen_at, created_at, updated_at,
-                    wol_mac, wol_broadcast_addr, wol_port, default_profile_json, notes, last_app_tab
+                    wol_mac, wol_broadcast_addr, wol_port, default_profile_json, notes, last_app_tab, custom_alias
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                     ?8, ?9, ?10, ?11,
-                    ?12, ?13, ?14, ?15, ?16, ?17
+                    ?12, ?13, ?14, ?15, ?16, ?17, ?19
                  )
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
@@ -354,7 +354,8 @@ impl SqliteDeviceRepository {
                     wol_port = excluded.wol_port,
                     default_profile_json = excluded.default_profile_json,
                     notes = excluded.notes,
-                    last_app_tab = CASE WHEN ?18 THEN excluded.last_app_tab ELSE devices.last_app_tab END",
+                    last_app_tab = CASE WHEN ?18 THEN excluded.last_app_tab ELSE devices.last_app_tab END,
+                    custom_alias = COALESCE(excluded.custom_alias, devices.custom_alias)",
                 params![
                     device.id.to_string(),
                     device.name,
@@ -374,6 +375,7 @@ impl SqliteDeviceRepository {
                     device.notes,
                     device.last_app_tab.as_str(),
                     scope == SaveScope::Full,
+                    device.custom_alias,
                 ],
             );
             if let Err(err) = upsert_result {

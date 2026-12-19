@@ -15,10 +15,9 @@ use iroh::{
     },
     tls::CaTlsConfig,
 };
-use iroh_mdns_address_lookup::MdnsAddressLookup;
 use nndesk_application::AppError;
 use nndesk_protocol::{APP_PROTOCOL_ALPN, PROTOCOL_ALPN};
-use tracing::{info, warn};
+use tracing::warn;
 
 pub use crate::relay_policy_utils::{
     CustomRelayHint, QadState, RelayConnectionSnapshot, ValidatedRelayMode,
@@ -26,10 +25,9 @@ pub use crate::relay_policy_utils::{
     normalize_relay_key, parse_relay_policy_urls, validate_relay_policy,
 };
 use crate::{
-    discovery::NNDESK_MDNS_SERVICE_NAME,
     endpoint::EndpointConfig,
     net_env::probe_relay_disables_qad,
-    proxy::{normalize_http_proxy_url, resolve_system_http_proxy},
+    proxy::normalize_http_proxy_url,
     stun::{StunTopologyProbe, probe_stun_holding_socket_with_custom},
 };
 
@@ -49,13 +47,11 @@ const MAX_CONCURRENT_BIDI_STREAMS: u32 = 64;
 pub const DEFAULT_QUIC_INITIAL_RTT: Duration = Duration::from_millis(333);
 
 /// 判断给定校验后中继模式与端点配置是否应执行国内多节点 STUN NAT 映射预探测：
-/// - `DefaultN0` 与自建 `Custom` 单中继模式均开启（单中继部署同样依赖多 STUN 节点判定 Cone NAT、预热公网 `external_addr` 与复用本地 UDP 端口）；
-/// - 仅在环回隔离模式、显式关闭 STUN 探测或 `Disabled` 纯局域网模式下跳过。
+/// - 自建 `Custom` 单中继模式开启（单中继部署同样依赖多 STUN 节点判定 Cone NAT、预热公网 `external_addr` 与复用本地 UDP 端口）；
+/// - 仅在环回隔离模式、显式关闭 STUN 探测或 `Disabled` 纯直连模式下跳过。
 pub fn should_probe_domestic_stun(mode: &ValidatedRelayMode, config: &EndpointConfig) -> bool {
-    matches!(
-        mode,
-        ValidatedRelayMode::DefaultN0 | ValidatedRelayMode::Custom(_)
-    ) && !config.bind_loopback_only
+    matches!(mode, ValidatedRelayMode::Custom(_))
+        && !config.bind_loopback_only
         && config.enable_domestic_stun_probe
 }
 
@@ -241,29 +237,18 @@ fn build_endpoint_builder(
 ) -> Result<iroh::endpoint::Builder, AppError> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut builder = match mode {
-        ValidatedRelayMode::DefaultN0 => {
-            let mut b = Endpoint::builder(presets::N0);
-            let proxy = config
-                .proxy_url
-                .as_deref()
-                .and_then(normalize_http_proxy_url)
-                .or_else(resolve_system_http_proxy);
-            if let Some(proxy_url) = proxy {
-                info!(
-                    proxy = %proxy_url,
-                    "DefaultN0 端点已自动应用 HTTP/HTTPS 代理，用于加速或连通海外 N0 中继与 Pkarr 发现"
-                );
-                b = b.proxy_url(proxy_url.into());
-            }
-            b
-        }
         ValidatedRelayMode::Custom(urls) => {
+            // 访问密钥优先取端点配置（设置页保存后热切换注入），其次取发现提示携带值。
+            let mut effective_hint = hint.clone();
+            if effective_hint.auth_token.is_none() {
+                effective_hint.auth_token = config.relay_auth_token.clone();
+            }
             let relay_configs: Vec<RelayConfig> = urls
                 .iter()
                 .cloned()
                 .map(|url| {
                     let probed_no_qad = qad_probes.for_url(&url);
-                    build_custom_relay_config(url, hint, probed_no_qad)
+                    build_custom_relay_config(url, &effective_hint, probed_no_qad)
                 })
                 .collect();
             let relay_map = RelayMap::from_iter(relay_configs);
@@ -325,10 +310,9 @@ fn build_endpoint_builder(
         }
     }
 
-    if config.enable_mdns {
-        builder = builder
-            .address_lookup(MdnsAddressLookup::builder().service_name(NNDESK_MDNS_SERVICE_NAME));
-    }
+    // 局域网 mDNS 发现已移除：不再广播本机、也不扫描局域网设备；
+    // 所有连接经自建服务器协调，`config.enable_mdns` 仅保留作旧配置兼容字段。
+    let _ = config.enable_mdns;
 
     Ok(builder)
 }

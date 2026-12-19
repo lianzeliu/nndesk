@@ -886,6 +886,7 @@ async fn update_config_serializes_concurrent_versioned_writes_and_prevents_parti
         allow_same_account: Some(true),
         unattended_secret_b64: nndesk_infrastructure::PatchValue::Set(secret_b64),
         account_session_json: nndesk_infrastructure::PatchValue::Clear,
+        server_access_key: nndesk_infrastructure::PatchValue::Clear,
         preferred_virtual_display: nndesk_infrastructure::PatchValue::Clear,
         preferred_virtual_audio: nndesk_infrastructure::PatchValue::Clear,
         hardware_codec_enabled: Some(false),
@@ -1021,6 +1022,7 @@ async fn signed_in_cloud_sync_does_not_block_ipc_when_cloud_http_hangs() {
         allow_same_account: Some(true),
         unattended_secret_b64: nndesk_infrastructure::PatchValue::Clear,
         account_session_json: nndesk_infrastructure::PatchValue::Set(session_json.clone()),
+        server_access_key: nndesk_infrastructure::PatchValue::Unchanged,
         preferred_virtual_display: nndesk_infrastructure::PatchValue::Clear,
         preferred_virtual_audio: nndesk_infrastructure::PatchValue::Clear,
         hardware_codec_enabled: Some(false),
@@ -1343,6 +1345,7 @@ async fn uninstall_cleanup_resets_persisted_config_revision_so_reinstall_rev1_ad
             b"secret-before-uninstall",
         )),
         account_session_json: nndesk_infrastructure::PatchValue::Clear,
+        server_access_key: nndesk_infrastructure::PatchValue::Clear,
         preferred_virtual_display: nndesk_infrastructure::PatchValue::Clear,
         preferred_virtual_audio: nndesk_infrastructure::PatchValue::Clear,
         hardware_codec_enabled: Some(true),
@@ -1462,6 +1465,7 @@ async fn update_config_rejects_invalid_relay_policy_before_persisting_or_bumping
                 allow_same_account: Some(true),
                 unattended_secret_b64: nndesk_infrastructure::PatchValue::Clear,
                 account_session_json: nndesk_infrastructure::PatchValue::Clear,
+                server_access_key: nndesk_infrastructure::PatchValue::Clear,
                 preferred_virtual_display: nndesk_infrastructure::PatchValue::Clear,
                 preferred_virtual_audio: nndesk_infrastructure::PatchValue::Clear,
                 hardware_codec_enabled: Some(true),
@@ -1480,7 +1484,7 @@ async fn update_config_rejects_invalid_relay_policy_before_persisting_or_bumping
     assert_eq!(snap.config_revision, Some(0));
     assert_ne!(snap.host_name, "Should-Not-Persist");
     let persisted = host.settings_store().load().await.expect("load settings");
-    assert_eq!(persisted.relay_policy, RelayPolicy::DefaultN0);
+    assert_eq!(persisted.relay_policy, RelayPolicy::default());
     assert_ne!(persisted.device_name, "Should-Not-Persist");
 
     host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
@@ -1524,6 +1528,7 @@ async fn relay_policy_switch_acks_within_ipc_budget_without_blocking_on_old_endp
                 allow_same_account: Some(true),
                 unattended_secret_b64: nndesk_infrastructure::PatchValue::Clear,
                 account_session_json: nndesk_infrastructure::PatchValue::Clear,
+                server_access_key: nndesk_infrastructure::PatchValue::Clear,
                 preferred_virtual_display: nndesk_infrastructure::PatchValue::Clear,
                 preferred_virtual_audio: nndesk_infrastructure::PatchValue::Clear,
                 hardware_codec_enabled: Some(false),

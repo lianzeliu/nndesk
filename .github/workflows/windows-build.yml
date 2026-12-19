@@ -1,0 +1,123 @@
+name: NNDesk Windows Build (manual)
+
+# 手动触发的 Windows x86_64 构建：复用 release.yml 的 Windows 打包步骤，
+# 只产出安装包 artifact，不创建 Release、不影响现有 release 流程。
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    name: Build & Package (windows-x86_64)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      TARGET: x86_64-pc-windows-msvc
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version from Cargo.toml
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')"
+          if [[ -z "$VERSION" ]]; then
+            echo "failed to resolve workspace version from Cargo.toml" >&2
+            exit 1
+          fi
+          echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "version=$VERSION"
+
+      - name: Install pinned Inno Setup 6 on Windows
+        shell: pwsh
+        run: choco install innosetup --version=6.7.1 -y --no-progress
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          rustup toolchain install --no-self-update
+          rustup target add "$TARGET"
+          rustc -Vv
+          cargo -V
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-build-${{ env.TARGET }}
+
+      # 更新公钥可选：仓库变量未配置时构建照常进行，仅自动更新验签降级。
+      - name: Export compile-time updater public key (optional)
+        shell: bash
+        env:
+          UPDATE_PUBLIC_KEY_BASE64: ${{ vars.NNDESK_UPDATE_PUBLIC_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          KEY="$(printf '%s' "$UPDATE_PUBLIC_KEY_BASE64" | tr -d '\r\n ')"
+          if [[ -n "$KEY" ]]; then
+            echo "NNDESK_UPDATE_PUBLIC_KEY_BASE64=$KEY" >> "$GITHUB_ENV"
+          else
+            echo "NNDESK_UPDATE_PUBLIC_KEY_BASE64 not configured; building without updater key"
+          fi
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          cargo build --locked --release --target "$TARGET" -p nndesk-desktop -p nndesk-host
+
+      - name: Package and smoke-test Windows Inno Setup installer
+        shell: pwsh
+        env:
+          VDD_DRIVER_URL: ${{ vars.NNDESK_VDD_DRIVER_URL }}
+          VDD_DRIVER_SHA256: ${{ vars.NNDESK_VDD_DRIVER_SHA256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $packageArgs = @(
+            '-NoProfile',
+            '-File', 'scripts/package-windows-installer.ps1',
+            '-Version', $env:RELEASE_VERSION,
+            '-Target', $env:TARGET,
+            '-OutputDirectory', 'dist'
+          )
+
+          $hasUrl = -not [string]::IsNullOrWhiteSpace($env:VDD_DRIVER_URL)
+          $hasSha = -not [string]::IsNullOrWhiteSpace($env:VDD_DRIVER_SHA256)
+          if ($hasUrl -xor $hasSha) {
+            throw 'NNDESK_VDD_DRIVER_URL and NNDESK_VDD_DRIVER_SHA256 must both be configured together so external drivers are always SHA-256 verified.'
+          }
+          if ($hasUrl -and $hasSha) {
+            $driverUrl = $env:VDD_DRIVER_URL.Trim()
+            if (-not $driverUrl.StartsWith('https://', [StringComparison]::OrdinalIgnoreCase)) {
+              throw "NNDESK_VDD_DRIVER_URL must use HTTPS: $driverUrl"
+            }
+            $driverZip = Join-Path $env:RUNNER_TEMP 'mttvdd-driver.zip'
+            $driverExtractDir = Join-Path $env:RUNNER_TEMP 'mttvdd-driver'
+            Invoke-WebRequest -Uri $driverUrl -OutFile $driverZip
+            $actualSha = (Get-FileHash -LiteralPath $driverZip -Algorithm SHA256).Hash.ToLowerInvariant()
+            $expectedSha = $env:VDD_DRIVER_SHA256.Trim().ToLowerInvariant()
+            if ($actualSha -ne $expectedSha) {
+              throw "Pinned VDD driver archive SHA-256 mismatch: expected=$expectedSha, actual=$actualSha"
+            }
+            if (Test-Path -LiteralPath $driverExtractDir) {
+              Remove-Item -LiteralPath $driverExtractDir -Recurse -Force
+            }
+            Expand-Archive -LiteralPath $driverZip -DestinationPath $driverExtractDir -Force
+            $packageArgs += @('-DriverSourceDir', $driverExtractDir)
+          }
+
+          pwsh @packageArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pwsh -NoProfile -File scripts/smoke-windows-installer.ps1 `
+            -Installer "dist/nnDesk-v$env:RELEASE_VERSION-windows-x86_64-setup.exe" `
+            -ExpectedVersion $env:RELEASE_VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64-setup
+          path: dist/*
+          if-no-files-found: error

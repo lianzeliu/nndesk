@@ -22,7 +22,7 @@ use nndesk_application::{
     clean_peer_display_name_for_os,
     ports::{
         storage::{SecretVault, SettingsStore},
-        transport::{LanDiscovery, PeerTransport, TransportEndpoint},
+        transport::{PeerTransport, TransportEndpoint},
     },
 };
 use nndesk_domain::SessionId;
@@ -929,22 +929,37 @@ async fn apply_config_patch_inner(
     }
     drop(_session_op_guard);
 
+    // 服务器访问密钥：运行时注入 API 客户端与中继 auth_token（桌面端每次保存偏好都会重推）。
+    match &patch.server_access_key {
+        nndesk_infrastructure::PatchValue::Unchanged => {}
+        nndesk_infrastructure::PatchValue::Clear => {
+            if let Some(ref mgr) = host.cloud_sync {
+                mgr.set_server_access_key(None);
+            }
+            let endpoint = Arc::clone(&host.endpoint);
+            tokio::spawn(async move {
+                let _ = endpoint.set_relay_auth_token(None).await;
+            });
+        }
+        nndesk_infrastructure::PatchValue::Set(key) => {
+            if let Some(ref mgr) = host.cloud_sync {
+                mgr.set_server_access_key(Some(key));
+            }
+            let endpoint = Arc::clone(&host.endpoint);
+            let token = Some(key.clone()).filter(|value| !value.trim().is_empty());
+            tokio::spawn(async move {
+                let _ = endpoint.set_relay_auth_token(token).await;
+            });
+        }
+    }
+
     let relay_rebind_needed = !host.loopback_only
         && (relay_policy_changed
             || session_changed
             || (relay_patch_present && host.endpoint.relay_policy() != settings.relay_policy));
 
-    if !host.loopback_only
-        && lan_patch_present
-        && let Some(ref mdns) = host.lan_discovery
-    {
-        let _ = if settings.enable_lan_discovery {
-            mdns.start_advertising(&settings.device_name, current_device_os())
-                .await
-        } else {
-            mdns.stop_advertising().await
-        };
-    }
+    // 局域网 mDNS 发现已移除：不再广播本机，lan_patch_present 仅保留设置落盘语义。
+    let _ = lan_patch_present;
 
     // 修订已在 Step 2 与偏好原子落盘并提交内存，先完成事务修订确认再异步派发中继热切换与云端同步，
     // 绝不让 `apply_relay_policy_with_hint` 内长达数秒的旧端点 `close()` 或远端 HTTP 阻塞 2s IPC 返回。

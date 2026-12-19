@@ -1,203 +1,7 @@
-//! 远程协助右卡`局域网附近设备 (mDNS)`与分享口令智能解析、多字节安全的票据/PIN 格式化辅助函数。
+//! 分享口令智能解析与多字节安全的票据/PIN/自定义 ID 格式化辅助函数。
+//! 局域网 mDNS 发现卡片已移除：所有连接经自建服务器协调。
 //!
 //! @author kongweiguang
-
-use gpui_kit::{
-    AnyElement, Context, FontWeight, SharedString,
-    assets::IconName,
-    component::{Sizable as _, button::Button},
-    div,
-    prelude::*,
-    px,
-};
-use nndesk_domain::{AccessMode, DeviceOs};
-
-use crate::{
-    bridge::SessionLaunchRequest,
-    console::{MainConsoleView, NoticeKind},
-    theme::{
-        ThemeTokens,
-        ui_surface::{empty_state, os_badge, panel_card, soft_tag, status_dot},
-    },
-};
-
-/// 渲染右卡`局域网附近设备 (mDNS)`：与左卡本机凭证 50% / 50% 并排对称，展示在线绿点、OS 徽标与一键连接。
-pub fn render_lan_discovery_card(
-    view: &MainConsoleView,
-    theme: ThemeTokens,
-    cx: &mut Context<MainConsoleView>,
-) -> AnyElement {
-    let peer_count = view.lan_peers.len();
-    let mut card = panel_card(theme)
-        .flex_1()
-        .min_w(px(280.0))
-        .bg(if theme.is_dark() {
-            theme.surface
-        } else {
-            theme.surface_subtle
-        })
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .text_size(theme.text_body)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child("局域网附近设备 (mDNS)"),
-                        )
-                        .when(peer_count > 0, |row| {
-                            row.child(soft_tag(theme, format!("{peer_count} 台在线")))
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(theme.text_xs)
-                        .text_color(theme.subtle)
-                        .child("同网段直连"),
-                ),
-        );
-
-    if view.lan_peers.is_empty() {
-        card = card.child(
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .py(px(16.0))
-                .child(empty_state(
-                    theme,
-                    IconName::Wifi,
-                    "当前局域网暂未发现其他设备",
-                    Some(SharedString::from(
-                        "同一子网内开启 mDNS 的 nnDesk 设备将自动显示于此，支持零延迟直连",
-                    )),
-                )),
-        );
-    } else {
-        let mut list = div().flex().flex_col();
-        for (idx, peer) in view.lan_peers.iter().enumerate() {
-            let is_last = idx + 1 == view.lan_peers.len();
-            let addr_summary = preferred_lan_address_label(&peer.addresses);
-            let os_label = match peer.os {
-                DeviceOs::Windows => "Windows",
-                DeviceOs::MacOs => "macOS",
-                DeviceOs::Linux => "Linux",
-                DeviceOs::Unknown => "未知系统",
-            };
-            let endpoint_str = peer.endpoint_id.as_str().to_owned();
-            let target_ticket = nndesk_application::ShareTicket {
-                address: nndesk_application::ports::transport::PeerAddress {
-                    endpoint_id: peer.endpoint_id.clone(),
-                    relay_url: None,
-                    direct_addrs: peer.addresses.clone(),
-                },
-                device_name: Some(peer.device_name.clone()),
-                os: Some(peer.os),
-            }
-            .encode()
-            .unwrap_or_else(|_| endpoint_str.clone());
-            let peer_name = peer.device_name.clone();
-            let stable_id = SharedString::from(format!("lan-peer-{}", peer.endpoint_id));
-
-            list =
-                list.child(
-                    div()
-                        .id(stable_id)
-                        .py(px(9.0))
-                        .when(!is_last, |row| row.border_b_1().border_color(theme.border))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .flex()
-                                .items_center()
-                                .gap(px(9.0))
-                                .child(status_dot(theme, true))
-                                .child(os_badge(theme, peer.os, true))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(1.0))
-                                        .child(
-                                            div()
-                                                .text_size(theme.text_sm)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.foreground)
-                                                .truncate()
-                                                .child(peer.device_name.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(theme.text_xs)
-                                                .text_color(theme.muted)
-                                                .truncate()
-                                                .child(format!("{os_label} · {addr_summary}")),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .flex_shrink_0()
-                                .gap(px(6.0))
-                                .child(soft_tag(theme, "LAN 直连"))
-                                .child(
-                                    Button::new(SharedString::from(format!(
-                                        "lan-connect-{}",
-                                        peer.endpoint_id
-                                    )))
-                                    .xsmall()
-                                    .label("连接")
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        let req = SessionLaunchRequest {
-                                            device_id: None,
-                                            target_input: target_ticket.clone(),
-                                            credential: None,
-                                            access_mode: AccessMode::FullControl,
-                                            profile: view.settings_draft.default_profile.clone(),
-                                            preferred_display_id: None,
-                                        };
-                                        match view.bridge.open_session(req) {
-                                            Ok(()) => {
-                                                view.record_recent_assist_target(&target_ticket);
-                                                view.show_notice(
-                                                    NoticeKind::Success,
-                                                    format!("正在通过局域网直连 {peer_name}…"),
-                                                    cx,
-                                                );
-                                            }
-                                            Err(err) => {
-                                                view.show_notice(NoticeKind::Error, err, cx)
-                                            }
-                                        }
-                                    })),
-                                ),
-                        ),
-                );
-        }
-        card = card.child(list);
-    }
-
-    card.into_any_element()
-}
 
 /// 智能解析粘贴的远程协助文本（支持 `nnd1:...` 票据、EndpointId 或带验证码的完整分享口令）。
 ///
@@ -231,6 +35,23 @@ pub fn parse_assist_share_input(raw: &str) -> (String, Option<String>) {
     }
 
     (trimmed.to_owned(), None)
+}
+
+/// 判断输入是否为自定义 ID（alias）：1-20 位字母数字与 `-`/`_`、首位非 0，
+/// 且不是 `nnd1:` 票据或约 52 位裸 EndpointId。纯 6 位数字也算 alias 候选（单 token 时优先解析）。
+pub fn is_custom_alias_like(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with("nnd1:") || trimmed.len() > 20 {
+        return false;
+    }
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_alphanumeric() && first != '0' => {}
+        _ => return false,
+    }
+    trimmed
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
 }
 
 /// 判断字符是否属于 `nnd1:...` 分享票据有效载荷字符集。
@@ -300,11 +121,14 @@ fn extract_target_without_pin(text: &str) -> Option<String> {
             )
     })
     .find(|tok| {
-        tok.len() >= 10
+        (tok.len() >= 10
             && tok
                 .chars()
                 .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
-            && tok.chars().any(|ch| ch.is_ascii_digit())
+            && tok.chars().any(|ch| ch.is_ascii_digit()))
+            || (is_custom_alias_like(tok)
+                && !tok.eq_ignore_ascii_case("pin")
+                && !(tok.len() == 6 && tok.chars().all(|ch| ch.is_ascii_digit())))
     })
     .map(str::to_owned)
 }

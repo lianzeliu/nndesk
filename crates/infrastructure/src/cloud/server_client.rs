@@ -4,7 +4,10 @@
 //!
 //! @author kongweiguang
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Arc, RwLock},
+    time::{Duration, Instant},
+};
 
 use nndesk_domain::DeviceOs;
 use reqwest::{
@@ -191,6 +194,9 @@ pub struct ServerMeResponse {
 pub struct ServerDeviceView {
     pub endpoint_id: String,
     pub name: String,
+    /// 全局唯一自定义 ID（旧服务器不返回时为 `None`）。
+    #[serde(default)]
+    pub alias: Option<String>,
     pub os: String,
     #[serde(default)]
     pub role: Option<String>,
@@ -253,6 +259,38 @@ pub struct PatchDeviceRequest {
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub favorite: Option<bool>,
+    /// 自定义 ID：`Some(Some(alias))` 设置，`Some(None)` 清除，`None` 不修改。
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_double_option"
+    )]
+    pub alias: Option<Option<String>>,
+}
+
+/// 序列化三态可选字段：外层 `Some` 时内层 `None` 输出 JSON `null` 以便服务端清除。
+fn serialize_double_option<S>(
+    value: &Option<Option<String>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match value {
+        Some(inner) => serializer.serialize_some(inner),
+        None => serializer.serialize_none(),
+    }
+}
+
+/// `GET /api/v1/resolve/{alias}` 响应体：自定义 ID 解析结果（不含直连地址，防地址泄露）。
+#[derive(Clone, Debug, Deserialize)]
+pub struct ResolveAliasResponse {
+    pub endpoint_id: String,
+    pub name: String,
+    pub os: String,
+    pub online: bool,
+    pub relay_url: Option<String>,
+    pub alias: String,
 }
 
 #[derive(Serialize)]
@@ -279,6 +317,8 @@ struct ApiErrorDetail {
 #[derive(Clone)]
 pub struct ServerApiClient {
     http: Client,
+    /// 服务器访问密钥（共享状态，设置页保存后热更新）；为空时请求不带 `X-Access-Key` 头。
+    access_key: Arc<RwLock<Option<String>>>,
 }
 
 impl ServerApiClient {
@@ -290,7 +330,26 @@ impl ServerApiClient {
             .timeout(DEFAULT_HTTP_TIMEOUT)
             .build()
             .map_err(|err| format!("初始化 HTTP 客户端失败：{err}"))?;
-        Ok(Self { http })
+        Ok(Self {
+            http,
+            access_key: Arc::new(RwLock::new(None)),
+        })
+    }
+
+    /// 热更新服务器访问密钥：空白折叠为 `None`（不发送 `X-Access-Key` 头）。
+    pub fn set_access_key(&self, key: Option<&str>) {
+        let normalized = key
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        if let Ok(mut guard) = self.access_key.write() {
+            *guard = normalized;
+        }
+    }
+
+    /// 读取当前访问密钥快照（仅供请求组装，不落日志）。
+    fn access_key_snapshot(&self) -> Option<String> {
+        self.access_key.read().ok().and_then(|guard| guard.clone())
     }
 
     /// 规范化并校验服务器基础 URL（仅允许 `http://` 或 `https://`，自动剥离尾部斜杠）。
@@ -455,6 +514,38 @@ impl ServerApiClient {
         .await
     }
 
+    /// 调用 `GET /api/v1/resolve/{alias}` 按自定义 ID 解析目标设备（无需登录，带访问密钥头）。
+    ///
+    /// 错误文案按状态码区分：404 自定义 ID 不存在、401/403 访问密钥错误、其余透传服务端中文错误；
+    /// 网络层失败在 `send_json` 中统一报「无法连接自建服务器」。
+    pub async fn resolve_alias(
+        &self,
+        server_url: &str,
+        alias: &str,
+    ) -> Result<ResolveAliasResponse, String> {
+        let base = Self::normalize_base_url(server_url)?;
+        let alias = alias.trim();
+        self.send_json::<(), _>(
+            Method::GET,
+            &format!("{base}/api/v1/resolve/{alias}"),
+            None,
+            None,
+        )
+        .await
+        .map_err(|err| {
+            if err.contains("HTTP 404") || err.contains("not_found") {
+                format!("自定义 ID「{alias}」不存在，请确认输入或让对端先设置自定义 ID")
+            } else if err.contains("HTTP 401")
+                || err.contains("HTTP 403")
+                || err.contains("access_key")
+            {
+                "服务器访问密钥错误，请在「设置 → 网络」核对访问密钥".to_owned()
+            } else {
+                err
+            }
+        })
+    }
+
     /// 调用 `DELETE /api/v1/devices/{endpoint_id}` 从当前账号解绑并删除指定设备。
     pub async fn delete_device(
         &self,
@@ -487,6 +578,9 @@ impl ServerApiClient {
         R: for<'de> Deserialize<'de>,
     {
         let mut req = self.http.request(method, url);
+        if let Some(key) = self.access_key_snapshot() {
+            req = req.header("X-Access-Key", key);
+        }
         if let Some(token) = bearer_token {
             req = req.header(AUTHORIZATION, format!("Bearer {token}"));
         }

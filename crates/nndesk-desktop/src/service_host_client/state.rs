@@ -291,6 +291,7 @@ fn merge_config_patch(base: &mut HostServiceConfigPatch, patch: HostServiceConfi
         allow_same_account,
         unattended_secret_b64,
         account_session_json,
+        server_access_key,
         preferred_virtual_display,
         preferred_virtual_audio,
         hardware_codec_enabled,
@@ -323,6 +324,10 @@ fn merge_config_patch(base: &mut HostServiceConfigPatch, patch: HostServiceConfi
         normalize_secret_patch(unattended_secret_b64),
     );
     merge_patch_value(&mut base.account_session_json, account_session_json);
+    merge_patch_value(
+        &mut base.server_access_key,
+        normalize_secret_patch(server_access_key),
+    );
     merge_patch_value(
         &mut base.preferred_virtual_display,
         preferred_virtual_display,
@@ -357,6 +362,7 @@ pub(super) fn observable_config_matches(
             || desired.allow_same_account.is_some()
             || !desired.unattended_secret_b64.is_unchanged()
             || !desired.account_session_json.is_unchanged()
+            || !desired.server_access_key.is_unchanged()
             || !desired.preferred_virtual_display.is_unchanged()
             || !desired.preferred_virtual_audio.is_unchanged()
             || desired.keep_virtual_displays_on_disconnect.is_some())

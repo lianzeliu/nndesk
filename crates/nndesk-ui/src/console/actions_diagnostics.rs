@@ -86,9 +86,6 @@ impl MainConsoleView {
         } else if !self.account_snapshot.server_url.trim().is_empty() {
             endpoints.push(self.account_snapshot.server_url.trim().to_owned());
         }
-        if let Some(ref relay) = self.probed_relay_url {
-            endpoints.push(relay.clone());
-        }
         if let Some(ref relay) = self.account_snapshot.advertised_relay_url {
             endpoints.push(relay.clone());
         }

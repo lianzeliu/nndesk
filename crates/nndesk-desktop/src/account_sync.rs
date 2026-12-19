@@ -16,7 +16,7 @@ pub(crate) use trust::strip_dynamic_same_account_trusted_peers;
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, OnceLock, Weak,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -136,8 +136,6 @@ pub struct AccountSyncManager {
     /// 串行化 `base_policy` / `allow_same_account` 更新与向 `host_orchestrator` 发布有效策略，
     /// 避免并发云端同步与本地开关竞态导致已关闭的 `allow_incoming` 被旧策略覆盖。
     pub(crate) policy_apply_lock: Mutex<()>,
-    pub(crate) settings_save_lock: OnceLock<Arc<AsyncMutex<()>>>,
-    pub(crate) runtime_weak: OnceLock<Weak<crate::runtime::DesktopRuntime>>,
     pub(crate) heartbeat_cancel: AsyncMutex<Option<CancellationToken>>,
     /// 单调递增的登录会话代次；仅在 `session_op_lock` 保护下切换会话或清理时推进，
     /// 防止旧登录/心跳/预检任务收到的延迟 `401 unauthorized` 误清空更新的登录态。
@@ -182,22 +180,10 @@ impl AccountSyncManager {
             device_name: Mutex::new(clean_name),
             sync_lock: AsyncMutex::new(()),
             policy_apply_lock: Mutex::new(()),
-            settings_save_lock: OnceLock::new(),
-            runtime_weak: OnceLock::new(),
             heartbeat_cancel: AsyncMutex::new(None),
             session_generation: AtomicU64::new(0),
             session_op_lock: AsyncMutex::new(()),
         }))
-    }
-
-    /// 注入桌面端设置持久化串行锁，保证后台中继自动切换与用户设置保存队列互斥不丢修订。
-    pub fn attach_settings_save_lock(&self, lock: Arc<AsyncMutex<()>>) {
-        let _ = self.settings_save_lock.set(lock);
-    }
-
-    /// 注入所属 `DesktopRuntime` 弱引用，供后台自动切换中继时在持 `settings_save_lock` 期间先排空待落盘 GUI 设置队列。
-    pub fn attach_desktop_runtime(&self, runtime: &Arc<crate::runtime::DesktopRuntime>) {
-        let _ = self.runtime_weak.set(Arc::downgrade(runtime));
     }
 
     /// 启动时从 `EncryptedSecretVault` 静默恢复已保存的账号会话，刷新健康检查 QAD 提示并启动 30s 心跳。
@@ -348,10 +334,69 @@ impl AccountSyncManager {
                     relay_quic_port: qad_port
                         .or(sess.relay_quic_port)
                         .or(guard.discovered_relay.relay_quic_port),
+                    synced_endpoint_ids: guard
+                        .synced_endpoints
+                        .iter()
+                        .map(|ep| ep.as_str().to_owned())
+                        .collect(),
                 }
             }
             None => AccountSessionSnapshot::default(),
         }
+    }
+
+    /// 热更新服务器访问密钥：后续所有 API 请求带 `X-Access-Key` 头（为空则不带）。
+    pub fn set_server_access_key(&self, key: Option<&str>) {
+        self.api.set_access_key(key);
+    }
+
+    /// 按自定义 ID 向自建服务器解析对端（无需登录）；服务器地址优先当前会话，其次调用方偏好值。
+    pub async fn resolve_custom_id(
+        &self,
+        preferred_server_url: &str,
+        alias: &str,
+    ) -> Result<crate::server_client::ResolveAliasResponse, String> {
+        let server_url = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .session
+                .as_ref()
+                .map(|sess| sess.server_url.clone())
+                .unwrap_or_else(|| preferred_server_url.trim().to_owned())
+        };
+        let server_url = if server_url.is_empty() {
+            nndesk_application::ports::transport::DEFAULT_SERVER_URL.to_owned()
+        } else {
+            server_url
+        };
+        self.api.resolve_alias(&server_url, alias).await
+    }
+
+    /// 设置本机自定义 ID：登录状态下 PATCH 本机设备 alias；未登录明确报错，服务端错误原样透传中文。
+    pub async fn set_custom_alias(&self, alias: &str) -> Result<(), String> {
+        let alias = alias.trim();
+        let Some(sess) = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session
+            .clone()
+        else {
+            return Err("请先登录自建服务器账号后再设置自定义 ID".to_owned());
+        };
+        let endpoint_id = self.endpoint.local_endpoint_id();
+        let req = PatchDeviceRequest {
+            alias: Some(if alias.is_empty() {
+                None
+            } else {
+                Some(alias.to_owned())
+            }),
+            ..Default::default()
+        };
+        self.api
+            .patch_device(&sess.server_url, &sess.token, endpoint_id.as_str(), &req)
+            .await
+            .map(|_| ())
     }
 
     /// 按对端 `EndpointId` 查询云端最新同步的直连地址与中继 URL 提示，辅助 P2P 一键建链。
@@ -647,6 +692,7 @@ impl AccountSyncManager {
             let req = PatchDeviceRequest {
                 name: filtered_name,
                 favorite,
+                ..Default::default()
             };
             if let Err(err) = api
                 .patch_device(&sess.server_url, &sess.token, &endpoint_id, &req)

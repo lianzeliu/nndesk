@@ -73,6 +73,10 @@ pub struct IrohTransportEndpoint {
 impl IrohTransportEndpoint {
     /// 按给定配置绑定本地 Iroh QUIC 端点；支持持久 Ed25519 私钥或临时密钥启动。
     pub async fn bind(mut config: EndpointConfig) -> Result<Self, AppError> {
+        // 访问密钥统一收敛到 hint.auth_token，后续热切换以 hint 为唯一事实来源。
+        if config.custom_relay_hint.auth_token.is_none() {
+            config.custom_relay_hint.auth_token = config.relay_auth_token.clone();
+        }
         config.custom_relay_hint.resolve_stun_host().await;
         let validated_mode = validate_relay_policy(&config.relay_policy)?;
         let secret_key = match config.secret_key {
@@ -91,7 +95,7 @@ impl IrohTransportEndpoint {
         info!(
             endpoint_id = %local_id.short_label(),
             relay_policy = ?config.relay_policy,
-            mdns = config.enable_mdns,
+            mdns = false,
             stun_topology = probe.topology.as_code(),
             "NNDesk Iroh 传输端点已启动"
         );
@@ -185,11 +189,38 @@ impl IrohTransportEndpoint {
         self.force_relay.load(Ordering::Acquire)
     }
 
+    /// 热更新服务器访问密钥（iroh relay `auth_token`）；`None` 表示清除密钥并重绑中继。
+    pub async fn set_relay_auth_token(&self, token: Option<String>) -> Result<(), AppError> {
+        let (policy, hint) = {
+            let guard = self
+                .state
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (guard.relay_policy.clone(), guard.relay_hint.clone())
+        };
+        let normalized = token
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty());
+        self.apply_relay_policy_inner(policy, hint, Some(normalized))
+            .await
+    }
+
     /// 热更新中继策略并应用自定义 QAD 端口与服务器证书固定提示，保持本机 `EndpointIdentity` 严格不变。
     pub async fn apply_relay_policy_with_hint(
         &self,
         policy: RelayPolicy,
         hint: CustomRelayHint,
+    ) -> Result<(), AppError> {
+        self.apply_relay_policy_inner(policy, hint, None).await
+    }
+
+    /// 中继热切换实现：`token_override` 为 `Some` 时强制覆盖/清除访问密钥；
+    /// 为 `None` 时保留当前密钥，避免健康提示刷新把已保存密钥冲掉。
+    async fn apply_relay_policy_inner(
+        &self,
+        policy: RelayPolicy,
+        hint: CustomRelayHint,
+        token_override: Option<Option<String>>,
     ) -> Result<(), AppError> {
         let validated_mode = validate_relay_policy(&policy)?;
         let _swap_guard = self.policy_swap_lock.lock().await;
@@ -209,6 +240,19 @@ impl IrohTransportEndpoint {
             // QAD 与固定证书只属于自定义中继；STUN 发现站点与中继策略解耦，必须继续生效。
             effective_hint.clear_relay_scoped();
         }
+        match token_override {
+            Some(token) => effective_hint.auth_token = token,
+            None if effective_hint.auth_token.is_none() => {
+                effective_hint.auth_token = self
+                    .state
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .relay_hint
+                    .auth_token
+                    .clone();
+            }
+            None => {}
+        }
         effective_hint.resolve_stun_host().await;
 
         {
@@ -223,6 +267,7 @@ impl IrohTransportEndpoint {
 
         let mut next_config = self.config.clone();
         next_config.relay_policy = policy.clone();
+        next_config.relay_auth_token = effective_hint.auth_token.clone();
         next_config.custom_relay_hint = effective_hint.clone();
         let (new_endpoint, new_probe) = bind_raw_endpoint(
             &self.secret_key,

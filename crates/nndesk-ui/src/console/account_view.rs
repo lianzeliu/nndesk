@@ -1,5 +1,5 @@
 //! 账号与设备同步视图：支持自建 `nndesk-server` 内联地址编辑、非阻塞登录/注册、设备立即同步与退出登录，
-//! 未登录时明示“不登录也可纯局域网 / P2P 票据直接使用 nnDesk”，并提供本机节点 ID 快捷复制。
+//! 未登录时明示“不登录也可用自定义 ID / 票据直接连接”，并提供本机节点 ID 快捷复制。
 //!
 //! @author kongweiguang
 
@@ -20,8 +20,7 @@ use gpui_kit::{
 
 use crate::{
     console::{
-        AccountBusyState, ConsoleNav, MainConsoleView, NoticeKind,
-        actions::relay_policy_matches_url, settings_view::SettingsTab,
+        AccountBusyState, ConsoleNav, MainConsoleView, NoticeKind, settings_view::SettingsTab,
     },
     theme::{
         ThemeTokens,
@@ -69,7 +68,7 @@ pub fn render(
                     div()
                         .text_size(theme.text_sm)
                         .text_color(theme.muted)
-                        .child("登录自建 nnDesk 服务器以跨设备同步设备簿；不登录也可纯局域网 / P2P 票据直接使用。"),
+                        .child("登录自建 nnDesk 服务器以跨设备同步设备簿；不登录也可用自定义 ID 或票据直接连接。"),
                 ),
         )
         .child(body)
@@ -218,7 +217,7 @@ fn render_signed_out_card(
                             div()
                                 .text_size(theme.text_xs)
                                 .text_color(theme.subtle)
-                                .child("不登录也可纯局域网 / P2P 票据使用"),
+                                .child("不登录也可用自定义 ID / 票据连接"),
                         ),
                 ),
         )
@@ -235,7 +234,6 @@ fn render_signed_in_card(
     let busy = view.account_busy.is_busy();
     let syncing = view.account_busy == AccountBusyState::Syncing;
     let signing_out = view.account_busy == AccountBusyState::SigningOut;
-    let relay_busy = view.relay_switch_busy;
     let username = account
         .username
         .clone()
@@ -245,16 +243,6 @@ fn render_signed_in_card(
         Some(ts) => format!("{} · 最近同步 {}", account.sync_summary, ts),
         None => account.sync_summary.clone(),
     };
-    let advertised_relay = account
-        .advertised_relay_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(str::to_owned);
-    let relay_quic_port = account.relay_quic_port;
-    let relay_active = advertised_relay
-        .as_deref()
-        .is_some_and(|url| relay_policy_matches_url(&view.settings_draft.relay_policy, url));
 
     panel_card(theme)
         .bg(theme.surface)
@@ -410,113 +398,6 @@ fn render_signed_in_card(
                             .detach();
                         })),
                 ),
-        )
-        .when_some(advertised_relay, |card, relay_url| {
-            card.child(render_advertised_relay_banner(
-                relay_url,
-                relay_quic_port,
-                relay_active,
-                relay_busy,
-                theme,
-                cx,
-            ))
-        })
-        .into_any_element()
-}
-
-/// 渲染已登录账号卡内的自建中继状态条：已启用时给出柔和成功确认，未启用时提供一键切换按钮。
-fn render_advertised_relay_banner(
-    relay_url: String,
-    relay_quic_port: Option<u16>,
-    relay_active: bool,
-    relay_busy: bool,
-    theme: ThemeTokens,
-    cx: &mut Context<MainConsoleView>,
-) -> AnyElement {
-    if relay_active {
-        let message = match relay_quic_port {
-            Some(port) => format!("已启用自建中继（UDP {port} P2P 打洞就绪）"),
-            None => format!("已启用自建中继（{relay_url}）"),
-        };
-        return div()
-            .mt(px(2.0))
-            .px(px(10.0))
-            .py(px(8.0))
-            .rounded(theme.radius_ctrl)
-            .border_1()
-            .border_color(theme.border)
-            .bg(if theme.is_dark() {
-                theme.surface_subtle
-            } else {
-                theme.background
-            })
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(status_dot(theme, true))
-            .child(
-                div()
-                    .text_size(theme.text_xs)
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(theme.success_text)
-                    .child(message),
-            )
-            .into_any_element();
-    }
-
-    let relay_for_click = relay_url.clone();
-    let detail = match relay_quic_port {
-        Some(port) => format!("{relay_url}（UDP {port}）"),
-        None => relay_url,
-    };
-
-    div()
-        .mt(px(2.0))
-        .px(px(12.0))
-        .py(px(9.0))
-        .rounded(theme.radius_ctrl)
-        .border_1()
-        .border_color(theme.accent)
-        .bg(theme.accent_soft)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(10.0))
-        .child(
-            div()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(theme.text_xs)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child("检测到服务器内置自建中继，当前尚未启用"),
-                )
-                .child(
-                    div()
-                        .font_family(ThemeTokens::mono_font_family())
-                        .text_size(px(11.0))
-                        .text_color(theme.muted)
-                        .truncate()
-                        .child(detail),
-                ),
-        )
-        .child(
-            Button::new("account-switch-custom-relay")
-                .primary()
-                .xsmall()
-                .disabled(relay_busy)
-                .label(if relay_busy {
-                    "切换中…"
-                } else {
-                    "一键切换自建中继"
-                })
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.apply_custom_relay_async(relay_for_click.clone(), window, cx);
-                })),
         )
         .into_any_element()
 }

@@ -245,6 +245,9 @@ pub struct HostServiceConfigPatch {
     /// 三态：`Unchanged` 省略字段；`Clear` 显式 `null` 清空无人值守密码；`Set(b64)` 更新挑战密钥。
     #[serde(default, skip_serializing_if = "PatchValue::is_unchanged")]
     pub unattended_secret_b64: PatchValue<String>,
+    /// 三态：`Unchanged` 省略字段；`Clear` 显式 `null` 清除服务器访问密钥；`Set(key)` 更新密钥。
+    #[serde(default, skip_serializing_if = "PatchValue::is_unchanged")]
+    pub server_access_key: PatchValue<String>,
     /// 三态：`Unchanged` 省略字段；`Clear` 显式 `null` 清空云端会话；`Set(json)` 更新会话。
     #[serde(default, skip_serializing_if = "PatchValue::is_unchanged")]
     pub account_session_json: PatchValue<String>,

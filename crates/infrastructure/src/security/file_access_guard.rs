@@ -1,16 +1,14 @@
 //! 被控端文件访问安全边界验证器（P0-6 根因治本）。
 //!
 //! 安全红线：
-//! 1. **绝对黑名单（任何会话与白名单均不可绕过）**：拉黑 NNDesk 自身全部 `DataDirLayout` 数据/配置/密钥/日志目录
-//!    （含 `vault.toml`/`vault.key`/`devices.sqlite` 所在目录、`~/.nndesk*`、`%ProgramData%\nnDesk`）以及操作系统
-//!    敏感目录（Windows `C:\Windows`、`WindowsApps`、`System Volume Information`、`systemprofile`；
-//!    Unix/macOS `/etc`、`/private/etc`、`/System`、`/var/db`、`/proc`、`/sys`、`/dev`）；
+//! 1. **绝对黑名单（任何会话与白名单均不可绕过）**：仅拉黑 NNDesk 自身全部 `DataDirLayout` 数据/配置/密钥/日志目录
+//!    （含 `vault.toml`/`vault.key`/`devices.sqlite` 所在目录、`~/.nndesk*`、`%ProgramData%\nnDesk`）；
+//!    其余文件系统（含系统目录与全部盘符）均可访问，机主已明确要求文件传输全盘可达；
 //! 2. **防符号链接/目录联接越界**：读与列目录直接 `fs::canonicalize`，写入时沿最近已存在祖先做
 //!    `fs::canonicalize` 并逐段校验仅含 `Component::Normal`（若目标已存在则直接规范化目标本身），杜绝
 //!    通过用户目录内符号链接逃逸读写 `vault` 或系统文件；
-//! 3. **`SYSTEM` 服务边界收敛**：Windows `nndesk-host`（`NT AUTHORITY\SYSTEM`）强制将允许范围收敛至
-//!    当前活动控制台登录用户 Profile 目录及公共目录（或剪贴板显式 `RemoteFilesOffered` 白名单），未解析到
-//!    登录用户时默认拒绝一切常规访问；
+//! 3. **`SYSTEM` 服务模式不收敛**：Windows `nndesk-host`（`NT AUTHORITY\SYSTEM`）与桌面端一致，
+//!    `allowed_roots = None` 不限制根目录，文件浏览器列出全部盘符；仅 nnDesk 自身目录黑名单生效；
 //! 4. **会话信任分级**：区分 `TrustedOwner`（同账号 `TrustedPeerKey` / 无人值守自控）与 `AssistPin`
 //!    （临时 6 位 PIN 协助）；关闭「允许远程协助传输文件」时仅放行剪贴板显式 Offer 的非敏感文件下载。
 //!
@@ -110,41 +108,17 @@ impl HostFileAccessGuard {
     }
 
     /// 按当前宿主机真实运行环境构造默认安全边界验证器：
-    /// - 自动收集当前 `config_root`、全部已知 NNDesk 数据目录及操作系统敏感目录入黑名单；
-    /// - 当 `is_system_service == true` 时，自动采集当前活动控制台登录用户 Profile（与 `Public` 目录）作为唯一允许根集合；
-    ///   若在非 `SYSTEM` 普通用户进程中以 `--worker` 运行导致 `WTSQueryUserToken` 不可用，仅当 `dirs::home_dir()`
-    ///   不属于 `systemprofile` 等绝对黑名单时才安全收敛至该用户主目录，真实 `SYSTEM` 无登录用户时仍严格默认拒绝。
+    /// - 黑名单仅含当前 `config_root` 与全部已知 NNDesk 数据/配置目录（密钥与凭证所在）；
+    /// - 系统服务模式与桌面模式一致不收敛允许根（`allowed_roots = None`），全盘可访问。
     pub fn for_current_host(
         config_root: &Path,
-        is_system_service: bool,
+        _is_system_service: bool,
         session_trust: FileSessionTrust,
         allow_assist_file_transfer: bool,
     ) -> Self {
-        let forbidden_roots = collect_default_forbidden_roots(config_root);
-        let forbidden_keys = normalize_root_list(&forbidden_roots);
-        let allowed_roots = if is_system_service {
-            let mut roots = collect_system_service_allowed_roots();
-            if roots.is_empty()
-                && let Some(home) = dirs::home_dir()
-                && let Ok(canon) = fs::canonicalize(&home)
-            {
-                let key = canonical_compare_key(&canon);
-                let hits_forbidden = key.contains("/systemprofile/")
-                    || key.ends_with("/systemprofile")
-                    || forbidden_keys
-                        .iter()
-                        .any(|root| is_key_within_root(&key, root));
-                if !hits_forbidden {
-                    roots.push(canon);
-                }
-            }
-            Some(roots)
-        } else {
-            None
-        };
         Self::with_policy(HostFileAccessPolicy {
-            forbidden_roots,
-            allowed_roots,
+            forbidden_roots: collect_default_forbidden_roots(config_root),
+            allowed_roots: None,
             session_trust,
             allow_assist_file_transfer,
         })
@@ -318,7 +292,7 @@ impl HostFileAccessGuard {
         {
             return Err(InfraError::PermissionDenied {
                 action: "file_access",
-                reason: "目标路径位于 NNDesk 配置密钥区或系统敏感目录，已禁止访问".to_owned(),
+                reason: "目标路径位于 NNDesk 配置密钥区，已禁止访问".to_owned(),
             });
         }
 
@@ -342,14 +316,13 @@ impl HostFileAccessGuard {
             });
         }
 
-        // 4. Windows `SYSTEM` 服务边界收敛：必须位于当前活动控制台登录用户允许根目录内。
+        // 4. 显式允许根白名单（仅调用方主动配置时生效；默认构造为 None 不限制）。
         if let Some(allowed) = &self.allowed_keys
             && !allowed.iter().any(|root| is_key_within_root(&key, root))
         {
             return Err(InfraError::PermissionDenied {
                 action: "file_access",
-                reason: "系统服务态仅允许访问当前活动控制台用户目录或剪贴板显式分享的文件"
-                    .to_owned(),
+                reason: "目标路径不在允许访问的根目录范围内".to_owned(),
             });
         }
 
@@ -369,18 +342,15 @@ impl HostFileAccessGuard {
                     .any(|root| is_key_within_root(key, root)))
     }
 
-    /// 操作系统与其他配置根禁止访问，不受下载目录例外影响。
+    /// nnDesk 配置根禁止访问，不受下载目录例外影响。
     fn is_always_forbidden_key(&self, key: &str) -> bool {
-        if key.contains("/systemprofile/") || key.ends_with("/systemprofile") {
-            return true;
-        }
         self.forbidden_keys
             .iter()
             .any(|root| is_key_within_root(key, root))
     }
 }
 
-/// 收集默认绝对黑名单根目录：当前 `config_root`、NNDesk 已知配置根目录及平台系统敏感目录。
+/// 收集默认绝对黑名单根目录：仅当前 `config_root` 与 NNDesk 已知配置/数据目录（密钥凭证所在），系统目录不再拦截。
 pub fn collect_default_forbidden_roots(config_root: &Path) -> Vec<PathBuf> {
     let mut roots = vec![config_root.to_path_buf()];
     if let Ok(default_layout) = DataDirLayout::resolve_default() {
@@ -400,86 +370,8 @@ pub fn collect_default_forbidden_roots(config_root: &Path) -> Vec<PathBuf> {
         roots.push(local_data.join("nnDesk"));
     }
     #[cfg(windows)]
-    {
-        let sys_root = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let sys_drive = std::env::var_os("SystemDrive")
-            .map(|s| s.to_string_lossy().into_owned())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "C:".to_owned());
-        roots.push(sys_root);
-        roots.push(PathBuf::from(format!(
-            r"{sys_drive}\System Volume Information"
-        )));
-        roots.push(PathBuf::from(format!(r"{sys_drive}\Recovery")));
-        roots.push(PathBuf::from(format!(
-            r"{sys_drive}\Program Files\WindowsApps"
-        )));
-        if let Some(prog_data) = std::env::var_os("ProgramData") {
-            roots.push(PathBuf::from(prog_data).join("nnDesk"));
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        for sensitive in [
-            "/etc",
-            "/private/etc",
-            "/System",
-            "/var/db",
-            "/proc",
-            "/sys",
-            "/dev",
-            "/boot",
-        ] {
-            roots.push(PathBuf::from(sensitive));
-        }
+    if let Some(prog_data) = std::env::var_os("ProgramData") {
+        roots.push(PathBuf::from(prog_data).join("nnDesk"));
     }
     roots
-}
-
-/// 收集 Windows `SYSTEM` 服务态下当前活动控制台登录用户的允许根目录集合。
-/// 无活跃控制台登录用户时不盲目开放 `PUBLIC` 公共目录，收敛至空集合（由调用方按需叠加显式下载目录）。
-#[cfg(any(feature = "desktop", windows))]
-fn collect_system_service_allowed_roots() -> Vec<PathBuf> {
-    let mut allowed = Vec::new();
-    #[cfg(feature = "desktop")]
-    let has_active_console_user = if let Some(user_dirs) =
-        crate::platform::win_session::resolve_active_console_user_known_dirs()
-    {
-        if let Some(profile) = user_dirs.profile {
-            allowed.push(profile);
-            true
-        } else {
-            let mut found = false;
-            if let Some(desktop) = user_dirs.desktop {
-                allowed.push(desktop);
-                found = true;
-            }
-            if let Some(downloads) = user_dirs.downloads {
-                allowed.push(downloads);
-                found = true;
-            }
-            found
-        }
-    } else {
-        false
-    };
-    #[cfg(not(feature = "desktop"))]
-    let has_active_console_user = false;
-    #[cfg(windows)]
-    if has_active_console_user
-        && let Some(public_dir) = std::env::var_os("PUBLIC").map(PathBuf::from)
-    {
-        allowed.push(public_dir);
-    }
-    #[cfg(not(windows))]
-    let _ = has_active_console_user;
-    allowed
-}
-
-/// 非桌面且非 Windows 目标（如 Android/iOS 库裁剪构建）无 Windows `SYSTEM` 服务上下文，返回空允许集合。
-#[cfg(not(any(feature = "desktop", windows)))]
-fn collect_system_service_allowed_roots() -> Vec<PathBuf> {
-    Vec::new()
 }

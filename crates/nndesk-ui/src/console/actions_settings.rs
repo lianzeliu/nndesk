@@ -162,57 +162,6 @@ impl MainConsoleView {
         cx.notify();
     }
 
-    /// 非阻塞一键切换至自建私有中继：在后台线程调用桥接并同步刷新设置草稿与自定义中继输入框。
-    pub(crate) fn apply_custom_relay_async(
-        &mut self,
-        relay_url: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let trimmed = relay_url.trim().to_owned();
-        if trimmed.is_empty() || self.relay_switch_busy {
-            return;
-        }
-        self.relay_switch_busy = true;
-        cx.notify();
-
-        let bridge = Arc::clone(&self.bridge);
-        let target_for_bg = trimmed.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { bridge.apply_custom_relay(&target_for_bg) })
-                .await;
-            let _ = this.update_in(cx, |view, window, cx| {
-                view.relay_switch_busy = false;
-                match result {
-                    Ok(saved) => {
-                        view.sync_settings_from_saved(saved, window, cx);
-                        view.settings_status_note = Some(format!(
-                            "已切换至自建中继（修订号 #{}）",
-                            view.settings_committed_revision
-                        ));
-                        view.show_notice(
-                            NoticeKind::Success,
-                            format!("已切换并启用自建中继：{trimmed}"),
-                            cx,
-                        );
-                    }
-                    Err(err) => {
-                        view.settings_status_note = None;
-                        if is_delegated_service_sync_error(&err) {
-                            view.set_settings_sync_error_for_config(err.clone());
-                        } else {
-                            view.settings_save_error = Some(err.clone());
-                        }
-                        view.show_notice(NoticeKind::Error, err, cx);
-                    }
-                }
-            });
-        })
-        .detach();
-    }
-
     /// 在后台线程执行启用 Windows 后台系统服务（受控 UAC 提权，避免阻塞 GPUI 渲染线程）。
     pub(crate) fn enable_host_service_async(
         &mut self,
@@ -485,6 +434,6 @@ pub fn relay_policy_matches_url(policy: &RelayPolicy, relay_url: &str) -> bool {
                 .trim_end_matches('/')
                 .eq_ignore_ascii_case(target)
         }),
-        RelayPolicy::DefaultN0 | RelayPolicy::Disabled => false,
+        RelayPolicy::Disabled => false,
     }
 }

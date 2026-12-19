@@ -1,4 +1,4 @@
-//! 桌面端账号会话代次防误清（`session_generation`）与纯 STUN `DefaultN0` 发现提示回归测试。
+//! 桌面端账号会话代次防误清（`session_generation`）与纯 STUN `默认自建服务器` 发现提示回归测试。
 //!
 //! @author kongweiguang
 
@@ -459,8 +459,8 @@ async fn stale_restore_unauthorized_cannot_wipe_newer_logged_in_session() {
     assert!(current.signed_in, "旧会话 401 不得清空更新的登录会话");
     assert_eq!(current.username.as_deref(), Some("bob"));
 
-    // 4. 顺便验证纯 STUN 服务器在 DefaultN0 下仍提取 stun_sites，且 Disabled 返回空。
-    let default_hint = mgr.nat_discovery_hint_for(&RelayPolicy::DefaultN0);
+    // 4. 顺便验证纯 STUN 服务器在 默认自建服务器 下仍提取 stun_sites，且 Disabled 返回空。
+    let default_hint = mgr.nat_discovery_hint_for(&RelayPolicy::default());
     assert_eq!(
         default_hint.stun_addrs,
         [

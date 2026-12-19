@@ -1,7 +1,7 @@
 //! 主控制台 `228px` 极简左侧导航栏（Apple HIG 原生工作台美学，彻底零冗余）：
 //! - 顶部条件挂载「本机被控中」状态提示卡（本机被远控且当前未停留在被控详情页时展示）；
-//! - 顶层唯一功能导航：`快速连接`（票据/口令连接、本机协助凭证与局域网 mDNS 发现）；
-//! - 主体可滚动区：`我的设备` 直接展示全部远端主机（带在线计数、几何 OS 图标与活跃会话角标），
+//! - 顶层唯一功能导航：`快速连接`（自定义 ID/票据/口令连接与本机协助凭证）；
+//! - 主体可滚动区：`我的设备`（本账号同步）与 `其他设备`（经自定义 ID 保存的非本账号设备）分组展示，
 //!   不再设置冗余的「全部设备」中转页，亦不在底栏堆砌内部 P2P 节点状态噪音。
 //!
 //! 遵循 GPUI Kit 设计规范：导航选中态采用柔和背景填充 + 字重区分，不加单侧竖条。
@@ -42,10 +42,23 @@ pub fn render(
     let controlled_count = count_unique_controller_devices(&view.incoming_controllers);
 
     let local_endpoint = &view.node_status.endpoint_id;
+    // 分组规则：带 custom_alias 且不在本账号同步集内的设备归「其他设备」，其余归「我的设备」。
+    let synced_ids = &view.account_snapshot.synced_endpoint_ids;
+    let is_other = |device: &Device| {
+        device.custom_alias.is_some()
+            && !synced_ids
+                .iter()
+                .any(|ep| ep == device.endpoint_id.as_str())
+    };
     let remote_devices: Vec<&Device> = view
         .devices
         .iter()
-        .filter(|device| &device.endpoint_id != local_endpoint)
+        .filter(|device| &device.endpoint_id != local_endpoint && !is_other(device))
+        .collect();
+    let other_devices: Vec<&Device> = view
+        .devices
+        .iter()
+        .filter(|device| &device.endpoint_id != local_endpoint && is_other(device))
         .collect();
     let remote_online = remote_devices
         .iter()
@@ -112,6 +125,59 @@ pub fn render(
         }
     }
 
+    // 「其他设备」分组：经自定义 ID 保存的非本账号设备，收藏/备注/重连与我的设备一致（详情页复用）。
+    let other_expanded = view.other_devices_expanded;
+    let other_online = other_devices
+        .iter()
+        .filter(|device| device.status == DeviceStatus::Online)
+        .count();
+    let mut other_section = div()
+        .flex()
+        .flex_col()
+        .mt(px(14.0))
+        .child(section_group_header(
+            "sidebar-group-other-devices",
+            "其他设备",
+            if other_devices.is_empty() {
+                None
+            } else {
+                Some(SharedString::from(format!(
+                    "{other_online}/{}",
+                    other_devices.len()
+                )))
+            },
+            other_expanded,
+            theme,
+            cx.listener(|view, _, _, cx| {
+                view.other_devices_expanded = !view.other_devices_expanded;
+                cx.notify();
+            }),
+        ));
+    if other_expanded {
+        if other_devices.is_empty() {
+            other_section = other_section.child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .text_size(theme.text_xs)
+                    .text_color(theme.subtle)
+                    .child("暂无其他设备，用自定义 ID 连接后自动保存"),
+            );
+        } else {
+            for device in other_devices {
+                let selected = view.active_nav == ConsoleNav::Device(device.id);
+                let active_sessions = view.bridge.active_session_count(&device.id);
+                other_section = other_section.child(device_nav_item(
+                    device,
+                    selected,
+                    active_sessions,
+                    theme,
+                    cx,
+                ));
+            }
+        }
+    }
+
     div()
         .id("console-sidebar")
         .w(theme.metrics.sidebar_width)
@@ -134,7 +200,8 @@ pub fn render(
                     scroll.child(render_controlled_message_card(controlled_count, theme, cx))
                 })
                 .child(primary_nav)
-                .child(device_section),
+                .child(device_section)
+                .child(other_section),
         )
         .into_any_element()
 }

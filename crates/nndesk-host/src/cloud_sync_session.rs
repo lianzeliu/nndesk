@@ -95,7 +95,7 @@ pub fn extract_startup_custom_relay_hint(
     }
     let urls = match policy {
         RelayPolicy::Custom(urls) => urls.clone(),
-        RelayPolicy::DefaultN0 | RelayPolicy::Disabled => Vec::new(),
+        RelayPolicy::Disabled => Vec::new(),
     };
     raw_session_bytes
         .and_then(|raw| serde_json::from_slice::<StoredHostAccountSession>(raw).ok())
@@ -120,7 +120,7 @@ impl HostCloudSyncManager {
     pub fn nat_discovery_hint_for(&self, policy: &RelayPolicy) -> CustomRelayHint {
         let urls = match policy {
             RelayPolicy::Custom(urls) => urls.clone(),
-            RelayPolicy::DefaultN0 | RelayPolicy::Disabled => Vec::new(),
+            RelayPolicy::Disabled => Vec::new(),
         };
         let stored = self
             .state

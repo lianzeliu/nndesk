@@ -22,7 +22,6 @@ use nndesk_application::{
         storage::{AppSettings, SecretVault},
         system::{ClipboardPort, HostPowerControlPort, PlatformPermissionPort},
         terminal::PersistentTerminalPort,
-        transport::LanDiscovery,
     },
 };
 use nndesk_domain::{DeviceId, PortMappingRule};
@@ -35,9 +34,7 @@ use nndesk_media::{
     CaptureFactory, has_audio_capture_endpoint, has_audio_playback_endpoint,
     has_paired_virtual_mic_endpoint,
 };
-use nndesk_transport::{
-    CustomRelayHint, EndpointConfig, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
-};
+use nndesk_transport::{CustomRelayHint, EndpointConfig, IrohTransportEndpoint, MdnsLanDiscovery};
 use nndesk_ui::{PeripheralDriverSnapshot, UiExtraPreferences};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -53,7 +50,7 @@ use crate::{
     host_service::{HostRuntimeDeps, HostRuntimeService},
     port_forward_runtime::PortForwardRuntime,
     service_host_client::{ServiceHostClient, map_ui_auth_mode_to_dto},
-    shared_peer::{current_device_os, generate_pin_entropy},
+    shared_peer::generate_pin_entropy,
     transfer_manager::TransferManager,
 };
 
@@ -180,6 +177,10 @@ pub(super) async fn connect_service_host_and_select_seed(
                 allow_same_account: Some(args.ui_prefs.allow_same_account_control),
                 unattended_secret_b64: args.unattended_secret_patch,
                 account_session_json: args.account_session_patch,
+                server_access_key: nndesk_infrastructure::PatchValue::from_clearable(
+                    Some(args.ui_prefs.server_access_key.clone())
+                        .filter(|key| !key.trim().is_empty()),
+                ),
                 preferred_virtual_display: nndesk_infrastructure::PatchValue::from_clearable(
                     args.ui_prefs.preferred_virtual_display_driver.clone(),
                 ),
@@ -390,6 +391,9 @@ pub(super) fn build_and_start_host_service(
                 allow_same_account: Some(ui_prefs.allow_same_account_control),
                 unattended_secret_b64: loaded_secrets.unattended_secret_patch,
                 account_session_json: loaded_secrets.account_session_patch,
+                server_access_key: nndesk_infrastructure::PatchValue::from_clearable(
+                    Some(ui_prefs.server_access_key.clone()).filter(|key| !key.trim().is_empty()),
+                ),
                 preferred_virtual_display: nndesk_infrastructure::PatchValue::from_clearable(
                     ui_prefs.preferred_virtual_display_driver.clone(),
                 ),
@@ -467,31 +471,16 @@ pub(super) fn build_startup_endpoint_config(
     ep_config
 }
 
-/// 初始化局域网 mDNS 发现：委派模式下仅做被动发现，内嵌模式下按配置广播本机被控节点。
+/// 局域网 mDNS 发现已移除：不再广播本机、不扫描局域网设备，恒返回 `None`。
+/// 所有连接经自建服务器协调（自定义 ID 解析/账号设备簿/票据）+ 中继打洞。
 pub(super) async fn init_lan_discovery(
-    loopback_only: bool,
-    enable_advertising: bool,
-    is_service_delegated: bool,
-    device_name: &str,
-    endpoint: &Arc<IrohTransportEndpoint>,
+    _loopback_only: bool,
+    _enable_advertising: bool,
+    _is_service_delegated: bool,
+    _device_name: &str,
+    _endpoint: &Arc<IrohTransportEndpoint>,
 ) -> Option<Arc<MdnsLanDiscovery>> {
-    if loopback_only {
-        return None;
-    }
-    match MdnsLanDiscovery::attach_to_transport(endpoint, LanDiscoveryConfig::default()).await {
-        Ok(mdns) => {
-            if enable_advertising && !is_service_delegated {
-                let _ = mdns
-                    .start_advertising(device_name, current_device_os())
-                    .await;
-            }
-            Some(mdns)
-        }
-        Err(err) => {
-            warn!("局域网 mDNS 发现初始化失败，已降级继续运行：{err}");
-            None
-        }
-    }
+    None
 }
 
 /// 冷启动初始化完成的文件传输服务、节流进度追踪器及恢复后的端口映射状态集合。

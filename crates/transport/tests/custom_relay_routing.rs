@@ -172,10 +172,14 @@ async fn resolve_effective_dial_target_handles_custom_default_and_disabled_polic
         Some("http://explicit.relay.local:9000/")
     );
 
-    // 4. DefaultN0 + `relay_url: None` -> 保持 `None`（交由 N0 Pkarr DNS 解析），且允许中继。
-    let (eff_n0, allow_n0) = resolve_effective_dial_target(&bare_target, &RelayPolicy::DefaultN0)?;
-    assert!(allow_n0);
-    assert_eq!(eff_n0.relay_url, None);
+    // 4. 默认自建服务器策略 + `relay_url: None` -> 自动补全默认服务器中继地址，且允许中继。
+    let (eff_default, allow_default) =
+        resolve_effective_dial_target(&bare_target, &RelayPolicy::default())?;
+    assert!(allow_default);
+    assert_eq!(
+        eff_default.relay_url.as_deref(),
+        Some("http://zeliu.goip.de:21116/")
+    );
 
     // 5. Disabled -> `allow_relay == false`，转换出的 `EndpointAddr` 不包含任何中继。
     let (eff_disabled, allow_disabled) =

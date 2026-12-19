@@ -186,11 +186,11 @@ pub struct MainConsoleView {
     pub(crate) settings_tab: settings_view::SettingsTab,
     pub(crate) ui_prefs: UiExtraPreferences,
     pub(crate) server_url_input: Entity<InputState>,
+    pub(crate) server_access_key_input: Entity<InputState>,
+    pub(crate) custom_alias_input: Entity<InputState>,
+    pub(crate) custom_alias_busy: bool,
     pub(crate) server_probe_busy: bool,
     pub(crate) server_probe_note: Option<(bool, String)>,
-    pub(crate) probed_relay_url: Option<String>,
-    pub(crate) probed_relay_quic_port: Option<u16>,
-    pub(crate) relay_switch_busy: bool,
     pub(crate) unattended_password_input: Entity<InputState>,
     /// 本机是否已配置固定无人值守密码（0ms 快照投影，不返回密码明文）。
     pub(crate) unattended_password_configured: bool,
@@ -201,6 +201,7 @@ pub struct MainConsoleView {
     pub(crate) active_nav: ConsoleNav,
     pub(crate) last_non_settings_nav: ConsoleNav,
     pub(crate) my_devices_expanded: bool,
+    pub(crate) other_devices_expanded: bool,
     pub(crate) pin_visible: bool,
     pub(crate) pin_refresh_busy: bool,
     pub(crate) recent_assist_targets: Vec<String>,
@@ -322,8 +323,19 @@ impl MainConsoleView {
         };
         let server_url_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("https://nndesk.example.com 或 192.168.1.10:8787")
+                .placeholder("http://zeliu.goip.de:21116")
                 .default_value(initial_server_url)
+        });
+        let server_access_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("服务器访问密钥（服务器未启用时留空）")
+                .masked(true)
+                .default_value(ui_prefs.server_access_key.clone())
+        });
+        let custom_alias_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("本机自定义 ID，如 home-pc（1-20 位字母数字-_，首位非 0）")
+                .default_value(ui_prefs.custom_alias.clone())
         });
         let unattended_password_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -354,7 +366,7 @@ impl MainConsoleView {
         );
         let custom_relay_default = match &settings.relay_policy {
             nndesk_application::ports::transport::RelayPolicy::Custom(urls) => urls.join(", "),
-            _ => String::new(),
+            _ => nndesk_application::ports::transport::DEFAULT_SERVER_URL.to_owned(),
         };
         let custom_relay_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -495,11 +507,11 @@ impl MainConsoleView {
             settings_tab: settings_view::SettingsTab::General,
             ui_prefs,
             server_url_input,
+            server_access_key_input,
+            custom_alias_input,
+            custom_alias_busy: false,
             server_probe_busy: false,
             server_probe_note: None,
-            probed_relay_url: None,
-            probed_relay_quic_port: None,
-            relay_switch_busy: false,
             unattended_password_input,
             unattended_password_configured,
             unattended_password_pending: None,
@@ -508,6 +520,7 @@ impl MainConsoleView {
             active_nav: initial_nav,
             last_non_settings_nav: fallback_nav,
             my_devices_expanded: true,
+            other_devices_expanded: true,
             pin_visible: false,
             pin_refresh_busy: false,
             recent_assist_targets,

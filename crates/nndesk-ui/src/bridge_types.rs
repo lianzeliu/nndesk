@@ -93,6 +93,8 @@ pub struct AccountSessionSnapshot {
     pub last_synced_at: Option<String>,
     pub advertised_relay_url: Option<String>,
     pub relay_quic_port: Option<u16>,
+    /// 本账号同步设备 endpoint_id 集合；带 custom_alias 且不在此集合的设备归「其他设备」分组。
+    pub synced_endpoint_ids: Vec<String>,
 }
 
 impl Default for AccountSessionSnapshot {
@@ -101,13 +103,25 @@ impl Default for AccountSessionSnapshot {
         Self {
             signed_in: false,
             username: None,
-            server_url: String::new(),
-            sync_summary: "未登录（纯局域网 / P2P 模式运行）".to_owned(),
+            server_url: nndesk_application::ports::transport::DEFAULT_SERVER_URL.to_owned(),
+            sync_summary: "未登录（可直接用自定义 ID 连接）".to_owned(),
             last_synced_at: None,
             advertised_relay_url: None,
             relay_quic_port: None,
+            synced_endpoint_ids: Vec::new(),
         }
     }
+}
+
+/// 自定义 ID 解析结果（服务端只返回身份与在线态，不返回直连地址）。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedCustomId {
+    pub endpoint_id: String,
+    pub name: String,
+    pub os: String,
+    pub online: bool,
+    pub relay_url: Option<String>,
+    pub alias: String,
 }
 
 /// 自建服务器连通性测试结果，包含实测 HTTP 往返延迟、中继状态与通告的自建中继地址/端口。
@@ -146,6 +160,10 @@ pub struct UiExtraPreferences {
     pub allow_assist_file_transfer: bool,
     pub mac_key_mapping: nndesk_application::MacKeyMapping,
     pub server_url: String,
+    /// 自建服务器访问密钥：API 请求头 `X-Access-Key` 与 iroh relay `auth_token` 共用；为空表示服务器未启用密钥。
+    pub server_access_key: String,
+    /// 本机自定义 ID（全局唯一 alias）；登录后保存到服务端，未设置时为空。
+    pub custom_alias: String,
     /// 用户在「设置 → 驱动」选定的首选虚拟显示器驱动稳定标识（`None` 表示自动选择推荐驱动）。
     pub preferred_virtual_display_driver: Option<String>,
     /// 用户在「设置 → 驱动」选定的首选虚拟麦克风声卡标识（`None` 表示自动选择最佳成对虚拟声卡）。
@@ -166,7 +184,9 @@ impl Default for UiExtraPreferences {
             assist_auth_mode: AssistAuthMode::PinOnly,
             allow_assist_file_transfer: true,
             mac_key_mapping: nndesk_application::MacKeyMapping::default(),
-            server_url: String::new(),
+            server_url: nndesk_application::ports::transport::DEFAULT_SERVER_URL.to_owned(),
+            server_access_key: String::new(),
+            custom_alias: String::new(),
             preferred_virtual_display_driver: None,
             preferred_virtual_audio_driver: None,
             hardware_codec_enabled: true,

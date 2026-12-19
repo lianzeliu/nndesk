@@ -18,7 +18,6 @@ use tracing::warn;
 /// 经严格校验后的中继运行模式，确保 `Custom` 与 `Disabled` 绝不隐式连接公共 N0 基础设施。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ValidatedRelayMode {
-    DefaultN0,
     Custom(Vec<RelayUrl>),
     Disabled,
 }
@@ -33,7 +32,6 @@ impl ValidatedRelayMode {
 /// 校验并解析 `RelayPolicy`：拒绝空列表或非 `http(s)://` 畸形地址，对合法 URL 保序去重。
 pub fn validate_relay_policy(policy: &RelayPolicy) -> Result<ValidatedRelayMode, AppError> {
     match policy {
-        RelayPolicy::DefaultN0 => Ok(ValidatedRelayMode::DefaultN0),
         RelayPolicy::Disabled => Ok(ValidatedRelayMode::Disabled),
         RelayPolicy::Custom(raw_urls) => {
             let parsed = parse_relay_policy_urls(raw_urls)?;
@@ -124,6 +122,8 @@ pub struct CustomRelayHint {
     qad: BTreeMap<String, QadState>,
     /// 额外信任的 X.509 证书 DER 字节列表（与内置 Mozilla 根证书合并，绝不跳过 TLS 校验）。
     pub extra_root_certs_der: Vec<Vec<u8>>,
+    /// 自建服务器访问密钥；组装 `RelayConfig` 时作为 iroh relay `auth_token` 发送，为空则不发送。
+    pub auth_token: Option<String>,
 }
 
 impl CustomRelayHint {
@@ -302,6 +302,24 @@ pub fn build_custom_relay_config(
     hint: &CustomRelayHint,
     probed_no_qad: bool,
 ) -> RelayConfig {
+    let cfg = build_custom_relay_config_inner(url, hint, probed_no_qad);
+    match hint
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+    {
+        Some(token) => cfg.with_auth_token(token.to_owned()),
+        None => cfg,
+    }
+}
+
+/// 按逐中继 QAD 状态构造不含鉴权令牌的单条 `RelayConfig`（鉴权由外层统一注入）。
+fn build_custom_relay_config_inner(
+    url: RelayUrl,
+    hint: &CustomRelayHint,
+    probed_no_qad: bool,
+) -> RelayConfig {
     let relay_host = url.host_str().map(normalized_host);
     match hint.qad_state(url.as_str()) {
         QadState::Disabled => RelayConfig::new(url, None),
@@ -403,14 +421,13 @@ pub fn diagnose_connect_failure(
 
     if matches!(policy, RelayPolicy::Disabled) {
         return format!(
-            "{prefix}：当前已禁用公网中继（仅允许局域网直连），跨网连接请在「设置 → 网络」启用默认 N0 或自建中继{detail_suffix}"
+            "{prefix}：当前已禁用公网中继（仅允许局域网直连），跨网连接请在「设置 → 网络」启用自建中继{detail_suffix}"
         );
     }
 
     if !local_relay.connected {
         let relay_kind = match policy {
-            RelayPolicy::DefaultN0 => "海外默认 N0 公共中继",
-            RelayPolicy::Custom(_) => "自定义私有中继",
+            RelayPolicy::Custom(_) => "自建服务器中继",
             RelayPolicy::Disabled => "中继",
         };
         let err_hint = local_relay
@@ -438,12 +455,12 @@ pub fn diagnose_connect_failure(
         Some(peer_relay) => {
             let peer_host = short_relay_host(peer_relay);
             format!(
-                "{prefix}（本机中继 {local_host} 已连通，对端中继 {peer_host}）：请确认对端未关闭程序、双方使用同一套中继且对端网络可访问该中继；国内跨家庭网若海外 N0 丢包/受限，建议改用自建 nndesk-server 中继{detail_suffix}"
+                "{prefix}（本机中继 {local_host} 已连通，对端中继 {peer_host}）：请确认对端未关闭程序、双方使用同一套中继且对端网络可访问该中继；请检查自建服务器中继端口与访问密钥配置{detail_suffix}"
             )
         }
         None => {
             format!(
-                "{prefix}（本机中继 {local_host} 已连通，但目标未附带中继地址且公网 Pkarr 节点查询未命中）：请让对端刷新并重新复制最新 nnd1: 分享票据，或确认双方均可访问 dns.iroh.link / 改用自建中继{detail_suffix}"
+                "{prefix}（本机中继 {local_host} 已连通，但目标未附带中继地址且公网 Pkarr 节点查询未命中）：请让对端刷新并重新复制最新 nnd1: 分享票据，或确认双方均已连接同一自建服务器{detail_suffix}"
             )
         }
     }

@@ -41,11 +41,11 @@ impl Default for AppSettings {
             theme: ThemePreference::System,
             reduce_motion: false,
             device_name: "NNDesk-Host".to_owned(),
-            relay_policy: RelayPolicy::DefaultN0,
+            relay_policy: RelayPolicy::default(),
             default_profile: StreamProfile::balanced(),
             access_policy: AccessPolicy::default(),
             launch_on_startup: false,
-            enable_lan_discovery: true,
+            enable_lan_discovery: false,
         }
     }
 }

@@ -43,6 +43,11 @@ pub(super) fn login_account(
         last_synced_at: Some(Utc::now().format("%H:%M:%S").to_string()),
         advertised_relay_url,
         relay_quic_port: Some(7842),
+        synced_endpoint_ids: state
+            .devices
+            .iter()
+            .map(|dev| dev.endpoint_id.as_str().to_owned())
+            .collect(),
     };
     state.account = snap.clone();
     state.ui_prefs.server_url = server.to_owned();

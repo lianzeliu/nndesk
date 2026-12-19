@@ -1,5 +1,5 @@
-//! 快速连接视图：精致三段式结构——顶部一体化焦点连接条（智能解析分享口令 + 最近连接胶囊），
-//! 下方自适应并排对称双卡：左卡`本机连接凭证`（`quick_assist_local.rs`）与右卡`局域网附近设备 (mDNS)`（`quick_assist_lan.rs`）。
+//! 快速连接视图：顶部一体化焦点连接条（智能解析分享口令/自定义 ID + 最近连接胶囊），
+//! 下方本机连接凭证卡（`quick_assist_local.rs`）。局域网 mDNS 发现入口已移除。
 //!
 //! 严格适配最小窗宽 `780px`：输入栏与双卡在窄窗下平滑折行，绝不挤爆或截断关键操作按钮。
 //!
@@ -21,18 +21,16 @@ use nndesk_domain::{AccessMode, Device, DeviceId, EndpointIdentity};
 
 use crate::{
     bridge::SessionLaunchRequest,
-    console::{
-        MainConsoleView, NoticeKind, quick_assist_lan::render_lan_discovery_card,
-        quick_assist_local::render_local_device_card,
-    },
+    console::{MainConsoleView, NoticeKind, quick_assist_local::render_local_device_card},
     theme::ThemeTokens,
 };
 
 pub use crate::console::quick_assist_lan::{
-    compact_ticket, format_pin, parse_assist_share_input, preferred_lan_address_label,
+    compact_ticket, format_pin, is_custom_alias_like, parse_assist_share_input,
+    preferred_lan_address_label,
 };
 
-/// 渲染现代三段式快速连接主内容区：顶部焦点连接命令卡 + 下方自适应对称双卡（本机凭证 / mDNS 局域网发现）。
+/// 渲染快速连接主内容区：顶部焦点连接命令卡 + 下方本机凭证卡。
 pub fn render(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -65,7 +63,7 @@ pub fn render(
                     div()
                         .text_size(theme.text_sm)
                         .text_color(theme.muted)
-                        .child("端到端加密 P2P 直连，粘贴分享口令自动拆填票据与验证码"),
+                        .child("输入自定义 ID 经自建服务器解析连接，或粘贴分享口令自动拆填票据与验证码"),
                 ),
         )
         .child(render_focus_connect_card(view, theme, cx))
@@ -76,8 +74,7 @@ pub fn render(
                 .flex_wrap()
                 .items_stretch()
                 .gap(px(14.0))
-                .child(render_local_device_card(view, theme, cx))
-                .child(render_lan_discovery_card(view, theme, cx)),
+                .child(render_local_device_card(view, theme, cx)),
         )
         .into_any_element()
 }
@@ -88,7 +85,8 @@ pub(super) fn init_assist_inputs(
     cx: &mut Context<MainConsoleView>,
 ) -> (Entity<InputState>, Entity<InputState>, Vec<Subscription>) {
     let target_input = cx.new(|cx| {
-        InputState::new(window, cx).placeholder("粘贴对端设备票据 / EndpointId / 完整分享口令")
+        InputState::new(window, cx)
+            .placeholder("输入自定义 ID / 粘贴对端票据 / EndpointId / 分享口令")
     });
     let credential_input = cx.new(|cx| {
         InputState::new(window, cx)
@@ -148,7 +146,7 @@ pub(crate) fn submit_assist_connection(
     let (parsed_target, parsed_pin) = parse_assist_share_input(&raw_target);
     if parsed_target.is_empty() {
         view.assist_error =
-            Some("请输入对端 EndpointId、nnd1:... 协助票据或完整分享口令".to_owned());
+            Some("请输入自定义 ID、EndpointId、nnd1:... 协助票据或完整分享口令".to_owned());
         cx.notify();
         return;
     }
@@ -172,6 +170,67 @@ pub(crate) fn submit_assist_connection(
     } else {
         None
     };
+
+    // 自定义 ID：先经自建服务器解析（带访问密钥、无需登录），成功后保存到「其他设备」并连接。
+    if is_custom_alias_like(&parsed_target) {
+        let alias = parsed_target.clone();
+        let bridge = std::sync::Arc::clone(&view.bridge);
+        let profile = view.settings_draft.default_profile.clone();
+        view.assist_error = None;
+        view.show_notice(
+            NoticeKind::Info,
+            format!("正在解析自定义 ID「{alias}」…"),
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let alias_for_resolve = alias.clone();
+            let bridge_for_resolve = std::sync::Arc::clone(&bridge);
+            let resolved = cx
+                .background_executor()
+                .spawn(async move { bridge_for_resolve.resolve_custom_id(&alias_for_resolve) })
+                .await;
+            let _ = this.update(cx, |view, cx| match resolved {
+                Ok(resolved) => {
+                    let req = SessionLaunchRequest {
+                        device_id: None,
+                        target_input: resolved.endpoint_id.clone(),
+                        credential,
+                        access_mode: AccessMode::FullControl,
+                        profile,
+                        preferred_display_id: None,
+                    };
+                    match view.bridge.open_session(req) {
+                        Ok(()) => {
+                            let _ = view.bridge.save_custom_alias_device(&resolved);
+                            view.record_recent_assist_target(&alias);
+                            view.assist_error = None;
+                            view.show_notice(
+                                NoticeKind::Success,
+                                format!("正在连接 {}（{}）…", resolved.name, alias),
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            view.assist_error = Some(err);
+                            cx.notify();
+                        }
+                    }
+                }
+                Err(err) => {
+                    view.assist_error = Some(
+                        if alias.len() == 6 && alias.chars().all(|ch| ch.is_ascii_digit()) {
+                            format!("{err}；若这是验证码，请同时输入对端票据/自定义 ID")
+                        } else {
+                            err
+                        },
+                    );
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        return;
+    }
 
     let req = SessionLaunchRequest {
         device_id: None,
@@ -308,6 +367,23 @@ pub struct RecentTargetResolved {
 /// 解析最近连接记录中的 `nnd1:` 票据（提取 `endpoint_id` 与对端真实 `device_name`）并与本地设备簿匹配。
 pub fn resolve_recent_target_info(target: &str, devices: &[Device]) -> RecentTargetResolved {
     let trimmed = target.trim();
+    if is_custom_alias_like(trimmed) {
+        let matched = devices.iter().find(|dev| {
+            dev.custom_alias
+                .as_deref()
+                .is_some_and(|alias| alias.eq_ignore_ascii_case(trimmed))
+        });
+        let display_name = matched.map(|dev| dev.name.clone());
+        let chip_label = match &display_name {
+            Some(name) => format!("{name} · {trimmed}"),
+            None => trimmed.to_owned(),
+        };
+        return RecentTargetResolved {
+            matched_device_id: matched.map(|dev| dev.id),
+            display_name,
+            chip_label,
+        };
+    }
     let (parsed_ep, ticket_name) = if trimmed.starts_with("nnd1:") {
         match nndesk_application::ShareTicket::decode(trimmed) {
             Ok(ticket) => (Some(ticket.address.endpoint_id), ticket.device_name),

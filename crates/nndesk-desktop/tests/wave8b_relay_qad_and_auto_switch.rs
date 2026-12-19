@@ -1,8 +1,8 @@
-//! Wave 8B 自建中继 QAD 端口/证书固定与登录自动切自建中继回归测试：
+//! Wave 8B 自建中继 QAD 端口/证书固定与登录不自动切中继回归测试：
 //! 1. `ServerHealthResponse` 解析 `relay_quic_port`/`relay_quic_cert_pem`（含向后兼容缺省字段）与 PEM 转 DER；
 //! 2. `test_server_connection` 缓存 `CustomRelayHint` 并回填 `ServerProbeResult::{relay_url, relay_quic_port}`；
-//! 3. 登录返回自建 `relay_url` 时自动将 `RelayPolicy::DefaultN0` 切换持久化为 `RelayPolicy::Custom` 并应用 QAD 提示，
-//!    同时尊重用户显式 `Disabled` 设置不强行覆盖，且 `DesktopUiBridge::apply_custom_relay` 持久化递增 revision。
+//! 3. 登录返回自建 `relay_url` 时绝不自动切换/持久化中继（严格按用户配置走，通告只作
+//!    QAD/STUN 提示匹配），且 `DesktopUiBridge::apply_custom_relay` 持久化递增 revision。
 //!
 //! @author kongweiguang
 
@@ -236,7 +236,7 @@ fn server_health_parses_quic_port_and_pem_to_der() {
 }
 
 #[test]
-fn login_auto_switches_default_n0_to_custom_relay_and_apply_custom_relay_persists() {
+fn login_never_switches_relay_to_advertised_and_apply_custom_relay_persists() {
     let tokio_rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -254,8 +254,8 @@ fn login_auto_switches_default_n0_to_custom_relay_and_apply_custom_relay_persist
         .expect("start desktop runtime");
     let bridge = desktop_rt.ui_bridge();
 
-    // 1. 初始默认为 DefaultN0；探测健康接口回填 relay_url / relay_quic_port 并缓存 QAD 证书提示
-    assert_eq!(bridge.settings().relay_policy, RelayPolicy::DefaultN0);
+    // 1. 初始默认为 默认自建服务器；探测健康接口回填 relay_url / relay_quic_port 并缓存 QAD 证书提示
+    assert_eq!(bridge.settings().relay_policy, RelayPolicy::default());
     let probe = bridge
         .test_server_connection(&server_url)
         .expect("probe server");
@@ -276,7 +276,7 @@ fn login_auto_switches_default_n0_to_custom_relay_and_apply_custom_relay_persist
         vec![vec![0x30, 0x82, 0x01, 0x0A]]
     );
 
-    // 2. 注册并登录：从 DefaultN0 自动切换并持久化为 Custom(ADVERTISED_RELAY_URL)
+    // 2. 注册并登录：服务器通告了别的 relay，也不得自动切换/持久化中继
     let snap = bridge
         .register_account(&server_url, "bob", "secret-pass-8b")
         .expect("register account");
@@ -290,31 +290,32 @@ fn login_auto_switches_default_n0_to_custom_relay_and_apply_custom_relay_persist
     let expected_custom = RelayPolicy::Custom(vec![ADVERTISED_RELAY_URL.to_owned()]);
     assert_eq!(
         bridge.settings().relay_policy,
-        expected_custom,
-        "登录后缓存设置必须自动切为自建中继"
+        RelayPolicy::default(),
+        "登录后中继必须保持用户配置（默认自建服务器），不得按通告自动切换"
     );
     let persisted = tokio_rt
         .block_on(desktop_rt.settings_store.load())
         .expect("reload settings");
-    assert_eq!(persisted.relay_policy, expected_custom);
-    assert_eq!(persisted.revision, 1);
-    assert_eq!(desktop_rt.endpoint.relay_policy(), expected_custom);
+    assert_eq!(persisted.relay_policy, RelayPolicy::default());
+    assert_eq!(persisted.revision, 0, "登录不得偷偷推进设置修订号");
+    assert_eq!(desktop_rt.endpoint.relay_policy(), RelayPolicy::default());
 
-    // 3. 若用户显式选择 Disabled，则再次登录必须尊重用户设置不强行覆盖
-    let mut disabled_draft = persisted.clone();
-    disabled_draft.relay_policy = RelayPolicy::Disabled;
-    let saved_disabled = bridge
-        .save_settings(disabled_draft, persisted.revision)
-        .expect("save disabled policy");
-    assert_eq!(saved_disabled.relay_policy, RelayPolicy::Disabled);
+    // 3. 用户改成自己的中继后再次登录，同样不得被通告覆盖
+    let mut user_draft = persisted.clone();
+    let user_relay = RelayPolicy::Custom(vec!["https://my-relay.example.com".to_owned()]);
+    user_draft.relay_policy = user_relay.clone();
+    let saved_user = bridge
+        .save_settings(user_draft, persisted.revision)
+        .expect("save user relay policy");
+    assert_eq!(saved_user.relay_policy, user_relay);
     bridge.logout_account().expect("logout");
     bridge
         .login_account(&server_url, "bob", "secret-pass-8b")
         .expect("re-login");
     assert_eq!(
         bridge.settings().relay_policy,
-        RelayPolicy::Disabled,
-        "用户显式禁用中继后，登录不得强行覆盖为 Custom"
+        user_relay,
+        "再次登录不得按服务器通告覆盖用户中继"
     );
 
     // 4. 一键 apply_custom_relay 必须校验合法性、递增 revision 并持久化生效
@@ -322,7 +323,7 @@ fn login_auto_switches_default_n0_to_custom_relay_and_apply_custom_relay_persist
     let applied = bridge
         .apply_custom_relay("https://relay.example.internal/")
         .expect("apply_custom_relay succeeds");
-    assert_eq!(applied.revision, saved_disabled.revision + 1);
+    assert_eq!(applied.revision, saved_user.revision + 1);
     assert_eq!(applied.relay_policy, expected_custom);
     assert_eq!(bridge.settings().relay_policy, expected_custom);
     assert_eq!(desktop_rt.endpoint.relay_policy(), expected_custom);

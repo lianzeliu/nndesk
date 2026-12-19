@@ -166,7 +166,7 @@ async fn exercise_closure(end: End) {
     .unwrap();
 }
 
-/// 纯 STUN 服务器（无 `relay_url`）的发现站点必须在 `DefaultN0` 下继续生效：
+/// 纯 STUN 服务器（无 `relay_url`）的发现站点必须在 `默认自建服务器` 下继续生效：
 /// 旧实现一旦中继 URL 缺失就整体丢弃提示，自建 STUN 永远到不了传输层（审计 P0-02）。
 #[test]
 fn stun_only_server_discovery_survives_default_n0_without_relay_url() {
@@ -194,7 +194,7 @@ fn stun_only_server_discovery_survives_default_n0_without_relay_url() {
     })
     .to_string();
 
-    let hint = extract_startup_custom_relay_hint(Some(&stored), &RelayPolicy::DefaultN0);
+    let hint = extract_startup_custom_relay_hint(Some(&stored), &RelayPolicy::default());
     assert_eq!(
         hint.stun_addrs,
         [

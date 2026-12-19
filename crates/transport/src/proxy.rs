@@ -12,7 +12,7 @@ use iroh::RelayUrl;
 
 /// 按“环境变量优先 → Windows 系统代理回退”顺序解析可用的 HTTP/HTTPS 代理 `RelayUrl`（可无损转换为 `url::Url`）。
 ///
-/// 仅在 `RelayPolicy::DefaultN0` 模式下调用，避免将局域网直连或国内自建中继误导流至海外系统代理。
+/// 读取系统 HTTP/HTTPS 代理供网络环境诊断使用；自建中继连接不自动套用系统代理。
 pub fn resolve_system_http_proxy() -> Option<RelayUrl> {
     for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
         if let Ok(raw) = env::var(key)

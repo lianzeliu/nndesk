@@ -21,13 +21,27 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 
-/// Iroh 中继访问策略，支持默认 N0 中继、自建私有 `iroh-relay` 或纯局域网禁用公网中继。
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+/// 默认自建服务器地址（账号 API 与同源 `/relay` 中继共用同一入口）。
+///
+/// 设计原因：本分支已移除 n0 公共中继，开箱即指向机主自建服务器；用户在
+/// 「设置 → 网络」改过地址后以用户值为准，默认值仅用于首次启动与旧配置迁移。
+pub const DEFAULT_SERVER_URL: &str = "http://zeliu.goip.de:21116";
+
+/// Iroh 中继访问策略：仅支持自建私有 `iroh-relay`（默认服务器）或禁用公网中继直连。
+///
+/// 设计原因：移除 n0 公共中继与公共 DNS 发现后，所有跨网连接只经自建服务器
+/// 协调打洞与中继；`Disabled` 保留给纯直连（票据自带地址）场景。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RelayPolicy {
-    #[default]
-    DefaultN0,
     Custom(Vec<String>),
     Disabled,
+}
+
+impl Default for RelayPolicy {
+    /// 默认使用自建服务器同源中继，确保首次启动即可经自建服务器协调连接。
+    fn default() -> Self {
+        Self::Custom(vec![DEFAULT_SERVER_URL.to_owned()])
+    }
 }
 
 /// 发起 P2P 建链所需的对端寻址信息。

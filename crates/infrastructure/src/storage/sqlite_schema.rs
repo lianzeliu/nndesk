@@ -101,8 +101,11 @@ pub(super) fn migrate_schema(conn: &mut Connection, path: &Path) -> Result<(), I
         let backup = initial != 0 && path != Path::new(":memory:");
         migrate(conn, backup.then_some(path))?;
     }
+    if initial < 4 {
+        migrate_v4(conn)?;
+    }
     validate_schema_tables(conn)?;
-    conn.prepare("SELECT last_app_tab FROM devices")
+    conn.prepare("SELECT last_app_tab, custom_alias FROM devices")
         .map_err(migration_error)?;
     conn.prepare("SELECT launch_mode,app_id FROM device_quick_apps")
         .map_err(migration_error)?;
@@ -183,5 +186,28 @@ fn migrate(conn: &mut Connection, path: Option<&Path>) -> Result<(), InfraError>
         ALTER TABLE devices ADD COLUMN last_app_tab TEXT NOT NULL DEFAULT 'desktop_quick';
         PRAGMA user_version=3;").map_err(migration_error)?;
     tx.execute("INSERT INTO schema_migrations(version, description, applied_at) VALUES (3, 'dual quick app lists', ?1)", [Utc::now().to_rfc3339()]).map_err(migration_error)?;
+    tx.commit().map_err(migration_error)
+}
+
+/// v4：设备表新增 `custom_alias` 列，保存经自定义 ID 连接的非本账号设备（纯本地地址簿）。
+fn migrate_v4(conn: &mut Connection) -> Result<(), InfraError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(migration_error)?;
+    if read_schema_version(&tx)? >= 4 {
+        return Ok(());
+    }
+    tx.execute_batch(
+        "ALTER TABLE devices ADD COLUMN custom_alias TEXT;
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_custom_alias
+             ON devices(custom_alias) WHERE custom_alias IS NOT NULL;
+         PRAGMA user_version=4;",
+    )
+    .map_err(migration_error)?;
+    tx.execute(
+        "INSERT INTO schema_migrations(version, description, applied_at) VALUES (4, 'add devices.custom_alias for saved custom-id peers', ?1)",
+        [Utc::now().to_rfc3339()],
+    )
+    .map_err(migration_error)?;
     tx.commit().map_err(migration_error)
 }

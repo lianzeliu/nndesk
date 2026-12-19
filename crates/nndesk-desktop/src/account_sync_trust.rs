@@ -387,6 +387,7 @@ impl AccountSyncManager {
             let req = PatchDeviceRequest {
                 name: Some(known_real_name),
                 favorite: None,
+                ..Default::default()
             };
             if let Err(err) = api
                 .patch_device(&sess.server_url, &sess.token, &endpoint_id, &req)

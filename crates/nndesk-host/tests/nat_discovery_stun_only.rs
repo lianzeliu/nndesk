@@ -10,7 +10,7 @@ use nndesk_host::cloud_sync::extract_startup_custom_relay_hint;
 use nndesk_transport::QadState;
 use serde_json::json;
 
-/// 纯 STUN 服务器（无 `relay_url`）在 `DefaultN0` 下也必须把站点交付端点。
+/// 纯 STUN 服务器（无 `relay_url`）在 `默认自建服务器` 下也必须把站点交付端点。
 #[test]
 fn stun_only_session_survives_without_relay_url() {
     let stored = json!({
@@ -27,7 +27,7 @@ fn stun_only_session_survives_without_relay_url() {
         }
     })
     .to_string();
-    let hint = extract_startup_custom_relay_hint(Some(stored.as_bytes()), &RelayPolicy::DefaultN0);
+    let hint = extract_startup_custom_relay_hint(Some(stored.as_bytes()), &RelayPolicy::default());
     assert_eq!(
         hint.stun_addrs,
         [

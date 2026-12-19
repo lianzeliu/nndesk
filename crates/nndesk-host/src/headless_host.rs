@@ -30,7 +30,6 @@ use nndesk_application::{
         media::{DisplayInfo, VirtualDisplayPort},
         storage::{AppSettings, SecretVault, SettingsStore},
         system::{HostPowerControlPort, SleepInhibitPort},
-        transport::LanDiscovery,
     },
 };
 use nndesk_domain::SessionId;
@@ -46,8 +45,7 @@ use nndesk_media::{
     set_hardware_codec_user_enabled, software_only_codec_probe_report,
 };
 use nndesk_transport::{
-    EndpointConfig, IrohTransportEndpoint, LanDiscoveryConfig, MdnsLanDiscovery,
-    VideoDisplayBackpressureHub,
+    EndpointConfig, IrohTransportEndpoint, MdnsLanDiscovery, VideoDisplayBackpressureHub,
 };
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
@@ -354,26 +352,8 @@ impl HeadlessHostRuntime {
             cfg!(windows) && crate::session_vclip_bridge::is_windows_interactive_desktop_session();
         let endpoint = Arc::new(IrohTransportEndpoint::bind(ep_config).await?);
 
-        let lan_discovery = if !config.loopback_only {
-            match MdnsLanDiscovery::attach_to_transport(&endpoint, LanDiscoveryConfig::default())
-                .await
-            {
-                Ok(mdns) => {
-                    if settings.enable_lan_discovery {
-                        let _ = mdns
-                            .start_advertising(&settings.device_name, current_device_os())
-                            .await;
-                    }
-                    Some(mdns)
-                }
-                Err(err) => {
-                    warn!("无头被控端 mDNS 发现初始化失败，已降级继续运行：{err}");
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        // 局域网 mDNS 发现已移除：服务模式同样不广播、不扫描，只走自建服务器协调。
+        let lan_discovery: Option<Arc<MdnsLanDiscovery>> = None;
 
         let host_config = HostSessionConfig {
             host_name: settings.device_name.clone(),

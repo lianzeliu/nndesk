@@ -40,9 +40,9 @@ pub use types::{
     DriverReadiness, FsDirectoryListing, HardwareCodecMode, HardwareCodecSettingError,
     HardwareCodecSource, HardwareCodecStatusSnapshot, HostServiceStatusSnapshot,
     IncomingControllerSession, LocalNetProbeSnapshot, LocalNodeStatus, OfferedRemoteFilesSummary,
-    PeripheralDriverSnapshot, PortForwardRuleView, ServerProbeResult, SessionLaunchRequest,
-    SystemControlAck, TransferProgressItem, UiExtraPreferences, VirtualAudioDriverSummary,
-    VirtualDisplayDriverSummary,
+    PeripheralDriverSnapshot, PortForwardRuleView, ResolvedCustomId, ServerProbeResult,
+    SessionLaunchRequest, SystemControlAck, TransferProgressItem, UiExtraPreferences,
+    VirtualAudioDriverSummary, VirtualDisplayDriverSummary,
 };
 
 /// 主控制台窗口业务动作桥接接口，由组合根注入真实 `application` 服务实现。
@@ -253,6 +253,18 @@ pub trait UiAppBridge: Send + Sync {
     /// 立即向自建服务器同步账号下已绑定设备列表，返回同步到的设备数量。
     fn sync_account_devices(&self) -> Result<usize, String> {
         Err("请先登录自建服务器账号后再同步设备".to_owned())
+    }
+    /// 按自定义 ID（alias）向自建服务器解析目标 `EndpointId`（无需登录，带访问密钥）。
+    fn resolve_custom_id(&self, _alias: &str) -> Result<ResolvedCustomId, String> {
+        Err("当前未接入自建服务器，无法解析自定义 ID".to_owned())
+    }
+    /// 把经自定义 ID 连接成功的对端存入本地「其他设备」地址簿（同 alias 去重，纯本地不要求同账号）。
+    fn save_custom_alias_device(&self, _resolved: &ResolvedCustomId) -> Result<(), String> {
+        Ok(())
+    }
+    /// 设置本机自定义 ID（alias）：登录状态下同步到服务端，未登录返回中文提示。
+    fn set_custom_alias(&self, _alias: &str) -> Result<(), String> {
+        Err("请先登录自建服务器账号后再设置自定义 ID".to_owned())
     }
     /// 探测自建 `nndesk-server` HTTP 连通性、往返延迟与中继节点状态。
     fn test_server_connection(&self, _server_url: &str) -> Result<ServerProbeResult, String> {

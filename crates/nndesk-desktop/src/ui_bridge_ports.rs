@@ -38,6 +38,9 @@ pub fn build_service_config_patch_for_ui_preferences(
         ),
         keep_virtual_displays_on_disconnect: keep_vdd_changed
             .then_some(applied.keep_virtual_displays_on_disconnect),
+        server_access_key: nndesk_infrastructure::PatchValue::from_clearable(
+            Some(applied.server_access_key.clone()).filter(|key| !key.trim().is_empty()),
+        ),
         ..nndesk_infrastructure::HostServiceConfigPatch::default()
     }
 }
@@ -378,6 +381,20 @@ impl DesktopUiBridge {
         }
         self.runtime
             .set_allow_file_transfer(applied.allow_assist_file_transfer);
+        // 访问密钥热生效：API 请求头立即更新，中继 auth_token 后台重绑。
+        self.runtime
+            .account_sync
+            .set_server_access_key(Some(&applied.server_access_key));
+        {
+            let endpoint = Arc::clone(&self.runtime.endpoint);
+            let token =
+                Some(applied.server_access_key.clone()).filter(|key| !key.trim().is_empty());
+            self.runtime.runtime_handle.spawn(async move {
+                if let Err(err) = endpoint.set_relay_auth_token(token).await {
+                    tracing::warn!("更新中继访问密钥失败：{err}");
+                }
+            });
+        }
         self.runtime.apply_preferred_drivers_with_service_sync(
             applied.preferred_virtual_display_driver.clone(),
             applied.preferred_virtual_audio_driver.clone(),

@@ -7,12 +7,15 @@
 use std::{sync::Arc, time::Duration};
 
 use nndesk_application::{
-    ControlMessage, InstalledAppDescriptor, ports::system::RemoteAppCatalogEntry,
+    ControlMessage, InstalledAppDescriptor,
+    ports::{storage::DeviceRepository as _, system::RemoteAppCatalogEntry},
 };
 use nndesk_domain::{
     AccessMode, Device, DeviceDiscoverySource, DeviceId, QuickAppLaunchMode, QuickLaunchApp,
 };
-use nndesk_ui::{AccountSessionSnapshot, ServerProbeResult, SessionLaunchRequest};
+use nndesk_ui::{
+    AccountSessionSnapshot, ResolvedCustomId, ServerProbeResult, SessionLaunchRequest,
+};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -95,6 +98,92 @@ impl DesktopUiBridge {
             &self.runtime.runtime_handle,
             Duration::from_secs(12),
             async move { sync.test_server_connection(&url).await },
+        )
+    }
+
+    /// 按自定义 ID 向自建服务器解析对端（无需登录，访问密钥由 API 客户端统一带头）。
+    pub(super) fn resolve_custom_id_impl(&self, alias: &str) -> Result<ResolvedCustomId, String> {
+        let sync = Arc::clone(&self.runtime.account_sync);
+        let server_url = self.runtime.prefs.ui_preferences().server_url;
+        let alias = alias.trim().to_owned();
+        let resolved = await_off_gui(
+            &self.runtime.runtime_handle,
+            Duration::from_secs(12),
+            async move { sync.resolve_custom_id(&server_url, &alias).await },
+        )?;
+        Ok(ResolvedCustomId {
+            endpoint_id: resolved.endpoint_id,
+            name: resolved.name,
+            os: resolved.os,
+            online: resolved.online,
+            relay_url: resolved.relay_url,
+            alias: resolved.alias,
+        })
+    }
+
+    /// 设置本机自定义 ID：登录态 PATCH 服务端，未登录/重复/非法透传中文错误。
+    pub(super) fn set_custom_alias_impl(&self, alias: &str) -> Result<(), String> {
+        let sync = Arc::clone(&self.runtime.account_sync);
+        let alias = alias.trim().to_owned();
+        await_off_gui(
+            &self.runtime.runtime_handle,
+            Duration::from_secs(12),
+            async move { sync.set_custom_alias(&alias).await },
+        )
+    }
+
+    /// 把经自定义 ID 连接的对端存入本地「其他设备」地址簿：同 alias（不区分大小写）只留一条，
+    /// 已有备注名/收藏保留，仅刷新 endpoint/os/在线态；纯本地保存，不要求同账号、不回写云端。
+    pub(super) fn save_custom_alias_device_impl(
+        &self,
+        resolved: &ResolvedCustomId,
+    ) -> Result<(), String> {
+        let rt = Arc::clone(&self.runtime);
+        let resolved = resolved.clone();
+        await_off_gui(
+            &self.runtime.runtime_handle,
+            Duration::from_secs(10),
+            async move {
+                let ep = nndesk_domain::EndpointIdentity::parse(&resolved.endpoint_id)
+                    .map_err(|err| format!("服务端返回的 EndpointId 非法：{err}"))?;
+                let now = chrono::Utc::now();
+                let existing = rt.cached_devices().into_iter().find(|dev| {
+                    dev.custom_alias
+                        .as_deref()
+                        .is_some_and(|alias| alias.eq_ignore_ascii_case(&resolved.alias))
+                        || dev.endpoint_id == ep
+                });
+                let os = crate::server_client::api_to_device_os(&resolved.os);
+                let mut dev = match existing {
+                    Some(mut dev) => {
+                        dev.endpoint_id = ep;
+                        dev.os = os;
+                        dev
+                    }
+                    None => {
+                        let name = if resolved.name.trim().is_empty() {
+                            resolved.alias.clone()
+                        } else {
+                            resolved.name.clone()
+                        };
+                        Device::new(name, ep, os, now).map_err(|err| err.to_string())?
+                    }
+                };
+                dev.custom_alias = Some(resolved.alias.clone());
+                if resolved.online {
+                    dev.mark_online(dev.lan_addresses.clone(), now);
+                } else {
+                    dev.mark_offline(now);
+                }
+                rt.device_repo
+                    .save_device_details(&dev)
+                    .await
+                    .map_err(|err| format!("保存自定义 ID 设备失败：{err}"))?;
+                if let Ok(fresh) = rt.directory.list_merged_devices().await {
+                    rt.set_cached_devices(fresh);
+                }
+                Ok(())
+            },
         )
     }
 

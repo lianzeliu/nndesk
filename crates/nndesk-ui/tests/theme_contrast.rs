@@ -373,7 +373,7 @@ fn in_memory_bridge_tracks_active_sessions_recent_targets_and_account_lifecycle(
     );
     assert_eq!(logged.relay_quic_port, Some(7842));
 
-    // 默认策略为 DefaultN0，不应误判为已启用自建中继；一键切换后应写入 Custom 并递增 revision
+    // 默认策略为默认自建服务器，与示例服务器不匹配；一键切换后应写入 Custom 并递增 revision
     let rev_before = bridge.settings().revision;
     assert!(!nndesk_ui::console::relay_policy_matches_url(
         &bridge.settings().relay_policy,

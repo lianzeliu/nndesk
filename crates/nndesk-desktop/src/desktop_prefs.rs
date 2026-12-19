@@ -230,6 +230,10 @@ struct PersistedUiPrefs {
     #[serde(default)]
     server_url: String,
     #[serde(default)]
+    server_access_key: String,
+    #[serde(default)]
+    custom_alias: String,
+    #[serde(default)]
     preferred_virtual_display_driver: Option<String>,
     #[serde(default)]
     preferred_virtual_audio_driver: Option<String>,
@@ -258,6 +262,8 @@ impl From<&UiExtraPreferences> for PersistedUiPrefs {
             mac_alt: mac_target_to_str(prefs.mac_key_mapping.alt_key).to_owned(),
             mac_ctrl: mac_target_to_str(prefs.mac_key_mapping.ctrl_key).to_owned(),
             server_url: prefs.server_url.clone(),
+            server_access_key: prefs.server_access_key.clone(),
+            custom_alias: prefs.custom_alias.clone(),
             preferred_virtual_display_driver: normalize_driver_pref(
                 prefs.preferred_virtual_display_driver.as_deref(),
             ),
@@ -287,7 +293,14 @@ impl From<PersistedUiPrefs> for UiExtraPreferences {
                 alt_key: str_to_mac_target(&raw.mac_alt, MacModifierTarget::Option),
                 ctrl_key: str_to_mac_target(&raw.mac_ctrl, MacModifierTarget::Control),
             },
-            server_url: raw.server_url,
+            // 旧配置未填服务器地址时预填默认自建服务器；用户改过则尊重用户值。
+            server_url: if raw.server_url.trim().is_empty() {
+                nndesk_application::ports::transport::DEFAULT_SERVER_URL.to_owned()
+            } else {
+                raw.server_url
+            },
+            server_access_key: raw.server_access_key,
+            custom_alias: raw.custom_alias,
             preferred_virtual_display_driver: normalize_driver_pref(
                 raw.preferred_virtual_display_driver.as_deref(),
             ),
@@ -854,7 +867,8 @@ fn canonical_assist_target_key(trimmed: &str) -> String {
     if let Ok(endpoint_id) = EndpointIdentity::parse(token) {
         return endpoint_id.as_str().to_owned();
     }
-    trimmed.to_owned()
+    // 自定义 ID 不区分大小写，同一 alias 只保留一条最近记录。
+    format!("alias:{}", trimmed.to_ascii_lowercase())
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {

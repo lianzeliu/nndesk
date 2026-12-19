@@ -88,6 +88,11 @@ pub struct HostCloudSyncManager {
 }
 
 impl HostCloudSyncManager {
+    /// 热更新服务器访问密钥：后续 API 请求带 `X-Access-Key` 头（为空则不带）。
+    pub fn set_server_access_key(&self, key: Option<&str>) {
+        self.api.set_access_key(key);
+    }
+
     /// 构造云端同步器（尚未发起网络请求，调用 `restore_saved_session` 或 `apply_session` 启动心跳）。
     pub fn new(
         runtime_handle: tokio::runtime::Handle,

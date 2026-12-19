@@ -348,6 +348,10 @@ pub struct Device {
     #[serde(default)]
     pub last_app_tab: QuickAppLaunchMode,
     pub notes: Option<String>,
+    /// 经自定义 ID（alias）保存的对端标识；重连时重新向服务端解析，不依赖 endpoint 快照。
+    /// 本账号同步设备为 `None`（或其自身 alias），侧栏据此与同步集划分「其他设备」分组。
+    #[serde(default)]
+    pub custom_alias: Option<String>,
 }
 
 impl Device {
@@ -377,6 +381,7 @@ impl Device {
             quick_apps: Vec::new(),
             last_app_tab: QuickAppLaunchMode::default(),
             notes: None,
+            custom_alias: None,
         })
     }
 

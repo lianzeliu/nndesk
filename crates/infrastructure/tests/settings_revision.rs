@@ -185,3 +185,45 @@ fn data_dir_layout_resolves_env_override_and_build_defaults() -> TestResult {
     assert_eq!(release.root(), home.join(RELEASE_DATA_DIR_NAME).as_path());
     Ok(())
 }
+
+/// 验证旧配置的「仅直连」`disabled` 中继读入时迁移为默认自建服务器，且不再写回。
+#[tokio::test]
+async fn legacy_disabled_relay_migrates_to_default_server() -> TestResult {
+    let dir = tempdir()?;
+    let store = TomlSettingsStore::in_root(dir.path())?;
+    let saved = store
+        .save_if_revision_matches(&AppSettings::default(), 0)
+        .await?;
+    assert_eq!(saved.relay_policy, RelayPolicy::default());
+
+    // 把落盘的 custom 中继改写成旧版「仅直连」形态，模拟旧配置升级。
+    let settings_path = dir.path().join("settings.toml");
+    let raw = fs::read_to_string(&settings_path)?;
+    let legacy = raw
+        .replace("mode = \"custom\"", "mode = \"disabled\"")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("urls ="))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        legacy.contains("mode = \"disabled\""),
+        "改写旧配置失败：{raw}"
+    );
+    fs::write(&settings_path, legacy)?;
+
+    let migrated = store.load().await?;
+    assert_eq!(
+        migrated.relay_policy,
+        RelayPolicy::default(),
+        "旧「仅直连」配置必须迁移为默认自建服务器中继"
+    );
+
+    // 再次落盘后不得写回 disabled。
+    let resaved = store
+        .save_if_revision_matches(&migrated, migrated.revision)
+        .await?;
+    assert_eq!(resaved.relay_policy, RelayPolicy::default());
+    let raw_after = fs::read_to_string(&settings_path)?;
+    assert!(!raw_after.contains("mode = \"disabled\""));
+    Ok(())
+}

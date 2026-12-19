@@ -3,7 +3,7 @@
 //! 设计原因（pre-release 审计 P0-02 / P0-03 / P1-10）：
 //! - **STUN 站点与中继解耦**：`nat_discovery.stun_sites` 由服务器独立通告，只要服务器启用了
 //!   自建 STUN 就必须生效，即使它没有通告任何 `relay_url`（纯 STUN 服务器）或客户端仍在使用
-//!   `DefaultN0`；旧实现一旦 URL 不匹配就整体丢弃，导致自建 STUN 完全失效；
+//!   旧实现一旦 URL 不匹配就整体丢弃，导致自建 STUN 完全失效；
 //! - **QAD 与证书严格逐中继**：`{ relay_url, host, port }` 只作用于匹配的那一条中继，
 //!   绝不再折成一个全局端口污染其它中继；
 //! - **显式 Disabled 优先**：服务器明确通告「不使用 QAD」时必须映射为关闭状态，
@@ -101,7 +101,7 @@ pub fn extract_startup_custom_relay_hint(
     };
     let urls = match policy {
         RelayPolicy::Custom(urls) => urls.clone(),
-        RelayPolicy::DefaultN0 | RelayPolicy::Disabled => Vec::new(),
+        RelayPolicy::Disabled => Vec::new(),
     };
     discovery_hint(
         &urls,
@@ -129,12 +129,12 @@ impl AccountSyncManager {
         }
         let urls = match policy {
             RelayPolicy::Custom(urls) => urls.as_slice(),
-            RelayPolicy::DefaultN0 | RelayPolicy::Disabled => &[],
+            RelayPolicy::Disabled => &[],
         };
         self.hint_for_policy(urls, policy)
     }
 
-    /// 使用调用方真实 `RelayPolicy` 组装发现提示，避免 `Disabled` / `DefaultN0` 被误伪装为 `Custom([])`。
+    /// 使用调用方真实 `RelayPolicy` 组装发现提示，避免 `Disabled` 被误伪装为 `Custom([])`。
     fn hint_for_policy(&self, urls: &[String], policy: &RelayPolicy) -> CustomRelayHint {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let discovered = &guard.discovered_relay;

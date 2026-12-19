@@ -9,12 +9,7 @@ use std::sync::Arc;
 
 use gpui_kit::{
     AnyElement, Context, FontWeight, Hsla, SharedString,
-    component::{
-        Disableable as _, Sizable as _,
-        button::{Button, ButtonVariants as _},
-        input::Input,
-        switch::Switch,
-    },
+    component::{Disableable as _, Sizable as _, button::Button, input::Input},
     div,
     prelude::*,
     px,
@@ -24,48 +19,33 @@ use nndesk_application::ports::transport::RelayPolicy;
 pub(crate) use keyboard_tab::render_keyboard_tab;
 
 use crate::{
-    console::{MainConsoleView, NoticeKind, actions::relay_policy_matches_url},
+    console::{MainConsoleView, NoticeKind},
     link_diagnostics_panel::{LinkDiagSectionSpec, render_link_diagnostics_section},
     theme::{
         ThemeTokens,
-        ui_surface::{panel_card, section_header, status_dot},
+        ui_surface::{panel_card, section_header},
     },
 };
 
-/// 渲染「网络」分页：自建服务器地址与连通性测试、Iroh 中继策略、自定义 Relay 地址与 mDNS 开关。
+/// 渲染「网络」分页：自建服务器地址/访问密钥/本机自定义 ID、Iroh 中继策略与自定义 Relay 地址。
 pub(crate) fn render_network_tab(
     view: &MainConsoleView,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let settings = &view.settings_draft;
-    let relay_policy = &settings.relay_policy;
+    // 中继只能用自建服务器：旧配置的「仅直连」读入时已迁移为默认自建服务器，UI 不再提供该选项。
     let is_custom_relay =
-        view.editing_custom_relay || matches!(relay_policy, RelayPolicy::Custom(_));
-    let mdns_enabled = settings.enable_lan_discovery;
+        view.editing_custom_relay || matches!(settings.relay_policy, RelayPolicy::Custom(_));
     let probe_busy = view.server_probe_busy;
-    let relay_busy = view.relay_switch_busy;
     let probe_note = view.server_probe_note.clone();
-    let candidate_relay = view
-        .probed_relay_url
-        .as_deref()
-        .or(view.account_snapshot.advertised_relay_url.as_deref())
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .map(str::to_owned);
-    let candidate_quic_port = view
-        .probed_relay_quic_port
-        .or(view.account_snapshot.relay_quic_port);
-    let candidate_relay_active = candidate_relay
-        .as_deref()
-        .is_some_and(|url| relay_policy_matches_url(relay_policy, url));
 
     let server_card = panel_card(theme)
         .child(section_header(
             theme,
             "自建服务器（nnDesk Server）",
             Some(SharedString::from(
-                "可选配置；不填仍支持局域网与 P2P 票据直连",
+                "所有连接经自建服务器协调：自定义 ID 解析、账号设备簿与中继打洞",
             )),
         ))
         .child(
@@ -83,11 +63,33 @@ pub(crate) fn render_network_tab(
                     Button::new("settings-save-server-url")
                         .small()
                         .label("保存地址")
-                        .on_click(cx.listener(|view, _, _, cx| {
+                        .on_click(cx.listener(|view, _, window, cx| {
                             let url = view.server_url_input.read(cx).value().trim().to_owned();
+                            if url.is_empty() {
+                                view.show_notice(
+                                    NoticeKind::Error,
+                                    "自建服务器地址不能为空（所有连接经自建服务器协调）",
+                                    cx,
+                                );
+                                return;
+                            }
                             if view.commit_ui_prefs_change(|p| p.server_url = url.clone(), cx) {
-                                view.account_snapshot.server_url = url;
-                                view.show_notice(NoticeKind::Success, "已保存自建服务器地址", cx);
+                                view.account_snapshot.server_url = url.clone();
+                                // 中继直接按已配置的自建服务器地址走，不再探测/推荐切换。
+                                let relay_url = url.clone();
+                                view.commit_settings_change(
+                                    |draft| {
+                                        draft.relay_policy =
+                                            RelayPolicy::Custom(vec![relay_url])
+                                    },
+                                    window,
+                                    cx,
+                                );
+                                view.show_notice(
+                                    NoticeKind::Success,
+                                    "已保存自建服务器地址，中继同步指向该服务器",
+                                    cx,
+                                );
                             } else if let Some(err) = view.last_settings_error().map(str::to_owned)
                             {
                                 view.show_notice(NoticeKind::Error, format!("保存失败：{err}"), cx);
@@ -125,8 +127,6 @@ pub(crate) fn render_network_tab(
                                     view.server_probe_busy = false;
                                     match res {
                                         Ok(probe) => {
-                                            view.probed_relay_url = probe.relay_url.clone();
-                                            view.probed_relay_quic_port = probe.relay_quic_port;
                                             let port_suffix = match probe.relay_quic_port {
                                                 Some(port) => format!(" · UDP {port}"),
                                                 None => String::new(),
@@ -147,8 +147,6 @@ pub(crate) fn render_network_tab(
                                             cx.notify();
                                         }
                                         Err(err) => {
-                                            view.probed_relay_url = None;
-                                            view.probed_relay_quic_port = None;
                                             view.server_probe_note = Some((false, err));
                                             cx.notify();
                                         }
@@ -159,6 +157,120 @@ pub(crate) fn render_network_tab(
                         })),
                 ),
         )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&view.server_access_key_input)),
+                )
+                .child(
+                    Button::new("settings-save-access-key")
+                        .small()
+                        .label("保存密钥")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            let key = view
+                                .server_access_key_input
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_owned();
+                            if view.commit_ui_prefs_change(
+                                |p| p.server_access_key = key.clone(),
+                                cx,
+                            ) {
+                                view.show_notice(
+                                    NoticeKind::Success,
+                                    "已保存服务器访问密钥（API 与中继立即生效）",
+                                    cx,
+                                );
+                            } else if let Some(err) = view.last_settings_error().map(str::to_owned)
+                            {
+                                view.show_notice(NoticeKind::Error, format!("保存失败：{err}"), cx);
+                            }
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&view.custom_alias_input)),
+                )
+                .child(
+                    Button::new("settings-save-custom-alias")
+                        .small()
+                        .disabled(view.custom_alias_busy)
+                        .label(if view.custom_alias_busy {
+                            "保存中…"
+                        } else {
+                            "保存自定义 ID"
+                        })
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if view.custom_alias_busy {
+                                return;
+                            }
+                            let alias = view
+                                .custom_alias_input
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_owned();
+                            let bridge = Arc::clone(&view.bridge);
+                            view.custom_alias_busy = true;
+                            cx.notify();
+                            cx.spawn(async move |this, cx| {
+                                let alias_for_save = alias.clone();
+                                let res = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        bridge.set_custom_alias(&alias_for_save)
+                                    })
+                                    .await;
+                                let _ = this.update(cx, |view, cx| {
+                                    view.custom_alias_busy = false;
+                                    match res {
+                                        Ok(()) => {
+                                            let _ = view.commit_ui_prefs_change(
+                                                |p| p.custom_alias = alias.clone(),
+                                                cx,
+                                            );
+                                            view.show_notice(
+                                                NoticeKind::Success,
+                                                if alias.is_empty() {
+                                                    "已清除本机自定义 ID".to_owned()
+                                                } else {
+                                                    format!("本机自定义 ID 已设为「{alias}」")
+                                                },
+                                                cx,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            view.show_notice(NoticeKind::Error, err, cx);
+                                        }
+                                    }
+                                    cx.notify();
+                                });
+                            })
+                            .detach();
+                        })),
+                ),
+        )
+        .child(
+            div()
+                .text_size(theme.text_xs)
+                .text_color(theme.muted)
+                .child("自定义 ID 需先登录账号设置，全局唯一；他人在快速连接输入该 ID 即可连接本机（仍需验证码/无人值守密码）。"),
+        )
         .when_some(probe_note, |card, (ok, text)| {
             card.child(
                 div()
@@ -167,72 +279,7 @@ pub(crate) fn render_network_tab(
                     .child(text),
             )
         })
-        .when_some(candidate_relay, |card, relay_url| {
-            if candidate_relay_active {
-                let active_label = match candidate_quic_port {
-                    Some(port) => {
-                        format!("已启用该自建中继：{relay_url}（UDP {port} P2P 打洞就绪）")
-                    }
-                    None => format!("已启用该自建中继：{relay_url}"),
-                };
-                card.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(theme.text_xs)
-                        .text_color(theme.success_text)
-                        .child(status_dot(theme, true))
-                        .child(active_label),
-                )
-            } else {
-                let relay_for_click = relay_url.clone();
-                let desc = match candidate_quic_port {
-                    Some(port) => format!("检测到可用自建中继：{relay_url}（UDP {port}）"),
-                    None => format!("检测到可用自建中继：{relay_url}"),
-                };
-                card.child(
-                    div()
-                        .px(px(10.0))
-                        .py(px(8.0))
-                        .rounded(theme.radius_ctrl)
-                        .border_1()
-                        .border_color(theme.accent)
-                        .bg(theme.accent_soft)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .font_family(ThemeTokens::mono_font_family())
-                                .text_size(theme.text_xs)
-                                .text_color(theme.foreground)
-                                .child(desc),
-                        )
-                        .child(
-                            Button::new("settings-switch-probed-relay")
-                                .primary()
-                                .xsmall()
-                                .disabled(relay_busy)
-                                .label(if relay_busy {
-                                    "切换中…"
-                                } else {
-                                    "切换至该自建中继"
-                                })
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.apply_custom_relay_async(
-                                        relay_for_click.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        ),
-                )
-            }
-        });
+        ;
 
     let relay_card = panel_card(theme)
         .child(section_header(theme, "P2P 传输与中继策略", None))
@@ -246,20 +293,6 @@ pub(crate) fn render_network_tab(
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.0))
-                .child(choice_button(
-                    "settings-relay-n0",
-                    "默认公共中继 N0",
-                    !is_custom_relay && matches!(relay_policy, RelayPolicy::DefaultN0),
-                    theme,
-                    cx.listener(|view, _, window, cx| {
-                        view.editing_custom_relay = false;
-                        view.commit_settings_change(
-                            |draft| draft.relay_policy = RelayPolicy::DefaultN0,
-                            window,
-                            cx,
-                        );
-                    }),
-                ))
                 .child(choice_button(
                     "settings-relay-custom",
                     "自建私有中继",
@@ -280,20 +313,6 @@ pub(crate) fn render_network_tab(
                                 cx,
                             );
                         }
-                    }),
-                ))
-                .child(choice_button(
-                    "settings-relay-off",
-                    "仅局域网直连",
-                    !is_custom_relay && matches!(relay_policy, RelayPolicy::Disabled),
-                    theme,
-                    cx.listener(|view, _, window, cx| {
-                        view.editing_custom_relay = false;
-                        view.commit_settings_change(
-                            |draft| draft.relay_policy = RelayPolicy::Disabled,
-                            window,
-                            cx,
-                        );
                     }),
                 ))
                 .into_any_element(),
@@ -329,23 +348,6 @@ pub(crate) fn render_network_tab(
                     ),
             )
         })
-        .child(setting_row(
-            "局域网 mDNS 自动发现",
-            "同子网自动探测其他 nnDesk 设备，实现零延迟局域网直连",
-            false,
-            theme,
-            Switch::new("settings-mdns-switch")
-                .checked(mdns_enabled)
-                .on_click(cx.listener(|view, checked: &bool, window, cx| {
-                    let enabled = *checked;
-                    view.commit_settings_change(
-                        |draft| draft.enable_lan_discovery = enabled,
-                        window,
-                        cx,
-                    );
-                }))
-                .into_any_element(),
-        ))
         .child(
             div()
                 .pt(px(10.0))

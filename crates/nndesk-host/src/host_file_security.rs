@@ -2,8 +2,8 @@
 //!
 //! 根因设计（#86 P0-6 / P0-7 / P0-8 / P0-9）：
 //! - 严格区分 `TrustedOwner`（同账号免密 `TrustedPeerKey` / 无人值守密码）与 `AssistPin`（临时 6 位协助 PIN）；
-//! - Windows `LocalSystem` 服务模式下强制收敛至活跃交互登录用户轮廓白名单，硬性拉黑 NNDesk `DataDirLayout`
-//!   （`vault.toml`、`vault.key`、`settings.toml`、`devices.sqlite` 等）与系统敏感目录；
+//! - Windows `LocalSystem` 服务模式与桌面端一致不收敛文件根目录（全盘可访问），仅硬性拉黑 NNDesk `DataDirLayout`
+//!   （`vault.toml`、`vault.key`、`settings.toml`、`devices.sqlite` 等密钥凭证目录）；
 //! - 兼容隔离回环测试将 `download_dir` 置于临时 `config_root/downloads` 的目录布局，同时零妥协拦截根内敏感密钥与配置文件；
 //! - 构造绑定跨进程共享账本路径的 `HostViewportFitController`（`HostService` 或 `UserWorker`），冷启动立即自愈残留窗口与交接状态。
 //!
@@ -70,22 +70,9 @@ pub fn build_headless_file_access_guard(
             !is_path_within_root(root, &resolved_root) || !is_path_within_root(&resolved_root, root)
         })
         .collect();
-    let allowed_roots = if cfg!(windows) && is_system_service {
-        let mut allowed = vec![download_dir.to_path_buf()];
-        let mut has_user = false;
-        if let Some(dirs) = nndesk_infrastructure::resolve_active_console_user_known_dirs()
-            && let Some(profile) = dirs.profile
-        {
-            allowed.push(profile);
-            has_user = true;
-        }
-        if has_user && let Some(public_dir) = std::env::var_os("PUBLIC").map(PathBuf::from) {
-            allowed.push(public_dir);
-        }
-        Some(allowed)
-    } else {
-        None
-    };
+    // 系统服务模式与桌面端一致：不收敛允许根，全盘可访问，仅 nnDesk 自身目录黑名单生效。
+    let _ = is_system_service;
+    let allowed_roots = None;
     Arc::new(
         HostFileAccessGuard::with_policy(HostFileAccessPolicy {
             forbidden_roots,

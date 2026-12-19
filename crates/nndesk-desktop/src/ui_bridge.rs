@@ -134,11 +134,46 @@ impl UiAppBridge for DesktopUiBridge {
         self.save_settings_impl(draft, expected_revision)
     }
 
-    fn open_session(&self, request: SessionLaunchRequest) -> Result<(), String> {
+    fn open_session(&self, mut request: SessionLaunchRequest) -> Result<(), String> {
+        // 「其他设备」分组的 alias 设备重连时重新向服务端解析，不用保存的 endpoint 快照直连。
+        if let Some(device_id) = request.device_id
+            && let Some(alias) = self
+                .runtime
+                .cached_devices()
+                .into_iter()
+                .find(|dev| dev.id == device_id)
+                .and_then(|dev| dev.custom_alias)
+            && !self
+                .runtime
+                .account_sync
+                .snapshot()
+                .synced_endpoint_ids
+                .iter()
+                .any(|ep| ep == &request.target_input)
+        {
+            let resolved = self.resolve_custom_id_impl(&alias)?;
+            request.target_input = resolved.endpoint_id.clone();
+            let _ = self.save_custom_alias_device_impl(&resolved);
+        }
         self.runtime
             .launch_viewer_session(request)
             .map(|_| ())
             .map_err(|err| err.to_string())
+    }
+
+    fn resolve_custom_id(&self, alias: &str) -> Result<nndesk_ui::ResolvedCustomId, String> {
+        self.resolve_custom_id_impl(alias)
+    }
+
+    fn save_custom_alias_device(
+        &self,
+        resolved: &nndesk_ui::ResolvedCustomId,
+    ) -> Result<(), String> {
+        self.save_custom_alias_device_impl(resolved)
+    }
+
+    fn set_custom_alias(&self, alias: &str) -> Result<(), String> {
+        self.set_custom_alias_impl(alias)
     }
 
     fn wake_device(&self, device_id: DeviceId) -> Result<(), String> {

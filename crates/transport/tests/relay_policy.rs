@@ -28,10 +28,10 @@ use nndesk_transport::{
 #[test]
 fn relay_policy_validation_rejects_invalid_and_deduplicates_custom_urls()
 -> Result<(), Box<dyn std::error::Error>> {
-    assert_eq!(
-        validate_relay_policy(&RelayPolicy::DefaultN0)?,
-        ValidatedRelayMode::DefaultN0
-    );
+    assert!(matches!(
+        validate_relay_policy(&RelayPolicy::default())?,
+        ValidatedRelayMode::Custom(_)
+    ));
     assert_eq!(
         validate_relay_policy(&RelayPolicy::Disabled)?,
         ValidatedRelayMode::Disabled
@@ -352,7 +352,7 @@ fn diagnose_connect_failure_covers_all_wan_root_causes() -> Result<(), Box<dyn s
     assert!(disabled_msg.contains("禁用公网中继"));
 
     let offline_msg = diagnose_connect_failure(
-        &RelayPolicy::DefaultN0,
+        &RelayPolicy::default(),
         &PeerAddress::from_endpoint(peer_id.clone()),
         &RelayConnectionSnapshot {
             connected: false,
@@ -365,12 +365,12 @@ fn diagnose_connect_failure_covers_all_wan_root_causes() -> Result<(), Box<dyn s
     );
     assert!(offline_msg.contains("尚未连通"));
     assert!(offline_msg.contains("tls handshake timeout"));
-    assert!(offline_msg.contains("nndesk-server"));
+    assert!(offline_msg.contains("自建服务器"));
 
     let mut with_peer_relay = PeerAddress::from_endpoint(peer_id.clone());
     with_peer_relay.relay_url = Some("https://usw1-1.relay.n0.iroh.link/".to_owned());
     let both_relays_msg = diagnose_connect_failure(
-        &RelayPolicy::DefaultN0,
+        &RelayPolicy::default(),
         &with_peer_relay,
         &RelayConnectionSnapshot {
             connected: true,
@@ -385,7 +385,7 @@ fn diagnose_connect_failure_covers_all_wan_root_causes() -> Result<(), Box<dyn s
     assert!(both_relays_msg.contains("usw1-1.relay.n0.iroh.link"));
 
     let missing_relay_msg = diagnose_connect_failure(
-        &RelayPolicy::DefaultN0,
+        &RelayPolicy::default(),
         &PeerAddress::from_endpoint(peer_id),
         &RelayConnectionSnapshot {
             connected: true,
@@ -486,7 +486,7 @@ async fn mdns_attach_to_transport_survives_relay_policy_hot_swap()
 }
 
 /// 回归测试：QUIC 初始 RTT 保持 RFC 9002 默认 333ms，保留 QNT ~4.13s 打洞窗口，
-/// 同时 `Custom` 与 `DefaultN0` 中继策略在非环回模式下均启用国内 STUN 预探测。
+/// 同时自建 `Custom` 中继策略在非环回模式下启用国内 STUN 预探测。
 #[test]
 fn quic_initial_rtt_and_custom_relay_stun_probe_policy() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(DEFAULT_QUIC_INITIAL_RTT, Duration::from_millis(333));
@@ -496,10 +496,6 @@ fn quic_initial_rtt_and_custom_relay_stun_probe_policy() -> Result<(), Box<dyn s
         "https://relay.example.com".to_owned(),
     ]))?;
 
-    assert!(should_probe_domestic_stun(
-        &ValidatedRelayMode::DefaultN0,
-        &cfg
-    ));
     assert!(should_probe_domestic_stun(&custom_mode, &cfg));
     assert!(!should_probe_domestic_stun(
         &ValidatedRelayMode::Disabled,

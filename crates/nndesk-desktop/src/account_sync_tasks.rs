@@ -1,8 +1,8 @@
-//! 自建服务器本机设备注册、30s 周期心跳、中继自动切换与本地会话清理（`account_sync` 子模块）。
+//! 自建服务器本机设备注册、30s 周期心跳与本地会话清理（`account_sync` 子模块）。
 //!
 //! @author kongweiguang
 
-use std::sync::{Arc, Mutex, OnceLock, atomic::Ordering};
+use std::sync::{Arc, atomic::Ordering};
 
 use nndesk_application::ports::{
     storage::{SecretVault, SettingsStore},
@@ -11,7 +11,7 @@ use nndesk_application::ports::{
 use nndesk_transport::CustomRelayHint;
 use nndesk_ui::AccountSessionSnapshot;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use super::{
     ACCOUNT_SESSION_LOGOUT_MARKER_JSON, ACCOUNT_SESSION_VAULT_KEY, AccountSyncManager,
@@ -23,16 +23,6 @@ use crate::{
     },
     shared_peer::{current_device_os, resolve_effective_device_name},
 };
-
-/// 中继落盘前的集成测试观察点；回调克隆后再执行，避免测试门控中毒全局登记锁。
-type AdvertisedRelaySaveHook = Arc<dyn Fn() + Send + Sync + 'static>;
-static ADVERTISED_RELAY_SAVE_HOOK: OnceLock<Mutex<Option<AdvertisedRelaySaveHook>>> =
-    OnceLock::new();
-
-/// 获取中继落盘测试观察点，仅供确定性编排并发设置事务。
-fn advertised_relay_save_hook() -> &'static Mutex<Option<AdvertisedRelaySaveHook>> {
-    ADVERTISED_RELAY_SAVE_HOOK.get_or_init(|| Mutex::new(None))
-}
 
 impl AccountSyncManager {
     /// 启动恢复登录态后重新挂载发现提示。
@@ -70,7 +60,7 @@ impl AccountSyncManager {
         }
         let urls = match &policy {
             RelayPolicy::Custom(urls) => urls.clone(),
-            RelayPolicy::DefaultN0 | RelayPolicy::Disabled => Vec::new(),
+            RelayPolicy::Disabled => Vec::new(),
         };
         let hint = hint_from_health(&urls, &policy, health);
         if let Err(err) = self
@@ -319,7 +309,9 @@ impl AccountSyncManager {
         policy_res
     }
 
-    /// 登录/注册成功后的公共落盘、中继发现与自动切换、设备同步与心跳启动流程。
+    /// 登录/注册成功后的公共落盘、设备同步与心跳启动流程。
+    /// 中继严格按用户配置的自建服务器地址走：服务器通告的 relay 只用于 QAD/STUN 提示匹配，
+    /// 绝不据此自动切换或持久化中继策略。
     /// 设计约束：新会话提交时原子推进代次并清空旧账号动态端点/信任，避免旧账号权限残留到新身份。
     pub(super) async fn finish_auth_session(
         self: &Arc<Self>,
@@ -382,10 +374,8 @@ impl AccountSyncManager {
             installed_gen
         };
 
-        if let Some(url) = &relay_url {
-            self.auto_apply_advertised_relay(url).await;
-        }
-        // 纯 STUN 服务器（无 `relay_url`）也必须把自建 STUN 站点推给端点（审计 P0-02）。
+        // 纯 STUN 服务器（无 `relay_url`）也必须把自建 STUN 站点推给端点（审计 P0-02）；
+        // 通告与已配置中继不匹配时 hint 内部只保留 STUN 站点，不改中继策略。
         if let Some(health) = &health_opt {
             self.apply_health_hint(health).await;
         }
@@ -483,108 +473,6 @@ impl AccountSyncManager {
             Err(err) => {
                 warn!("编码刷新后的账号会话 JSON 失败：{err}");
             }
-        }
-    }
-
-    /// 安装或清除中继落盘前的测试观察点；生产路径不安装时仅检查空观察点。
-    #[doc(hidden)]
-    pub fn set_advertised_relay_save_hook_for_test(
-        &self,
-        hook: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) {
-        *advertised_relay_save_hook()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = hook;
-    }
-
-    /// 在中继写盘前执行测试观察点，回调期间不持有登记表锁，避免门控与测试清理形成死锁。
-    fn run_advertised_relay_save_hook_for_test(&self) {
-        let hook = advertised_relay_save_hook()
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-
-    /// 登录/注册发现自建中继后自动应用或挂载 QAD 提示（尊重用户显式自定义或禁用中继策略）。
-    ///
-    /// 设计原因（Codex M09 / P2-01）：若已注入 `settings_save_lock`，持锁后若可取得 `DesktopRuntime` 弱引用，
-    /// 必须先调用 `drain_settings_save_queue_locked` 排空待落盘 GUI 设置队列，再读取最新磁盘设置与修订号，
-    /// 避免并发 GUI 保存队列中的修订因 CAS 冲突而丢失，同时保留内存中已与 OS 对账的 `launch_on_startup`。
-    /// 已落盘后的提交流程必须同步维护缓存修订与 `last_confirmed`，且不得把并发 GUI 自启草稿写入确认基线。
-    pub(super) async fn auto_apply_advertised_relay(&self, relay_url: &str) {
-        let _save_guard = match self.settings_save_lock.get() {
-            Some(lock) => Some(lock.lock().await),
-            None => None,
-        };
-        let runtime = self.runtime_weak.get().and_then(std::sync::Weak::upgrade);
-        if let Some(rt) = &runtime {
-            rt.drain_settings_save_queue_locked().await;
-        }
-        let current = match self.settings_store.load().await {
-            Ok(settings) => settings,
-            Err(_) => self
-                .cached_settings
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone(),
-        };
-        let urls = vec![relay_url.to_owned()];
-        let hint = self.custom_relay_hint_for(&urls);
-
-        match &current.relay_policy {
-            RelayPolicy::DefaultN0 => {
-                let mut next = current.clone();
-                next.device_name = resolve_effective_device_name(&next.device_name);
-                next.relay_policy = RelayPolicy::Custom(urls);
-                // 测试可在此暂停已排空队列、尚未写盘的中继保存，确定性插入 GUI 乐观事务。
-                self.run_advertised_relay_save_hook_for_test();
-                if let Ok(saved) = self
-                    .settings_store
-                    .save_if_revision_matches(&next, current.revision)
-                    .await
-                {
-                    *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) =
-                        saved.device_name.clone();
-                    self.host_orchestrator.update_host_name(&saved.device_name);
-                    if let Some(rt) = &runtime {
-                        // 专用提交流程以已确认自启值更新基线，并避让队列中的 GUI 乐观草稿。
-                        rt.commit_advertised_relay_settings(saved.clone());
-                    } else {
-                        // 独立管理器或运行时已销毁时保留原有原始锁回退路径。
-                        let mut updated = saved.clone();
-                        updated.launch_on_startup = self
-                            .cached_settings
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .launch_on_startup;
-                        *self
-                            .cached_settings
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner()) = updated;
-                    }
-                    let _ = self
-                        .endpoint
-                        .apply_relay_policy_with_hint(saved.relay_policy.clone(), hint)
-                        .await;
-                    if let Some(ref svc) = self.service_host {
-                        svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
-                            relay_policy: Some(saved.relay_policy),
-                            ..nndesk_infrastructure::HostServiceConfigPatch::default()
-                        });
-                    }
-                    info!(%relay_url, "已从默认 N0 自动切换并持久化为自建中继");
-                }
-            }
-            RelayPolicy::Custom(existing) if urls_contain_relay(existing, relay_url) => {
-                let _ = self
-                    .endpoint
-                    .apply_relay_policy_with_hint(current.relay_policy.clone(), hint)
-                    .await;
-            }
-            RelayPolicy::Disabled | RelayPolicy::Custom(_) => {}
         }
     }
 }
