@@ -1,5 +1,5 @@
-//! 主控端与被控端虚拟麦注入共用的小垫 WSOLA 音频播放器（`CpalAudioPlayer`）：
-//! 1. 内置 `AdaptiveJitterBuffer`（`seq` 有序重排、80ms 目标水位小垫、WSOLA 删/插周期、欠载升档至 250ms，1:1 取样）+
+//! 主控端与被控端虚拟麦注入共用的小垫 sinc 变比率音频播放器（`CpalAudioPlayer`）：
+//! 1. 内置 `AdaptiveJitterBuffer`（`seq` 有序重排、80ms 目标水位小垫、sinc 变比率吸收时钟差、欠载升档至 250ms）+
 //!    真 Opus 解码器（支持 In-band FEC 与丢包原生 PLC 隐藏）；
 //! 2. 任何缓冲欠载、恢复起播或超限裁剪边界强制执行 **5ms（48kHz 下 240 samples/ch）线性交叉淡入淡出**，
 //!    彻底根除网络抖动噼啪爆音；
@@ -43,7 +43,7 @@ use crate::audio::{
 /// 48kHz 到非标准声卡采样率重采样每次拉取的步进帧数（5ms = 240 frames/ch @ 48kHz）。
 const RESAMPLE_PULL_FRAMES_48K: usize = 240;
 
-/// 受互斥锁保护的 WSOLA 抗抖动解码与固定采样率转换核心。
+/// 受互斥锁保护的 sinc 变比率抗抖动解码与固定采样率转换核心。
 struct PlaybackPipeline {
     jitter: AdaptiveJitterBuffer,
     decoder: PlayerPacketDecoder,
@@ -288,7 +288,7 @@ fn audio_pull_loop(
     }
 }
 
-/// 基于 `cpal`、真 Opus WSOLA JitterBuffer 与设备热切换监听的固定比率音频播放器。
+/// 基于 `cpal`、真 Opus sinc 变比率 JitterBuffer 与设备热切换监听的固定比率音频播放器。
 pub struct CpalAudioPlayer {
     stream: Option<Stream>,
     state: Arc<SharedPlaybackState>,
@@ -438,7 +438,7 @@ impl CpalAudioPlayer {
         guard.jitter.buffered_pcm_frames() * 1000 / STREAM_AUDIO_SAMPLE_RATE as usize
     }
 
-    /// 返回内部 WSOLA 抗抖动统计快照（供监控与测试校验）。
+    /// 返回内部 sinc 变比率抗抖动统计快照（供监控与测试校验）。
     pub fn jitter_stats(&self) -> JitterBufferStats {
         self.state
             .pipeline
