@@ -149,7 +149,10 @@ impl StatefulResampler {
             let center = pos.floor() as i64;
             let lo = (pos - self.half_kernel).ceil() as i64;
             let hi = (pos + self.half_kernel).floor() as i64;
-            let mut acc = vec![0.0f64; ch];
+            // 栈上定长累加器：旧实现每输出帧堆分配一次（48kHz 下
+            // 4.8 万次/秒），在采集/拉取实时线程上制造调度抖动。
+            let mut acc = [0.0f64; 64];
+            let acc = &mut acc[..ch.min(64)];
             let mut weight_sum = 0.0f64;
             for idx in lo..=hi {
                 let x = (pos - idx as f64) * self.cutoff;
@@ -158,8 +161,8 @@ impl StatefulResampler {
                 let hist_idx = idx - self.history_start;
                 if hist_idx >= 0 && (hist_idx as usize) * ch + ch <= self.history.len() {
                     let base = (hist_idx as usize) * ch;
-                    for c in 0..ch {
-                        acc[c] += w * f64::from(self.history[base + c]);
+                    for (c, slot) in acc.iter_mut().enumerate() {
+                        *slot += w * f64::from(self.history[base + c]);
                     }
                 }
                 // 历史左界之外（流起始）按零处理，与整段处理一致。
@@ -170,8 +173,8 @@ impl StatefulResampler {
             } else {
                 1.0
             };
-            for c in 0..ch {
-                out.push(((acc[c] * norm) as f32).clamp(-1.0, 1.0));
+            for slot in acc.iter() {
+                out.push(((*slot * norm) as f32).clamp(-1.0, 1.0));
             }
             self.next_out_pos += self.step;
         }

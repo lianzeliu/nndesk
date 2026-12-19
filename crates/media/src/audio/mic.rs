@@ -10,7 +10,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64},
     },
     time::{Duration, Instant},
 };
@@ -46,7 +46,6 @@ pub struct CpalMicrophoneCapturer {
     encoder: OpusAudioEncoder,
     clean_pcm_scratch: Vec<f32>,
     opus_payload_scratch: Vec<u8>,
-    seq: Arc<AtomicU32>,
     rebind: AudioHotRebindTracker,
     selected_device: Option<String>,
     fade_in_remaining: usize,
@@ -108,7 +107,6 @@ impl CpalMicrophoneCapturer {
             encoder,
             clean_pcm_scratch: Vec::with_capacity(OPUS_FRAME_SAMPLES_PER_CHANNEL),
             opus_payload_scratch: Vec::with_capacity(128),
-            seq: Arc::new(AtomicU32::new(1)),
             rebind,
             selected_device: normalized,
             fade_in_remaining: HOTSWAP_FADE_IN_FRAMES_48K,
@@ -238,7 +236,7 @@ impl AudioCapturer for CpalMicrophoneCapturer {
                 self.encoder
                     .encode_10ms_frame(&self.clean_pcm_scratch, &mut self.opus_payload_scratch)?;
                 Ok(Some(AudioFrame {
-                    seq: self.seq.fetch_add(1, Ordering::Relaxed),
+                    seq: chunk.seq,
                     timestamp_us: chunk.timestamp_us,
                     sample_rate: STREAM_AUDIO_SAMPLE_RATE,
                     channels: MIC_AUDIO_CHANNELS,

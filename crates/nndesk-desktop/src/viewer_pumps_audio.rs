@@ -29,8 +29,10 @@ pub enum ViewerAudioCommand {
     SelectOutputDevice(Option<String>),
 }
 
-/// 播放器未就绪期间待播帧缓存上限（100 × 10ms = 1s，超出丢最旧帧保实时性）。
-const MAX_PENDING_FRAMES: usize = 100;
+/// 播放器未就绪期间待播帧缓存上限（15 × 20ms = 300ms，超出丢最旧帧保实时性）。
+/// 积压陈旧音频整批灌入 NetEq 会触发连环 Accelerate 拼接追赶，
+/// 只保留约 300ms 最新帧，序号缺口由 priming/PLC 平滑处理。
+const MAX_PENDING_FRAMES: usize = 15;
 
 /// 无帧/停滞/积压告警阈值：超过该时长仍无进展即判定静默失败并留日志。
 const STALL_WARN_AFTER: Duration = Duration::from_secs(3);
@@ -189,10 +191,9 @@ pub(crate) fn spawn_viewer_audio_worker(
                         // 帧到达即解除停滞状态（音量为 0 的帧也证明帧流活着）。
                         last_frame_at = Some(Instant::now());
                         stall_warned = false;
-                        // 本地静音或音量为 0 时直接跳过 Opus 解码与播放管线，节省空转 CPU。
-                        if !volume.is_finite() || volume <= f32::EPSILON {
-                            continue;
-                        }
+                        // 音量为 0 也照常喂 NetEq 只压增益：跳过帧会在
+                        // 取消静音时留下序号缺口触发 PLC/flush 硬拼接，
+                        // 增益斜坡已保证静音切换无咔哒。
                         if first_frame_at.is_none() {
                             first_frame_at = Some(Instant::now());
                             info!(
@@ -362,13 +363,17 @@ fn warn_if_pending_stale(
             pending_frames = pending_len,
             pending_ms = since.elapsed().as_millis(),
             open_failures = consecutive_failures,
-            "播放器未就绪，远端音频待播帧已积压超过 3 秒（超出 1 秒上限的最旧帧会被丢弃）"
+            "播放器未就绪，远端音频待播帧已积压超过 3 秒（超出 300ms 上限的最旧帧会被丢弃）"
         );
     }
 }
 
 /// 按序灌入全部待播帧：任一帧失败即停并返回 `false` 触发播放器重建，未播帧保留在队列中。
 fn drain_pending(player: &mut CpalAudioPlayer, pending: &mut VecDeque<(AudioFrame, f32)>) -> bool {
+    // 重建后只灌最新约 200ms，丢弃陈旧积压防 Accelerate 连环拼接。
+    while pending.len() > 10 {
+        pending.pop_front();
+    }
     while let Some((frame, volume)) = pending.pop_front() {
         if !play_one_frame(player, &frame, volume) {
             // 失败帧本身已确认播不出（流失效/拉取线程已死），丢弃它保实时性；

@@ -11,7 +11,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64},
     },
     time::{Duration, Instant},
 };
@@ -127,7 +127,6 @@ pub struct CpalAudioCapturer {
     backend: Option<LoopbackBackend>,
     encoder: OpusAudioEncoder,
     opus_payload_scratch: Vec<u8>,
-    seq: Arc<AtomicU32>,
     rebind: AudioHotRebindTracker,
     selected_device: Option<String>,
     fade_in_remaining: usize,
@@ -173,7 +172,6 @@ impl CpalAudioCapturer {
             backend: Some(backend),
             encoder,
             opus_payload_scratch: Vec::with_capacity(256),
-            seq: Arc::new(AtomicU32::new(1)),
             rebind,
             selected_device: normalized,
             fade_in_remaining: HOTSWAP_FADE_IN_FRAMES_48K,
@@ -301,6 +299,7 @@ impl AudioCapturer for CpalAudioCapturer {
                     .map(|c| RawPcmCaptureChunk {
                         samples: c.samples,
                         timestamp_us: c.timestamp_us,
+                        seq: c.seq,
                     })
             }
             LoopbackBackend::Cpal { rx, .. } => rx.recv_timeout(timeout),
@@ -316,7 +315,7 @@ impl AudioCapturer for CpalAudioCapturer {
                 self.encoder
                     .encode_20ms_frame(&chunk.samples, &mut self.opus_payload_scratch)?;
                 Ok(Some(AudioFrame {
-                    seq: self.seq.fetch_add(1, Ordering::Relaxed),
+                    seq: chunk.seq,
                     timestamp_us: chunk.timestamp_us,
                     sample_rate: STREAM_AUDIO_SAMPLE_RATE,
                     channels: STREAM_AUDIO_CHANNELS,

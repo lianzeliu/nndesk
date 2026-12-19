@@ -32,6 +32,10 @@ pub(crate) const HOTSWAP_FADE_IN_FRAMES_48K: usize = 240;
 pub(crate) struct RawPcmCaptureChunk {
     pub samples: Vec<f32>,
     pub timestamp_us: u64,
+    /// 采集序号：分帧时分配，队列满丢弃的块也消耗序号，
+    /// 使丢帧在发送线上留下缺口供接收端 PLC 平滑隐藏，
+    /// 而非前后帧硬拼接（序号连续时接收端无从知道丢过帧）。
+    pub seq: u32,
 }
 
 /// 对设备热切换或重绑后的首段交错 `f32` 样本施加 `5ms`（240 frames/ch）`0.0 -> 1.0` 线性淡入斜坡。
@@ -266,6 +270,7 @@ struct StatefulCaptureAccumulator {
     stream_label: &'static str,
     /// 区间内队列满丢弃的块数与队列水位峰值（周期诊断输出后清零）。
     dropped_chunks: u64,
+    next_seq: u32,
     queue_max_len: usize,
     last_diagnostics_at: Instant,
 }
@@ -295,6 +300,7 @@ impl StatefulCaptureAccumulator {
             pending: Vec::with_capacity(frame_samples * 4),
             stream_label,
             dropped_chunks: 0,
+            next_seq: 1,
             queue_max_len: 0,
             last_diagnostics_at: Instant::now(),
         }
@@ -316,7 +322,9 @@ impl StatefulCaptureAccumulator {
                 samples,
                 timestamp_us: now_unix_micros()
                     .saturating_sub(queued_behind * u64::from(self.frame_ms) * 1000),
+                seq: self.next_seq,
             };
+            self.next_seq = self.next_seq.wrapping_add(1);
             self.queue_max_len = self.queue_max_len.max(self.tx.len());
             if let Err(TrySendError::Full(_)) = self.tx.try_send(chunk) {
                 self.dropped_chunks += 1;

@@ -142,7 +142,7 @@ impl PlaybackPipeline {
 /// 播放引擎共享状态（重写版解耦模型）：
 /// - 网络线程 `play()` 只锁 pipeline 做重排/解码入抖动缓冲；
 /// - 专用音频线程每 5ms 从抖动缓冲拉样本（PLC/淡化/重采样都在此线程），
-///   写入无锁 SPSC 环形缓冲，保持环内约 60ms 水位；
+///   写入无锁 SPSC 环形缓冲，保持环内约 30ms 水位；
 /// - 声卡回调只从环形缓冲取样 + 增益，零锁、零解码、零分配，
 ///   绝不被网络/解码抖动堵住——旧版回调直接锁 pipeline 解码，
 ///   推包线程持锁解码/PLC 时回调等待，是爆音的直接来源之一。
@@ -160,15 +160,116 @@ struct SharedPlaybackState {
     /// 上层据此区分“没收到帧”与“收到帧但声卡没在播”的静默失败。
     render_callback_frames: AtomicU64,
     /// 回调欠载淡出状态（仅回调线程访问，经 Mutex 仅为满足 Sync，实际无竞争）。
-    callback_fade: Mutex<CallbackFade>,
+    callback_fade: Mutex<PlaybackDeclicker>,
 }
 
-/// 声卡回调环形缓冲欠载时的 5ms 线性淡出状态。
-struct CallbackFade {
+/// 声卡回调去咔哒状态机：环欠载淡出、恢复淡入与增益斜坡。
+///
+/// 旧实现三处拼接：持续欠载时每回调从旧样本重新淡出一遍（周期脉冲
+/// 永不归零）；部分欠载时淡出起点取上一回调末样本而非本回调刚写出
+/// 的样本（先跳回旧值再淡出）；数据恢复时满幅硬接入无淡入。
+/// 本状态机保证：淡出只触发一次、起点为实际最后输出样本、淡完保持
+/// 零直至数据回来、恢复 5ms 淡入、音量/静音变化 10ms 斜坡防 zipper。
+pub struct PlaybackDeclicker {
+    channels: usize,
+    fade_frames: usize,
     last_frame: Vec<f32>,
     fade_start: Vec<f32>,
     fade_pos: usize,
-    fade_frames: usize,
+    fading_out: bool,
+    fade_in_pos: Option<usize>,
+    current_gain: f32,
+    gain_step_per_frame: f32,
+}
+
+impl PlaybackDeclicker {
+    /// 按声道数与采样率创建去咔哒状态机（淡化 5ms、增益斜坡约 10ms）。
+    pub fn new(channels: usize, sample_rate: u32) -> Self {
+        let channels = channels.max(1);
+        let fade_frames = ((sample_rate as usize * 5) / 1000).max(1);
+        Self {
+            channels,
+            fade_frames,
+            last_frame: vec![0.0; channels],
+            fade_start: vec![0.0; channels],
+            fade_pos: fade_frames,
+            fading_out: false,
+            fade_in_pos: None,
+            current_gain: 1.0,
+            gain_step_per_frame: 1.0 / ((sample_rate as f32 * 0.010).max(1.0)),
+        }
+    }
+
+    /// 处理一回调样本：`got` 为环实际读出样本数（不足部分在本函数内
+    /// 淡出/归零），随后逐帧斜坡应用目标增益并限幅。
+    pub fn process(&mut self, dst: &mut [f32], got: usize, target_gain: f32) {
+        let ch = self.channels;
+        let frames = dst.len() / ch;
+        let got_frames = (got.min(dst.len())) / ch;
+        if got_frames < frames {
+            if !self.fading_out {
+                // 淡出起点必须是实际最后输出样本：本回调已写出的
+                // 末帧优先，否则上一回调末帧。
+                if got_frames > 0 {
+                    self.fade_start
+                        .copy_from_slice(&dst[(got_frames - 1) * ch..got_frames * ch]);
+                } else {
+                    self.fade_start.copy_from_slice(&self.last_frame);
+                }
+                self.fade_pos = 0;
+                self.fading_out = true;
+                self.fade_in_pos = None;
+            }
+            for f in got_frames..frames {
+                if self.fade_pos < self.fade_frames {
+                    let gain = 1.0 - (self.fade_pos + 1) as f32 / self.fade_frames as f32;
+                    self.fade_pos += 1;
+                    for c in 0..ch {
+                        dst[f * ch + c] = self.fade_start[c] * gain;
+                    }
+                } else {
+                    // 淡完保持零，绝不每回调重复淡出脉冲。
+                    for c in 0..ch {
+                        dst[f * ch + c] = 0.0;
+                    }
+                }
+            }
+        } else if self.fading_out {
+            // 数据恢复：5ms 淡入，避免从零满幅硬接入。
+            self.fading_out = false;
+            self.fade_in_pos = Some(0);
+        }
+        for rem in &mut dst[frames * ch..] {
+            *rem = 0.0;
+        }
+        // 逐帧增益斜坡 + 淡入增益，末帧记录为下次淡出起点。
+        let target = target_gain.clamp(0.0, 1.0);
+        for f in 0..frames {
+            if self.current_gain < target {
+                self.current_gain = (self.current_gain + self.gain_step_per_frame).min(target);
+            } else if self.current_gain > target {
+                self.current_gain = (self.current_gain - self.gain_step_per_frame).max(target);
+            }
+            let fade_in_gain = match self.fade_in_pos {
+                Some(pos) if pos < self.fade_frames => {
+                    self.fade_in_pos = Some(pos + 1);
+                    (pos + 1) as f32 / self.fade_frames as f32
+                }
+                _ => {
+                    self.fade_in_pos = None;
+                    1.0
+                }
+            };
+            let gain = self.current_gain * fade_in_gain;
+            for c in 0..ch {
+                dst[f * ch + c] = (dst[f * ch + c] * gain).clamp(-1.0, 1.0);
+            }
+        }
+        if frames > 0 {
+            self.last_frame
+                .copy_from_slice(&dst[(frames - 1) * ch..frames * ch]);
+        }
+    }
 }
 
 impl SharedPlaybackState {
@@ -182,9 +283,11 @@ impl SharedPlaybackState {
     ) -> Result<Self, AppError> {
         let dst_channels = dst_channels.max(1);
         let pipeline = Arc::new(Mutex::new(PlaybackPipeline::new(dst_rate, dst_channels)?));
-        // 环容量 1 秒设备样本（仅内存上界），水位目标 60ms：吸收拉取线程
-        // 与声卡回调间的调度抖动（Windows 定时器粒度可达 15.6ms），
-        // 比 40ms 多一帧余量，代价约 20ms 固定延迟。
+        // 环容量 1 秒设备样本（仅内存上界），水位目标 30ms：只吸收
+        // 拉取线程与声卡回调间的调度抖动。环是 NetEq 之外的第二水位，
+        // 预取过深会让 NetEq 提前向未来要音频、把本可被环吸收的抖动
+        // 转化成 Expand/Merge 拼接，故与 NetEq min_delay 合并计账
+        // （110+30=140ms 总目标），环只留一至两回调周期余量。
         let ring = Arc::new(LockFreeAudioRingBuffer::with_min_capacity(
             dst_rate as usize * dst_channels,
         ));
@@ -198,7 +301,6 @@ impl SharedPlaybackState {
                 .spawn(move || audio_pull_loop(pipeline, ring, dst_rate, dst_channels, stop))
                 .map_err(|err| AppError::Media(format!("启动音频拉取线程失败：{err}")))?
         };
-        let fade_frames = ((dst_rate as usize * 5) / 1000).max(1);
         Ok(Self {
             pipeline,
             ring,
@@ -210,12 +312,7 @@ impl SharedPlaybackState {
             stop_audio_thread,
             audio_thread: Mutex::new(Some(audio_thread)),
             render_callback_frames: AtomicU64::new(0),
-            callback_fade: Mutex::new(CallbackFade {
-                last_frame: vec![0.0; dst_channels],
-                fade_start: vec![0.0; dst_channels],
-                fade_pos: fade_frames,
-                fade_frames,
-            }),
+            callback_fade: Mutex::new(PlaybackDeclicker::new(dst_channels, dst_rate)),
         })
     }
 
@@ -228,48 +325,12 @@ impl SharedPlaybackState {
         );
         let muted = self.muted.load(Ordering::Relaxed);
         let volume = f32::from_bits(self.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0);
-        let ch = self.dst_channels;
         let got = self.ring.pop_slice(dst);
-        if got < dst.len() {
-            // 环欠载（拉取线程/网络停顿）：从最后样本 5ms 线性淡出，严禁硬归零阶跃。
-            let mut fade = self.callback_fade.lock().unwrap_or_else(|p| p.into_inner());
-            if fade.fade_pos >= fade.fade_frames {
-                for c in 0..ch {
-                    fade.fade_start[c] = fade.last_frame[c];
-                }
-                fade.fade_pos = 0;
-            }
-            let frames = dst.len() / ch;
-            let got_frames = got / ch;
-            for f in got_frames..frames {
-                if fade.fade_pos < fade.fade_frames {
-                    let gain = 1.0 - (fade.fade_pos + 1) as f32 / fade.fade_frames as f32;
-                    fade.fade_pos += 1;
-                    for c in 0..ch {
-                        dst[f * ch + c] = fade.fade_start[c] * gain;
-                    }
-                } else {
-                    for c in 0..ch {
-                        dst[f * ch + c] = 0.0;
-                    }
-                }
-            }
-            for rem in &mut dst[frames * ch..] {
-                *rem = 0.0;
-            }
-        } else {
-            let mut fade = self.callback_fade.lock().unwrap_or_else(|p| p.into_inner());
-            fade.fade_pos = fade.fade_frames;
-            let frames = dst.len() / ch;
-            if frames > 0 {
-                fade.last_frame
-                    .copy_from_slice(&dst[(frames - 1) * ch..frames * ch]);
-            }
-        }
-        let gain = if muted { 0.0 } else { volume };
-        for sample in dst.iter_mut() {
-            *sample = (*sample * gain).clamp(-1.0, 1.0);
-        }
+        let target_gain = if muted { 0.0 } else { volume };
+        // 去咔哒：欠载淡出只触发一次、恢复淡入、增益斜坡（见 PlaybackDeclicker）。
+        let mut declicker = self.callback_fade.lock().unwrap_or_else(|p| p.into_inner());
+        declicker.process(dst, got, target_gain);
+        drop(declicker);
         if let Some(tap) = &self.reference_tap {
             tap.push_rendered_interleaved(dst, self.dst_rate, self.dst_channels);
         }
@@ -299,7 +360,7 @@ impl Drop for SharedPlaybackState {
 }
 
 /// 专用音频拉取线程：每 10ms（与 NetEq tick 对齐）把抖动缓冲样本
-/// 搬入环形缓冲并维持约 60ms 环水位。解码/PLC/重采样全部在此线程
+/// 搬入环形缓冲并维持约 30ms 环水位。解码/PLC/重采样全部在此线程
 /// （与网络推包线程短暂互斥），声卡回调永不等待。
 ///
 /// 节奏约束：禁止裸 `sleep(5ms)`——Windows 默认定时器粒度约 15.6ms，
@@ -313,8 +374,13 @@ fn audio_pull_loop(
     dst_channels: usize,
     stop: Arc<AtomicBool>,
 ) {
+    // 拉取线程决定 NetEq get_audio 节奏：提升优先级并启用 1ms 定时器
+    // 精度，避免视频解码抢 CPU 或 Windows 15.6ms 定时器粒度把拉取
+    // 扭曲成突发+长睡、环水位锯齿欠载。
+    crate::pipeline::elevate_current_thread_priority();
+    let _timer_guard = crate::pipeline::HighResTimerGuard::acquire();
     let chunk_frames = ((dst_rate as usize * 10) / 1000).max(1);
-    let target_ring_samples = ((dst_rate as usize * 60) / 1000) * dst_channels;
+    let target_ring_samples = ((dst_rate as usize * 30) / 1000) * dst_channels;
     let mut scratch = vec![0.0_f32; chunk_frames * dst_channels];
     let period = Duration::from_millis(10);
     let mut next_deadline = Instant::now() + period;

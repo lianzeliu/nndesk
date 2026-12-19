@@ -1,6 +1,6 @@
 //! 音频管线回归测试：
 //! - 系统音频 20ms 帧 / `Application::Audio` / 256kbps CBR / FEC 关闭（opus1 FEC+丢包预期失真），麦克风 10ms；
-//! - 接收端 WebRTC NetEq（相对延迟直方图自适应目标、最低 140ms，
+//! - 接收端 WebRTC NetEq（相对延迟直方图自适应目标、最低 110ms（与播放环合并约 140ms），
 //!   Accelerate/PreemptiveExpand/Expand/Merge 决策）；
 //! - 时钟差 +500/+1800/-1800ppm、多音音乐、重连 backlog 突发、
 //!   WAN 抖动丢包仿真：无大裁剪、无欠载、拼接无爆音步进。
@@ -14,8 +14,8 @@ use nndesk_application::AppError;
 use nndesk_media::audio::{
     AdaptiveJitterBuffer, DECLICK_CROSSFADE_MS, JitterPacketDecoder,
     OPUS_FRAME_SAMPLES_PER_CHANNEL, OPUS_MONO_DEFAULT_BITRATE_BPS, OPUS_STEREO_DEFAULT_BITRATE_BPS,
-    OpusAudioDecoder, OpusAudioEncoder, STREAM_AUDIO_SAMPLE_RATE, SYSTEM_AUDIO_FRAME_MS,
-    SYSTEM_FRAME_SAMPLES_PER_CHANNEL,
+    OpusAudioDecoder, OpusAudioEncoder, PlaybackDeclicker, STREAM_AUDIO_SAMPLE_RATE,
+    SYSTEM_AUDIO_FRAME_MS, SYSTEM_FRAME_SAMPLES_PER_CHANNEL,
 };
 use opus1::Application;
 
@@ -296,7 +296,7 @@ fn run_sim(rate: f64, ticks: u64, music: bool, burst_at: Option<u64>) -> SimResu
     }
 }
 
-/// 验证首包前填零、乱序重排后正常出声、目标水位下限 140ms。
+/// 验证首包前填零、乱序重排后正常出声、目标水位下限 110ms。
 #[test]
 fn jitter_buffer_startup_silence_and_reorder() {
     let mut jb = make_jb();
@@ -314,8 +314,8 @@ fn jitter_buffer_startup_silence_and_reorder() {
     jb.pop_samples(&mut out).unwrap();
     assert!(out.iter().any(|&x| x.abs() > 0.1), "重排后正常出声");
     assert!(
-        jb.stats().target_buffer_ms >= 140,
-        "目标水位下限 140ms，实际 {}",
+        jb.stats().target_buffer_ms >= 110,
+        "目标水位下限 110ms，实际 {}",
         jb.stats().target_buffer_ms
     );
 }
@@ -564,7 +564,12 @@ fn jitter_buffer_initial_burst_drains_gradually() {
     for seq in 1..=50u32 {
         jb.push_packet(seq, 20, &dc).unwrap();
     }
-    assert_eq!(jb.stats().late_dropped_packets, 0, "初始 backlog 不丢弃");
+    // smart flushing 渐进丢最旧陈旧帧而非全量 flush 硬拼接。
+    assert!(
+        jb.stats().late_dropped_packets <= 25,
+        "初始 backlog 只渐进丢陈旧帧，实际丢弃 {}",
+        jb.stats().late_dropped_packets
+    );
     let mut out = vec![0.0_f32; 960];
     let mut seq = 50u32;
     for _ in 0..1500 {
@@ -603,4 +608,147 @@ fn jitter_buffer_seq_discontinuity_reanchors() {
         jb.pop_samples(&mut out).unwrap();
     }
     assert!(out.iter().any(|&x| x.abs() > 0.1), "重置后继续出声");
+}
+
+/// 长时仿真：±1000ppm 时钟差多音音乐 5 分钟（15000 个 20ms tick），
+/// 零欠载、单次 trim 不超过 20ms、无拼接步进、水位受控。
+/// 这是偶发爆音的量化门禁：漂移只能被 NetEq 偶发伸缩吸收，
+/// 且伸缩拼接步进不得超过音乐自然步进。
+#[test]
+fn jitter_buffer_long_drift_1000ppm_five_minutes() {
+    for rate in [1.001, 0.999] {
+        let r = run_sim(rate, 15_000, true, None);
+        let st = r.jb.stats();
+        assert_eq!(st.underrun_events, 0, "rate={rate} 零欠载 {st:?}");
+        assert!(
+            r.max_single_trim_ms <= 20,
+            "rate={rate} 单次 trim {}ms",
+            r.max_single_trim_ms
+        );
+        assert!(r.max_step < 0.16, "rate={rate} 拼接步进 {}", r.max_step);
+        assert!(
+            r.final_buffered_ms <= 200,
+            "rate={rate} 水位受控 {}ms",
+            r.final_buffered_ms
+        );
+    }
+}
+
+/// 长时仿真：WAN 抖动 0~120ms + 每 97 包丢 1 包 + 一份冗余补包，
+/// 5 分钟多音音乐零 PLC、零欠载、无拼接步进。
+#[test]
+fn jitter_buffer_long_wan_jitter_loss_redundancy_five_minutes() {
+    let mut jb = make_jb();
+    let mut out = vec![0.0_f32; 960];
+    for seq in 1..=8u32 {
+        jb.push_packet(seq, 20, &music_packet(u64::from(seq - 1)))
+            .unwrap();
+    }
+    let mut pending: Vec<(u64, u32)> = Vec::new();
+    let mut rng = 0x2545_f491_4f6c_dd1du64;
+    let mut prev: Option<f32> = None;
+    let mut max_step = 0.0_f32;
+    for tick in 9..=15_000u64 {
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let delay = (rng >> 33) % 7;
+        let seq = tick as u32;
+        if !seq.is_multiple_of(97) {
+            pending.push((tick + delay, seq));
+        }
+        // 冗余副本下一拍到达（同样经抖动通道，延迟独立）。
+        rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let dup_delay = (rng >> 33) % 7;
+        pending.push((tick + 1 + dup_delay, seq));
+        let mut ready: Vec<u32> = Vec::new();
+        pending.retain(|&(at, s)| {
+            if at <= tick {
+                ready.push(s);
+                false
+            } else {
+                true
+            }
+        });
+        ready.sort_unstable();
+        for s in ready {
+            jb.push_packet(s, 20, &music_packet(u64::from(s - 1)))
+                .unwrap();
+        }
+        jb.pop_samples(&mut out).unwrap();
+        if tick > 58 {
+            for &x in &out {
+                if let Some(p) = prev {
+                    max_step = max_step.max((x - p).abs());
+                }
+                prev = Some(x);
+            }
+        } else {
+            prev = out.last().copied();
+        }
+    }
+    let st = jb.stats();
+    assert_eq!(st.plc_concealed_frames, 0, "冗余补包免 PLC {st:?}");
+    assert_eq!(st.underrun_events, 0, "长时抖动零欠载 {st:?}");
+    assert!(max_step < 0.16, "长时拼接步进 {max_step}");
+}
+
+/// 去咔哒状态机：持续欠载只淡出一次后保持零（旧实现每回调重复
+/// 淡出脉冲），部分欠载从实际末样本淡出，恢复淡入无硬接入，
+/// 音量阶跃被斜坡平滑。
+#[test]
+fn playback_declicker_underrun_fade_once_and_recovery_fade_in() {
+    let mut declicker = PlaybackDeclicker::new(1, 48_000);
+    // 正常回调：恒定 0.8。
+    let mut dst = vec![0.8_f32; 480];
+    declicker.process(&mut dst, 480, 1.0);
+    assert!(dst.iter().all(|&x| (x - 0.8).abs() < 1e-6));
+    // 持续欠载 10 个回调：第一回调淡出归零，后续保持全零无脉冲。
+    for round in 0..10 {
+        let mut dst = vec![0.0_f32; 480];
+        declicker.process(&mut dst, 0, 1.0);
+        if round == 0 {
+            assert!(
+                dst[0] > 0.5 && dst[0] < 0.8,
+                "淡出起点接近末样本 {}",
+                dst[0]
+            );
+            assert!(dst[479].abs() < 1e-6, "淡完归零");
+        } else {
+            assert!(
+                dst.iter().all(|&x| x == 0.0),
+                "持续欠载第 {round} 回调不得重复淡出脉冲"
+            );
+        }
+    }
+    // 恢复：首样本接近零、5ms 内爬升到满幅，无硬接入阶跃。
+    let mut dst = vec![0.8_f32; 480];
+    declicker.process(&mut dst, 480, 1.0);
+    assert!(dst[0] < 0.01, "恢复首样本淡入 {}", dst[0]);
+    assert!((dst[479] - 0.8).abs() < 1e-6, "淡入完成满幅");
+    let max_step = dst
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0, f32::max);
+    assert!(max_step < 0.01, "淡入无阶跃 {max_step}");
+    // 部分欠载：got=240，淡出从本回调末样本 0.8 开始单调衰减。
+    let mut dst = vec![0.0_f32; 480];
+    dst[..240].fill(0.8);
+    declicker.process(&mut dst, 240, 1.0);
+    assert!(
+        dst[240] < 0.8 && dst[240] > 0.7,
+        "部分欠载淡出起点 {}",
+        dst[240]
+    );
+    assert!(dst[479].abs() < 1e-6);
+    // 音量阶跃 1->0：10ms 斜坡，单样本增益变化有界。
+    let mut declicker = PlaybackDeclicker::new(1, 48_000);
+    let mut dst = vec![1.0_f32; 480];
+    declicker.process(&mut dst, 480, 1.0);
+    let mut dst = vec![1.0_f32; 480];
+    declicker.process(&mut dst, 480, 0.0);
+    let max_step = dst
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0, f32::max);
+    assert!(max_step < 0.01, "音量斜坡无 zipper {max_step}");
+    assert!(dst[479].abs() < 0.01, "斜坡结束近零");
 }

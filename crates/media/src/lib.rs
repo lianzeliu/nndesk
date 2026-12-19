@@ -40,7 +40,7 @@ pub use audio::{
     enumerate_audio_output_devices, enumerate_paired_virtual_mic_devices,
     has_audio_capture_endpoint, has_audio_playback_endpoint, has_paired_virtual_mic_endpoint,
     is_stream_device_invalidated, is_virtual_mic_render_endpoint_name,
-    player::CpalAudioPlayer,
+    player::{CpalAudioPlayer, PlaybackDeclicker},
     probe_paired_virtual_mic, probe_virtual_mic_render_device, resolve_paired_virtual_mic_devices,
 };
 #[cfg(feature = "desktop")]

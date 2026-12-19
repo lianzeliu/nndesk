@@ -211,7 +211,7 @@ pub(crate) fn spawn_audio_tx_task(
             "被控端音频发送泵已启动"
         );
         let mut first_frame_sent = false;
-        let mut previous_audio_packet: Option<DatagramPacket> = None;
+        let mut previous_audio_packet: Option<DatagramPacket>;
         // 发送定速：严格 20ms 节拍发包，提前帧等节拍、超时补静音（见 AudioSendPacer）。
         // 静音模板只生成一次；生成失败时降级为只定速不补帧，序号缺口留给接收端 PLC。
         let mut pacer =
@@ -331,6 +331,7 @@ pub(crate) fn spawn_audio_tx_task(
             });
             // 采集器每轮重建后节拍重新锚定，线上序号跨重建连续。
             pacer.reset_beat();
+            previous_audio_packet = None;
             let mut pending: Option<AudioFrame> = None;
             let mut consecutive_send_failures: u64 = 0;
             let mut watchdog = CaptureWatchdog::new(Instant::now());
@@ -342,6 +343,19 @@ pub(crate) fn spawn_audio_tx_task(
                 if watchdog.check_tripped(pump_started_at) {
                     watchdog_tripped = true;
                     break;
+                }
+                // 发送停滞后积压陈旧帧不逐帧播完：队列深度超 4 帧时
+                // 丢最旧只留最新 2 帧，序号缺口留给接收端 PLC 平滑隐藏，
+                // 避免延迟永久抬升且丢帧拼接原样上网。
+                if rx.len() > 4 {
+                    while rx.len() > 2 {
+                        match rx.try_recv() {
+                            Ok(stale) => {
+                                debug!(stale_seq = stale.seq, "音频发送积压丢弃陈旧帧保低延迟");
+                            }
+                            Err(_) => break,
+                        }
+                    }
                 }
                 // 设备变更 notify_waiters 可能在创建采集器期间丢失（无订阅者时不留存）：
                 // 周期复检选定设备与创建时应用值，不一致即重建兜底。
@@ -406,6 +420,7 @@ pub(crate) fn spawn_audio_tx_task(
                             _ = tokio::time::sleep(Duration::from_millis(500)) => {}
                             maybe = rx.recv() => match maybe {
                                 Some(frame) => {
+                                    pacer.note_arrival(pump_started_at.elapsed());
                                     last_channels = frame.channels;
                                     last_frame_ms = frame.frame_ms;
                                     watchdog.on_real_frame(pump_started_at);
@@ -438,14 +453,20 @@ pub(crate) fn spawn_audio_tx_task(
                             },
                         }
                     }
-                    Some(deadline) => {
-                        let wait = deadline.saturating_sub(pump_started_at.elapsed());
+                    Some(_deadline) => {
+                        // 无帧时等到静音宽限（节拍后两拍）再判定停滞：
+                        // 宽限内到达的真实帧直接发送，绝不先补静音硬拼接。
+                        let wait = pacer
+                            .silence_deadline()
+                            .unwrap_or_default()
+                            .saturating_sub(pump_started_at.elapsed());
                         tokio::select! {
                             biased;
                             _ = audio_stop.cancelled() => break 'paced,
                             _ = rebind_notify.notified() => break 'paced,
                             maybe = rx.recv() => match maybe {
                                 Some(frame) => {
+                                    pacer.note_arrival(pump_started_at.elapsed());
                                     last_channels = frame.channels;
                                     last_frame_ms = frame.frame_ms;
                                     watchdog.on_real_frame(pump_started_at);

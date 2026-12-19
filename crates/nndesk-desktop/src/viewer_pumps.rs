@@ -425,7 +425,7 @@ pub(crate) async fn start_viewer_pipelines(
                 } => {
                     let volume = session_dgram.audio_volume();
                     let audio_enabled = session_dgram.audio_enabled.load(Ordering::Relaxed);
-                    if !audio_enabled || !volume.is_finite() || volume <= f32::EPSILON {
+                    if !audio_enabled || !volume.is_finite() {
                         if !audio_drop_warned_disabled {
                             audio_drop_warned_disabled = true;
                             tracing::warn!(

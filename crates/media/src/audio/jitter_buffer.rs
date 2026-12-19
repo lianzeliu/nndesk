@@ -3,7 +3,7 @@
 //!
 //! 决策模型（每 10ms tick）：Normal / Accelerate / PreemptiveExpand /
 //! Expand(PLC) / Merge，由相对延迟直方图（95 分位、指数遗忘）自适应
-//! 目标水位驱动，最低目标 140ms、上限 600ms。时钟差不靠连续变比率
+//! 目标水位驱动，最低目标 110ms（与播放环合并约 140ms）、上限 600ms。时钟差不靠连续变比率
 //! 或周期删帧吸收：水位高于目标时才偶发 Accelerate（相关性对齐的
 //! WSOLA 整段压缩、重叠相加拼接），水位过低时 PreemptiveExpand
 //! 拉长，丢包 Expand 做音高同步 PLC，恢复 Merge 对齐拼接。
@@ -26,20 +26,22 @@
 use std::collections::VecDeque;
 use std::sync::Arc;
 
+use neteq::api::SmartFlushingConfig;
 use neteq::api::audio_decoder::{AudioDecoder, AudioDecoderFactory, SpeechType};
 use neteq::{AudioFrame, Config, NetEq, Operation, RtpHeader, RtpPacketInfo, SdpAudioFormat};
 use nndesk_application::AppError;
 
-/// 最低目标水位（140 ms）：NetEq `min_delay_ms`，局域网稳态水位下限。
-/// 实测 80ms 时稳态水位约 110ms 长期高于目标，Accelerate 几乎每
-/// tick 被触发；120ms 后偶发单次拼接仍可见，再抬 20ms 给到达抖动与
-/// 一帧冗余补包留余量，代价固定多约 20ms 延迟，仍远低于深缓冲方案。
-pub const DEFAULT_PREBUFFER_MS: usize = 140;
+/// 最低目标水位（110 ms）：NetEq `min_delay_ms`，局域网稳态水位下限。
+/// 与播放环 30ms 合并计账，总目标约 140ms：环预取的样本已离开
+/// NetEq 缓冲，min_delay 若再设 140 等于总水位 200ms 且 NetEq 为
+/// 维持虚高目标反复 PreemptiveExpand 拼接。110ms 给到达抖动与
+/// 一帧冗余补包留余量，起播门控保证首帧不从 20ms 水位硬撑。
+pub const DEFAULT_PREBUFFER_MS: usize = 110;
 /// 目标水位上限（600 ms）：NetEq `max_delay_ms`，广域网抖动升档封顶。
 pub const DEFAULT_MAX_BUFFER_MS: usize = 600;
 /// 兼容保留：旧硬裁剪回落目标。NetEq 无硬裁剪，Accelerate 渐进回落
 /// 到直方图目标，此常量仅为对外 API 形态不变而保留。
-pub const DEFAULT_TRIM_TARGET_MS: usize = 140;
+pub const DEFAULT_TRIM_TARGET_MS: usize = 110;
 /// 兼容保留：旧 5ms 交叉淡化窗口。NetEq 时间伸缩/Expand/Merge 内部
 /// 自带相关性对齐与重叠相加淡化，此常量仅为对外 API 形态保留。
 pub const DECLICK_CROSSFADE_MS: usize = 5;
@@ -97,7 +99,7 @@ pub struct JitterBufferStats {
     pub gap_skipped_packets: u64,
     /// 暖机后累计时间伸缩净移除率折算的时钟差（ppm，正=生产快）。
     pub drift_adjust_ppm: i32,
-    /// 当前直方图自适应目标水位（ms），下限 140、上限 600。
+    /// 当前直方图自适应目标水位（ms），下限 110、上限 600。
     pub target_buffer_ms: usize,
 }
 
@@ -205,6 +207,10 @@ pub struct AdaptiveJitterBuffer {
     /// 是否已收到首包：首包前 pop 只填零，不驱动 NetEq 决策，
     /// 避免播放器预创建期间空转 Expand 污染中断统计。
     started: bool,
+    /// 起播门控：首包后先攒水位再出声，避免从 20ms 水位靠反复
+    /// PreemptiveExpand 撑到目标、开头周期性拉伸拼接。
+    primed: bool,
+    priming_pops: u32,
     /// 上一包原始序号与虚拟序号/时间戳锚点（重连重锚定用）。
     last_raw_seq: Option<u32>,
     virtual_seq: u32,
@@ -222,7 +228,7 @@ pub struct AdaptiveJitterBuffer {
 }
 
 impl AdaptiveJitterBuffer {
-    /// 按采样率、声道与解码器创建 NetEq 接收端（目标下限 140ms）。
+    /// 按采样率、声道与解码器创建 NetEq 接收端（目标下限 110ms）。
     pub fn new(sample_rate: u32, channels: usize, decoder: Box<dyn JitterPacketDecoder>) -> Self {
         Self::with_watermarks(
             sample_rate,
@@ -255,9 +261,12 @@ impl AdaptiveJitterBuffer {
         };
         let config = Config {
             sample_rate_hz: sr as i32,
-            max_packets_in_buffer: 200,
+            // 600ms 上限约 30 包 20ms 帧，100 包足够吸收突发；
+            // 满缓冲走 smart flushing 渐进丢旧而非全量 flush 硬拼接。
+            max_packets_in_buffer: 100,
             max_delay_ms: max_buffer_ms as i32,
             min_delay_ms: prebuffer_ms as i32,
+            smart_flushing: Some(SmartFlushingConfig::default()),
             ..Config::default()
         };
         let mut neteq = NetEq::builder(config)
@@ -277,6 +286,8 @@ impl AdaptiveJitterBuffer {
             frame: AudioFrame::new(),
             fifo: VecDeque::new(),
             started: false,
+            primed: false,
+            priming_pops: 0,
             last_raw_seq: None,
             virtual_seq: 0,
             virtual_timestamp: 0,
@@ -332,7 +343,12 @@ impl AdaptiveJitterBuffer {
             return Ok(());
         }
         self.received_packets += 1;
-        let frame_ms = frame_ms.max(5);
+        // 帧长校验：异常值会造出假时间戳跨度误导 NetEq 决策，
+        // 只接受 Opus 合法帧长，其余按系统音频 20ms 处理。
+        let frame_ms = match frame_ms {
+            5 | 10 | 20 | 40 | 60 => frame_ms,
+            _ => 20,
+        };
         let frame_samples = self.sample_rate * u32::from(frame_ms) / 1000;
         match self.last_raw_seq {
             None => {
@@ -349,6 +365,8 @@ impl AdaptiveJitterBuffer {
                     }
                     self.neteq.flush_buffers();
                     self.fifo.clear();
+                    self.primed = false;
+                    self.priming_pops = 0;
                     self.virtual_seq = self.virtual_seq.wrapping_add(1);
                     self.virtual_timestamp = self.virtual_timestamp.wrapping_add(frame_samples);
                     self.max_virtual_seq = None;
@@ -400,6 +418,18 @@ impl AdaptiveJitterBuffer {
         if !self.started {
             dst.fill(0.0);
             return Ok(());
+        }
+        if !self.primed {
+            // 攒到约 80ms 水位再出声；稀疏流（DTX 等）500ms 超时
+            // 强制起播，避免门控把低码率流饿死。
+            self.priming_pops = self.priming_pops.saturating_add(1);
+            let buffered_ms = self.buffered_pcm_frames() * 1000 / self.sample_rate as usize;
+            if buffered_ms >= 80 || self.priming_pops > 50 {
+                self.primed = true;
+            } else {
+                dst.fill(0.0);
+                return Ok(());
+            }
         }
         while self.fifo.len() < requested {
             self.neteq

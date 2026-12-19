@@ -28,8 +28,8 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, S_FALSE, S_OK, WAIT_OBJECT_0},
         Media::Audio::{
-            AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, IMMDeviceEnumerator,
-            MMDeviceEnumerator,
+            AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+            AUDCLNT_E_DEVICE_INVALIDATED, IMMDeviceEnumerator, MMDeviceEnumerator,
         },
         System::{
             Com::{
@@ -70,6 +70,10 @@ const ZERO_PACKET_WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
 pub(crate) struct CapturedPcmChunk {
     pub samples: Vec<f32>,
     pub timestamp_us: u64,
+    /// 采集序号：分帧时分配，队列满丢弃与驱动不连续缺失的帧都
+    /// 消耗序号，使丢帧在发送线上留缺口供接收端 PLC 平滑隐藏，
+    /// 而非前后帧硬拼接（旧行为序号连续、接收端无从救援）。
+    pub seq: u32,
 }
 
 /// 当前生效的 WASAPI Loopback 工作模式。
@@ -406,6 +410,11 @@ fn run_wasapi_loopback_worker(
     let mut resampled = Vec::with_capacity(frame_samples * 2);
     let mut pending = Vec::with_capacity(frame_samples * 4);
     let mut watchdog = ZeroPacketWatchdog::default();
+    // 采集序号与驱动位置跟踪：丢帧/不连续必须在序号上留缺口。
+    let mut next_chunk_seq: u32 = 1;
+    let mut expected_device_position: Option<u64> = None;
+    let mut dropped_chunks_total: u64 = 0;
+    let mut discontinuity_total: u64 = 0;
     let mut watchdog_deadline = Instant::now() + ZERO_PACKET_WATCHDOG_INTERVAL;
     // 循环退出原因：默认外部 stop，失效/错误路径在 break 前覆盖，退出时 info 记录。
     let mut exit_reason = "stop";
@@ -506,9 +515,35 @@ fn run_wasapi_loopback_worker(
             if num_frames > 0 {
                 captured_any = true;
                 watchdog.packets += 1;
-                // 数据不连续（驱动覆盖/时间线断裂）的缺失时长由发送泵
-                // 在节拍点补静音覆盖，采集层再补会双重拉长时间线。
-                let _ = device_position;
+                // 数据不连续（驱动覆盖/时间线断裂）：按设备位置差估算
+                // 缺失帧数并跳过对应采集序号，接收端以 PLC 外推波形
+                // 平滑隐藏；旧行为忽略标志与位置，缺口被硬拼接爆音。
+                let discontinuity =
+                    (flags & (AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32)) != 0;
+                if let Some(expected) = expected_device_position
+                    && (discontinuity || device_position > expected)
+                {
+                    let gap_frames = device_position.saturating_sub(expected);
+                    let frames_per_chunk =
+                        (u64::from(cap.src_rate) * u64::from(SYSTEM_AUDIO_FRAME_MS) / 1000).max(1);
+                    let missing_chunks = if discontinuity {
+                        (gap_frames / frames_per_chunk).max(1)
+                    } else {
+                        gap_frames / frames_per_chunk
+                    };
+                    if missing_chunks > 0 {
+                        discontinuity_total = discontinuity_total.saturating_add(1);
+                        next_chunk_seq =
+                            next_chunk_seq.wrapping_add(missing_chunks.min(250) as u32);
+                        warn!(
+                            missing_chunks,
+                            discontinuity_total,
+                            "WASAPI 环回数据不连续，采集序号跳过缺失帧供接收端 PLC 隐藏"
+                        );
+                    }
+                }
+                expected_device_position =
+                    Some(device_position.saturating_add(u64::from(num_frames)));
 
                 let total_src_samples = (num_frames as usize) * cap.src_channels;
                 raw_f32.clear();
@@ -529,7 +564,13 @@ fn run_wasapi_loopback_worker(
 
                 resampler.process(&raw_f32, &mut resampled);
                 pending.extend_from_slice(&resampled);
-                if !drain_pending_chunks(&mut pending, frame_samples, &tx) {
+                if !drain_pending_chunks(
+                    &mut pending,
+                    frame_samples,
+                    &tx,
+                    &mut next_chunk_seq,
+                    &mut dropped_chunks_total,
+                ) {
                     exit_reason = "receiver_disconnected";
                     stop.store(true, Ordering::Release);
                     break;
@@ -627,6 +668,8 @@ fn drain_pending_chunks(
     pending: &mut Vec<f32>,
     frame_samples: usize,
     tx: &Sender<CapturedPcmChunk>,
+    next_seq: &mut u32,
+    dropped_total: &mut u64,
 ) -> bool {
     while pending.len() >= frame_samples {
         let samples: Vec<f32> = pending.drain(..frame_samples).collect();
@@ -635,9 +678,22 @@ fn drain_pending_chunks(
             samples,
             timestamp_us: now_unix_micros()
                 .saturating_sub(queued_behind * u64::from(SYSTEM_AUDIO_FRAME_MS) * 1000),
+            seq: *next_seq,
         };
+        *next_seq = next_seq.wrapping_add(1);
         match tx.try_send(chunk) {
-            Ok(()) | Err(TrySendError::Full(_)) => {}
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                // 丢弃块已消耗序号，线上留缺口供 PLC；计数限频日志，
+                // 静默丢帧曾让偶发爆音在日志里完全不可见。
+                *dropped_total = dropped_total.saturating_add(1);
+                if *dropped_total == 1 || (*dropped_total).is_multiple_of(50) {
+                    warn!(
+                        dropped_chunks_total = *dropped_total,
+                        "WASAPI 环回采集队列满丢弃真实帧（序号已留缺口供 PLC）"
+                    );
+                }
+            }
             Err(TrySendError::Disconnected(_)) => return false,
         }
     }

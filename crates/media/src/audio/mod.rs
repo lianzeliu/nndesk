@@ -61,6 +61,8 @@ pub use opus_codec::{
     OpusAudioDecoder, OpusAudioEncoder, SYSTEM_AUDIO_FRAME_MS, SYSTEM_FRAME_SAMPLES_PER_CHANNEL,
     system_silence_opus_payload,
 };
+#[cfg(feature = "desktop")]
+pub use player::PlaybackDeclicker;
 pub use resampler::{StatefulResampler, resample_and_remix_f32};
 pub use ring_buffer::LockFreeAudioRingBuffer;
 pub use send_pacing::{AudioSendPacer, SilenceFrameStamp};
