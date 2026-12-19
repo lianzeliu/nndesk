@@ -7,7 +7,8 @@
 use std::sync::Arc;
 
 use gpui_kit::{
-    Context, FontWeight, IntoElement, Render, Subscription, Window,
+    Context, FontWeight, IntoElement, MouseButton, MouseMoveEvent, Pixels, Point, Render,
+    Subscription, Window,
     assets::IconName,
     component::{
         Icon, Sizable as _,
@@ -31,6 +32,39 @@ pub const BANNER_COLLAPSED_SIZE: f32 = 16.0;
 pub const BANNER_EXPANDED_WIDTH: f32 = 388.0;
 /// 展开态胶囊窗高度（逻辑像素）。
 pub const BANNER_EXPANDED_HEIGHT: f32 = 44.0;
+/// 收起态圆点区分点击展开与拖动移动的位移阈值（逻辑像素）。
+pub const BANNER_DRAG_THRESHOLD_PX: f32 = 4.0;
+
+/// 收起态圆点一次按下周期：记录按下点与当时窗原点，拖动后按总位移算目标原点。
+#[derive(Clone, Copy)]
+struct BannerPress {
+    origin_local: Point<Pixels>,
+    window_origin: Point<Pixels>,
+    dragged: bool,
+}
+
+/// 计算收起态拖动目标窗原点：总位移未超阈值返回 `None`（仍算点击），
+/// 超过则返回按下时窗原点加总位移。当前屏幕坐标用当前窗原点加事件局部坐标，
+/// 窗口已被手动移动后公式仍成立，不会累积漂移。
+pub fn banner_drag_target(
+    origin_local: Point<Pixels>,
+    press_window_origin: Point<Pixels>,
+    current_local: Point<Pixels>,
+    current_window_origin: Point<Pixels>,
+) -> Option<(f32, f32)> {
+    let dx = (current_window_origin.x + current_local.x - press_window_origin.x - origin_local.x)
+        .as_f32();
+    let dy = (current_window_origin.y + current_local.y - press_window_origin.y - origin_local.y)
+        .as_f32();
+    if dx.hypot(dy) <= BANNER_DRAG_THRESHOLD_PX {
+        None
+    } else {
+        Some((
+            press_window_origin.x.as_f32() + dx,
+            press_window_origin.y.as_f32() + dy,
+        ))
+    }
+}
 
 /// 格式化秒数为 `HH:MM:SS` 等宽时长文本。
 pub fn format_duration_hms(total_secs: u64) -> String {
@@ -45,6 +79,8 @@ pub struct HostControlledBannerView {
     bridge: Arc<dyn UiAppBridge>,
     on_expand_console: Arc<dyn Fn() + Send + Sync>,
     on_layout_changed: Arc<dyn Fn() + Send + Sync>,
+    on_move_window: Arc<dyn Fn(f32, f32) + Send + Sync>,
+    press: Option<BannerPress>,
     controllers: Vec<IncomingControllerSession>,
     expanded: bool,
     theme_prefs: ActiveThemePreferences,
@@ -57,6 +93,7 @@ impl HostControlledBannerView {
         bridge: Arc<dyn UiAppBridge>,
         on_expand_console: Arc<dyn Fn() + Send + Sync>,
         on_layout_changed: Arc<dyn Fn() + Send + Sync>,
+        on_move_window: Arc<dyn Fn(f32, f32) + Send + Sync>,
         theme_prefs: ActiveThemePreferences,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -83,6 +120,8 @@ impl HostControlledBannerView {
             bridge,
             on_expand_console,
             on_layout_changed,
+            on_move_window,
+            press: None,
             controllers,
             expanded: false,
             theme_prefs,
@@ -150,30 +189,75 @@ impl Render for HostControlledBannerView {
 
         if !self.expanded {
             // 收起态：窗口即 16px 圆点本身，热区与视觉一致，不超出圆点。
-            return WindowDragRegion::new("nndesk-host-controlled-banner")
-                .allow_double_click(false)
+            // 不走 WindowDragRegion：Windows 原生 Drag 命中区会吞掉点击，
+            // 圆点无法既拖动又点击展开。改自建按下/移动/抬起状态机：
+            // 位移超阈值才拖动（macOS/Linux 交系统移动，Windows 由桌面层
+            // SetWindowPos 手动移窗），未超阈值抬起才展开。
+            return div()
+                .id("host-controlled-banner-dot")
                 .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, event: &gpui_kit::MouseDownEvent, window, _| {
+                        view.press = Some(BannerPress {
+                            origin_local: event.position,
+                            window_origin: window.bounds().origin,
+                            dragged: false,
+                        });
+                    }),
+                )
+                .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, window, _| {
+                    if event.pressed_button != Some(MouseButton::Left) {
+                        view.press = None;
+                        return;
+                    }
+                    let Some(press) = view.press else { return };
+                    let Some((x, y)) = banner_drag_target(
+                        press.origin_local,
+                        press.window_origin,
+                        event.position,
+                        window.bounds().origin,
+                    ) else {
+                        return;
+                    };
+                    if !press.dragged {
+                        if let Some(press) = view.press.as_mut() {
+                            press.dragged = true;
+                        }
+                        // macOS/Linux 系统接管移动；Windows 为空操作，
+                        // 靠下面的桌面层回调手动移窗。
+                        window.start_window_move();
+                    }
+                    (view.on_move_window)(x, y);
+                }))
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|view, _, window, cx| {
+                        let dragged = view.press.take().is_some_and(|press| press.dragged);
+                        if !dragged {
+                            view.toggle_expanded(window, cx);
+                        }
+                    }),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|view, _, _, _| {
+                        view.press = None;
+                    }),
+                )
                 .child(
                     div()
-                        .id("host-controlled-banner-dot")
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .titlebar_interactive()
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.toggle_expanded(window, cx);
-                        }))
-                        .child(
-                            div()
-                                .w(px(BANNER_COLLAPSED_SIZE))
-                                .h(px(BANNER_COLLAPSED_SIZE))
-                                .flex_shrink_0()
-                                .rounded_full()
-                                .bg(gpui_kit::rgb(0x22c55e)),
-                        ),
-                );
+                        .w(px(BANNER_COLLAPSED_SIZE))
+                        .h(px(BANNER_COLLAPSED_SIZE))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(gpui_kit::rgb(0x22c55e)),
+                )
+                .into_any_element();
         }
 
         WindowDragRegion::new("nndesk-host-controlled-banner")
@@ -263,5 +347,6 @@ impl Render for HostControlledBannerView {
                             .text_color(theme.accent),
                     ),
             )
+            .into_any_element()
     }
 }

@@ -352,3 +352,27 @@ fn native_move_takeover_resets_before_the_next_mouse_event() {
     assert_eq!(state.phase, DragPhase::Idle);
     assert_eq!(state.double_click(false), DragAction::None);
 }
+
+/// 收起态小圆点：阈值内位移仍算点击（不拖动），超阈值按总位移算目标窗原点，
+/// 且窗口已被手动移动后公式不累积漂移。
+#[test]
+fn collapsed_banner_dot_click_vs_drag_threshold() {
+    use crate::controlled_banner::banner_drag_target;
+    let press_local = at(8.0, 8.0);
+    let press_origin = at(100.0, 50.0);
+    // 3px 微抖动：点击展开，不拖动。
+    assert_eq!(
+        banner_drag_target(press_local, press_origin, at(11.0, 8.0), press_origin),
+        None
+    );
+    // 右移 30px、下移 10px：目标原点 = 按下原点 + 总位移。
+    assert_eq!(
+        banner_drag_target(press_local, press_origin, at(38.0, 18.0), press_origin),
+        Some((130.0, 60.0))
+    );
+    // 窗口已移到 (130,60) 后指针回到圆点中心：目标仍为 (130,60)，无漂移。
+    assert_eq!(
+        banner_drag_target(press_local, press_origin, at(8.0, 8.0), at(130.0, 60.0)),
+        Some((130.0, 60.0))
+    );
+}

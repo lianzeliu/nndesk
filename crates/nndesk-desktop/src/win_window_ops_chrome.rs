@@ -268,3 +268,60 @@ fn clear_banner_window_region(hwnd: windows_sys::Win32::Foundation::HWND) {
         }
     }
 }
+
+/// 取被控悬浮窗的原生句柄与缩放因子，供收起态小圆点拖动同步移窗；
+/// 非 Windows 返回 `None`（系统移动接管，无需手动移窗）。
+pub fn controlled_banner_hwnd(window: &gpui_kit::Window) -> Option<(isize, f32)> {
+    #[cfg(windows)]
+    {
+        resolve_verified_gpui_hwnd(window).map(|hwnd| (hwnd as isize, window.scale_factor()))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window;
+        None
+    }
+}
+
+/// 按逻辑坐标同步移动被控悬浮窗（收起态小圆点拖动用）：Windows 的
+/// `start_window_move` 为空操作，原生 Drag 命中区又会吞点击，故圆点
+/// 自建点击/拖动判定后经此 `SetWindowPos` 在鼠标移动事件内同步移窗，
+/// 窗口紧跟光标，快速拖动不脱手。句柄每次复核存活与进程归属。
+pub fn move_controlled_banner_hwnd(hwnd: isize, scale: f32, x: f32, y: f32) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            GetWindowThreadProcessId, IsWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+            SetWindowPos,
+        };
+
+        if hwnd == 0 {
+            return;
+        }
+        let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
+        // SAFETY: 先复核句柄存活且归属当前进程，再仅移动位置不改尺寸/层级/激活态。
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != std::process::id() {
+                return;
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                (x * scale).round() as i32,
+                (y * scale).round() as i32,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, scale, x, y);
+    }
+}

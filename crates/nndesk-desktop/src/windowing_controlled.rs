@@ -19,7 +19,10 @@ use tracing::warn;
 use super::WindowRegistry;
 use crate::{
     runtime::{DesktopRuntime, WindowCommand},
-    win_window_ops::configure_host_controlled_banner_window,
+    win_window_ops::{
+        configure_host_controlled_banner_window, controlled_banner_hwnd,
+        move_controlled_banner_hwnd,
+    },
 };
 
 const BANNER_WIDTH: f32 = BANNER_EXPANDED_WIDTH;
@@ -67,9 +70,20 @@ pub(super) fn sync_incoming_host_banner(
     }
 
     let mut bounds = compute_banner_bounds(cx);
-    // 默认收起为小圆点：窗口缩到圆点尺寸并右对齐展开态位置，点击后由视图放大。
+    // 默认收起为小圆点：窗口缩到圆点尺寸并居中于展开态位置，点击后由视图放大。
     bounds.origin.x += px((BANNER_WIDTH - BANNER_COLLAPSED_SIZE) / 2.0);
     bounds.size = size(px(BANNER_COLLAPSED_SIZE), px(BANNER_COLLAPSED_SIZE));
+    // 记住上次拖动停留位置：恢复时钳制在主显示器内，显示器变更后不落到屏外。
+    if let Some((x, y)) = desktop_runtime.prefs.controlled_banner_position() {
+        bounds.origin = gpui_kit::point(px(x), px(y));
+        if let Some(display) = cx.primary_display() {
+            let db = display.bounds();
+            let max_x = (db.origin.x + db.size.width - px(BANNER_COLLAPSED_SIZE)).max(db.origin.x);
+            let max_y = (db.origin.y + db.size.height - px(BANNER_COLLAPSED_SIZE)).max(db.origin.y);
+            bounds.origin.x = bounds.origin.x.clamp(db.origin.x, max_x);
+            bounds.origin.y = bounds.origin.y.clamp(db.origin.y, max_y);
+        }
+    }
     let settings = desktop_runtime.cached_settings();
     let theme_prefs = ActiveThemePreferences {
         preference: settings.theme,
@@ -83,6 +97,16 @@ pub(super) fn sync_incoming_host_banner(
     let layout_tx = desktop_runtime.window_command_sender();
     let on_layout_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let _ = layout_tx.send(WindowCommand::SyncIncomingHostState);
+    });
+    // 圆点拖动同步移窗：窗口打开后把 HWND+缩放填入共享槽，鼠标移动
+    // 事件内直接 SetWindowPos，窗口紧跟光标不脱手（非 Windows 槽为空）。
+    let banner_hwnd: Arc<std::sync::Mutex<Option<(isize, f32)>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let hwnd_slot = Arc::clone(&banner_hwnd);
+    let on_move_window: Arc<dyn Fn(f32, f32) + Send + Sync> = Arc::new(move |x, y| {
+        if let Some((hwnd, scale)) = *hwnd_slot.lock().unwrap_or_else(|p| p.into_inner()) {
+            move_controlled_banner_hwnd(hwnd, scale, x, y);
+        }
     });
 
     let window_options = WindowOptions {
@@ -130,12 +154,14 @@ pub(super) fn sync_incoming_host_banner(
     match cx.open_window(window_options, move |window, cx| {
         let target_handle = window.window_handle();
         configure_host_controlled_banner_window(window);
+        *banner_hwnd.lock().unwrap_or_else(|p| p.into_inner()) = controlled_banner_hwnd(window);
 
         let entity = cx.new(|cx| {
             HostControlledBannerView::new(
                 bridge,
                 on_expand,
                 on_layout_changed,
+                on_move_window,
                 theme_prefs,
                 window,
                 cx,
@@ -156,6 +182,7 @@ pub(super) fn sync_incoming_host_banner(
         .detach();
 
         cx.spawn(async move |app| {
+            let mut last_saved_origin: Option<(f32, f32)> = None;
             loop {
                 app.background_executor()
                     .timer(Duration::from_secs(1))
@@ -166,10 +193,23 @@ pub(super) fn sync_incoming_host_banner(
                     app.update(|cx| sync_incoming_host_banner(rt_close, &reg_close, cx));
                     break;
                 }
-                // 每秒刷新置顶/防录屏属性并清掉可能残留的旧窗口区域。
-                let _ = target_handle.update(app, |_, window, _| {
-                    configure_host_controlled_banner_window(window);
-                });
+                // 每秒刷新置顶/防录屏属性并清掉可能残留的旧窗口区域；
+                // 位置变化（收起圆点或展开胶囊拖动）落盘，下次被控恢复。
+                let origin = target_handle
+                    .update(app, |_, window, _| {
+                        configure_host_controlled_banner_window(window);
+                        window.bounds().origin
+                    })
+                    .ok();
+                if let Some(origin) = origin {
+                    let (x, y) = (origin.x.as_f32(), origin.y.as_f32());
+                    if last_saved_origin != Some((x, y)) {
+                        last_saved_origin = Some((x, y));
+                        if let Err(err) = rt_tick.prefs.save_controlled_banner_position(x, y) {
+                            warn!("保存被控悬浮窗位置失败：{err}");
+                        }
+                    }
+                }
                 let alive = weak_banner.update(app, |view, cx| view.refresh(cx)).is_ok();
                 if !alive {
                     break;

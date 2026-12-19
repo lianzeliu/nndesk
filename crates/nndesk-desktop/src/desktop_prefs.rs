@@ -30,6 +30,7 @@ use tracing::warn;
 const UI_PREFS_FILE: &str = "ui_preferences.json";
 const RECENT_ASSIST_FILE: &str = "recent_assist.json";
 const PORT_FORWARD_RULES_FILE: &str = "port_forward_rules.json";
+const CONTROLLED_BANNER_POSITION_FILE: &str = "controlled_banner_position.json";
 const MAX_RECENT_ASSIST: usize = 6;
 const SLEEP_INHIBIT_REASON: &str = "nnDesk 远程协助防休眠保护";
 
@@ -318,6 +319,13 @@ fn normalize_driver_pref(raw: Option<&str>) -> Option<String> {
     raw.map(str::trim)
         .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("auto"))
         .map(str::to_owned)
+}
+
+/// 被控悬浮窗上次停留位置（逻辑坐标窗原点），拖动后落盘、下次被控恢复。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+struct PersistedBannerPosition {
+    x: f32,
+    y: f32,
 }
 
 /// 桌面端扩展偏好、最近协助记录、端口映射规则与跨平台系统集成状态管理器。
@@ -672,6 +680,25 @@ impl DesktopPrefsManager {
         next.hardware_codec_enabled = enabled;
         self.persist_ui_preferences_locked(&next, false)?;
         Ok(next)
+    }
+
+    /// 读取被控悬浮窗上次停留位置；无记录或坐标非有限值时返回 `None` 走默认居中。
+    pub fn controlled_banner_position(&self) -> Option<(f32, f32)> {
+        let pos = read_json::<PersistedBannerPosition>(
+            &self.root_dir.join(CONTROLLED_BANNER_POSITION_FILE),
+        )?;
+        (pos.x.is_finite() && pos.y.is_finite()).then_some((pos.x, pos.y))
+    }
+
+    /// 落盘被控悬浮窗停留位置（原子写）；非有限坐标直接拒绝，避免污染恢复位置。
+    pub fn save_controlled_banner_position(&self, x: f32, y: f32) -> Result<(), String> {
+        if !x.is_finite() || !y.is_finite() {
+            return Err("被控悬浮窗位置坐标非有限值".to_owned());
+        }
+        write_json_atomic(
+            &self.root_dir.join(CONTROLLED_BANNER_POSITION_FILE),
+            &PersistedBannerPosition { x, y },
+        )
     }
 
     /// 解析未显式指定目录时的默认文件接收落盘目录：

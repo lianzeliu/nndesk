@@ -257,3 +257,16 @@ fn drop_target_marker_and_multimonitor_screen_point_mapping_are_accurate() {
         "包含相对回溯组件的路径必须被拦截"
     );
 }
+
+/// 被控悬浮窗位置落盘后重载恢复；非有限坐标拒绝写入。
+#[test]
+fn controlled_banner_position_persists_and_rejects_non_finite() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mgr = DesktopPrefsManager::load_with_isolation(tmp.path(), true);
+    assert_eq!(mgr.controlled_banner_position(), None);
+    mgr.save_controlled_banner_position(321.5, 87.0)
+        .expect("save position");
+    assert!(mgr.save_controlled_banner_position(f32::NAN, 0.0).is_err());
+    let reloaded = DesktopPrefsManager::load_with_isolation(tmp.path(), true);
+    assert_eq!(reloaded.controlled_banner_position(), Some((321.5, 87.0)));
+}
