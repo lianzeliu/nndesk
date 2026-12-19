@@ -16,7 +16,7 @@ use gpui_kit::{
     prelude::*,
     px,
 };
-use nndesk_domain::{Device, DeviceStatus};
+use nndesk_domain::{AccessMode, Device, DeviceStatus, StreamProfile};
 
 use crate::{
     console::{
@@ -388,10 +388,23 @@ fn device_nav_item(
                 cx.notify();
             }),
         )
-        .on_click(cx.listener(move |view, _, _, cx| {
-            view.sidebar_context_device = None;
-            view.select_nav(ConsoleNav::Device(device_id), cx);
-        }))
+        .on_click(
+            cx.listener(move |view, event: &gpui_kit::ClickEvent, _, cx| {
+                view.sidebar_context_device = None;
+                view.select_nav(ConsoleNav::Device(device_id), cx);
+                // 双击直接连接（复用详情页「连接桌面」路径，alias 设备在桥接内先解析）；
+                // 单击仅选中打开详情，右键菜单不受影响。launch 内有防重入冷却。
+                if event.click_count() >= 2 {
+                    view.launch_device_session(
+                        device_id,
+                        AccessMode::FullControl,
+                        StreamProfile::default(),
+                        None,
+                        cx,
+                    );
+                }
+            }),
+        )
         .when(context_open, |item| {
             item.child(
                 div().absolute().top_full().left(px(10.0)).child(
