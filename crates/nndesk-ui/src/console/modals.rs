@@ -429,11 +429,20 @@ impl MainConsoleView {
                 .background_executor()
                 .spawn(async move { bridge.set_custom_alias(&alias_for_save) })
                 .await;
-            let _ = this.update(cx, |view, cx| {
+            let _ = this.update_in(cx, |view, window, cx| {
                 view.custom_alias_busy = false;
                 match res {
                     Ok(()) => {
+                        let alias = alias.trim().to_ascii_lowercase();
                         let _ = view.commit_ui_prefs_change(|p| p.custom_alias = alias.clone(), cx);
+                        // 设置页/主页输入框与主页 ID 卡片立即显示新 ID，不等 30s 同步。
+                        view.custom_alias_input.update(cx, |state, cx| {
+                            state.set_value(alias.clone(), window, cx);
+                        });
+                        view.change_alias_input.update(cx, |state, cx| {
+                            state.set_value(alias.clone(), window, cx);
+                        });
+                        view.refresh_snapshots(cx);
                         if matches!(view.active_modal, Some(ConsoleModal::ChangeCustomAlias)) {
                             view.close_modal(cx);
                         }
@@ -490,11 +499,19 @@ impl MainConsoleView {
                 .background_executor()
                 .spawn(async move { bridge.force_set_custom_alias(&alias_for_save, &code) })
                 .await;
-            let _ = this.update(cx, |view, cx| {
+            let _ = this.update_in(cx, |view, window, cx| {
                 view.force_alias_busy = false;
                 match res {
                     Ok(()) => {
+                        let alias = alias.trim().to_ascii_lowercase();
                         let _ = view.commit_ui_prefs_change(|p| p.custom_alias = alias.clone(), cx);
+                        view.custom_alias_input.update(cx, |state, cx| {
+                            state.set_value(alias.clone(), window, cx);
+                        });
+                        view.change_alias_input.update(cx, |state, cx| {
+                            state.set_value(alias.clone(), window, cx);
+                        });
+                        view.refresh_snapshots(cx);
                         view.close_modal(cx);
                         view.show_notice(
                             NoticeKind::Success,

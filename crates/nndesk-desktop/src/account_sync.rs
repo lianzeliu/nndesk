@@ -473,11 +473,36 @@ impl AccountSyncManager {
         }
     }
 
+    /// 改 ID 成功后立即回写本地快照并触发一轮同步，不等 30s 周期：
+    /// 主页/设置页马上显示新 ID，设备列表随即刷新（其他机器下一轮同步可见）。
+    fn note_local_alias_changed(self: &Arc<Self>, alias: &str) {
+        let normalized = alias.trim().to_ascii_lowercase();
+        let signed_in = {
+            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.local_custom_alias = if normalized.is_empty() {
+                None
+            } else {
+                Some(normalized)
+            };
+            guard.session.is_some()
+        };
+        if signed_in {
+            let mgr = Arc::clone(self);
+            self.runtime_handle.spawn(async move {
+                if let Err(err) = mgr.register_local_and_sync().await {
+                    debug!("改 ID 后立即同步失败（等下一轮心跳）：{err}");
+                }
+            });
+        } else {
+            self.trigger_unauth_heartbeat();
+        }
+    }
+
     /// 设置本机自定义 ID：已登录 PATCH 本机设备 alias；未登录走 bind 接口凭访问密钥绑定。
     /// `host_endpoint_id` 必须传被控端身份（服务委派模式为系统服务 `H`）：服务端 devices 表
     /// 登记的是被控端，传桌面主控身份 `V` 会查无此设备返回 404，alias 存不进去。
     pub async fn set_custom_alias(
-        &self,
+        self: &Arc<Self>,
         preferred_server_url: &str,
         host_endpoint_id: &EndpointIdentity,
         alias: &str,
@@ -512,8 +537,8 @@ impl AccountSyncManager {
                 )
                 .await
                 .map(|_| {
-                    // 绑定成功立即发一次免登录心跳，在线态秒级生效。
-                    self.trigger_unauth_heartbeat();
+                    // 绑定成功立即回写快照+发免登录心跳，在线态与显示秒级生效。
+                    self.note_local_alias_changed(alias);
                 })
                 .map_err(|err| match err.status {
                     Some(409) => nndesk_ui::SetCustomAliasError::Conflict(err.message),
@@ -540,7 +565,9 @@ impl AccountSyncManager {
                 &req,
             )
             .await
-            .map(|_| ())
+            .map(|_| {
+                self.note_local_alias_changed(alias);
+            })
             .map_err(|err| {
                 if err.status == Some(409) {
                     nndesk_ui::SetCustomAliasError::Conflict(err.message)
@@ -553,7 +580,7 @@ impl AccountSyncManager {
     /// 自定义 ID 被占用时凭服务器验证码强制更改（验证码须与服务端 --access-key 一致）：
     /// 已登录走 alias/force，未登录走 bind + force_access_key。
     pub async fn force_set_custom_alias(
-        &self,
+        self: &Arc<Self>,
         preferred_server_url: &str,
         host_endpoint_id: &EndpointIdentity,
         alias: &str,
@@ -599,13 +626,18 @@ impl AccountSyncManager {
                     .await
             }
         };
-        result.map(|_| ()).map_err(|err| {
+        let alias_owned = alias.trim().to_owned();
+        result
+            .map(|_| {
+                self.note_local_alias_changed(&alias_owned);
+            })
+            .map_err(|err| {
             if err.status == Some(403) {
                 "服务器验证码错误，或服务端未启用访问密钥（--access-key）".to_owned()
-            } else {
-                err.message
-            }
-        })
+                } else {
+                    err.message
+                }
+            })
     }
 
     /// 按对端 `EndpointId` 查询云端最新同步的直连地址与中继 URL 提示，辅助 P2P 一键建链。
