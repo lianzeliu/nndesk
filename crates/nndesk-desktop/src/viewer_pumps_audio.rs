@@ -23,8 +23,8 @@ use tracing::warn;
 
 /// 控制命令通道容量（设备切换/兼容 Frame 指令，绝不被高频音频帧挤占）。
 const AUDIO_CONTROL_QUEUE_CAPACITY: usize = 32;
-/// 可丢弃音频帧队列容量（8 × 10ms = 80ms，满时丢弃最旧帧保留最新音频）。
-const AUDIO_FRAME_QUEUE_CAPACITY: usize = 8;
+/// 可丢弃音频帧队列容量（128 × 10ms = 1.28s，突发到达不丢帧；下游预缓冲门控管水位）。
+const AUDIO_FRAME_QUEUE_CAPACITY: usize = 128;
 /// 音频队列项同时保留 ingress 时钟与可选会话代次；旧兼容入口的 None 仍走遗留播放路径。
 type ViewerAudioQueueItem = (AudioFrame, f32, u64, Option<u64>);
 

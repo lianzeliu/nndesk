@@ -1,6 +1,6 @@
 //! NNDesk 生产级超低延迟音视频采集、SIMD 色彩转换、硬件/软件编解码、音频与键鼠输入引擎。
 //! 在 `--no-default-features`（非 `desktop`）模式下，100% 纯 Rust 零 C/C++ 编译导出
-//! `codec::annex_b`（`ParameterSetCache` 等）与 `audio::{opus_codec, jitter_buffer, ring_buffer, resampler}` 及基础 PCM 转换。
+//! `codec::annex_b`（`ParameterSetCache` 等）与 `audio::{opus_codec, receive_buffer, ring_buffer, resampler}` 及基础 PCM 转换。
 //!
 //! @author kongweiguang
 
@@ -24,12 +24,11 @@ pub use audio::win_wasapi_notify::{
     WasapiDefaultDeviceWatcher, is_wasapi_device_invalidated_error,
 };
 pub use audio::{
-    AdaptiveJitterBuffer, AudioHotRebindTracker, DEFAULT_AUDIO_FRAME_MS,
-    DEFAULT_AUDIO_REBIND_BACKOFF, JitterBufferStats, JitterPacketDecoder, LockFreeAudioRingBuffer,
-    MIC_AUDIO_CHANNELS, OPUS_AUDIO_FRAME_MS, OpusAudioDecoder, OpusAudioEncoder, RingStats,
-    STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE, SpscConsumer, SpscProducer, StatefulResampler,
-    build_pcm_audio_frame, decode_pcm16_le_to_f32, encode_f32_to_pcm16_le, resample_and_remix_f32,
-    samples_per_frame,
+    AudioHotRebindTracker, DEFAULT_AUDIO_FRAME_MS, DEFAULT_AUDIO_REBIND_BACKOFF,
+    LockFreeAudioRingBuffer, MIC_AUDIO_CHANNELS, OPUS_AUDIO_FRAME_MS, OpusAudioDecoder,
+    OpusAudioEncoder, PacketDecoder, ReceiveBuffer, ReceiveStats, RingStats, STREAM_AUDIO_CHANNELS,
+    STREAM_AUDIO_SAMPLE_RATE, SpscConsumer, SpscProducer, StatefulResampler, build_pcm_audio_frame,
+    decode_pcm16_le_to_f32, encode_f32_to_pcm16_le, resample_and_remix_f32, samples_per_frame,
 };
 #[cfg(feature = "desktop")]
 pub use audio::{

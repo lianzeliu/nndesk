@@ -1,12 +1,9 @@
-//! 主控端与被控端虚拟麦注入共用的超低延迟自适应音频播放器（`CpalAudioPlayer`）：
-//! 1. 解码/播放工作线程独占 `AdaptiveJitterBuffer`、`OpusDecoder`、有状态时钟漂移重采样器与全部 scratch，
-//!    预解码为声卡原生采样率/声道的 `f32` PCM 后写入无锁 SPSC 环形缓冲；
-//! 2. CPAL 实时输出回调严格 **零互斥锁、零堆分配、零 Opus 解码、零日志**：仅无锁弹出环形缓冲样本、
-//!    执行原子静音/音量增益斜坡、真实欠载时 5ms 平滑淡出归零与恢复淡入，并更新原子消费/欠载计数；
-//! 3. 工作线程依据过滤后的环形缓冲占用驱动 `StatefulResampler` 动态时钟漂移补偿（±500 ppm 稳态，
-//!    轻度积压时 ±1000 ppm 追赶），即使标称 48kHz -> 48kHz 也能抵消两台 Mac 晶振漂移；
-//! 4. 实时回调无锁旁路投递扬声器真实输出波形至 `AudioRenderReferenceTap`，驱动本地麦克风 WebRTC AEC3；
-//! 5. 支持耳机/蓝牙热插拔自动无缝重建及按设备 ID/名称运行时热切换（保持静音与音量状态不丢失）。
+//! RustDesk 式极简播放器（重写版）：
+//! 1. 解码工作线程：到包即按序解码（ReceiveBuffer 小乱序窗口 + PLC），PCM 直推大环形缓冲；
+//! 2. CPAL 回调零锁零分配：环形缓冲预缓冲门控——攒够 300ms 才起播，抽空后静音并
+//!    重新攒够 300ms 才恢复（滞回防爆音），积压超 800ms 一次裁回 400ms 追赶实时；
+//! 3. 无漂移 PI、无自适应目标、无截止锚点：时钟漂移靠大缓冲吸收 + 稀有裁剪/重缓冲；
+//! 4. 48kHz 双声道同格式直通零重采样；仅声卡格式不同时固定比率重采样。
 //!
 //! @author kongweiguang
 
@@ -31,10 +28,9 @@ pub use crate::audio::devices::{
     is_virtual_mic_render_endpoint_name, probe_virtual_mic_render_device,
 };
 use crate::audio::{
-    AdaptiveJitterBuffer, AudioDeviceBrief, AudioHotRebindTracker, AudioRenderReferenceTap,
-    DECLICK_CROSSFADE_MS, DEFAULT_AUDIO_REBIND_BACKOFF, JitterBufferStats, LockFreeAudioRingBuffer,
-    MAX_CATCHUP_DRIFT_PPM, MAX_STEADY_DRIFT_PPM, RingStats, STREAM_AUDIO_CHANNELS,
-    STREAM_AUDIO_SAMPLE_RATE, SpscConsumer, SpscProducer, StatefulResampler,
+    AudioDeviceBrief, AudioHotRebindTracker, AudioRenderReferenceTap, DECLICK_CROSSFADE_MS,
+    DEFAULT_AUDIO_REBIND_BACKOFF, LockFreeAudioRingBuffer, ReceiveBuffer, ReceiveStats, RingStats,
+    STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE, SpscConsumer, SpscProducer, StatefulResampler,
     cpal_stream::{CpalOutputErrorSink, build_f32_output_stream_from_device},
     default_playback_reference_tap,
     devices::{
@@ -45,21 +41,16 @@ use crate::audio::{
     opus_codec::PlayerPacketDecoder,
 };
 
-/// 48kHz 到非标准声卡采样率重采样每次拉取的步进帧数（5ms = 240 frames/ch @ 48kHz）。
-const RESAMPLE_PULL_FRAMES_48K: usize = 240;
-/// 解码线程待解码网络音频包队列上限（160 帧 × 10ms = 1.6s，覆盖深缓冲起播与突发到达）。
+/// 解码线程待解码包队列上限（160 帧 × 10ms = 1.6s，突发到达不丢）。
 const MAX_QUEUED_PLAYER_PACKETS: usize = 160;
-/// 播放环形缓冲最小容量（262144 个 f32 样本：48kHz 双声道约 2.7s，RustDesk 式大环形缓冲，
-/// 突发积压先入环等待水位回落，而不是被迫裁剪或欠载）。
+/// 播放环形缓冲容量（262144 样本：48kHz 双声道约 2.7s，与 RustDesk 大环一致）。
 const PLAYBACK_RING_MIN_SAMPLES: usize = 262_144;
-/// 水位直方图评估周期（12 秒，与 RustDesk 的周期水位统计一致）。
-const WATERLINE_HISTOGRAM_PERIOD_US: u64 = 12_000_000;
-/// 水位直方图桶宽（100ms @48kHz）与桶数（覆盖 0~3.2s 占用）。
-const WATERLINE_BUCKET_FRAMES: f64 = 4_800.0;
-const WATERLINE_BUCKETS: usize = 32;
-/// 典型水位超过目标该余量（600ms）时启用追赶排空，避免长期高延迟积压。
-const WATERLINE_EXCESS_FRAMES: f64 = 28_800.0;
-/// 设备切换前等待旧流完成 5ms 增益归零的上限；这是有意的硬件淡出窗口，不是错误重试退避。
+/// 预缓冲门控水位（300ms）：起播/欠载恢复都必须先攒够，滞回消除低水位反复爆音。
+pub const PREBUFFER_MS: usize = 300;
+/// 积压裁剪阈值与回落水位（800ms -> 400ms）：仅突发积压/长期漂移时稀有触发。
+const TRIM_THRESHOLD_MS: usize = 800;
+const TRIM_TARGET_MS: usize = 400;
+/// 设备切换前等待旧流增益归零的上限。
 const DEVICE_SWITCH_FADE_WAIT: Duration = Duration::from_millis(10);
 
 /// 播放端共享无锁状态：SPSC 环形缓冲、原子静音/音量与统计计数，供实时回调与解码工作线程共享。
@@ -237,6 +228,12 @@ pub struct RealtimeAudioRenderer {
     resume_fade_start: Vec<f32>,
     resume_fade_pos: usize,
     in_underrun: bool,
+    /// 预缓冲门控：false 时静音攒包，环形缓冲达 300ms 才起播。
+    playing: bool,
+    prebuffer_frames: usize,
+    trim_threshold_frames: usize,
+    trim_target_frames: usize,
+    trim_scratch: Vec<f32>,
 }
 
 impl RealtimeAudioRenderer {
@@ -252,6 +249,7 @@ impl RealtimeAudioRenderer {
             .take();
         let ch = shared.dst_channels;
         let fade_frames = ((shared.dst_rate as usize * DECLICK_CROSSFADE_MS) / 1000).max(1);
+        let dst_rate = shared.dst_rate;
         let gain = if shared.muted.load(Ordering::Relaxed) {
             0.0
         } else {
@@ -269,6 +267,11 @@ impl RealtimeAudioRenderer {
             resume_fade_start: vec![0.0; ch],
             resume_fade_pos: fade_frames,
             in_underrun: false,
+            playing: false,
+            prebuffer_frames: (dst_rate as usize * PREBUFFER_MS) / 1000,
+            trim_threshold_frames: (dst_rate as usize * TRIM_THRESHOLD_MS) / 1000,
+            trim_target_frames: (dst_rate as usize * TRIM_TARGET_MS) / 1000,
+            trim_scratch: vec![0.0; 8192],
         }
     }
 
@@ -294,6 +297,34 @@ impl RealtimeAudioRenderer {
         } else {
             f32::from_bits(shared.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
         };
+        // 预缓冲门控与积压裁剪（RustDesk 式单环水位管理，无控制器）：
+        // 未攒够 300ms 不出声；积压超 800ms 丢弃最旧部分回落 400ms 并淡入防拼接。
+        let ring_frames = self.consumer.available_read() / ch;
+        if !self.playing {
+            if ring_frames >= self.prebuffer_frames {
+                self.playing = true;
+                self.resume_fade_start.copy_from_slice(&self.last_output);
+                self.resume_fade_pos = 0;
+            } else {
+                dst.fill(0.0);
+                shared.callback_inflight_frames.store(0, Ordering::Release);
+                return;
+            }
+        } else if ring_frames > self.trim_threshold_frames {
+            let mut drop_frames = ring_frames - self.trim_target_frames;
+            while drop_frames > 0 {
+                let chunk = drop_frames.min(self.trim_scratch.len() / ch);
+                let popped = self
+                    .consumer
+                    .pop_into_slice_frames(&mut self.trim_scratch[..chunk * ch], ch);
+                if popped == 0 {
+                    break;
+                }
+                drop_frames -= popped / ch;
+            }
+            self.resume_fade_start.copy_from_slice(&self.last_output);
+            self.resume_fade_pos = 0;
+        }
         let popped_samples = self.consumer.pop_into_slice_frames(dst, ch);
         let valid_frames = (popped_samples / ch).min(total_frames);
         let fade_frames = self.fade_frames;
@@ -334,6 +365,8 @@ impl RealtimeAudioRenderer {
                 // 真实环形缓冲欠载：在第一个缺失帧处从最后有效输出样本启动 5ms 平滑淡出。
                 if !self.in_underrun {
                     self.in_underrun = true;
+                    // 抽空即回预缓冲门控：重新攒够 300ms 才恢复，杜绝低水位反复欠载爆音。
+                    self.playing = false;
                     self.underrun_fade_start.copy_from_slice(&self.last_output);
                     self.underrun_fade_remaining = fade_frames;
                     shared.underrun_events.fetch_add(1, Ordering::Relaxed);
@@ -384,366 +417,106 @@ impl Drop for RealtimeAudioRenderer {
     }
 }
 
-/// 过滤型时钟漂移控制器：依据环形缓冲占用与目标水位的误差输出平滑 ppm 修正。
-///
-/// 设计原因：两台独立 Mac 的晶振漂移 20~200 ppm，长期运行必然周期性欠载或积压；
-/// 通过 EWMA 滤波 + 慢积分项抵消稳态晶振差，比例项抑制瞬态偏差，死区与 ±500 ppm 稳态上限避免
-/// 听感音高波动与边界振荡；轻度超额（>2.5ms）允许短时 ±1000 ppm 平滑追赶但绝不粗暴裁剪音频块。
-pub struct PlaybackDriftController {
-    target_frames: f64,
-    filtered_error_frames: f64,
-    integral_ppm: f64,
-    last_update_us: Option<u64>,
-    last_ppm: f64,
-    /// 12 秒窗口内总占用水位直方图（100ms/桶），用于判断典型水位而非瞬时尖峰。
-    waterline_buckets: [u64; WATERLINE_BUCKETS],
-    waterline_window_start_us: Option<u64>,
-    typical_occupancy_frames: f64,
-    histogram_drain_ppm: f64,
-}
-
-impl PlaybackDriftController {
-    /// 按目标环形缓冲占用帧数创建漂移控制器。
-    pub fn new(target_frames: f64) -> Self {
-        Self {
-            target_frames: target_frames.max(1.0),
-            filtered_error_frames: 0.0,
-            integral_ppm: 0.0,
-            last_update_us: None,
-            last_ppm: 0.0,
-            waterline_buckets: [0; WATERLINE_BUCKETS],
-            waterline_window_start_us: None,
-            typical_occupancy_frames: 0.0,
-            histogram_drain_ppm: 0.0,
-        }
-    }
-
-    /// 更新目标环形缓冲占用帧数。
-    pub fn set_target_frames(&mut self, target_frames: f64) {
-        self.target_frames = target_frames.max(1.0);
-    }
-
-    /// 返回目标环形缓冲占用帧数。
-    pub fn target_frames(&self) -> f64 {
-        self.target_frames
-    }
-
-    /// 返回最近一次输出的漂移补偿值（ppm）。
-    pub fn current_ppm(&self) -> f64 {
-        self.last_ppm
-    }
-
-    /// 返回最近一个 12 秒窗口的典型（中位）总占用帧数，未满一个窗口时为 0。
-    pub fn typical_occupancy_frames(&self) -> f64 {
-        self.typical_occupancy_frames
-    }
-
-    /// 记录水位直方图；每 12 秒评估典型水位：长期积压超过目标+600ms 时给出追赶排空 ppm，
-    /// 典型水位正常则清零。瞬时突发不触发，避免误裁正常深缓冲。
-    fn note_waterline(&mut self, now_us: u64, occupancy_frames: f64) {
-        let start = *self.waterline_window_start_us.get_or_insert(now_us);
-        if now_us.saturating_sub(start) >= WATERLINE_HISTOGRAM_PERIOD_US {
-            let total: u64 = self.waterline_buckets.iter().sum();
-            if total > 0 {
-                let mut cumulative = 0u64;
-                for (idx, count) in self.waterline_buckets.iter().enumerate() {
-                    cumulative += count;
-                    if cumulative * 2 >= total {
-                        self.typical_occupancy_frames =
-                            (idx as f64 + 0.5) * WATERLINE_BUCKET_FRAMES;
-                        break;
-                    }
-                }
-                self.histogram_drain_ppm = if self.typical_occupancy_frames
-                    > self.target_frames + WATERLINE_EXCESS_FRAMES
-                {
-                    MAX_CATCHUP_DRIFT_PPM
-                } else {
-                    0.0
-                };
-            }
-            self.waterline_buckets = [0; WATERLINE_BUCKETS];
-            self.waterline_window_start_us = Some(now_us);
-        }
-        if occupancy_frames.is_finite() && occupancy_frames >= 0.0 {
-            let idx =
-                ((occupancy_frames / WATERLINE_BUCKET_FRAMES) as usize).min(WATERLINE_BUCKETS - 1);
-            self.waterline_buckets[idx] += 1;
-        }
-    }
-
-    /// 输入当前环形缓冲占用帧数与单调时间戳，返回新的 ppm 补偿值（正值加速消耗积压）。
-    pub fn update(&mut self, now_us: u64, occupancy_frames: f64) -> f64 {
-        let dt_sec = match self.last_update_us {
-            Some(prev) => ((now_us.saturating_sub(prev)) as f64 / 1_000_000.0).clamp(0.001, 0.25),
-            None => 0.002,
-        };
-        self.last_update_us = Some(now_us);
-        self.note_waterline(now_us, occupancy_frames);
-        let error_frames = occupancy_frames - self.target_frames;
-        let alpha = (dt_sec / 0.05).clamp(0.01, 0.5);
-        self.filtered_error_frames += (error_frames - self.filtered_error_frames) * alpha;
-        let filtered = self.filtered_error_frames;
-        // 比例增益 0.25ppm/帧：包粒度锯齿使占用天然摆动 ±480 帧，
-        // 旧增益 1ppm/帧会把锯齿直接放大成数百 ppm 的比率抖动。
-        let proportional_ppm = filtered * 0.25;
-        // 抗积分饱和：输出已饱和且误差同向时停止积分，避免脱离饱和后长时间振荡。
-        let unsaturated = self.integral_ppm + proportional_ppm + self.histogram_drain_ppm;
-        let saturated_same_sign =
-            unsaturated.abs() > MAX_CATCHUP_DRIFT_PPM && (unsaturated > 0.0) == (filtered > 0.0);
-        if filtered.abs() > 2.0 && !saturated_same_sign {
-            self.integral_ppm = (self.integral_ppm + filtered * 0.02 * dt_sec)
-                .clamp(-MAX_STEADY_DRIFT_PPM, MAX_STEADY_DRIFT_PPM);
-        }
-        let raw_ppm = self.integral_ppm + proportional_ppm + self.histogram_drain_ppm;
-        let limit = if filtered.abs() > 120.0 {
-            MAX_CATCHUP_DRIFT_PPM
-        } else {
-            MAX_STEADY_DRIFT_PPM
-        };
-        let ppm = if raw_ppm.is_finite() {
-            raw_ppm.clamp(-limit, limit)
-        } else {
-            0.0
-        };
-        self.last_ppm = ppm;
-        ppm
-    }
-}
-
-/// 解码/播放工作线程独占的流水线：自适应抖动缓冲 -> 真 Opus 解码 -> 有状态重采样/混音。
+/// 解码流水线：ReceiveBuffer 按序解码 -> （同格式直通 / 固定比率重采样）-> 环形缓冲。
 pub struct PlaybackPipeline {
-    jitter: AdaptiveJitterBuffer,
+    receiver: ReceiveBuffer,
     decoder: PlayerPacketDecoder,
-    resampler: StatefulResampler,
-    dst_rate: u32,
+    resampler: Option<StatefulResampler>,
     dst_channels: usize,
-    src_rate: u32,
     src_channels: usize,
-    pull_48k_scratch: Vec<f32>,
+    pcm_scratch: Vec<f32>,
     resampled_scratch: Vec<f32>,
 }
 
 impl PlaybackPipeline {
-    /// 构建适配目标输出声卡采样率与声道数的解码抗抖动流水线（所有缓冲预分配）。
+    /// 构建流水线；声卡为 48kHz 双声道时零重采样直通。
     pub fn new(dst_rate: u32, dst_channels: usize) -> Result<Self, AppError> {
-        Self::build(dst_rate, dst_channels, false)
-    }
-
-    /// 构建 RustDesk 式深缓冲流水线：400ms 目标水位 + 大环形缓冲，以延迟换稳定。
-    pub fn new_deep_buffer(dst_rate: u32, dst_channels: usize) -> Result<Self, AppError> {
-        Self::build(dst_rate, dst_channels, true)
-    }
-
-    fn build(dst_rate: u32, dst_channels: usize, deep_buffer: bool) -> Result<Self, AppError> {
         let safe_rate = dst_rate.max(8_000);
         let safe_ch = dst_channels.max(1);
-        let src_rate = STREAM_AUDIO_SAMPLE_RATE;
         let src_ch = usize::from(STREAM_AUDIO_CHANNELS);
+        let resampler = if safe_rate == STREAM_AUDIO_SAMPLE_RATE && safe_ch == src_ch {
+            None
+        } else {
+            Some(StatefulResampler::new(
+                STREAM_AUDIO_SAMPLE_RATE,
+                src_ch,
+                safe_rate,
+                safe_ch,
+            ))
+        };
         Ok(Self {
-            jitter: if deep_buffer {
-                AdaptiveJitterBuffer::new_deep_buffer(src_rate, src_ch)
-            } else {
-                AdaptiveJitterBuffer::new(src_rate, src_ch)
-            },
+            receiver: ReceiveBuffer::new(STREAM_AUDIO_SAMPLE_RATE, src_ch),
             decoder: PlayerPacketDecoder::new_stereo()?,
-            resampler: StatefulResampler::new(src_rate, src_ch, safe_rate, safe_ch),
-            dst_rate: safe_rate,
+            resampler,
             dst_channels: safe_ch,
-            src_rate,
             src_channels: src_ch,
-            pull_48k_scratch: vec![0.0; RESAMPLE_PULL_FRAMES_48K * src_ch],
-            resampled_scratch: Vec::with_capacity(RESAMPLE_PULL_FRAMES_48K * safe_ch * 2),
+            pcm_scratch: vec![0.0; 480 * src_ch * 16],
+            resampled_scratch: Vec::new(),
         })
     }
 
-    /// 推入到达的网络音频包（使用进程单调时钟）。
-    pub fn push_frame(&mut self, frame: &AudioFrame) -> Result<(), AppError> {
-        let now_us = monotonic_now_us();
-        self.push_frame_at(frame, now_us)
-    }
-
-    /// 按显式到达时间推入网络音频包（供实时工作线程与确定性测试共用）。
-    pub fn push_frame_at(&mut self, frame: &AudioFrame, now_us: u64) -> Result<(), AppError> {
-        self.jitter.push_packet_at(
+    /// 按显式到达时间推包。
+    pub fn push_frame_at(&mut self, frame: &AudioFrame, now_us: u64) {
+        self.receiver.push_packet_at(
             frame.seq,
             frame.frame_ms,
             &frame.payload,
             now_us,
             &mut self.decoder,
-        )
+        );
     }
 
-    /// 按显式 stream generation 推包，供带会话代次的接收路径区分短重启与迟到旧包。
+    /// 按显式 stream generation 推包。
     pub fn push_frame_with_generation_at(
         &mut self,
         frame: &AudioFrame,
         now_us: u64,
         generation: u64,
-    ) -> Result<(), AppError> {
-        self.jitter.push_packet_with_generation_at(
+    ) {
+        self.receiver.push_packet_with_generation_at(
             frame.seq,
             frame.frame_ms,
             &frame.payload,
             now_us,
             generation,
             &mut self.decoder,
-        )
+        );
     }
 
-    /// 更新抖动缓冲的硬件回调量子余量（48kHz 每声道帧数）。
-    pub fn set_callback_quantum_frames(&mut self, frames_48k: usize) {
-        self.jitter.set_callback_quantum_frames(frames_48k);
+    /// 接收统计快照。
+    pub fn receive_stats(&self) -> ReceiveStats {
+        self.receiver.stats()
     }
 
-    /// 返回抖动缓冲只读引用（供工作线程判断活动态与测试断言）。
-    pub fn jitter(&self) -> &AdaptiveJitterBuffer {
-        &self.jitter
+    /// 已解码待泵送帧数。
+    pub fn buffered_frames(&self) -> usize {
+        self.receiver.buffered_pcm_frames()
     }
 
-    /// 返回当前抖动缓冲统计快照。
-    pub fn jitter_stats(&self) -> JitterBufferStats {
-        self.jitter.stats()
-    }
-
-    /// 将解码/重采样后的 PCM 泵入无锁环形缓冲，直到达到目标占用或当前无更多可播放数据。
-    /// 同时根据过滤后的环形缓冲占用更新时钟漂移补偿，驱动重采样比率平滑收敛。
-    pub fn pump_into_ring(
-        &mut self,
-        ring: &mut SpscProducer,
-        now_us: u64,
-        target_ring_frames: usize,
-        drift: &mut PlaybackDriftController,
-    ) -> Result<usize, AppError> {
-        self.pump_into_ring_with_inflight(ring, now_us, target_ring_frames, drift, 0)
-    }
-
-    /// 将解码/重采样后的 PCM 泵入无锁环形缓冲，并显式计入当前实时回调的 in-flight 帧数。
-    pub fn pump_into_ring_with_inflight(
-        &mut self,
-        ring: &mut SpscProducer,
-        now_us: u64,
-        target_ring_frames: usize,
-        drift: &mut PlaybackDriftController,
-        callback_inflight_frames: usize,
-    ) -> Result<usize, AppError> {
-        self.pump_into_ring_inner(
-            ring,
-            now_us,
-            target_ring_frames,
-            drift,
-            callback_inflight_frames,
-            None,
-        )
-    }
-
-    /// 使用调用方测量的硬件 consumed-frame 时钟泵送，避免 worker 墙钟替代真实播放进度。
-    pub fn pump_into_ring_at_playout(
-        &mut self,
-        ring: &mut SpscProducer,
-        now_us: u64,
-        playout_now_us: u64,
-        target_ring_frames: usize,
-        drift: &mut PlaybackDriftController,
-        callback_inflight_frames: usize,
-    ) -> Result<usize, AppError> {
-        self.pump_into_ring_inner(
-            ring,
-            now_us,
-            target_ring_frames,
-            drift,
-            callback_inflight_frames,
-            Some(playout_now_us),
-        )
-    }
-
-    fn pump_into_ring_inner(
-        &mut self,
-        ring: &mut SpscProducer,
-        now_us: u64,
-        target_ring_frames: usize,
-        drift: &mut PlaybackDriftController,
-        callback_inflight_frames: usize,
-        playout_override: Option<u64>,
-    ) -> Result<usize, AppError> {
-        let dst_ch = self.dst_channels;
-        let base_target_frames = target_ring_frames.max(1);
-        let rate_ratio = self.dst_rate as f64 / self.src_rate as f64;
-        let initial_ring_frames = ring.available_read() / dst_ch;
-        let initial_jitter_frames = self.jitter.total_queued_frames();
-        let initial_occupancy = initial_jitter_frames as f64 * rate_ratio
-            + initial_ring_frames.saturating_add(callback_inflight_frames) as f64;
-        // 总库存目标就是 jitter 预缓冲目标本身：ring 里的 30ms 是从这 400ms 里
-        // 泵过去的一部分，不是额外库存。此前把两者相加（430ms）而实际总库存只有
-        // 约 400ms，漂移 PI 开局误差恒为 -30ms、饱和 -1000ppm，约 20 秒后才脱离
-        // 饱和并振荡，正是连接后约 20 秒爆音的周期来源。
-        let combined_target =
-            (self.jitter.target_delay_frames() as f64 * rate_ratio).max(base_target_frames as f64);
-        // 只把“总积压超过联合目标”的部分移入 ring；正常预缓冲不动，
-        // relay burst 的上游积压也不会因固定 30ms ring 目标而持续被 trim。
-        let excess_frames = (initial_occupancy - combined_target).max(0.0).ceil() as usize;
-        let capacity_frames = (ring.stats().capacity() / dst_ch).max(1);
-        let target_frames = base_target_frames
-            .saturating_add(excess_frames)
-            .min(capacity_frames);
-        let mut pushed_frames_total = 0usize;
+    /// 缺口超时补齐后把全部已解码 PCM 推入环形缓冲，返回推入帧数。
+    pub fn pump_into_ring(&mut self, ring: &mut SpscProducer, now_us: u64) -> usize {
+        self.receiver.flush_at(now_us, &mut self.decoder);
+        let mut pushed_total = 0usize;
         loop {
-            let occ_frames = ring.available_read() / dst_ch;
-            if occ_frames >= target_frames {
+            let frames = self.receiver.pop_pcm(&mut self.pcm_scratch);
+            if frames == 0 {
                 break;
             }
-            let needed_frames = target_frames - occ_frames;
-            let want_input_frames = (needed_frames
-                .saturating_mul(self.src_rate as usize)
-                .div_ceil(self.dst_rate as usize))
-            .clamp(1, RESAMPLE_PULL_FRAMES_48K);
-            let slice_samples = want_input_frames * self.src_channels;
-            // 默认测试/兼容路径用环形滞后估算；生产 worker 显式传入 consumed-frame 时钟。
-            let playout_now_us = playout_override.unwrap_or_else(|| {
-                let lag_frames =
-                    (ring.available_read() / dst_ch).saturating_add(callback_inflight_frames);
-                now_us.saturating_add(
-                    (lag_frames as u64).saturating_mul(1_000_000) / u64::from(self.dst_rate),
-                )
-            });
-            let written_48k_frames = self.jitter.pop_available_at(
-                &mut self.pull_48k_scratch[..slice_samples],
-                playout_now_us,
-                &mut self.decoder,
-            )?;
-            if written_48k_frames == 0 {
-                break;
-            }
-            let input_slice = &self.pull_48k_scratch[..written_48k_frames * self.src_channels];
-            self.resampler
-                .process(input_slice, &mut self.resampled_scratch);
-            if self.resampled_scratch.is_empty() {
-                break;
-            }
-            let pushed_samples = ring.push_slice_frames(&self.resampled_scratch, dst_ch);
-            pushed_frames_total += pushed_samples / dst_ch;
-            if pushed_samples < self.resampled_scratch.len() {
+            let input = &self.pcm_scratch[..frames * self.src_channels];
+            let pushed = match &mut self.resampler {
+                None => ring.push_slice_frames(input, self.dst_channels),
+                Some(resampler) => {
+                    resampler.process(input, &mut self.resampled_scratch);
+                    ring.push_slice_frames(&self.resampled_scratch, self.dst_channels)
+                }
+            };
+            pushed_total += pushed / self.dst_channels;
+            // 环满（播放端停滞）：剩余 PCM 已弹出丢弃，靠门控裁剪逻辑恢复实时性。
+            if pushed == 0 {
                 break;
             }
         }
-
-        let ring_frames = ring.available_read() / dst_ch;
-        let jitter_frames = self.jitter.total_queued_frames();
-        // 漂移控制必须看到上游重排包、已解码 PCM、SPSC 环形与 in-flight 回调的总积压，
-        // 否则 faster sender 会先把 jitter Queue 撑爆并触发裁剪，环形水位却仍显示正常。
-        let total_occupancy = jitter_frames as f64 * rate_ratio
-            + (ring_frames.saturating_add(callback_inflight_frames)) as f64;
-        let total_target =
-            (self.jitter.target_delay_frames() as f64 * rate_ratio).max(base_target_frames as f64);
-        drift.set_target_frames(total_target);
-        let should_update_drift = !self.jitter.is_in_sustained_underrun()
-            && (self.jitter.is_playing() || total_occupancy > 0.0);
-        if should_update_drift {
-            let ppm = drift.update(now_us, total_occupancy);
-            self.resampler
-                .set_drift_ppm_capped(ppm, MAX_CATCHUP_DRIFT_PPM);
-        }
-        Ok(pushed_frames_total)
+        pushed_total
     }
 }
 
@@ -763,7 +536,7 @@ struct PlayerRuntime {
     stop: AtomicBool,
     dropped_packets: AtomicU64,
     pipeline_errors: AtomicU64,
-    stats: Mutex<JitterBufferStats>,
+    stats: Mutex<ReceiveStats>,
 }
 
 impl PlayerRuntime {
@@ -777,7 +550,7 @@ impl PlayerRuntime {
             stop: AtomicBool::new(false),
             dropped_packets: AtomicU64::new(0),
             pipeline_errors: AtomicU64::new(0),
-            stats: Mutex::new(JitterBufferStats::default()),
+            stats: Mutex::new(ReceiveStats::default()),
         }
     }
 
@@ -814,46 +587,29 @@ impl PlayerRuntime {
     }
 
     /// 返回最近一次工作线程发布的抖动缓冲统计快照。
-    fn stats_snapshot(&self) -> JitterBufferStats {
+    fn stats_snapshot(&self) -> ReceiveStats {
         *self.stats.lock().unwrap_or_else(|p| p.into_inner())
     }
 }
 
-/// 计算目标环形缓冲占用帧数：至少 30ms 且覆盖两个最大硬件回调块，吸收回调与突发抖动。
-fn compute_target_ring_frames(dst_rate: u32, callback_frames_max: usize) -> usize {
-    let sr = dst_rate.max(8_000) as usize;
-    let cb_frames = callback_frames_max.max(512).min(sr / 4);
-    let thirty_ms = (sr * 30) / 1000;
-    cb_frames.saturating_mul(2).max(thirty_ms).max(1)
-}
-
-/// 解码/播放工作线程主循环：排空包队列 -> 推入自适应抖动缓冲 -> 泵入无锁环形缓冲 -> 更新统计并等待唤醒。
+/// 解码工作线程：排空包队列 -> 按序解码 -> 直推环形缓冲 -> 等待唤醒。
 fn run_playback_worker(runtime: Arc<PlayerRuntime>, mut pipeline: PlaybackPipeline) {
     let mut ring_producer = runtime
         .playback
         .take_ring_producer()
         .expect("PlaybackSharedState 的唯一解码生产者只能启动一次");
-    let mut drift = PlaybackDriftController::new(0.0);
     let mut pending = Vec::with_capacity(MAX_QUEUED_PLAYER_PACKETS);
-    let mut last_callback_margin = usize::MAX;
-    // 爆音事件计数限频告警：trim/持续欠载/PLC 增量出现时打一条（30 秒至多一条），
-    // 下次爆音日志能直接定界是裁剪、欠载还是丢包，而不是靠猜。
-    let mut last_event_stats = JitterBufferStats::default();
+    let mut last_event_stats = ReceiveStats::default();
     let mut last_event_warn_us: u64 = 0;
     while !runtime.stop.load(Ordering::Acquire) {
         if let Some(kind) = runtime.output_errors.take_pending() {
-            // 实时回调只发布原子错误码；日志与格式化统一在这里的非实时工作线程完成。
             warn!(?kind, "CPAL 音频输出流报告异步错误");
         }
         let now_us = monotonic_now_us();
         pending.clear();
         runtime.drain_packets(&mut pending);
         for packet in pending.drain(..) {
-            if runtime.stop.load(Ordering::Acquire) {
-                break;
-            }
-            // 每包使用接收线程在入队时采样的时间，保留 relay burst 的真实到达抖动。
-            if match packet.generation {
+            match packet.generation {
                 Some(generation) => pipeline.push_frame_with_generation_at(
                     &packet.frame,
                     packet.arrived_us,
@@ -861,75 +617,27 @@ fn run_playback_worker(runtime: Arc<PlayerRuntime>, mut pipeline: PlaybackPipeli
                 ),
                 None => pipeline.push_frame_at(&packet.frame, packet.arrived_us),
             }
-            .is_err()
-            {
-                runtime.pipeline_errors.fetch_add(1, Ordering::Relaxed);
-            }
         }
-
-        let cb_frames_dst = runtime.playback.callback_frames_max();
-        let cb_frames_48k = if cb_frames_dst > 0 {
-            cb_frames_dst
-                .saturating_mul(STREAM_AUDIO_SAMPLE_RATE as usize)
-                .div_ceil(runtime.playback.dst_rate() as usize)
-                .max(1)
-        } else {
-            0
-        };
-        if cb_frames_48k != last_callback_margin {
-            pipeline.set_callback_quantum_frames(cb_frames_48k);
-            last_callback_margin = cb_frames_48k;
-        }
-        let target_ring_frames =
-            compute_target_ring_frames(runtime.playback.dst_rate(), cb_frames_dst);
-        let callback_inflight_frames = runtime.playback.callback_inflight_frames();
-        let ring_lag_frames = (ring_producer.available_read() / runtime.playback.dst_channels())
-            .saturating_add(callback_inflight_frames);
-        let playout_now_us = runtime
-            .playback
-            .hardware_playout_now_us(now_us, ring_lag_frames);
-        if pipeline
-            .pump_into_ring_at_playout(
-                &mut ring_producer,
-                now_us,
-                playout_now_us,
-                target_ring_frames,
-                &mut drift,
-                callback_inflight_frames,
-            )
-            .is_err()
+        pipeline.pump_into_ring(&mut ring_producer, now_us);
         {
-            runtime.pipeline_errors.fetch_add(1, Ordering::Relaxed);
-        }
-
-        {
-            let stats = pipeline.jitter_stats();
-            let event_delta = stats.overrun_trim_events
-                + stats.sustained_underrun_events
-                + stats.plc_concealed_frames;
-            let last_delta = last_event_stats.overrun_trim_events
-                + last_event_stats.sustained_underrun_events
-                + last_event_stats.plc_concealed_frames;
-            if event_delta > last_delta && now_us.saturating_sub(last_event_warn_us) >= 30_000_000 {
+            let stats = pipeline.receive_stats();
+            let events = stats.plc_concealed_frames + stats.skipped_gap_frames;
+            let last = last_event_stats.plc_concealed_frames + last_event_stats.skipped_gap_frames;
+            if events > last && now_us.saturating_sub(last_event_warn_us) >= 30_000_000 {
                 last_event_warn_us = now_us;
                 warn!(
-                    overrun_trim_events = stats.overrun_trim_events,
-                    sustained_underrun_events = stats.sustained_underrun_events,
                     plc_concealed_frames = stats.plc_concealed_frames,
+                    skipped_gap_frames = stats.skipped_gap_frames,
                     late_dropped_packets = stats.late_dropped_packets,
-                    target_delay_ms = pipeline.jitter().target_delay_ms(),
-                    buffered_frames = pipeline.jitter().total_queued_frames(),
-                    "音频抖动缓冲事件（裁剪/欠载/PLC 计数）"
+                    ring_frames = ring_producer.available_read() / runtime.playback.dst_channels(),
+                    underrun_events = runtime.playback.underrun_events(),
+                    "音频接收事件（PLC/跳缺口计数）"
                 );
             }
             last_event_stats = stats;
-            let mut guard = runtime.stats.lock().unwrap_or_else(|p| p.into_inner());
-            *guard = stats;
+            *runtime.stats.lock().unwrap_or_else(|p| p.into_inner()) = stats;
         }
-
-        let active = pipeline.jitter().is_playing()
-            || pipeline.jitter().total_queued_frames() > 0
-            || runtime.playback.ring().available_read() > 0;
+        let active = pipeline.buffered_frames() > 0 || runtime.playback.ring().available_read() > 0;
         let queue = runtime.packets.lock().unwrap_or_else(|p| p.into_inner());
         if queue.is_empty() && !runtime.stop.load(Ordering::Acquire) {
             let timeout = if active {
@@ -1157,11 +865,11 @@ impl CpalAudioPlayer {
         self.reference_tap.clone()
     }
 
-    /// 返回内部自适应抗抖动缓冲统计快照（供监控与测试校验）。
-    pub fn jitter_stats(&self) -> JitterBufferStats {
+    /// 返回接收缓冲统计快照（供监控与测试校验）。
+    pub fn receive_stats(&self) -> ReceiveStats {
         self.session
             .as_ref()
-            .map_or_else(JitterBufferStats::default, |session| {
+            .map_or_else(ReceiveStats::default, |session| {
                 session.runtime.stats_snapshot()
             })
     }
@@ -1300,7 +1008,7 @@ fn build_playback_session(
         volume,
         reference_tap,
     ));
-    let pipeline = PlaybackPipeline::new_deep_buffer(dst_rate, dst_channels)?;
+    let pipeline = PlaybackPipeline::new(dst_rate, dst_channels)?;
     let output_errors = CpalOutputErrorSink::new(invalidated);
     let runtime = Arc::new(PlayerRuntime::new(
         Arc::clone(&playback),

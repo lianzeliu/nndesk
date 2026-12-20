@@ -17,7 +17,7 @@ use nndesk_application::AppError;
 use opus1::{Application, Bitrate, Channels, InbandFec, OpusDecoder, OpusEncoder, SampleRate};
 
 use crate::audio::STREAM_AUDIO_SAMPLE_RATE;
-use crate::audio::jitter_buffer::JitterPacketDecoder;
+use crate::audio::receive_buffer::PacketDecoder;
 #[cfg(feature = "desktop")]
 use crate::audio::{decode_pcm16_le_to_f32, samples_per_frame};
 
@@ -368,7 +368,7 @@ impl OpusAudioDecoder {
     }
 }
 
-impl JitterPacketDecoder for OpusAudioDecoder {
+impl PacketDecoder for OpusAudioDecoder {
     fn validate_packet_duration(&self, payload: &[u8], frame_ms: u8) -> Result<(), AppError> {
         let expected = (STREAM_AUDIO_SAMPLE_RATE as usize * usize::from(frame_ms) / 1000).max(1);
         let actual = opus1::packet::nb_samples(payload, SampleRate::Hz48000)
@@ -432,7 +432,7 @@ impl PlayerPacketDecoder {
 }
 
 #[cfg(feature = "desktop")]
-impl JitterPacketDecoder for PlayerPacketDecoder {
+impl PacketDecoder for PlayerPacketDecoder {
     fn validate_packet_duration(&self, payload: &[u8], frame_ms: u8) -> Result<(), AppError> {
         let legacy_5ms_stereo_bytes =
             samples_per_frame(STREAM_AUDIO_SAMPLE_RATE, 2, 5) * std::mem::size_of::<i16>();
