@@ -30,7 +30,6 @@ desktop = [
 nndesk-domain.workspace = true
 nndesk-protocol.workspace = true
 nndesk-application.workspace = true
-async-trait.workspace = true
 bytes.workspace = true
 cpal = { workspace = true, optional = true }
 crossbeam-channel = { workspace = true, optional = true }
@@ -40,7 +39,6 @@ serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sonora = { workspace = true, optional = true }
 sonora-aec3 = { workspace = true, optional = true }
-thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 yuvutils-rs = { workspace = true, optional = true }

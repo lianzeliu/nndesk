@@ -6114,8 +6114,6 @@ dependencies = [
  "nndesk-transport",
  "nndesk-ui",
  "raw-window-handle",
- "reqwest",
- "rustls",
  "serde",
  "serde_json",
  "tempfile",
@@ -6209,7 +6207,6 @@ dependencies = [
 name = "nndesk-media"
 version = "0.1.34"
 dependencies = [
- "async-trait",
  "bytes",
  "cc",
  "cpal",
@@ -6226,7 +6223,6 @@ dependencies = [
  "serde_json",
  "sonora",
  "sonora-aec3",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "windows 0.62.2",
@@ -6252,7 +6248,6 @@ name = "nndesk-transport"
 version = "0.1.34"
 dependencies = [
  "async-trait",
- "base64 0.22.1",
  "blake3",
  "bytes",
  "chrono",
@@ -6269,10 +6264,8 @@ dependencies = [
  "reqwest",
  "rustls",
  "serde",
- "serde_json",
  "socket2",
  "str0m",
- "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tracing",
@@ -6287,7 +6280,6 @@ dependencies = [
  "chrono",
  "gpui-kit",
  "gpui-pre",
- "gpui-pre-macros",
  "image",
  "nndesk-application",
  "nndesk-domain",
