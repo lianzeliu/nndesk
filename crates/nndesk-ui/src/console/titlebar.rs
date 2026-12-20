@@ -1,8 +1,8 @@
 //! 主控制台 `40px` 自定义无框极简标题栏：2B 陶瓷白·苹果蓝品牌图标 + `nnDesk`、拖动区、
-//! 按需 `[更新]`、`[账号]`、`[设置]` 工具图标簇与原生窗口控制。
+//! 按需 `[更新]`、`[设置]` 工具图标簇与原生窗口控制。
 //!
-//! 应用设置与账号同步统一收口于标题栏右侧工具簇，让左侧边栏纯粹聚焦设备与连接；
-//! 仅在检测到新版本、下载/待安装或更新异常时于账号图标左侧按需展示带语义圆点的「更新」图标，确保日常零噪点。
+//! 应用设置收口于标题栏右侧工具簇，账号登录在本机 ID 卡右侧，让左侧边栏纯粹聚焦设备与连接；
+//! 仅在检测到新版本、下载/待安装或更新异常时于设置图标左侧按需展示带语义圆点的「更新」图标，确保日常零噪点。
 //!
 //! @author kongweiguang
 
@@ -29,7 +29,7 @@ use crate::{
 };
 
 /// 标题栏右侧常驻工具按钮稳定标识顺序（按需 `[更新]` 图标位于其左侧），供外置测试核验顶栏设置入口契约。
-pub const TITLEBAR_FIXED_TOOL_IDS: [&str; 2] = ["titlebar-account", "titlebar-settings"];
+pub const TITLEBAR_FIXED_TOOL_IDS: [&str; 1] = ["titlebar-settings"];
 
 /// 渲染主控制台顶部 `40px` 自定义无框极简标题栏：整条标题栏提升为外层 `WindowDragRegion`，
 /// 品牌、空白边距与按钮间隙全部可拖，右侧交互图标与原生三键各自精确 `.occlude()` 防拖动抢占；
@@ -41,7 +41,6 @@ pub fn render(
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let height = theme.metrics.titlebar_height;
-    let account_active = view.active_nav == ConsoleNav::Account;
     let settings_active = view.active_nav == ConsoleNav::Settings;
     let show_update = view.update_status.has_titlebar_indicator();
     let update_active = show_update && view.update_panel.is_open();
@@ -124,20 +123,6 @@ pub fn render(
                         }),
                     ))
                 })
-                .child(titlebar_icon_button(
-                    TitlebarIconButtonSpec {
-                        id: "titlebar-account",
-                        icon: IconName::User,
-                        tooltip: SharedString::from("账号与设备同步"),
-                        active: account_active,
-                        active_color: theme.accent,
-                        badge_dot_color: None,
-                    },
-                    theme,
-                    cx.listener(|view, _, _, cx| {
-                        view.toggle_account_nav(cx);
-                    }),
-                ))
                 .child(titlebar_icon_button(
                     TitlebarIconButtonSpec {
                         id: "titlebar-settings",

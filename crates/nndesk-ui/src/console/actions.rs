@@ -266,7 +266,7 @@ impl MainConsoleView {
             && !now_controllers_empty
             && !matches!(
                 self.active_nav,
-                ConsoleNav::Settings | ConsoleNav::Account | ConsoleNav::BeingControlled
+                ConsoleNav::Settings | ConsoleNav::BeingControlled
             )
         {
             self.last_non_settings_nav = self.active_nav;
@@ -298,17 +298,14 @@ impl MainConsoleView {
         };
     }
 
-    /// 切换导航目标并收起残留的设备上下文浮层与右侧抽屉；进入账号、设置或被控页前记住原页面便于二次切回。
+    /// 切换导航目标并收起残留的设备上下文浮层与右侧抽屉；进入设置或被控页前记住原页面便于二次切回。
     pub fn select_nav(&mut self, nav: ConsoleNav, cx: &mut Context<Self>) {
-        let is_transient = matches!(
-            nav,
-            ConsoleNav::Settings | ConsoleNav::Account | ConsoleNav::BeingControlled
-        );
+        let is_transient = matches!(nav, ConsoleNav::Settings | ConsoleNav::BeingControlled);
         if !is_transient {
             self.last_non_settings_nav = nav;
         } else if !matches!(
             self.active_nav,
-            ConsoleNav::Settings | ConsoleNav::Account | ConsoleNav::BeingControlled
+            ConsoleNav::Settings | ConsoleNav::BeingControlled
         ) {
             self.last_non_settings_nav = self.active_nav;
         }
@@ -365,17 +362,6 @@ impl MainConsoleView {
         self.incoming_controllers = self.bridge.incoming_controllers();
         self.controlled_view_dismissed = false;
         self.select_nav(ConsoleNav::BeingControlled, cx);
-    }
-
-    /// 顶部账号图标切换：非账号页时进入「账号与同步」，已在账号页时切回先前页面。
-    pub(crate) fn toggle_account_nav(&mut self, cx: &mut Context<Self>) {
-        if self.active_nav == ConsoleNav::Account {
-            let fallback = self.resolve_fallback_nav();
-            self.select_nav(fallback, cx);
-        } else {
-            self.account_snapshot = self.bridge.account_snapshot();
-            self.select_nav(ConsoleNav::Account, cx);
-        }
     }
 
     /// 顶部标题栏设置入口切换：非设置页时进入 6 分页设置并同步更新状态快照，已在设置页时切回先前页面。

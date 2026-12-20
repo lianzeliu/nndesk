@@ -75,11 +75,10 @@ pub enum ConsoleNav {
     Device(DeviceId),
     BeingControlled,
     QuickAssist,
-    Account,
     Settings,
 }
 
-/// 账号页正在执行的后台请求分类，精确驱动对应按钮的加载文案与禁用态。
+/// 账号区正在执行的后台请求分类，精确驱动对应按钮的加载文案与禁用态。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) enum AccountBusyState {
     #[default]

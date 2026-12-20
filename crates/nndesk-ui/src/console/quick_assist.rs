@@ -22,7 +22,8 @@ use nndesk_domain::{AccessMode, Device, DeviceId, EndpointIdentity};
 use crate::{
     bridge::SessionLaunchRequest,
     console::{
-        MainConsoleView, NoticeKind, controlled_view::count_unique_controller_devices,
+        MainConsoleView, NoticeKind, account_view::render_account_panel,
+        controlled_view::count_unique_controller_devices,
         quick_assist_local::render_local_device_card, settings_tabs::render_server_relay_section,
     },
     theme::ThemeTokens,
@@ -136,8 +137,8 @@ pub(crate) fn effective_local_custom_alias(view: &MainConsoleView) -> String {
     view.ui_prefs.custom_alias.clone()
 }
 
-/// 主页本机身份卡片：本机 ID + 本机密码（两个「更改」按钮同列上下对齐），
-/// 分隔线下嵌「自建服务器 / 中继」二合一区；被控中时右侧蓝卡提示保留。
+/// 主页本机身份卡片：左侧本机 ID + 本机密码（两个「更改」按钮同列上下对齐），
+/// 右侧空白区放账号登录（被控中蓝卡在其下方）；分隔线下嵌「自建服务器 / 中继」二合一区。
 fn render_local_identity_card(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -240,9 +241,18 @@ fn render_local_identity_card(
                                 ),
                         ),
                 )
-                .when(controlled_count > 0, |row| {
-                    row.child(render_controlled_message_card(controlled_count, theme, cx))
-                }),
+                .child(
+                    div()
+                        .w(px(360.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(render_account_panel(view, theme, cx))
+                        .when(controlled_count > 0, |col| {
+                            col.child(render_controlled_message_card(controlled_count, theme, cx))
+                        }),
+                ),
         )
         .child(div().h(px(1.0)).bg(theme.border))
         .child(render_server_relay_section(view, theme, cx))
@@ -259,7 +269,7 @@ fn render_controlled_message_card(
     div()
         .id("home-controlled-card")
         .flex_shrink_0()
-        .w(px(240.0))
+        .w_full()
         .px(px(14.0))
         .py(px(12.0))
         .rounded(theme.radius_panel)

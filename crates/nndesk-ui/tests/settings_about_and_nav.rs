@@ -143,10 +143,7 @@ fn bare_endpoint_entry_uses_friendly_name_instead_of_short_hash() {
 /// 回归测试：设置入口已移至顶部标题栏、左侧栏精简为扁平主导航（不含收藏与设置），且导航切换统一清理模态与菜单。
 #[test]
 fn titlebar_hosts_settings_sidebar_is_flat_and_nav_change_clears_overlays() {
-    assert_eq!(
-        TITLEBAR_FIXED_TOOL_IDS,
-        ["titlebar-account", "titlebar-settings"]
-    );
+    assert_eq!(TITLEBAR_FIXED_TOOL_IDS, ["titlebar-settings"]);
     assert_eq!(SIDEBAR_PRIMARY_NAV_LABELS, ["本机信息-连接"]);
     assert!(!SIDEBAR_PRIMARY_NAV_LABELS.contains(&"全部设备"));
     assert!(!SIDEBAR_PRIMARY_NAV_LABELS.contains(&"收藏设备"));

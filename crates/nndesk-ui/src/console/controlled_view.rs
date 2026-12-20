@@ -54,7 +54,7 @@ pub fn partition_incoming_controllers(
 }
 
 /// 计算入站被控会话集合在刷新前后的导航状态迁移（纯函数，供外置集成测试直接覆盖双态切换契约）：
-/// - 空 -> 非空：重置 `dismissed = false`；若当前不在 `Settings`/`Account` 且无活跃模态编辑，自动切至 `BeingControlled`；
+/// - 空 -> 非空：重置 `dismissed = false`；若当前不在 `Settings` 且无活跃模态编辑，自动切至 `BeingControlled`；
 /// - 非空 -> 空：重置 `dismissed = false`；若当前停留在 `BeingControlled`，自动切回 `fallback_nav`；
 /// - 其余状态保持当前导航与折叠标记不变。
 pub fn reconcile_controlled_nav_transition(
@@ -66,8 +66,7 @@ pub fn reconcile_controlled_nav_transition(
     fallback_nav: ConsoleNav,
 ) -> (ConsoleNav, bool) {
     if was_empty && !now_empty {
-        let in_protected_surface =
-            matches!(current_nav, ConsoleNav::Settings | ConsoleNav::Account) || has_active_modal;
+        let in_protected_surface = matches!(current_nav, ConsoleNav::Settings) || has_active_modal;
         let next_nav = if in_protected_surface {
             current_nav
         } else {
