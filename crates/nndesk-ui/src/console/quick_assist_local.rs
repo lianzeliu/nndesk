@@ -33,7 +33,7 @@ use crate::{
     },
     theme::{
         ThemeTokens,
-        ui_surface::{panel_card, soft_tag, status_dot},
+        ui_surface::{soft_tag, status_dot},
     },
 };
 
@@ -159,34 +159,53 @@ pub fn render_local_device_card(
     }
 
     let credentials_active = allow_assist && presentation.host_service_ready;
-    let credentials_col = div()
+    // 票据与验证码并排：票据占剩余宽，验证码固定宽，窄窗折行。
+    let credentials_row = div()
         .flex()
-        .flex_col()
-        .gap(px(12.0))
+        .flex_row()
+        .flex_wrap()
+        .items_start()
+        .gap(px(16.0))
         .opacity(if credentials_active { 1.0 } else { 0.52 })
-        .child(render_ticket_block(view, &presentation, theme, cx))
-        .when(presentation.show_temp_pin_block, |col| {
-            col.child(render_temp_pin_block(view, &presentation, theme, cx))
+        .child(div().flex_1().min_w(px(260.0)).child(render_ticket_block(
+            view,
+            &presentation,
+            theme,
+            cx,
+        )))
+        .when(presentation.show_temp_pin_block, |row| {
+            row.child(
+                div()
+                    .w(px(280.0))
+                    .flex_shrink_0()
+                    .child(render_temp_pin_block(view, &presentation, theme, cx)),
+            )
         })
-        .when(presentation.show_unattended_only_slot, |col| {
-            col.child(render_unattended_only_slot(
-                credentials_active,
-                presentation.unattended_only_ready,
-                theme,
-            ))
+        .when(presentation.show_unattended_only_slot, |row| {
+            row.child(
+                div()
+                    .w(px(280.0))
+                    .flex_shrink_0()
+                    .child(render_unattended_only_slot(
+                        credentials_active,
+                        presentation.unattended_only_ready,
+                        theme,
+                    )),
+            )
         });
 
-    panel_card(theme)
-        .flex_1()
-        .min_w(px(280.0))
-        .justify_between()
-        .bg(if theme.is_dark() {
-            theme.surface
-        } else {
-            theme.surface_subtle
-        })
-        .child(top_col.child(credentials_col))
-        .child(render_primary_action_button(&presentation, cx))
+    div()
+        .flex()
+        .flex_col()
+        .min_w_0()
+        .gap(px(12.0))
+        .child(top_col.child(credentials_row))
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .child(render_primary_action_button(&presentation, cx)),
+        )
         .into_any_element()
 }
 
@@ -596,7 +615,7 @@ fn render_unattended_only_slot(
     render_field_section("验证方式", header_note, body, theme).into_any_element()
 }
 
-/// 渲染底部全宽主动作按钮，保持稳定 ID `assist-copy-and-share` 并统一收口前往安全设置与凭证复制动作。
+/// 渲染底部右对齐主动作按钮，保持稳定 ID `assist-copy-and-share` 并统一收口前往安全设置与凭证复制动作。
 fn render_primary_action_button(
     presentation: &LocalAssistCardPresentation,
     cx: &mut Context<MainConsoleView>,
@@ -608,7 +627,7 @@ fn render_primary_action_button(
         LocalAssistPrimaryAction::GoToSecuritySettings => IconName::Settings,
     };
     let btn = Button::new("assist-copy-and-share")
-        .w_full()
+        .w(px(160.0))
         .small()
         .disabled(presentation.primary_button_disabled)
         .icon(icon)

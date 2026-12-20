@@ -34,7 +34,8 @@ pub use crate::console::quick_assist_lan::{
     preferred_lan_address_label,
 };
 
-/// 渲染快速连接主内容区：顶部焦点连接命令卡 + 下方本机凭证卡。
+/// 渲染快速连接主内容区：上卡左右分栏（左本机 ID/密码/服务器，右账号/被控蓝卡），
+/// 下卡连接远程设备与本机协助凭证二合一。
 pub fn render(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -53,14 +54,11 @@ pub fn render(
         .flex_col()
         .gap(px(14.0))
         .child(render_local_identity_card(view, theme, cx))
-        .child(render_focus_connect_card(view, theme, cx))
         .child(
-            div()
-                .flex()
-                .flex_row()
-                .flex_wrap()
-                .items_stretch()
-                .gap(px(14.0))
+            crate::theme::ui_surface::panel_card(theme)
+                .bg(theme.surface)
+                .child(render_focus_connect_section(view, theme, cx))
+                .child(div().h(px(1.0)).bg(theme.border))
                 .child(render_local_device_card(view, theme, cx)),
         )
         .into_any_element()
@@ -137,8 +135,8 @@ pub(crate) fn effective_local_custom_alias(view: &MainConsoleView) -> String {
     view.ui_prefs.custom_alias.clone()
 }
 
-/// 主页本机身份卡片：左侧本机 ID + 本机密码（两个「更改」按钮同列上下对齐），
-/// 右侧空白区放账号登录（被控中蓝卡在其下方）；分隔线下嵌「自建服务器 / 中继」二合一区。
+/// 主页本机身份卡片：左右分栏，左列本机 ID / 本机密码 / 自建服务器，右列账号与被控蓝卡，
+/// 中间竖分隔线；两个「更改」按钮同列上下对齐。
 fn render_local_identity_card(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -157,29 +155,30 @@ fn render_local_identity_card(
     };
     let controlled_count = count_unique_controller_devices(&view.incoming_controllers);
     // 两个「更改」按钮上下对齐：值列固定宽，按钮同列起始。
-    let value_col_w = px(190.0);
+    let value_col_w = px(150.0);
+    let label = |text: &'static str| {
+        div()
+            .text_size(theme.text_sm)
+            .text_color(theme.muted)
+            .child(text)
+    };
     crate::theme::ui_surface::panel_card(theme)
-        .gap(px(12.0))
+        .bg(theme.surface)
         .child(
             div()
                 .flex()
                 .flex_row()
-                .items_center()
-                .gap(px(16.0))
+                .flex_wrap()
+                .items_stretch()
+                .gap(px(24.0))
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(px(320.0))
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
-                        .child(
-                            div()
-                                .text_size(theme.text_sm)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.muted)
-                                .child("本机 ID"),
-                        )
+                        .child(label("本机 ID"))
                         .child(
                             div()
                                 .flex()
@@ -189,7 +188,8 @@ fn render_local_identity_card(
                                     div()
                                         .w(value_col_w)
                                         .flex_shrink_0()
-                                        .text_size(px(22.0))
+                                        .truncate()
+                                        .text_size(px(28.0))
                                         .line_height(gpui_kit::relative(1.2))
                                         .font_weight(FontWeight::BOLD)
                                         .font_family(ThemeTokens::mono_font_family())
@@ -205,6 +205,7 @@ fn render_local_identity_card(
                                         })),
                                 ),
                         )
+                        .child(label("本机密码"))
                         .child(
                             div()
                                 .flex()
@@ -214,22 +215,10 @@ fn render_local_identity_card(
                                     div()
                                         .w(value_col_w)
                                         .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.0))
-                                        .child(
-                                            div()
-                                                .text_size(theme.text_sm)
-                                                .text_color(theme.muted)
-                                                .child("本机密码："),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(theme.text_body)
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.foreground)
-                                                .child(password_state),
-                                        ),
+                                        .text_size(px(18.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child(password_state),
                                 )
                                 .child(
                                     Button::new("home-change-unattended-password")
@@ -239,23 +228,24 @@ fn render_local_identity_card(
                                             view.open_change_unattended_password_modal(window, cx);
                                         })),
                                 ),
-                        ),
+                        )
+                        .child(div().h(px(10.0)))
+                        .child(render_server_relay_section(view, theme, cx)),
                 )
+                .child(div().w(px(1.0)).flex_shrink_0().bg(theme.border))
                 .child(
                     div()
                         .w(px(360.0))
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
-                        .gap(px(10.0))
+                        .gap(px(14.0))
                         .child(render_account_panel(view, theme, cx))
                         .when(controlled_count > 0, |col| {
                             col.child(render_controlled_message_card(controlled_count, theme, cx))
                         }),
                 ),
         )
-        .child(div().h(px(1.0)).bg(theme.border))
-        .child(render_server_relay_section(view, theme, cx))
         .into_any_element()
 }
 
@@ -546,8 +536,8 @@ fn submit_connection_target(
     }
 }
 
-/// 渲染顶部焦点连接命令卡（远控他人优先）：自适应组合输入框 + 主按钮 + 最近连接快捷胶囊。
-fn render_focus_connect_card(
+/// 渲染下卡上半「连接远程设备」区：自适应组合输入框 + 主按钮 + 最近连接快捷胶囊。
+fn render_focus_connect_section(
     view: &MainConsoleView,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
@@ -559,51 +549,13 @@ fn render_focus_connect_card(
         .flex()
         .flex_col()
         .min_w_0()
-        .p(px(16.0))
         .gap(px(12.0))
-        .rounded(theme.radius_panel)
-        .border_1()
-        .border_color(theme.border_strong)
-        .bg(theme.surface)
-        .shadow_sm()
         .child(
             div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .w(px(24.0))
-                                .h(px(24.0))
-                                .rounded(theme.radius_ctrl)
-                                .bg(theme.accent_soft)
-                                .text_color(theme.accent)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(Icon::new(IconName::Link2).size(px(14.0))),
-                        )
-                        .child(
-                            div()
-                                .text_size(theme.text_body)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child("连接远端设备"),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(theme.text_xs)
-                        .text_color(theme.subtle)
-                        .child("支持粘贴微信/飞书整段分享口令自动拆填"),
-                ),
+                .text_size(px(16.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme.foreground)
+                .child("连接远程设备"),
         )
         .child(
             div()
@@ -811,9 +763,6 @@ fn render_recent_chips_bar(
     }
 
     div()
-        .pt(px(2.0))
-        .border_t_1()
-        .border_color(theme.border)
         .flex()
         .flex_col()
         .gap(px(6.0))

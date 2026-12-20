@@ -1,5 +1,5 @@
 //! 本机 ID 卡右侧紧凑账号区：非阻塞登录/注册、设备立即同步与退出登录，
-//! 服务器地址复用卡内「自建服务器 / 中继」区，并提供本机节点 ID 快捷复制。
+//! 服务器地址复用卡内「自建服务器 / 中继」区。
 //!
 //! @author kongweiguang
 
@@ -20,14 +20,11 @@ use gpui_kit::{
 
 use crate::{
     console::{AccountBusyState, MainConsoleView, NoticeKind},
-    theme::{
-        ThemeTokens,
-        ui_surface::{soft_tag, status_dot},
-    },
+    theme::{ThemeTokens, ui_surface::soft_tag},
 };
 
 /// 渲染本机 ID 卡右侧的紧凑账号区：未登录为用户名/密码/登录/注册，
-/// 已登录为账号名/同步状态/立即同步/退出；底部小字保留 P2P 节点标识复制。
+/// 已登录为账号名/同步状态/立即同步/退出。
 pub fn render_account_panel(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -35,9 +32,6 @@ pub fn render_account_panel(
 ) -> AnyElement {
     let account = &view.account_snapshot;
     let busy = view.account_busy.is_busy();
-    let endpoint_full = view.node_status.endpoint_id.as_str().to_owned();
-    let endpoint_short = view.node_status.endpoint_id.short_label();
-    let endpoint_copy = endpoint_full.clone();
     let mut col = div().flex().flex_col().gap(px(8.0)).min_w_0();
     if account.signed_in {
         let syncing = view.account_busy == AccountBusyState::Syncing;
@@ -53,23 +47,23 @@ pub fn render_account_panel(
         col = col
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(theme.text_sm)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("账号登录"),
-                    )
-                    .child(soft_tag(theme, "已登录")),
+                    .text_size(theme.text_sm)
+                    .text_color(theme.muted)
+                    .child("账号"),
             )
             .child(
                 div()
-                    .text_size(theme.text_body)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .truncate()
-                    .child(username),
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .text_size(px(22.0))
+                            .font_weight(FontWeight::BOLD)
+                            .truncate()
+                            .child(username),
+                    )
+                    .child(soft_tag(theme, "已登录")),
             )
             .child(
                 div()
@@ -239,38 +233,7 @@ pub fn render_account_panel(
                     ),
             );
     }
-    col.child(
-        div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .min_w_0()
-            .child(status_dot(theme, view.node_status.ready))
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(ThemeTokens::mono_font_family())
-                    .text_size(theme.text_xs)
-                    .text_color(theme.subtle)
-                    .child(endpoint_full),
-            )
-            .child(
-                Button::new("account-copy-endpoint")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Copy)
-                    .label("复制")
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.copy_text(
-                            &endpoint_copy,
-                            format!("已复制本机 EndpointId：{endpoint_short}"),
-                            cx,
-                        );
-                    })),
-            ),
-    )
-    .into_any_element()
+    col.into_any_element()
 }
 
 /// 统一异步执行账号登录或注册请求（提交前自动保存服务器地址，登录后同步最新中继设置与设备簿）。
