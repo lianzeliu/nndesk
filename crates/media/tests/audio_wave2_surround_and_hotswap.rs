@@ -71,10 +71,9 @@ fn stateful_resampler_matrix_covers_44k1_48k_96k_and_mono_stereo_5_1_7_1_without
 
                 assert_eq!(out_total.len() % dst_ch, 0);
                 let out_frames = out_total.len() / dst_ch;
-                // sinc 核延迟约 32 个源样本（<1ms）尾巴待下一块刷出，
-                // 流式速率严格不变；1 秒输出允许少核延迟帧数，杜绝变调。
+                // 1.0 秒流式重采样输出帧数必须精确落在 48000 ± 1 帧以内（最后半步待下一块插值），彻底杜绝多声道变调。
                 assert!(
-                    (47_900..=48_001).contains(&out_frames),
+                    (47_999..=48_001).contains(&out_frames),
                     "采集重采样 {src_rate}Hz/{src_ch}ch -> 48000Hz/{dst_ch}ch 1 秒输出帧数异常：{out_frames}"
                 );
                 assert!(
@@ -103,7 +102,7 @@ fn stateful_resampler_matrix_covers_44k1_48k_96k_and_mono_stereo_5_1_7_1_without
             let out_frames = out.len() / dst_ch;
             let expected = dst_rate as usize;
             assert!(
-                out_frames.abs_diff(expected) <= 100,
+                out_frames.abs_diff(expected) <= 2,
                 "播放重采样 48000Hz/2ch -> {dst_rate}Hz/{dst_ch}ch 1 秒输出帧数异常：{out_frames} vs {expected}"
             );
         }
@@ -133,14 +132,14 @@ fn surround_5_1_and_7_1_downmix_preserves_center_dialogue_and_upmix_zeros_lfe() 
     // 7.1 WAVEFORMATEXTENSIBLE 通道序: [FL, FR, FC, LFE, BL, BR, SL, SR]
     // 验证侧环绕 SL=0.5 仅混入左声道，右后环绕 BR=-0.6 仅混入右声道。
     let mut downmix_7_1 = StatefulResampler::new(96_000, 8, 48_000, 2);
-    // sinc 核延迟需喂足帧数进入稳态后取末帧校验声道矩阵。
-    let frame_7_1 = [0.0_f32, 0.0, 0.0, 1.0, 0.0, -0.6, 0.5, 0.0];
-    let steady_7_1: Vec<f32> = frame_7_1.repeat(512);
-    downmix_7_1.process(&steady_7_1, &mut stereo_out);
-    assert!(stereo_out.len() >= 2);
-    let last = &stereo_out[stereo_out.len() - 2..];
-    assert!((last[0] - 0.5 * FRAC_1_SQRT_2).abs() < 1e-4);
-    assert!((last[1] + 0.6 * FRAC_1_SQRT_2).abs() < 1e-4);
+    let two_frames_7_1 = [
+        0.0_f32, 0.0, 0.0, 1.0, 0.0, -0.6, 0.5, 0.0, // frame 0
+        0.0_f32, 0.0, 0.0, 1.0, 0.0, -0.6, 0.5, 0.0, // frame 1
+    ];
+    downmix_7_1.process(&two_frames_7_1, &mut stereo_out);
+    assert_eq!(stereo_out.len(), 2);
+    assert!((stereo_out[0] - 0.5 * FRAC_1_SQRT_2).abs() < 1e-5);
+    assert!((stereo_out[1] + 0.6 * FRAC_1_SQRT_2).abs() < 1e-5);
 
     // 播放端上混 2ch -> 6ch (5.1) 与 2ch -> 8ch (7.1)：严禁把左声道复制到 FC/LFE/环绕声道！
     let stereo_in = [0.75_f32, -0.35];
@@ -162,10 +161,13 @@ fn surround_5_1_and_7_1_downmix_preserves_center_dialogue_and_upmix_zeros_lfe() 
     // 验证 AEC3 播放旁路 `AudioRenderReferenceTap` 接收 7.1 环绕帧（仅中置有声）时不会丢弃中置参考信号。
     let tap = AudioRenderReferenceTap::new();
     tap.set_subscriber_active(true);
+    let mut reference_producer = tap.take_producer().expect("测试独占参考生产者");
+    let mut reference_consumer = tap.take_consumer().expect("测试独占参考消费者");
+    assert!(tap.prepare_render(48_000));
     let center_only_7_1 = [0.0_f32, 0.0, 0.8, 0.0, 0.0, 0.0, 0.0, 0.0];
-    tap.push_rendered_interleaved(&center_only_7_1, 48_000, 8);
+    reference_producer.push_downmixed_mono(&center_only_7_1, 8);
     let mut mono_ref = Vec::new();
-    assert_eq!(tap.pop_mono_samples(&mut mono_ref, 4), 1);
+    assert_eq!(reference_consumer.pop_into(&mut mono_ref, 4), 1);
     assert!(
         (mono_ref[0] - expected_center).abs() < 1e-5,
         "7.1 扬声器参考旁路下混单声道必须保留中置能量，实得 {}",
@@ -227,6 +229,8 @@ fn usb_headset_unplug_falls_back_to_default_endpoint_while_virtual_mic_refuses_f
 fn microphone_aec3_resets_and_reconverges_cleanly_after_speaker_device_hotswap() {
     let tap = Arc::new(AudioRenderReferenceTap::new());
     let mut aec = MicrophoneAecProcessor::new(Some(Arc::clone(&tap)));
+    let mut reference_producer = tap.take_producer().expect("测试独占 AEC 参考生产者");
+    assert!(tap.prepare_render(48_000));
 
     let frames_per_phase = 260_usize;
     let total_samples = frames_per_phase * OPUS_FRAME_SAMPLES_PER_CHANNEL;
@@ -249,7 +253,7 @@ fn microphone_aec3_resets_and_reconverges_cleanly_after_speaker_device_hotswap()
     for idx in 0..120 {
         let start = idx * OPUS_FRAME_SAMPLES_PER_CHANNEL;
         let end = start + OPUS_FRAME_SAMPLES_PER_CHANNEL;
-        tap.push_rendered_interleaved(&speech_like[start..end], 48_000, 1);
+        reference_producer.push_downmixed_mono(&speech_like[start..end], 1);
         let mic: Vec<f32> = (start..end)
             .map(|n| {
                 if n >= delay_a {
@@ -264,7 +268,7 @@ fn microphone_aec3_resets_and_reconverges_cleanly_after_speaker_device_hotswap()
     }
 
     // 模拟旧声卡回调残留 80ms 陈旧参考数据，随后触发播放设备热切换至 44.1kHz -> 48kHz 新耳机（延迟跳变至 70ms = 3360 样本）。
-    tap.push_rendered_interleaved(&vec![0.9_f32; 3_840], 48_000, 1);
+    reference_producer.push_downmixed_mono(&vec![0.9_f32; 3_840], 1);
     let epoch_before = tap.device_epoch();
     tap.notify_render_device_changed(48_000);
     assert_eq!(tap.device_epoch(), epoch_before + 1);
@@ -275,7 +279,7 @@ fn microphone_aec3_resets_and_reconverges_cleanly_after_speaker_device_hotswap()
     for idx in 0..frames_per_phase {
         let start = idx * OPUS_FRAME_SAMPLES_PER_CHANNEL;
         let end = start + OPUS_FRAME_SAMPLES_PER_CHANNEL;
-        tap.push_rendered_interleaved(&speech_like[start..end], 48_000, 1);
+        reference_producer.push_downmixed_mono(&speech_like[start..end], 1);
         let mic: Vec<f32> = (start..end)
             .map(|n| {
                 if n >= delay_b {

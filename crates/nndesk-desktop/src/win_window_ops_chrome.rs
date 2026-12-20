@@ -283,11 +283,18 @@ pub fn controlled_banner_hwnd(window: &gpui_kit::Window) -> Option<(isize, f32)>
     }
 }
 
-/// 按逻辑坐标同步移动被控悬浮窗（收起态小圆点拖动用）：Windows 的
-/// `start_window_move` 为空操作，原生 Drag 命中区又会吞点击，故圆点
-/// 自建点击/拖动判定后经此 `SetWindowPos` 在鼠标移动事件内同步移窗，
-/// 窗口紧跟光标，快速拖动不脱手。句柄每次复核存活与进程归属。
-pub fn move_controlled_banner_hwnd(hwnd: isize, scale: f32, x: f32, y: f32) {
+/// 按逻辑坐标同步移动被控悬浮窗，`size` 为 `Some` 时同一次
+/// `SetWindowPos` 原子改位置+尺寸（展开/缩回锚定圆点中心，避免先移
+/// 后缩的中间帧跳动）；`None` 时只移动（收起态小圆点拖动，窗口紧跟
+/// 光标不脱手）。Windows 的 `start_window_move` 为空操作，原生 Drag
+/// 命中区又会吞点击，故圆点自建判定后经此同步移窗。句柄每次复核。
+pub fn set_controlled_banner_bounds_hwnd(
+    hwnd: isize,
+    scale: f32,
+    x: f32,
+    y: f32,
+    size: Option<(f32, f32)>,
+) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -309,19 +316,27 @@ pub fn move_controlled_banner_hwnd(hwnd: isize, scale: f32, x: f32, y: f32) {
             if pid != std::process::id() {
                 return;
             }
+            let (cx, cy, flags) = match size {
+                Some((w, h)) => (
+                    (w * scale).round() as i32,
+                    (h * scale).round() as i32,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                ),
+                None => (0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE),
+            };
             let _ = SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
                 (x * scale).round() as i32,
                 (y * scale).round() as i32,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                cx,
+                cy,
+                flags,
             );
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = (hwnd, scale, x, y);
+        let _ = (hwnd, scale, x, y, size);
     }
 }

@@ -24,13 +24,12 @@ pub use audio::win_wasapi_notify::{
     WasapiDefaultDeviceWatcher, is_wasapi_device_invalidated_error,
 };
 pub use audio::{
-    AdaptiveJitterBuffer, AudioHotRebindTracker, AudioSendPacer, DEFAULT_AUDIO_FRAME_MS,
+    AdaptiveJitterBuffer, AudioHotRebindTracker, DEFAULT_AUDIO_FRAME_MS,
     DEFAULT_AUDIO_REBIND_BACKOFF, JitterBufferStats, JitterPacketDecoder, LockFreeAudioRingBuffer,
-    MIC_AUDIO_CHANNELS, OPUS_AUDIO_FRAME_MS, OpusAudioDecoder, OpusAudioEncoder,
-    STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE, SYSTEM_AUDIO_FRAME_MS,
-    SYSTEM_FRAME_SAMPLES_PER_CHANNEL, SilenceFrameStamp, StatefulResampler,
-    audio_startup_retry_backoff, build_pcm_audio_frame, decode_pcm16_le_to_f32,
-    encode_f32_to_pcm16_le, resample_and_remix_f32, samples_per_frame, system_silence_opus_payload,
+    MIC_AUDIO_CHANNELS, OPUS_AUDIO_FRAME_MS, OpusAudioDecoder, OpusAudioEncoder, RingStats,
+    STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE, SpscConsumer, SpscProducer, StatefulResampler,
+    build_pcm_audio_frame, decode_pcm16_le_to_f32, encode_f32_to_pcm16_le, resample_and_remix_f32,
+    samples_per_frame,
 };
 #[cfg(feature = "desktop")]
 pub use audio::{
@@ -40,7 +39,7 @@ pub use audio::{
     enumerate_audio_output_devices, enumerate_paired_virtual_mic_devices,
     has_audio_capture_endpoint, has_audio_playback_endpoint, has_paired_virtual_mic_endpoint,
     is_stream_device_invalidated, is_virtual_mic_render_endpoint_name,
-    player::{CpalAudioPlayer, PlaybackDeclicker},
+    player::CpalAudioPlayer,
     probe_paired_virtual_mic, probe_virtual_mic_render_device, resolve_paired_virtual_mic_devices,
 };
 #[cfg(feature = "desktop")]

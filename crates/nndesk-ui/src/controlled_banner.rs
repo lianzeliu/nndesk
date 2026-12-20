@@ -34,6 +34,36 @@ pub const BANNER_EXPANDED_WIDTH: f32 = 388.0;
 pub const BANNER_EXPANDED_HEIGHT: f32 = 44.0;
 /// 收起态圆点区分点击展开与拖动移动的位移阈值（逻辑像素）。
 pub const BANNER_DRAG_THRESHOLD_PX: f32 = 4.0;
+/// 展开态胶囊左端圆点直径（逻辑像素）。
+pub const BANNER_EXPANDED_DOT_SIZE: f32 = 14.0;
+/// 展开态胶囊水平内边距（逻辑像素）：左端圆点距窗左缘的距离。
+pub const BANNER_EXPANDED_PADDING_X: f32 = 12.0;
+/// 展开态圆点中心相对收起态圆点中心的偏移：展开只改窗尺寸会让圆点
+/// 右移 11px、下移 14px（点开换位置、缩回回原位），切换时须反向移窗抵消。
+const BANNER_DOT_CENTER_DELTA_X: f32 =
+    BANNER_EXPANDED_PADDING_X + BANNER_EXPANDED_DOT_SIZE / 2.0 - BANNER_COLLAPSED_SIZE / 2.0;
+const BANNER_DOT_CENTER_DELTA_Y: f32 = BANNER_EXPANDED_HEIGHT / 2.0 - BANNER_COLLAPSED_SIZE / 2.0;
+
+/// 计算展开/缩回切换后的目标窗原点：以圆点中心为锚点，展开胶囊左端
+/// 圆点与收起圆点同位置。`expanded` 为切换后的状态。
+pub fn banner_toggle_origin(origin: Point<Pixels>, expanded: bool) -> (f32, f32) {
+    let (x, y) = (origin.x.as_f32(), origin.y.as_f32());
+    if expanded {
+        (x - BANNER_DOT_CENTER_DELTA_X, y - BANNER_DOT_CENTER_DELTA_Y)
+    } else {
+        (x + BANNER_DOT_CENTER_DELTA_X, y + BANNER_DOT_CENTER_DELTA_Y)
+    }
+}
+
+/// 把当前窗原点归一为收起态圆点窗原点（位置落盘用）：展开态保存时
+/// 若直接存胶囊原点，下次被控收起圆点会偏到胶囊左上角。
+pub fn banner_collapsed_origin(origin: Point<Pixels>, expanded: bool) -> (f32, f32) {
+    if expanded {
+        banner_toggle_origin(origin, false)
+    } else {
+        (origin.x.as_f32(), origin.y.as_f32())
+    }
+}
 
 /// 收起态圆点一次按下周期：记录按下点与当时窗原点，拖动后按总位移算目标原点。
 #[derive(Clone, Copy)]
@@ -74,12 +104,16 @@ pub fn format_duration_hms(total_secs: u64) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}")
 }
 
+/// 移窗回调：`(x, y, size)`，`size` 为 `Some` 时桌面层原子改位置+尺寸
+/// （展开/缩回锚定圆点中心），`None` 时只移动（圆点拖动）。
+pub type BannerMoveWindowCallback = Arc<dyn Fn(f32, f32, Option<(f32, f32)>) + Send + Sync>;
+
 /// 桌面置顶防捕获「本机被控中」悬浮胶囊窗根视图。
 pub struct HostControlledBannerView {
     bridge: Arc<dyn UiAppBridge>,
     on_expand_console: Arc<dyn Fn() + Send + Sync>,
     on_layout_changed: Arc<dyn Fn() + Send + Sync>,
-    on_move_window: Arc<dyn Fn(f32, f32) + Send + Sync>,
+    on_move_window: BannerMoveWindowCallback,
     press: Option<BannerPress>,
     controllers: Vec<IncomingControllerSession>,
     expanded: bool,
@@ -93,7 +127,7 @@ impl HostControlledBannerView {
         bridge: Arc<dyn UiAppBridge>,
         on_expand_console: Arc<dyn Fn() + Send + Sync>,
         on_layout_changed: Arc<dyn Fn() + Send + Sync>,
-        on_move_window: Arc<dyn Fn(f32, f32) + Send + Sync>,
+        on_move_window: BannerMoveWindowCallback,
         theme_prefs: ActiveThemePreferences,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -129,14 +163,25 @@ impl HostControlledBannerView {
         }
     }
 
-    /// 切换圆点/详情展开态并同步缩放悬浮窗尺寸。
+    /// 当前是否展开态（桌面层落盘位置时归一为收起圆点原点用）。
+    pub fn is_expanded(&self) -> bool {
+        self.expanded
+    }
+
+    /// 切换圆点/详情展开态：以圆点中心为锚点同步移窗+改尺寸，
+    /// 展开胶囊左端圆点与收起圆点同位置，不跳动。桌面层先原子
+    /// 改位置+尺寸（Windows 一次 `SetWindowPos`），再 `resize` 同步
+    /// GPUI 内部视口（非 Windows 移窗为空操作时至少尺寸生效）。
     fn toggle_expanded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.expanded = !self.expanded;
-        if self.expanded {
-            window.resize(size(px(BANNER_EXPANDED_WIDTH), px(BANNER_EXPANDED_HEIGHT)));
+        let (width, height) = if self.expanded {
+            (BANNER_EXPANDED_WIDTH, BANNER_EXPANDED_HEIGHT)
         } else {
-            window.resize(size(px(BANNER_COLLAPSED_SIZE), px(BANNER_COLLAPSED_SIZE)));
-        }
+            (BANNER_COLLAPSED_SIZE, BANNER_COLLAPSED_SIZE)
+        };
+        let (x, y) = banner_toggle_origin(window.bounds().origin, self.expanded);
+        (self.on_move_window)(x, y, Some((width, height)));
+        window.resize(size(px(width), px(height)));
         // 尺寸变化后强制整窗重绘，清理透明区域的重绘残留（右侧蓝色溢出）。
         window.refresh();
         // 通知桌面层同步悬浮窗状态（置顶/防录屏属性刷新）。
@@ -232,7 +277,7 @@ impl Render for HostControlledBannerView {
                         // 靠下面的桌面层回调手动移窗。
                         window.start_window_move();
                     }
-                    (view.on_move_window)(x, y);
+                    (view.on_move_window)(x, y, None);
                 }))
                 .on_mouse_up(
                     MouseButton::Left,
@@ -263,7 +308,7 @@ impl Render for HostControlledBannerView {
         WindowDragRegion::new("nndesk-host-controlled-banner")
             .allow_double_click(false)
             .size_full()
-            .px(px(12.0))
+            .px(px(BANNER_EXPANDED_PADDING_X))
             .bg(theme.popup_surface)
             .rounded_full()
             .flex()
@@ -282,8 +327,8 @@ impl Render for HostControlledBannerView {
                     .child(
                         div()
                             .id("host-controlled-banner-dot-expanded")
-                            .w(px(14.0))
-                            .h(px(14.0))
+                            .w(px(BANNER_EXPANDED_DOT_SIZE))
+                            .h(px(BANNER_EXPANDED_DOT_SIZE))
                             .flex_shrink_0()
                             .rounded_full()
                             .bg(gpui_kit::rgb(0x22c55e))

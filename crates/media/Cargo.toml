@@ -36,7 +36,6 @@ cpal = { workspace = true, optional = true }
 crossbeam-channel = { workspace = true, optional = true }
 openh264 = { workspace = true, optional = true }
 opus1.workspace = true
-neteq.workspace = true
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sonora = { workspace = true, optional = true }

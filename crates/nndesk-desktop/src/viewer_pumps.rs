@@ -37,7 +37,7 @@ pub use control::{
     ViewerAudioCommand, should_activate_uac_warning_for_rejection,
     should_auto_reconnect_for_service_takeover,
 };
-use control::{ViewerControlRxArgs, spawn_viewer_audio_worker, spawn_viewer_control_rx};
+use control::{ViewerControlRxArgs, spawn_viewer_control_rx};
 pub use telemetry::{
     FIRST_FRAME_IDR_RETRY_CAP, FrameRecoveryDecision, H264FallbackGate, ViewerFrameRecoveryGate,
     build_h264_fallback_profile, first_frame_idr_retry_delay, resolve_measured_rtt_ms,
@@ -381,38 +381,38 @@ pub(crate) async fn start_viewer_pipelines(
         termination: Arc::clone(&termination),
     }));
 
-    let audio_tx = if session.enable_audio_playback {
-        let tx = spawn_viewer_audio_worker(
+    let audio_frame_tx = if session.enable_audio_playback {
+        let (tx, frame_tx) = ViewerAudioCommand::spawn_worker_split(
             session.selected_local_audio_output_device(),
             Arc::clone(&session.aec_reference_tap),
         );
+        let frame_tx = frame_tx.with_generation(generation.0);
         *session
             .audio_cmd_tx
             .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(tx.clone());
-        Some(tx)
+            .unwrap_or_else(|p| p.into_inner()) = Some(tx);
+        Some(frame_tx)
     } else {
         None
     };
+    let mut last_audio_drop_report = 0u64;
     let t_dgram = Arc::clone(&transport);
     let clock_dgram = Arc::clone(&clock_sync);
     let enc_timing_dgram = Arc::clone(&encode_timing);
     let c_dgram = cancel.clone();
     let session_dgram = Arc::clone(session);
     tasks.push(tokio::spawn(async move {
-        // 音频播放队列溢出丢包计数：旧实现 try_send 失败静默丢弃，卡顿无从定位。
-        let mut audio_queue_dropped: u64 = 0;
-        // 音频包被丢弃的原因每会话各警告一次：未启用/音量为 0、无播放线程、
-        // 播放线程已死都曾静默 continue，用户只听到无声、日志毫无痕迹。
-        let mut audio_drop_warned_disabled = false;
-        let mut audio_drop_warned_no_worker = false;
-        let mut audio_drop_warned_disconnected = false;
         loop {
             let pkt = tokio::select! {
                 _ = c_dgram.cancelled() => break,
                 res = t_dgram.recv_datagram() => match res {
                     Ok(Some(pkt)) => pkt,
-                    Ok(None) | Err(_) => break,
+                    Ok(None) => break,
+                    Err(AppError::Protocol(_)) => {
+                        // 只有单包线缆/协议解码失败可跳过；传输终态必须交给会话重连逻辑。
+                        continue;
+                    }
+                    Err(_) => break,
                 }
             };
             match pkt {
@@ -424,30 +424,14 @@ pub(crate) async fn start_viewer_pipelines(
                     payload,
                 } => {
                     let volume = session_dgram.audio_volume();
-                    let audio_enabled = session_dgram.audio_enabled.load(Ordering::Relaxed);
-                    if !audio_enabled || !volume.is_finite() {
-                        if !audio_drop_warned_disabled {
-                            audio_drop_warned_disabled = true;
-                            tracing::warn!(
-                                audio_enabled,
-                                volume,
-                                enable_audio_playback = session_dgram.enable_audio_playback,
-                                "收到远端音频包但本地音频未启用或音量约为 0，已丢弃（本会话仅提示一次）"
-                            );
-                        }
+                    if !session_dgram.audio_enabled.load(Ordering::Relaxed)
+                        || volume <= f32::EPSILON
+                    {
                         continue;
                     }
-                    match &audio_tx {
-                        None => {
-                            if !audio_drop_warned_no_worker {
-                                audio_drop_warned_no_worker = true;
-                                tracing::warn!(
-                                    enable_audio_playback = session_dgram.enable_audio_playback,
-                                    "收到远端音频包但音频播放线程未启动（audio_tx 为空），已丢弃（本会话仅提示一次）"
-                                );
-                            }
-                        }
-                        Some(tx) => match tx.try_send(ViewerAudioCommand::Frame(
+                    if let Some(frame_tx) = &audio_frame_tx {
+                        // 独立可丢弃音频帧队列：满时丢弃最旧陈旧帧保留最新帧并显式计数，不阻塞控制命令。
+                        let _ = frame_tx.try_send_frame(
                             AudioFrame {
                                 seq,
                                 timestamp_us,
@@ -457,26 +441,15 @@ pub(crate) async fn start_viewer_pipelines(
                                 payload,
                             },
                             volume,
-                        )) {
-                            Ok(()) => {}
-                            Err(crossbeam_channel::TrySendError::Full(_)) => {
-                                audio_queue_dropped += 1;
-                                if audio_queue_dropped % 100 == 1 {
-                                    tracing::warn!(
-                                        dropped = audio_queue_dropped,
-                                        "主控音频播放队列已满丢弃音频包（累计计数），播放线程可能被饿死"
-                                    );
-                                }
-                            }
-                            Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
-                                if !audio_drop_warned_disconnected {
-                                    audio_drop_warned_disconnected = true;
-                                    tracing::error!(
-                                        "音频播放线程已退出（通道已断开，线程 spawn 失败或已崩溃），远端音频包被丢弃，本会话将无声（本会话仅提示一次）"
-                                    );
-                                }
-                            }
-                        },
+                        );
+                        let dropped_now = frame_tx.dropped_frames();
+                        if dropped_now != last_audio_drop_report {
+                            last_audio_drop_report = dropped_now;
+                            tracing::debug!(
+                                dropped_audio_frames = dropped_now,
+                                "主控端音频帧队列满载，已丢弃最旧陈旧帧以保留最新音频"
+                            );
+                        }
                     }
                 }
                 DatagramPacket::TelemetryPong {

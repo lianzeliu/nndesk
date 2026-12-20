@@ -376,3 +376,38 @@ fn collapsed_banner_dot_click_vs_drag_threshold() {
         Some((130.0, 60.0))
     );
 }
+
+/// 展开/缩回以圆点中心为锚点：展开胶囊左端圆点与收起圆点同位置，
+/// 缩回精确回原位；展开态落盘位置归一为收起圆点原点。
+#[test]
+fn banner_toggle_anchors_dot_center() {
+    use crate::controlled_banner::{
+        BANNER_COLLAPSED_SIZE, BANNER_EXPANDED_DOT_SIZE, BANNER_EXPANDED_HEIGHT,
+        BANNER_EXPANDED_PADDING_X, banner_collapsed_origin, banner_toggle_origin,
+    };
+    let collapsed = at(100.0, 50.0);
+    let expanded = banner_toggle_origin(collapsed, true);
+    // 展开原点反向偏移圆点中心差（右 11px、下 14px）。
+    assert_eq!(expanded, (89.0, 36.0));
+    // 两态圆点中心重合：收起 (108,58)，展开左端圆点中心同为 (108,58)。
+    let collapsed_center = (
+        collapsed.x.as_f32() + BANNER_COLLAPSED_SIZE / 2.0,
+        collapsed.y.as_f32() + BANNER_COLLAPSED_SIZE / 2.0,
+    );
+    let expanded_center = (
+        expanded.0 + BANNER_EXPANDED_PADDING_X + BANNER_EXPANDED_DOT_SIZE / 2.0,
+        expanded.1 + BANNER_EXPANDED_HEIGHT / 2.0,
+    );
+    assert_eq!(collapsed_center, expanded_center);
+    // 缩回精确回原位，往返无漂移。
+    assert_eq!(
+        banner_toggle_origin(at(expanded.0, expanded.1), false),
+        (100.0, 50.0)
+    );
+    // 落盘归一：展开态存收起原点，收起态原样。
+    assert_eq!(
+        banner_collapsed_origin(at(expanded.0, expanded.1), true),
+        (100.0, 50.0)
+    );
+    assert_eq!(banner_collapsed_origin(collapsed, false), (100.0, 50.0));
+}

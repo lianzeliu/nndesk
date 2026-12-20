@@ -1,8 +1,8 @@
 //! 超低延迟音频子系统：
-//! - 真 Opus 10ms（`RestrictedLowDelay` + In-band FEC + 原生 PLC）编解码；
-//! - 跨回调有状态相位连续重采样器（`StatefulResampler`）与无锁 SPSC 环形缓冲（`LockFreeAudioRingBuffer`）；
-//! - WebRTC NetEq 抗抖动（相对延迟直方图自适应目标、最低 140ms，Accelerate/PreemptiveExpand/Expand/Merge 决策）；
-//! - 桌面特性（`desktop`）下进一步启用 Windows WASAPI Process Loopback、CPAL 流管理与纯 Rust WebRTC AEC3。
+//! - 真 Opus 10ms（系统 `Application::Audio` / 语音 `Application::Voip` + 真 In-band FEC + 原生 PLC，DTX 关闭）编解码；
+//! - 跨回调有状态相位连续重采样器（`StatefulResampler`，支持 ±500/1000 ppm 时钟漂移补偿）与无锁 SPSC 环形缓冲；
+//! - 截止时间驱动的自适应抗抖动缓冲（初始 40ms / 下限 20ms+回调余量 / 上限 150ms）与强制 `5ms` 线性交叉淡化防爆音；
+//! - 桌面特性（`desktop`）下进一步启用无锁实时播放回调/独立解码工作线程、Windows WASAPI Process Loopback、纯 Rust WebRTC AEC3。
 //!
 //! @author kongweiguang
 
@@ -10,6 +10,8 @@
 pub mod aec;
 #[cfg(feature = "desktop")]
 pub mod capture;
+#[cfg(feature = "desktop")]
+pub(crate) mod cpal_input;
 #[cfg(feature = "desktop")]
 pub(crate) mod cpal_stream;
 #[cfg(feature = "desktop")]
@@ -26,7 +28,6 @@ pub mod opus_codec;
 pub mod player;
 pub mod resampler;
 pub mod ring_buffer;
-pub mod send_pacing;
 #[cfg(all(feature = "desktop", windows))]
 pub(crate) mod win_wasapi_activate;
 #[cfg(all(feature = "desktop", windows))]
@@ -49,8 +50,9 @@ pub use devices::{
     resolve_paired_virtual_mic_devices, try_open_with_default_fallback,
 };
 pub use jitter_buffer::{
-    AdaptiveJitterBuffer, DECLICK_CROSSFADE_MS, DEFAULT_MAX_BUFFER_MS, DEFAULT_PREBUFFER_MS,
-    DEFAULT_RESUME_PREBUFFER_MS, DEFAULT_TRIM_TARGET_MS, JitterBufferStats, JitterPacketDecoder,
+    AdaptiveJitterBuffer, DECLICK_CROSSFADE_MS, DEFAULT_INITIAL_TARGET_MS, DEFAULT_MAX_BUFFER_MS,
+    DEFAULT_MAX_TARGET_MS, DEFAULT_MIN_TARGET_MS, DEFAULT_PREBUFFER_MS, DEFAULT_TRIM_TARGET_MS,
+    JitterBufferStats, JitterPacketDecoder, MAX_CONSECUTIVE_PLC,
 };
 #[cfg(feature = "desktop")]
 pub use mic::CpalMicrophoneCapturer;
@@ -58,18 +60,16 @@ pub use opus_codec::{
     MAX_OPUS_PACKET_BYTES, OPUS_AUDIO_FRAME_MS, OPUS_FRAME_SAMPLES_PER_CHANNEL,
     OPUS_MONO_DEFAULT_BITRATE_BPS, OPUS_MONO_MAX_BITRATE_BPS, OPUS_MONO_MIN_BITRATE_BPS,
     OPUS_STEREO_DEFAULT_BITRATE_BPS, OPUS_STEREO_MAX_BITRATE_BPS, OPUS_STEREO_MIN_BITRATE_BPS,
-    OpusAudioDecoder, OpusAudioEncoder, SYSTEM_AUDIO_FRAME_MS, SYSTEM_FRAME_SAMPLES_PER_CHANNEL,
-    system_silence_opus_payload,
+    OpusAudioDecoder, OpusAudioEncoder,
 };
-#[cfg(feature = "desktop")]
-pub use player::PlaybackDeclicker;
-pub use resampler::{StatefulResampler, resample_and_remix_f32};
-pub use ring_buffer::LockFreeAudioRingBuffer;
-pub use send_pacing::{AudioSendPacer, SilenceFrameStamp};
+pub use resampler::{
+    MAX_CATCHUP_DRIFT_PPM, MAX_STEADY_DRIFT_PPM, StatefulResampler, resample_and_remix_f32,
+};
+pub use ring_buffer::{LockFreeAudioRingBuffer, RingStats, SpscConsumer, SpscProducer};
 
 use std::{
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -78,6 +78,17 @@ use std::{
 #[cfg(feature = "desktop")]
 use cpal::traits::HostTrait;
 use nndesk_application::{AppError, ports::media::AudioFrame};
+
+/// 音频网络 ingress、解码 worker 与抖动缓冲共用的进程单调微秒时钟。
+/// 所有到达时间戳都必须在接收/入队瞬间采样，不能在 worker 批量排空时统一补 stamp。
+pub fn monotonic_now_us() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_micros()
+        .min(u128::from(u64::MAX)) as u64
+}
 
 /// 探测本机是否存在真实的系统音频环回采集能力（Windows WASAPI 渲染端点 / macOS 14.2+ CoreAudio Tap / Linux `.monitor` 源）。
 ///
@@ -113,17 +124,6 @@ pub fn has_audio_playback_endpoint() -> bool {
 
 /// 音频设备热重绑最小重试退避间隔（防止全部音频输出拔出时忙等占满 CPU）。
 pub const DEFAULT_AUDIO_REBIND_BACKOFF: Duration = Duration::from_millis(250);
-
-/// 音频会话启动/恢复重试退避：首次失败后 150ms 重试，逐次翻倍、上限 1s。
-///
-/// 设计意图：建连初期采集/播放设备激活失败多为瞬时竞态（端点未就绪、
-/// 进程环回激活超时、声卡被上一会话占用释放中），旧固定 2s 退避叠加
-/// 两次失败即造成 5~6s 无声；短退避使典型恢复落在 1s 内，同时上限
-/// 保证设备真缺失时不忙等。`consecutive_failures` 为已失败次数（≥1）。
-pub fn audio_startup_retry_backoff(consecutive_failures: u32) -> Duration {
-    let shift = consecutive_failures.saturating_sub(1).min(3);
-    Duration::from_millis((150u64 << shift).min(1_000))
-}
 
 /// 音频端点热切换与失效重建状态机：统一聚合系统默认设备变更代数与流失效标志，
 /// 配合有界退避防抖动，供采集端与播放端共用并支持无硬件确定性单测。
@@ -209,21 +209,40 @@ impl AudioHotRebindTracker {
     }
 }
 
+/// 不分配地按 ASCII 大小写不敏感匹配错误文本，供实时错误回调复用。
+#[cfg(feature = "desktop")]
+pub(crate) fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    let needle = needle.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// 判断 `cpal::Error` 是否代表底层音频端点失效/拔出（含 `AUDCLNT_E_DEVICE_INVALIDATED`）。
 #[cfg(feature = "desktop")]
 pub fn is_stream_device_invalidated(err: &cpal::Error) -> bool {
-    if err.kind() == cpal::ErrorKind::DeviceNotAvailable {
+    if matches!(
+        err.kind(),
+        cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated
+    ) {
         return true;
     }
-    let msg = err.to_string();
+    // `message()` 是借用视图；禁止在这里 to_string/低级化分配，实时错误回调才能安全调用。
+    let Some(msg) = err.message() else {
+        return false;
+    };
     #[cfg(windows)]
     {
-        win_wasapi_notify::is_wasapi_device_invalidated_error(&msg)
+        win_wasapi_notify::is_wasapi_device_invalidated_error(msg)
     }
     #[cfg(not(windows))]
     {
-        let lower = msg.to_ascii_lowercase();
-        lower.contains("invalidated") || lower.contains("no longer available")
+        contains_ascii_case_insensitive(msg, "invalidated")
+            || contains_ascii_case_insensitive(msg, "no longer available")
     }
 }
 

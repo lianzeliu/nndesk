@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 use nndesk_ui::{
     ActiveThemePreferences, BANNER_COLLAPSED_SIZE, BANNER_EXPANDED_HEIGHT, BANNER_EXPANDED_WIDTH,
-    HostControlledBannerView,
+    BannerMoveWindowCallback, HostControlledBannerView, banner_collapsed_origin,
 };
 use tracing::warn;
 
@@ -21,7 +21,7 @@ use crate::{
     runtime::{DesktopRuntime, WindowCommand},
     win_window_ops::{
         configure_host_controlled_banner_window, controlled_banner_hwnd,
-        move_controlled_banner_hwnd,
+        set_controlled_banner_bounds_hwnd,
     },
 };
 
@@ -103,9 +103,9 @@ pub(super) fn sync_incoming_host_banner(
     let banner_hwnd: Arc<std::sync::Mutex<Option<(isize, f32)>>> =
         Arc::new(std::sync::Mutex::new(None));
     let hwnd_slot = Arc::clone(&banner_hwnd);
-    let on_move_window: Arc<dyn Fn(f32, f32) + Send + Sync> = Arc::new(move |x, y| {
+    let on_move_window: BannerMoveWindowCallback = Arc::new(move |x, y, size| {
         if let Some((hwnd, scale)) = *hwnd_slot.lock().unwrap_or_else(|p| p.into_inner()) {
-            move_controlled_banner_hwnd(hwnd, scale, x, y);
+            set_controlled_banner_bounds_hwnd(hwnd, scale, x, y, size);
         }
     });
 
@@ -202,7 +202,12 @@ pub(super) fn sync_incoming_host_banner(
                     })
                     .ok();
                 if let Some(origin) = origin {
-                    let (x, y) = (origin.x.as_f32(), origin.y.as_f32());
+                    // 归一为收起圆点原点落盘：展开态直接存胶囊原点会让
+                    // 下次被控的收起圆点偏到胶囊左上角。
+                    let expanded = weak_banner
+                        .update(app, |view, _| view.is_expanded())
+                        .unwrap_or(false);
+                    let (x, y) = banner_collapsed_origin(origin, expanded);
                     if last_saved_origin != Some((x, y)) {
                         last_saved_origin = Some((x, y));
                         if let Err(err) = rt_tick.prefs.save_controlled_banner_position(x, y) {

@@ -1,9 +1,9 @@
 //! 跨平台系统环回音频采集器与工厂：
 //! - Windows 优先走原生 `WasapiLoopbackStream`（支持 Win10 20348+ 进程树排除环回、静默渲染保活、
-//!   `AUDCLNT_BUFFERFLAGS_SILENT` 清零；静音补帧由发送泵节拍统一负责，采集层不补）；
+//!   `AUDCLNT_BUFFERFLAGS_SILENT` 清零与 10ms 超时主动补零静音帧）；
 //! - 彻底铲除无默认输出设备时回退打开 `default_input_device` 偷采物理麦克风的高危隐私缺陷，
 //!   无输出设备时仅尝试绑定已安装虚拟扬声器，否则明确返回无播放设备状态；
-//! - 输出统一经 `OpusAudioEncoder::new_system_stereo()` 编码为 48kHz 双声道 20ms 真 Opus 帧，
+//! - 输出统一经 `OpusAudioEncoder::new_system_stereo()` 编码为 48kHz 双声道 10ms 超低延迟真 Opus 帧，
 //!   并支持按设备 ID/名称精确选择与会话中免停机热切换。
 //!
 //! @author kongweiguang
@@ -11,7 +11,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -27,7 +27,7 @@ use nndesk_application::{
 use tracing::{debug, info, warn};
 
 pub(crate) use crate::audio::cpal_stream::{
-    HOTSWAP_FADE_IN_FRAMES_48K, RawPcmCaptureChunk, apply_hotswap_fade_in,
+    CpalOutputErrorSink, HOTSWAP_FADE_IN_FRAMES_48K, RawPcmCaptureChunk, apply_hotswap_fade_in,
     build_raw_pcm_input_stream_from_device,
 };
 #[cfg(windows)]
@@ -35,7 +35,7 @@ use crate::audio::devices::probe_virtual_speaker_output_device;
 pub use crate::audio::mic::CpalMicrophoneCapturer;
 use crate::audio::{
     AudioDeviceBrief, AudioHotRebindTracker, AudioRenderReferenceTap, DEFAULT_AUDIO_REBIND_BACKOFF,
-    OpusAudioEncoder, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE, SYSTEM_AUDIO_FRAME_MS,
+    OPUS_AUDIO_FRAME_MS, OpusAudioEncoder, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE,
     devices::{
         enumerate_audio_output_devices, normalize_device_selector, resolve_output_device,
         try_open_with_default_fallback,
@@ -119,6 +119,7 @@ enum LoopbackBackend {
     Cpal {
         _stream: Stream,
         rx: Receiver<RawPcmCaptureChunk>,
+        errors: CpalOutputErrorSink,
     },
 }
 
@@ -127,6 +128,7 @@ pub struct CpalAudioCapturer {
     backend: Option<LoopbackBackend>,
     encoder: OpusAudioEncoder,
     opus_payload_scratch: Vec<u8>,
+    seq: Arc<AtomicU32>,
     rebind: AudioHotRebindTracker,
     selected_device: Option<String>,
     fade_in_remaining: usize,
@@ -172,6 +174,7 @@ impl CpalAudioCapturer {
             backend: Some(backend),
             encoder,
             opus_payload_scratch: Vec::with_capacity(256),
+            seq: Arc::new(AtomicU32::new(1)),
             rebind,
             selected_device: normalized,
             fade_in_remaining: HOTSWAP_FADE_IN_FRAMES_48K,
@@ -206,7 +209,7 @@ impl CpalAudioCapturer {
         self.selected_device.as_deref()
     }
 
-    /// 动态调整系统音频 Opus 目标比特率（自动钳位在 `128~256 kbps`）。
+    /// 动态调整系统音频 Opus 目标比特率（自动钳位在 `96~128 kbps`）。
     pub fn set_bitrate_bps(&mut self, bitrate_bps: u32) {
         self.encoder.set_bitrate_bps(bitrate_bps);
     }
@@ -218,6 +221,15 @@ impl CpalAudioCapturer {
     ) -> Option<crate::audio::win_wasapi_loopback::WasapiLoopbackMode> {
         match &self.backend {
             Some(LoopbackBackend::Wasapi(s)) => Some(s.mode()),
+            _ => None,
+        }
+    }
+
+    /// Windows 诊断辅助：返回原生 WASAPI 采集队列因满载而丢弃的旧 PCM 块累计数。
+    #[cfg(windows)]
+    pub fn wasapi_dropped_chunks(&self) -> Option<u64> {
+        match &self.backend {
+            Some(LoopbackBackend::Wasapi(s)) => Some(s.dropped_chunks()),
             _ => None,
         }
     }
@@ -291,17 +303,17 @@ impl AudioCapturer for CpalAudioCapturer {
         };
 
         let timeout = Duration::from_millis(u64::from(timeout_ms));
+        if let LoopbackBackend::Cpal { errors, .. } = backend
+            && let Some(kind) = errors.take_pending()
+        {
+            warn!(?kind, "CPAL 环回音频输入流报告异步错误");
+        }
         let recv_result = match backend {
             #[cfg(windows)]
-            LoopbackBackend::Wasapi(s) => {
-                s.receiver()
-                    .recv_timeout(timeout)
-                    .map(|c| RawPcmCaptureChunk {
-                        samples: c.samples,
-                        timestamp_us: c.timestamp_us,
-                        seq: c.seq,
-                    })
-            }
+            LoopbackBackend::Wasapi(s) => s
+                .receiver()
+                .recv_timeout(timeout)
+                .map(|c| RawPcmCaptureChunk::new(c.samples, c.timestamp_us)),
             LoopbackBackend::Cpal { rx, .. } => rx.recv_timeout(timeout),
         };
 
@@ -313,13 +325,13 @@ impl AudioCapturer for CpalAudioCapturer {
                     &mut self.fade_in_remaining,
                 );
                 self.encoder
-                    .encode_20ms_frame(&chunk.samples, &mut self.opus_payload_scratch)?;
+                    .encode_10ms_frame(&chunk.samples, &mut self.opus_payload_scratch)?;
                 Ok(Some(AudioFrame {
-                    seq: chunk.seq,
+                    seq: self.seq.fetch_add(1, Ordering::Relaxed),
                     timestamp_us: chunk.timestamp_us,
                     sample_rate: STREAM_AUDIO_SAMPLE_RATE,
                     channels: STREAM_AUDIO_CHANNELS,
-                    frame_ms: SYSTEM_AUDIO_FRAME_MS,
+                    frame_ms: OPUS_AUDIO_FRAME_MS,
                     payload: self.opus_payload_scratch.clone(),
                 }))
             }
@@ -370,16 +382,11 @@ fn open_loopback_backend(
             ));
         };
 
-        match crate::audio::win_wasapi_loopback::WasapiLoopbackStream::start(
+        if let Ok(wasapi_stream) = crate::audio::win_wasapi_loopback::WasapiLoopbackStream::start(
             resolved_endpoint_id.as_deref(),
             Arc::clone(&invalidated),
         ) {
-            Ok(wasapi_stream) => return Ok(LoopbackBackend::Wasapi(wasapi_stream)),
-            Err(err) => {
-                // 必须留痕：静默回退 cpal 会掩盖原生 WASAPI 链路故障，
-                // 排查声音卡顿时无从判断实际走的是哪条采集路径。
-                warn!("原生 WASAPI Loopback 启动失败，回退 cpal 环回采集：{err}");
-            }
+            return Ok(LoopbackBackend::Wasapi(wasapi_stream));
         }
     }
 
@@ -391,19 +398,19 @@ fn open_loopback_backend(
     let frame_samples = samples_per_frame(
         STREAM_AUDIO_SAMPLE_RATE,
         STREAM_AUDIO_CHANNELS,
-        SYSTEM_AUDIO_FRAME_MS,
+        OPUS_AUDIO_FRAME_MS,
     );
-    let (stream, rx) = build_raw_pcm_input_stream_from_device(
+    let (stream, rx, errors) = build_raw_pcm_input_stream_from_device(
         &device,
         supported,
         usize::from(STREAM_AUDIO_CHANNELS),
         frame_samples,
-        SYSTEM_AUDIO_FRAME_MS,
         invalidated,
         "环回音频",
     )?;
     Ok(LoopbackBackend::Cpal {
         _stream: stream,
         rx,
+        errors,
     })
 }

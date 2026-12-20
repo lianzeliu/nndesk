@@ -48,8 +48,8 @@ pub use console::{
     update_panel::UpdatePanelUiState,
 };
 pub use controlled_banner::{
-    BANNER_COLLAPSED_SIZE, BANNER_EXPANDED_HEIGHT, BANNER_EXPANDED_WIDTH, HostControlledBannerView,
-    format_duration_hms,
+    BANNER_COLLAPSED_SIZE, BANNER_EXPANDED_HEIGHT, BANNER_EXPANDED_WIDTH, BannerMoveWindowCallback,
+    HostControlledBannerView, banner_collapsed_origin, format_duration_hms,
 };
 pub use file_transfer::FileTransferView;
 pub use session::{

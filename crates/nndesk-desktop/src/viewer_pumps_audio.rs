@@ -1,416 +1,237 @@
 //! 主控端带 WebRTC AEC3 参考旁路的独立音频播放工作线程子模块（`viewer_pumps_control` 拆分子模块）。
 //!
-//! 启动可靠性约束：播放器在工作线程启动时即预创建（与建连并行打开声卡），
-//! 创建/播放失败短退避重试且留日志；播放器未就绪期间到达的帧先缓存
-//! （上限 1s）待就绪后按序灌入预缓冲，严禁静默丢帧造成数秒无声。
-//!
-//! 静默失败防线：线程 spawn 失败、启动后久无首帧、帧流停滞、播放器未就绪
-//! 导致待播帧积压、声卡回调停摆（收到帧但回调帧数零增量）都必须留 warn
-//! 日志，回调停摆更要主动重建播放器，禁止无声且无痕。
+//! 设计约束：设备切换等控制指令与可丢弃的高频音频帧使用**独立通道**，音频帧队列满时丢弃最旧帧保留最新帧
+//! 并显式累计丢弃计数，确保任何音频突发都不会挤占/丢弃控制命令。
 //!
 //! @author kongweiguang
 
 use std::{
-    collections::VecDeque,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-use crossbeam_channel::RecvTimeoutError;
+use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use nndesk_application::ports::media::{AudioFrame, AudioPlayer};
-use nndesk_media::{CpalAudioPlayer, audio::AudioRenderReferenceTap, audio_startup_retry_backoff};
-use tracing::{error, info, warn};
+use nndesk_media::{
+    CpalAudioPlayer,
+    audio::{AudioRenderReferenceTap, monotonic_now_us},
+};
+use tracing::warn;
+
+/// 控制命令通道容量（设备切换/兼容 Frame 指令，绝不被高频音频帧挤占）。
+const AUDIO_CONTROL_QUEUE_CAPACITY: usize = 32;
+/// 可丢弃音频帧队列容量（8 × 10ms = 80ms，满时丢弃最旧帧保留最新音频）。
+const AUDIO_FRAME_QUEUE_CAPACITY: usize = 8;
+/// 音频队列项同时保留 ingress 时钟与可选会话代次；旧兼容入口的 None 仍走遗留播放路径。
+type ViewerAudioQueueItem = (AudioFrame, f32, u64, Option<u64>);
 
 /// 投递至独立音频播放线程的控制与音频帧指令。
 pub enum ViewerAudioCommand {
-    /// 播放一帧远端真 Opus / PCM 系统音频并同步最新音量。
+    /// 播放一帧远端真 Opus / PCM 系统音频并同步最新音量（保留兼容入口；高频帧优先走独立帧队列）。
     Frame(AudioFrame, f32),
     /// 热切换本地播放输出声卡（`None` 表示恢复跟随系统默认输出设备）。
     SelectOutputDevice(Option<String>),
 }
 
-/// 播放器未就绪期间待播帧缓存上限（15 × 20ms = 300ms，超出丢最旧帧保实时性）。
-/// 积压陈旧音频整批灌入 NetEq 会触发连环 Accelerate 拼接追赶，
-/// 只保留约 300ms 最新帧，序号缺口由 priming/PLC 平滑处理。
-const MAX_PENDING_FRAMES: usize = 15;
+impl ViewerAudioCommand {
+    /// 启动控制/音频帧双通道隔离的播放线程，返回控制通道发送端与可丢弃音频帧发送端。
+    ///
+    /// 设计原因：通过 `ViewerAudioCommand` 关联函数暴露给父模块，无需改动既有 `viewer_pumps_control`
+    /// 仅重导出 `ViewerAudioCommand` 的模块边界。
+    pub(crate) fn spawn_worker_split(
+        initial_device: Option<String>,
+        aec_tap: Arc<AudioRenderReferenceTap>,
+    ) -> (Sender<ViewerAudioCommand>, ViewerAudioFrameSender) {
+        spawn_split(initial_device, aec_tap)
+    }
+}
 
-/// 无帧/停滞/积压告警阈值：超过该时长仍无进展即判定静默失败并留日志。
-const STALL_WARN_AFTER: Duration = Duration::from_secs(3);
+/// 可丢弃音频帧发送端：队列满时弹出最旧帧再写入最新帧，并原子累计丢弃帧数。
+#[derive(Clone)]
+pub struct ViewerAudioFrameSender {
+    tx: Sender<ViewerAudioQueueItem>,
+    rx_for_drop: Receiver<ViewerAudioQueueItem>,
+    dropped_frames: Arc<AtomicU64>,
+    generation: Option<u64>,
+}
 
-/// 启动独立的非 Tokio 有界音频播放线程：绑定会话专属 WebRTC AEC3 参考音频句柄（`AudioRenderReferenceTap`）
-/// 与 `AdaptiveJitterBuffer`，支持播放器预创建、失败短退避重试及运行期输出声卡热切换。
-/// 线程 spawn 失败必须留 error 日志（接收端随之断开，上层 try_send 会以 Disconnected 暴露），严禁吞错。
-pub(crate) fn spawn_viewer_audio_worker(
+impl ViewerAudioFrameSender {
+    /// 为当前会话绑定权威 generation；同 sender 的后续帧都携带该身份，短序号重启可安全重置。
+    pub fn with_generation(mut self, generation: u64) -> Self {
+        self.generation = Some(generation);
+        self
+    }
+
+    /// 非阻塞投递一帧音频：在接收线程入口采样 ingress 时间；队列满时丢弃最旧帧。
+    pub fn try_send_frame(&self, frame: AudioFrame, volume: f32) -> bool {
+        self.try_send_frame_at(frame, volume, monotonic_now_us())
+    }
+
+    /// 按显式 ingress 时间投递，供确定性时序测试和已时间戳化的接收路径使用。
+    pub fn try_send_frame_at(&self, frame: AudioFrame, volume: f32, arrived_us: u64) -> bool {
+        let mut item = (frame, volume, arrived_us, self.generation);
+        for _ in 0..(AUDIO_FRAME_QUEUE_CAPACITY + 2) {
+            match self.tx.try_send(item) {
+                Ok(()) => return true,
+                Err(TrySendError::Full(returned)) => {
+                    item = returned;
+                    if self.rx_for_drop.try_recv().is_ok() {
+                        self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
+        }
+        // 极端并发下仍未写入：明确计入丢弃而不是静默吞掉。
+        self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+
+    /// 返回累计因音频帧队列满载而被丢弃的帧数。
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames.load(Ordering::Relaxed)
+    }
+}
+
+/// 音频工作线程的可变播放状态与固定 AEC/重开配置；分组后控制面和帧路径共享同一所有权边界。
+struct ViewerAudioWorkerContext {
+    player: Option<CpalAudioPlayer>,
+    selected_device: Option<String>,
+    last_open_attempt: Option<Instant>,
+    aec_tap: Arc<AudioRenderReferenceTap>,
+    reopen_backoff: Duration,
+}
+
+/// 内部启动双通道音频播放线程并返回 `(控制发送端, 音频帧发送端)`：绑定会话专属 WebRTC AEC3 参考音频句柄
+/// （`AudioRenderReferenceTap`），支持设备打开失败 2s 退避及运行期输出声卡热切换。
+fn spawn_split(
     initial_device: Option<String>,
     aec_tap: Arc<AudioRenderReferenceTap>,
-) -> crossbeam_channel::Sender<ViewerAudioCommand> {
-    let (tx, rx) = crossbeam_channel::bounded::<ViewerAudioCommand>(32);
-    let spawn_result = std::thread::Builder::new()
+) -> (Sender<ViewerAudioCommand>, ViewerAudioFrameSender) {
+    const AUDIO_REOPEN_BACKOFF: Duration = Duration::from_secs(2);
+    let (control_tx, control_rx) = bounded::<ViewerAudioCommand>(AUDIO_CONTROL_QUEUE_CAPACITY);
+    let (frame_tx, frame_rx) = bounded::<ViewerAudioQueueItem>(AUDIO_FRAME_QUEUE_CAPACITY);
+    let dropped_frames = Arc::new(AtomicU64::new(0));
+    let frame_sender = ViewerAudioFrameSender {
+        tx: frame_tx.clone(),
+        rx_for_drop: frame_rx.clone(),
+        dropped_frames: Arc::clone(&dropped_frames),
+        generation: None,
+    };
+
+    let _ = std::thread::Builder::new()
         .name("nndesk-viewer-audio".to_owned())
         .spawn(move || {
-            // 音频工作线程与视频解码/渲染线程竞争 CPU 时若被饿死，32 包队列溢出即丢包卡顿；
-            // 与媒体管线线程一致提升至高于普通优先级（Windows 上同时初始化 COM 套间）。
-            nndesk_media::pipeline::elevate_current_thread_priority();
-            let worker_started_at = Instant::now();
-            let mut selected_device = initial_device;
-            let mut player: Option<CpalAudioPlayer> = None;
-            let mut consecutive_failures: u32 = 0;
-            let mut next_open_at = Instant::now();
-            let mut pending: VecDeque<(AudioFrame, f32)> = VecDeque::new();
-            let mut first_frame_at: Option<Instant> = None;
-            let mut first_played_logged = false;
-            // 静默失败周期检查状态：无首帧只警告一次；停滞警告在帧恢复后重置，
-            // 每次新停滞再警告一次；待播积压警告在积压清空后重置。
-            let mut last_frame_at: Option<Instant> = None;
-            let mut no_first_frame_warned = false;
-            let mut stall_warned = false;
-            let mut pending_since: Option<Instant> = None;
-            let mut pending_warned = false;
-            // 回调停摆看门狗：每 5 秒核对一次——期间收到远端帧但声卡
-            // 回调帧数零增量即判定播放流停摆并重建（只留 warn，不打周期日志）。
-            let mut last_callback_check_at = Instant::now();
-            let mut last_callback_frames: u64 = 0;
-            let mut frames_since_callback_check: u64 = 0;
-            // 预创建播放器：声卡打开耗时与建连/首帧到达并行，避免首帧到达后
-            // 才打开设备、失败再叠加退避造成数秒无声。
-            if try_open_player(
-                &mut player,
-                &selected_device,
-                &aec_tap,
-                &mut consecutive_failures,
-                &mut next_open_at,
-                worker_started_at,
-            ) {
-                reset_callback_watchdog_baseline(
-                    &player,
-                    &mut last_callback_check_at,
-                    &mut last_callback_frames,
-                    &mut frames_since_callback_check,
-                );
-            }
-            loop {
-                // recv_timeout 周期醒来做静默失败检查：只用阻塞 recv 时，
-                // 无首帧/停帧这类“什么都没发生”的故障永远等不到检查时机。
-                let cmd = match rx.recv_timeout(Duration::from_millis(500)) {
-                    Ok(cmd) => cmd,
-                    Err(RecvTimeoutError::Disconnected) => break,
-                    Err(RecvTimeoutError::Timeout) => {
-                        let now = Instant::now();
-                        if first_frame_at.is_none() {
-                            if !no_first_frame_warned
-                                && worker_started_at.elapsed() >= STALL_WARN_AFTER
-                            {
-                                no_first_frame_warned = true;
-                                warn!(
-                                    elapsed_ms = worker_started_at.elapsed().as_millis(),
-                                    player_ready = player.is_some(),
-                                    "音频播放线程启动 3 秒仍未收到远端音频帧：被控端未发送、音频未启用或本地音量为 0"
-                                );
-                            }
-                        } else if let Some(last) = last_frame_at
-                            && !stall_warned
-                            && last.elapsed() >= STALL_WARN_AFTER
-                        {
-                            stall_warned = true;
-                            warn!(
-                                stall_ms = last.elapsed().as_millis(),
-                                player_ready = player.is_some(),
-                                "远端音频帧已停滞超过 3 秒：被控端停止发送、网络中断或本地静音/音量为 0"
-                            );
-                        }
-                        warn_if_pending_stale(
-                            pending.len(),
-                            pending_since,
-                            &mut pending_warned,
-                            consecutive_failures,
-                        );
-                        // 无新帧到达时也要重试打开播放器并灌入积压帧，否则
-                        // 播放器未就绪期间帧流恰好停住，积压帧永远等不到下包触发重开。
-                        if player.is_none()
-                            && !pending.is_empty()
-                            && now >= next_open_at
-                            && try_open_player(
-                                &mut player,
-                                &selected_device,
-                                &aec_tap,
-                                &mut consecutive_failures,
-                                &mut next_open_at,
-                                worker_started_at,
-                            )
-                        {
-                            reset_callback_watchdog_baseline(
-                    &player,
-                    &mut last_callback_check_at,
-                    &mut last_callback_frames,
-                    &mut frames_since_callback_check,
-                );
-                            if drain_pending(player.as_mut().expect("播放器已就绪"), &mut pending)
-                            {
-                                pending_since = None;
-                                pending_warned = false;
-                                log_first_played(
-                                    &mut first_played_logged,
-                                    worker_started_at,
-                                    first_frame_at,
-                                );
-                            } else {
-                                player = None;
-                                consecutive_failures = consecutive_failures.saturating_add(1);
-                                next_open_at = Instant::now()
-                                    + audio_startup_retry_backoff(consecutive_failures);
-                            }
-                        }
-                        continue;
-                    }
-                };
-                match cmd {
+            let mut context = ViewerAudioWorkerContext {
+                player: None,
+                selected_device: initial_device,
+                last_open_attempt: None,
+                aec_tap,
+                reopen_backoff: AUDIO_REOPEN_BACKOFF,
+            };
+
+            let handle_control =
+                |cmd: ViewerAudioCommand, context: &mut ViewerAudioWorkerContext| match cmd {
                     ViewerAudioCommand::SelectOutputDevice(next_dev) => {
-                        selected_device = next_dev;
-                        if let Some(p) = player.as_mut() {
-                            if let Err(err) = p.select_device(selected_device.as_deref()) {
+                        context.selected_device = next_dev;
+                        if let Some(p) = context.player.as_mut() {
+                            if let Err(err) = p.select_device(context.selected_device.as_deref()) {
                                 warn!("热切换本地播放输出声卡失败，将在下包重建：{err}");
-                                player = None;
-                                consecutive_failures = 0;
-                                next_open_at = Instant::now();
-                            } else {
-                                // 热切换换了新播放状态，回调帧计数归零，必须重置看门狗基线，
-                                // 否则下个检查周期会误判回调零增量并误重建。
-                                reset_callback_watchdog_baseline(
-                    &player,
-                    &mut last_callback_check_at,
-                    &mut last_callback_frames,
-                    &mut frames_since_callback_check,
-                );
+                                context.player = None;
+                                context.last_open_attempt = None;
                             }
                         } else {
-                            consecutive_failures = 0;
-                            next_open_at = Instant::now();
+                            context.last_open_attempt = None;
                         }
                     }
                     ViewerAudioCommand::Frame(frame, volume) => {
-                        // 帧到达即解除停滞状态（音量为 0 的帧也证明帧流活着）。
-                        last_frame_at = Some(Instant::now());
-                        stall_warned = false;
-                        // 音量为 0 也照常喂 NetEq 只压增益：跳过帧会在
-                        // 取消静音时留下序号缺口触发 PLC/flush 硬拼接，
-                        // 增益斜坡已保证静音切换无咔哒。
-                        if first_frame_at.is_none() {
-                            first_frame_at = Some(Instant::now());
-                            info!(
-                                elapsed_ms = worker_started_at.elapsed().as_millis(),
-                                player_ready = player.is_some(),
-                                "远端音频首帧已到达主控播放线程"
-                            );
+                        handle_audio_frame(frame, volume, monotonic_now_us(), None, context);
+                    }
+                };
+
+            let mut control_open = true;
+            let mut frame_open = true;
+            loop {
+                if !control_open && !frame_open {
+                    break;
+                }
+                if control_open && frame_open {
+                    // 两个通道均活跃时优先处理控制命令，避免高频音频帧抢占设备切换。
+                    crossbeam_channel::select_biased! {
+                        recv(control_rx) -> msg => match msg {
+                            Ok(cmd) => handle_control(cmd, &mut context),
+                            Err(_) => control_open = false,
+                        },
+                        recv(frame_rx) -> msg => match msg {
+                            Ok((frame, volume, arrived_us, generation)) => handle_audio_frame(
+                                frame,
+                                volume,
+                                arrived_us,
+                                generation,
+                                &mut context,
+                            ),
+                            Err(_) => frame_open = false,
+                        },
+                    }
+                } else if control_open {
+                    match control_rx.recv() {
+                        Ok(cmd) => handle_control(cmd, &mut context),
+                        Err(_) => control_open = false,
+                    }
+                } else {
+                    match frame_rx.recv() {
+                        Ok((frame, volume, arrived_us, generation)) => {
+                            handle_audio_frame(frame, volume, arrived_us, generation, &mut context)
                         }
-                        frames_since_callback_check += 1;
-                        if player.is_none()
-                            && Instant::now() >= next_open_at
-                            && try_open_player(
-                                &mut player,
-                                &selected_device,
-                                &aec_tap,
-                                &mut consecutive_failures,
-                                &mut next_open_at,
-                                worker_started_at,
-                            )
-                        {
-                            reset_callback_watchdog_baseline(
-                    &player,
-                    &mut last_callback_check_at,
-                    &mut last_callback_frames,
-                    &mut frames_since_callback_check,
-                );
-                        }
-                        // 当前帧先入待播队列再统一灌入：播放器未就绪时自然积压
-                        // （上限 1s 丢最旧保实时性），灌入中途失败时未播帧仍留在
-                        // 队列里等重建后按序播放，不静默丢帧。
-                        if pending.len() >= MAX_PENDING_FRAMES {
-                            pending.pop_front();
-                        }
-                        pending.push_back((frame, volume));
-                        if pending_since.is_none() {
-                            pending_since = Some(Instant::now());
-                        }
-                        if player.is_none() {
-                            // 帧流持续到达时 recv_timeout 不会超时，积压检查必须
-                            // 同时在帧路径上做，否则播放器一直打不开也无人告警。
-                            warn_if_pending_stale(
-                                pending.len(),
-                                pending_since,
-                                &mut pending_warned,
-                                consecutive_failures,
-                            );
-                            continue;
-                        }
-                        if !drain_pending(player.as_mut().expect("播放器已就绪"), &mut pending) {
-                            player = None;
-                            consecutive_failures = consecutive_failures.saturating_add(1);
-                            next_open_at =
-                                Instant::now() + audio_startup_retry_backoff(consecutive_failures);
-                            continue;
-                        }
-                        pending_since = None;
-                        pending_warned = false;
-                        log_first_played(
-                            &mut first_played_logged,
-                            worker_started_at,
-                            first_frame_at,
-                        );
-                        if last_callback_check_at.elapsed() >= Duration::from_secs(5)
-                            && let Some(p) = player.as_ref()
-                        {
-                            let callback_frames = p.render_callback_frames();
-                            let callback_delta =
-                                callback_frames.saturating_sub(last_callback_frames);
-                            let received_delta = frames_since_callback_check;
-                            last_callback_check_at = Instant::now();
-                            last_callback_frames = callback_frames;
-                            frames_since_callback_check = 0;
-                            // 收到帧但声卡回调帧数零增量：播放流已停摆（设备失效/
-                            // 流被暂停却无错误上报），继续灌帧只会静默无声，必须重建。
-                            if received_delta > 0 && callback_delta == 0 {
-                                warn!(
-                                    received = received_delta,
-                                    "近 5 秒收到远端音频帧但声卡回调帧数为 0，播放流可能已失效，将重建播放器"
-                                );
-                                player = None;
-                                consecutive_failures = consecutive_failures.saturating_add(1);
-                                next_open_at = Instant::now()
-                                    + audio_startup_retry_backoff(consecutive_failures);
-                                last_callback_frames = 0;
-                            }
-                        }
+                        Err(_) => frame_open = false,
                     }
                 }
             }
         });
-    if let Err(err) = spawn_result {
-        error!("启动远端音频播放线程失败，本会话将无声（上层投递会收到通道断开）：{err}");
-    }
-    tx
+
+    (control_tx, frame_sender)
 }
 
-/// 尝试打开播放器：成功清零失败计数、留就绪日志并返回 `true`，失败记录原因并按短退避安排下次重试。
-fn try_open_player(
-    player: &mut Option<CpalAudioPlayer>,
-    selected_device: &Option<String>,
-    aec_tap: &Arc<AudioRenderReferenceTap>,
-    consecutive_failures: &mut u32,
-    next_open_at: &mut Instant,
-    worker_started_at: Instant,
-) -> bool {
-    let open_started_at = Instant::now();
-    match CpalAudioPlayer::new_with_reference_tap(
-        selected_device.as_deref(),
-        Some(Arc::clone(aec_tap)),
-    ) {
-        Ok(opened) => {
-            *player = Some(opened);
-            *consecutive_failures = 0;
-            info!(
-                open_elapsed_ms = open_started_at.elapsed().as_millis(),
-                elapsed_ms = worker_started_at.elapsed().as_millis(),
-                "远端音频播放器已就绪"
-            );
-            true
-        }
-        Err(err) => {
-            *consecutive_failures = consecutive_failures.saturating_add(1);
-            *next_open_at = Instant::now() + audio_startup_retry_backoff(*consecutive_failures);
-            warn!(
-                attempts = *consecutive_failures,
-                open_elapsed_ms = open_started_at.elapsed().as_millis(),
-                elapsed_ms = worker_started_at.elapsed().as_millis(),
-                "打开远端音频播放器失败，短退避后重试：{err}"
-            );
-            false
-        }
-    }
-}
-
-/// 重置回调停摆看门狗基线：新播放器/热切换后声卡回调计数从零起算，
-/// 基线不重置会把计数归零误判为回调停摆；检查时刻一并重置，给新流一个完整周期再判定。
-fn reset_callback_watchdog_baseline(
-    player: &Option<CpalAudioPlayer>,
-    last_callback_check_at: &mut Instant,
-    last_callback_frames: &mut u64,
-    frames_since_callback_check: &mut u64,
+/// 处理单帧远端音频：本地静音/音量为 0 时跳过解码；播放器按 2s 退避延迟打开并在失败时重建。
+fn handle_audio_frame(
+    frame: AudioFrame,
+    volume: f32,
+    arrived_us: u64,
+    generation: Option<u64>,
+    context: &mut ViewerAudioWorkerContext,
 ) {
-    *last_callback_check_at = Instant::now();
-    *last_callback_frames = player
-        .as_ref()
-        .map(|p| p.render_callback_frames())
-        .unwrap_or_default();
-    *frames_since_callback_check = 0;
-}
-
-/// 待播帧积压超过阈值时警告一次（积压清空后由调用方重置标志，下次积压再警告）：
-/// 播放器迟迟打不开时帧只进不出，用户只听到无声，必须点明积压量与失败次数。
-fn warn_if_pending_stale(
-    pending_len: usize,
-    pending_since: Option<Instant>,
-    pending_warned: &mut bool,
-    consecutive_failures: u32,
-) {
-    if *pending_warned || pending_len == 0 {
+    // 本地静音或音量为 0 时直接跳过 Opus 解码与播放管线，节省空转 CPU。
+    if !volume.is_finite() || volume <= f32::EPSILON {
         return;
     }
-    if let Some(since) = pending_since
-        && since.elapsed() >= STALL_WARN_AFTER
+    if context.player.is_none()
+        && context
+            .last_open_attempt
+            .is_none_or(|prev| prev.elapsed() >= context.reopen_backoff)
     {
-        *pending_warned = true;
-        warn!(
-            pending_frames = pending_len,
-            pending_ms = since.elapsed().as_millis(),
-            open_failures = consecutive_failures,
-            "播放器未就绪，远端音频待播帧已积压超过 3 秒（超出 300ms 上限的最旧帧会被丢弃）"
-        );
+        context.last_open_attempt = Some(Instant::now());
+        context.player = CpalAudioPlayer::new_with_reference_tap(
+            context.selected_device.as_deref(),
+            Some(Arc::clone(&context.aec_tap)),
+        )
+        .ok();
     }
-}
-
-/// 按序灌入全部待播帧：任一帧失败即停并返回 `false` 触发播放器重建，未播帧保留在队列中。
-fn drain_pending(player: &mut CpalAudioPlayer, pending: &mut VecDeque<(AudioFrame, f32)>) -> bool {
-    // 重建后只灌最新约 200ms，丢弃陈旧积压防 Accelerate 连环拼接。
-    while pending.len() > 10 {
-        pending.pop_front();
-    }
-    while let Some((frame, volume)) = pending.pop_front() {
-        if !play_one_frame(player, &frame, volume) {
-            // 失败帧本身已确认播不出（流失效/拉取线程已死），丢弃它保实时性；
-            // 其后未尝试的帧留在队列里，重建后按序灌入。
-            return false;
-        }
-    }
-    true
-}
-
-/// 首次成功灌入播放管线时留一条就绪日志（仅一次），与首帧到达日志配对定位启动延迟段。
-fn log_first_played(
-    first_played_logged: &mut bool,
-    worker_started_at: Instant,
-    first_frame_at: Option<Instant>,
-) {
-    if *first_played_logged {
-        return;
-    }
-    *first_played_logged = true;
-    info!(
-        elapsed_ms = worker_started_at.elapsed().as_millis(),
-        first_frame_to_play_ms = first_frame_at
-            .map(|t| t.elapsed().as_millis())
-            .unwrap_or_default(),
-        "远端音频已灌入播放管线（预缓冲满后出声）"
-    );
-}
-
-/// 播放单帧并同步音量；失败留日志并返回 `false` 触发播放器重建。
-fn play_one_frame(player: &mut CpalAudioPlayer, frame: &AudioFrame, volume: f32) -> bool {
-    player.set_volume(volume);
-    match player.play(frame) {
-        Ok(()) => true,
-        Err(err) => {
-            warn!("远端音频播放失败，将重建播放器：{err}");
-            false
+    if let Some(p) = context.player.as_mut() {
+        p.set_volume(volume);
+        let play_result = match generation {
+            Some(generation) => p.play_with_generation_at(&frame, arrived_us, generation),
+            None => p.play_at(&frame, arrived_us),
+        };
+        if play_result.is_err() {
+            context.player = None;
+            context.last_open_attempt = Some(Instant::now());
         }
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/suites/viewer_audio_frame_queue.rs"]
+mod audio_frame_queue_tests;
