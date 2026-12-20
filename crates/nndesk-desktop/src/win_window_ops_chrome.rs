@@ -269,12 +269,14 @@ fn clear_banner_window_region(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
 }
 
-/// 取被控悬浮窗的原生句柄与缩放因子，供收起态小圆点拖动同步移窗；
+/// 取被控悬浮窗的原生句柄，供收起态小圆点拖动同步移窗；
 /// 非 Windows 返回 `None`（系统移动接管，无需手动移窗）。
-pub fn controlled_banner_hwnd(window: &gpui_kit::Window) -> Option<(isize, f32)> {
+/// 缩放不在此缓存：窗口创建时记下的 scale 在跨屏拖动、系统缩放变更或
+/// 远控改分辨率后即过期，移窗时按当前 DPI 现查（见下）。
+pub fn controlled_banner_hwnd(window: &gpui_kit::Window) -> Option<isize> {
     #[cfg(windows)]
     {
-        resolve_verified_gpui_hwnd(window).map(|hwnd| (hwnd as isize, window.scale_factor()))
+        resolve_verified_gpui_hwnd(window).map(|hwnd| hwnd as isize)
     }
     #[cfg(not(windows))]
     {
@@ -283,30 +285,70 @@ pub fn controlled_banner_hwnd(window: &gpui_kit::Window) -> Option<(isize, f32)>
     }
 }
 
-/// 按逻辑坐标同步移动被控悬浮窗，`size` 为 `Some` 时同一次
-/// `SetWindowPos` 原子改位置+尺寸（展开/缩回锚定圆点中心，避免先移
-/// 后缩的中间帧跳动）；`None` 时只移动（收起态小圆点拖动，窗口紧跟
-/// 光标不脱手）。Windows 的 `start_window_move` 为空操作，原生 Drag
-/// 命中区又会吞点击，故圆点自建判定后经此同步移窗。句柄每次复核。
-pub fn set_controlled_banner_bounds_hwnd(
-    hwnd: isize,
-    scale: f32,
+/// 把目标客户区逻辑原点/尺寸换算为 `SetWindowPos` 的窗口矩形物理参数：
+/// GPUI `bounds().origin` 与视图尺寸都是客户区坐标（`WM_MOVE` 的 lparam
+/// 即客户区左上角），而 `SetWindowPos` 的 x/y/cx/cy 是含非客户区边框的
+/// 窗口矩形。GPUI PopUp 样式为 0（`WS_OVERLAPPED`），其
+/// `WM_NCCALCSIZE` 处理只把客户区顶边拉回窗口顶边，左右/底边框内缩
+/// 仍在；直接把客户区坐标喂给 `SetWindowPos` 会让客户区整体右移一个
+/// 左边框内缩量，且展开/缩回都以当前（已偏移的）客户区原点为基准，
+/// 每往返一次再漂移一个内缩量——锚点数学再对也依旧偏移。
+/// 故窗口原点须减去实测内缩、窗口尺寸须加上实测边框总宽高，
+/// 使客户区精确落在目标位置/尺寸。`size` 为 `None` 时尺寸返回 0
+/// （配合 `SWP_NOSIZE` 只移动）。
+#[cfg(any(windows, test))]
+pub(crate) fn banner_window_rect_params(
     x: f32,
     y: f32,
     size: Option<(f32, f32)>,
-) {
+    scale: f32,
+    inset: (i32, i32),
+    border: (i32, i32),
+) -> (i32, i32, i32, i32) {
+    let window_x = (x * scale).round() as i32 - inset.0;
+    let window_y = (y * scale).round() as i32 - inset.1;
+    let (window_cx, window_cy) = match size {
+        Some((w, h)) => (
+            (w * scale).round() as i32 + border.0,
+            (h * scale).round() as i32 + border.1,
+        ),
+        None => (0, 0),
+    };
+    (window_x, window_y, window_cx, window_cy)
+}
+
+#[cfg(test)]
+#[path = "../tests/suites/banner_bounds.rs"]
+mod banner_bounds_tests;
+
+/// 按客户区逻辑坐标同步移动被控悬浮窗，`size` 为 `Some` 时同一次
+/// `SetWindowPos` 原子改位置+尺寸（展开/缩回锚定圆点中心，避免先移
+/// 后缩的中间帧跳动）；`None` 时只移动（收起态小圆点拖动，窗口紧跟
+/// 光标不脱手）。Windows 的 `start_window_move` 为空操作，原生 Drag
+/// 命中区又会吞点击，故圆点自建判定后经此同步移窗。句柄每次复核；
+/// DPI 与非客户区内缩/边框每次现查现测，不用创建时缓存值（跨屏、
+/// 缩放变更、去边框样式生效后缓存都会过期并造成偏移）。
+pub fn set_controlled_banner_bounds_hwnd(hwnd: isize, x: f32, y: f32, size: Option<(f32, f32)>) {
     #[cfg(windows)]
     {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            GetWindowThreadProcessId, IsWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
-            SetWindowPos,
+        use windows_sys::Win32::{
+            Foundation::{POINT, RECT},
+            Graphics::Gdi::ClientToScreen,
+            UI::{
+                HiDpi::GetDpiForWindow,
+                WindowsAndMessaging::{
+                    GetClientRect, GetWindowRect, GetWindowThreadProcessId, IsWindow,
+                    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+                },
+            },
         };
 
         if hwnd == 0 {
             return;
         }
         let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
-        // SAFETY: 先复核句柄存活且归属当前进程，再仅移动位置不改尺寸/层级/激活态。
+        // SAFETY: 先复核句柄存活且归属当前进程，再只读查询当前 DPI 与
+        // 窗口/客户区矩形，最后仅移动位置（及可选尺寸）不改层级/激活态。
         unsafe {
             if IsWindow(hwnd) == 0 {
                 return;
@@ -316,27 +358,56 @@ pub fn set_controlled_banner_bounds_hwnd(
             if pid != std::process::id() {
                 return;
             }
-            let (cx, cy, flags) = match size {
-                Some((w, h)) => (
-                    (w * scale).round() as i32,
-                    (h * scale).round() as i32,
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                ),
-                None => (0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE),
+            // 当前 DPI 现查：创建时缓存的 scale 跨屏/缩放变更后过期，
+            // 用旧 scale 换算会让落点按距原点距离成比例偏移。
+            let dpi = GetDpiForWindow(hwnd);
+            let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+            // 实测非客户区几何：客户区原点相对窗口原点的内缩与边框
+            // 总宽高。查询失败时按无边框处理（退回旧行为，不阻断移窗）。
+            let mut window_rect = RECT::default();
+            let mut client_rect = RECT::default();
+            let mut client_origin = POINT::default();
+            let (inset, border) = if GetWindowRect(hwnd, &mut window_rect) != 0
+                && GetClientRect(hwnd, &mut client_rect) != 0
+                && ClientToScreen(hwnd, &mut client_origin) != 0
+            {
+                (
+                    (
+                        client_origin.x - window_rect.left,
+                        client_origin.y - window_rect.top,
+                    ),
+                    (
+                        ((window_rect.right - window_rect.left)
+                            - (client_rect.right - client_rect.left))
+                            .max(0),
+                        ((window_rect.bottom - window_rect.top)
+                            - (client_rect.bottom - client_rect.top))
+                            .max(0),
+                    ),
+                )
+            } else {
+                ((0, 0), (0, 0))
+            };
+            let (window_x, window_y, window_cx, window_cy) =
+                banner_window_rect_params(x, y, size, scale, inset, border);
+            let flags = if size.is_some() {
+                SWP_NOZORDER | SWP_NOACTIVATE
+            } else {
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
             };
             let _ = SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
-                (x * scale).round() as i32,
-                (y * scale).round() as i32,
-                cx,
-                cy,
+                window_x,
+                window_y,
+                window_cx,
+                window_cy,
                 flags,
             );
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = (hwnd, scale, x, y, size);
+        let _ = (hwnd, x, y, size);
     }
 }

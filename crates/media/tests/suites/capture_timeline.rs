@@ -1,5 +1,6 @@
 //! 采集时间轴对齐与序号缺口映射回归测试：丢块缺口必须等量透传到输出序号，
-//! WASAPI 位置缺口/重叠必须精确插静音/裁剪，超限与不连续标志必须重置期望。
+//! WASAPI 位置缺口精确插静音、超限与不连续标志重置期望；位置造假（恒零/倒退/
+//! 推进不符）必须停用对齐整包直通，绝不丢弃真实音频导致无声。
 //!
 //! @author kongweiguang
 
@@ -74,26 +75,103 @@ fn aligner_inserts_silence_for_exact_position_gap() {
     assert_eq!(aligner.discontinuity_count(), 0);
 }
 
-/// 位置滞后裁掉重叠帧；整包重叠整包丢弃且期望不回退，下一包不误判缺口。
+/// 位置倒退/重叠绝不丢包裁剪：判定位置不可信、停用对齐，后续整包直通。
+/// 这是彻底无声的回归锁：旧版把后续真实包全部判整包重叠丢弃。
 #[test]
-fn aligner_trims_overlap_and_drops_fully_overlapped_packet() {
+fn aligner_never_drops_on_overlapping_position() {
     let mut aligner = WasapiTimelineAligner::new(48_000);
     assert_eq!(aligner.on_packet(0, 480, false), TimelineAlignment::Aligned);
-    // 本包首帧比期望早 100 帧：裁掉重叠的 100 帧。
+    assert!(!aligner.position_untrusted());
+    // 本包首帧比期望早 100 帧（位置造假/重复）：整包直通并停用对齐。
     assert_eq!(
         aligner.on_packet(380, 480, false),
-        TimelineAlignment::TrimOverlap { src_frames: 100 }
-    );
-    // 期望已推进到 860；迟到重复包（380..860）整包落在已发出时间轴内，整包丢弃。
-    assert_eq!(
-        aligner.on_packet(380, 480, false),
-        TimelineAlignment::DropFullyOverlapped
-    );
-    // 期望未回退，紧接着的正常包仍然对齐（不补假静音）。
-    assert_eq!(
-        aligner.on_packet(860, 480, false),
         TimelineAlignment::Aligned
     );
+    assert!(aligner.position_untrusted());
+    // 停用后无论位置如何变化都整包直通，真实音频一包不丢。
+    assert_eq!(
+        aligner.on_packet(380, 480, false),
+        TimelineAlignment::Aligned
+    );
+    assert_eq!(
+        aligner.on_packet(999_999, 480, true),
+        TimelineAlignment::Aligned
+    );
+    assert_eq!(aligner.discontinuity_count(), 0);
+}
+
+/// 进程环回典型造假：device position 恒为 0。每包都必须整包直通，绝不无声。
+#[test]
+fn aligner_passes_through_when_device_position_always_zero() {
+    let mut aligner = WasapiTimelineAligner::new(48_000);
+    for _ in 0..100 {
+        assert_eq!(aligner.on_packet(0, 480, false), TimelineAlignment::Aligned);
+    }
+    assert!(aligner.position_untrusted());
+}
+
+/// 部分驱动典型造假：首包位置真实、后续恒为 0。后续每包整包直通，绝不无声。
+#[test]
+fn aligner_passes_through_when_position_zero_after_first_packet() {
+    let mut aligner = WasapiTimelineAligner::new(48_000);
+    assert_eq!(
+        aligner.on_packet(123_456, 480, false),
+        TimelineAlignment::Aligned
+    );
+    for _ in 0..100 {
+        assert_eq!(aligner.on_packet(0, 480, false), TimelineAlignment::Aligned);
+    }
+    assert!(aligner.position_untrusted());
+}
+
+/// 位置推进过快（单位不符，如按字节/时钟 tick 计数）：连续两包都需缺口补偿时
+/// 判定不可信停用对齐，避免真实音频被假静音淹没；首包补偿后即直通。
+#[test]
+fn aligner_disables_when_position_advances_too_fast() {
+    let mut aligner = WasapiTimelineAligner::new(48_000);
+    assert_eq!(aligner.on_packet(0, 480, false), TimelineAlignment::Aligned);
+    // 位置每包推进 1920（4 倍帧数）：第一包先按缺口插静音。
+    assert_eq!(
+        aligner.on_packet(1_920, 480, false),
+        TimelineAlignment::InsertSilence { src_frames: 1_440 }
+    );
+    // 第二包又出现缺口：判定不可信，整包直通且不再插静音。
+    assert_eq!(
+        aligner.on_packet(3_840, 480, false),
+        TimelineAlignment::Aligned
+    );
+    assert!(aligner.position_untrusted());
+    assert_eq!(
+        aligner.on_packet(5_760, 480, false),
+        TimelineAlignment::Aligned
+    );
+}
+
+/// 驱动每包都置不连续标志：只首包触发重置淡入，后续整包直通不逐块衰减。
+#[test]
+fn aligner_only_fades_in_on_first_consecutive_discontinuity_flag() {
+    let mut aligner = WasapiTimelineAligner::new(48_000);
+    assert_eq!(
+        aligner.on_packet(0, 480, true),
+        TimelineAlignment::ResetDiscontinuity
+    );
+    for i in 1..10u64 {
+        assert_eq!(
+            aligner.on_packet(i * 480, 480, true),
+            TimelineAlignment::Aligned
+        );
+    }
+    assert_eq!(aligner.discontinuity_count(), 1);
+    // 标志消失后再次命中仍可触发一次重置。
+    assert_eq!(
+        aligner.on_packet(4_800, 480, false),
+        TimelineAlignment::Aligned
+    );
+    assert_eq!(
+        aligner.on_packet(5_280, 480, true),
+        TimelineAlignment::ResetDiscontinuity
+    );
+    assert_eq!(aligner.discontinuity_count(), 2);
 }
 
 /// 缺口超过 500ms 上限按不连续重置：不塞静音，计数并重置期望到本包末尾。

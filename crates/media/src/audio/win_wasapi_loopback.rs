@@ -1,11 +1,12 @@
 //! Windows 原生 WASAPI Loopback 实时采集工作线程：
 //! 协调 `win_wasapi_activate` 完成进程排除环回或端点环回初始化，运行事件驱动采集循环，
 //! 执行 `AUDCLNT_BUFFERFLAGS_SILENT` 脏样本强制清零，并按 `GetBuffer` 返回的 device
-//! position 与期望下一帧位置精确对齐时间轴（缺口插等量静音、重叠裁剪、不连续重置）。
-//! 旧版“无包且时钟推进就补零”会把迟到数据拼在假静音之后重复计入时间轴，是持续
-//! 爆音的根源，已删除：无包时什么都不发，缺口只在真实数据包到达时按位置判定。
-//! 采集线程注册 MMCSS `Pro Audio`；静默保活只在端点环回模式启动（进程排除模式下
-//! 保活流本身被排除、无贡献纯扰动）。
+//! position 与期望下一帧位置对齐时间轴（缺口插等量静音、不连续重置）。但进程环回/
+//! 部分驱动的 device position 恒为 0 或造假，据此丢包曾导致彻底无声：对齐器一旦
+//! 判定位置不可信即停用对齐整包直通，绝不丢弃/裁剪真实音频，宁可不精确也要出声。
+//! 采集线程注册 MMCSS `Pro Audio`；静默保活两种模式都启动——保活渲染流让音频引擎
+//! 持续运行、环回持续出包（静音段也有帧流向接收端），停掉它进程环回在无其他应用
+//! 播放时一包都不出，接收端整段无帧。
 //!
 //! @author kongweiguang
 
@@ -60,8 +61,9 @@ const WORKER_STOP_TIMEOUT: Duration = Duration::from_millis(500);
 /// 采集侧已分帧 PCM 块队列上限（30 × 10ms = 300ms）：吸收编码线程被视频负载
 /// 短暂抢占的抖动，而不是丢块硬拼接；真丢块时序号缺口透传给接收端做 PLC。
 const MAX_QUEUED_PCM_CHUNKS: usize = 30;
-/// 采集事件等待超时（50ms）：无包时只醒来检查停止/保活，绝不按超时猜测补零。
-const CAPTURE_WAIT_TIMEOUT_MS: u32 = 50;
+/// 采集事件等待超时（10ms，与帧长同拍）：无包时醒来泵静默保活并检查停止，
+/// 绝不按超时猜测补零；50ms 等待会让保活泵送与出包节奏变稀，恢复 cb445b4 前节拍。
+const CAPTURE_WAIT_TIMEOUT_MS: u32 = OPUS_AUDIO_FRAME_MS as u32;
 
 /// 采集线程向编码器交付的 10ms 48kHz 双声道浮点块。
 /// `seq` 分帧时分配，丢块留缺口；`discontinuity` 表示本块前时间轴断裂，编码侧触发淡入。
@@ -350,20 +352,16 @@ fn run_wasapi_loopback_worker(
         }
     };
 
-    // 静默保活只在端点环回模式启动：进程排除环回下保活渲染流属于本进程树、被
-    // 排除在采集之外，对时钟推进零贡献，只会扰动端点；端点环回则需要它阻止
-    // 声卡休眠导致时钟停走。保活失败不阻断采集，静音段无包到达时靠位置对齐
-    // 与接收端 PLC 隐藏，绝不按墙钟猜测补零。
-    let keep_alive = if mode == WasapiLoopbackMode::EndpointLoopback {
-        match SilentRenderKeepAlive::start(&render_endpoint) {
-            Ok(ka) => Some(ka),
-            Err(err) => {
-                debug!("未能建立 WASAPI 静默保活渲染流，端点环回静音段可能无包到达：{err}");
-                None
-            }
+    // 静默保活两种模式都启动（恢复 cb445b4 前行为）：保活渲染流虽被进程排除环回
+    // 排除在采集内容之外，但它让音频引擎持续运行、环回持续出包；停掉它后进程
+    // 环回在无其他应用播放时一包都不出，接收端整段无帧、表现为彻底无声。
+    // 保活失败不阻断采集。
+    let keep_alive = match SilentRenderKeepAlive::start(&render_endpoint) {
+        Ok(ka) => Some(ka),
+        Err(err) => {
+            debug!("未能建立 WASAPI 静默保活渲染流，静音段可能无包到达：{err}");
+            None
         }
-    } else {
-        None
     };
 
     if let Err(err) = unsafe { cap.audio_client.Start() } {
@@ -404,10 +402,11 @@ fn run_wasapi_loopback_worker(
     };
     // 时间轴对齐只认 GetBuffer 返回的 device position，不再用时钟/墙钟猜测缺口。
     let mut aligner = WasapiTimelineAligner::new(cap.src_rate);
+    let mut position_untrusted_logged = false;
 
     while !stop.load(Ordering::Acquire) {
-        // 无包时最多等 50ms 醒来检查停止/保活；超时绝不补零——迟到包拼在
-        // 假静音之后会重复计入时间轴，正是旧版持续爆音的根源。
+        // 无包时最多等一帧时长（10ms）醒来泵保活/检查停止；超时绝不补零——
+        // 迟到包拼在假静音之后会重复计入时间轴，正是旧版持续爆音的根源。
         let _wait_rc = unsafe { WaitForSingleObject(capture_event.0, CAPTURE_WAIT_TIMEOUT_MS) };
         if stop.load(Ordering::Acquire)
             || unsafe { WaitForSingleObject(stop_event.0, 0) } == WAIT_OBJECT_0
@@ -465,12 +464,15 @@ fn run_wasapi_loopback_worker(
                 != 0;
             let alignment =
                 aligner.on_packet(device_position, u64::from(num_frames), discontinuity_flag);
+            if aligner.position_untrusted() && !position_untrusted_logged {
+                position_untrusted_logged = true;
+                warn!(
+                    device_position,
+                    num_frames,
+                    "WASAPI device position 不可信（恒零/倒退/推进不符），已停用时间轴对齐整包直通"
+                );
+            }
             match alignment {
-                TimelineAlignment::DropFullyOverlapped => {
-                    // 整包落在已发出的时间轴内（重复/迟到包），丢弃且期望不回退。
-                    let _ = unsafe { cap.capture_client.ReleaseBuffer(num_frames) };
-                    continue;
-                }
                 TimelineAlignment::ResetDiscontinuity => {
                     framer.discontinuity_pending = true;
                     let count = aligner.discontinuity_count();
@@ -494,7 +496,7 @@ fn run_wasapi_loopback_worker(
                         .pending
                         .resize(framer.pending.len() + silence_samples, 0.0);
                 }
-                TimelineAlignment::Aligned | TimelineAlignment::TrimOverlap { .. } => {}
+                TimelineAlignment::Aligned => {}
             }
 
             if num_frames > 0 {
@@ -515,12 +517,6 @@ fn run_wasapi_loopback_worker(
                 }
                 let _ = unsafe { cap.capture_client.ReleaseBuffer(num_frames) };
 
-                if let TimelineAlignment::TrimOverlap { src_frames } = alignment {
-                    // 包头与已发出时间轴重叠：裁掉重叠源帧后再进重采样，避免重复播放。
-                    let trim_samples =
-                        ((src_frames as usize) * cap.src_channels).min(raw_f32.len());
-                    raw_f32.drain(..trim_samples);
-                }
                 if raw_f32.is_empty() {
                     continue;
                 }

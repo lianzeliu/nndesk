@@ -170,9 +170,11 @@ impl HostControlledBannerView {
     }
 
     /// 切换圆点/详情展开态：以圆点中心为锚点同步移窗+改尺寸，
-    /// 展开胶囊左端圆点与收起圆点同大小同位置，不跳动。桌面层先原子
-    /// 改位置+尺寸（Windows 一次 `SetWindowPos`），再 `resize` 兜底
-    /// 非 Windows 平台（移窗为空操作时至少尺寸生效）。
+    /// 展开胶囊左端圆点与收起圆点同大小同位置，不跳动。此处坐标均为
+    /// 客户区逻辑坐标；桌面层先原子改位置+尺寸（Windows 一次
+    /// `SetWindowPos`，并按实测非客户区内缩/边框与当前 DPI 换算为
+    /// 窗口矩形，否则客户区落点偏移一个左边框内缩量且往返累积漂移），
+    /// 再 `resize` 兜底非 Windows 平台（移窗为空操作时至少尺寸生效）。
     fn toggle_expanded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.expanded = !self.expanded;
         let (width, height) = if self.expanded {

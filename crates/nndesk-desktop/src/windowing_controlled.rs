@@ -98,14 +98,14 @@ pub(super) fn sync_incoming_host_banner(
     let on_layout_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let _ = layout_tx.send(WindowCommand::SyncIncomingHostState);
     });
-    // 圆点拖动同步移窗：窗口打开后把 HWND+缩放填入共享槽，鼠标移动
+    // 圆点拖动同步移窗：窗口打开后把 HWND 填入共享槽，鼠标移动
     // 事件内直接 SetWindowPos，窗口紧跟光标不脱手（非 Windows 槽为空）。
-    let banner_hwnd: Arc<std::sync::Mutex<Option<(isize, f32)>>> =
-        Arc::new(std::sync::Mutex::new(None));
+    // 缩放不缓存：移窗时按当前 DPI 现查，跨屏/缩放变更后不偏移。
+    let banner_hwnd: Arc<std::sync::Mutex<Option<isize>>> = Arc::new(std::sync::Mutex::new(None));
     let hwnd_slot = Arc::clone(&banner_hwnd);
     let on_move_window: BannerMoveWindowCallback = Arc::new(move |x, y, size| {
-        if let Some((hwnd, scale)) = *hwnd_slot.lock().unwrap_or_else(|p| p.into_inner()) {
-            set_controlled_banner_bounds_hwnd(hwnd, scale, x, y, size);
+        if let Some(hwnd) = *hwnd_slot.lock().unwrap_or_else(|p| p.into_inner()) {
+            set_controlled_banner_bounds_hwnd(hwnd, x, y, size);
         }
     });
 
