@@ -1,7 +1,7 @@
 //! 快速连接视图：顶部一体化焦点连接条（智能解析分享口令/自定义 ID + 最近连接胶囊），
 //! 下方本机连接凭证卡（`quick_assist_local.rs`）。局域网 mDNS 发现入口已移除。
 //!
-//! 严格适配最小窗宽 `780px`：输入栏与双卡在窄窗下平滑折行，绝不挤爆或截断关键操作按钮。
+//! 严格适配最小窗宽 `900px`：输入栏与双卡在窄窗下平滑折行，绝不挤爆或截断关键操作按钮。
 //!
 //! @author kongweiguang
 
@@ -155,7 +155,7 @@ fn render_local_identity_card(
     };
     let controlled_count = count_unique_controller_devices(&view.incoming_controllers);
     // 两个「更改」按钮上下对齐：值列固定宽，按钮同列起始。
-    let value_col_w = px(150.0);
+    let value_col_w = px(120.0);
     let label = |text: &'static str| {
         div()
             .text_size(theme.text_sm)
@@ -189,7 +189,7 @@ fn render_local_identity_card(
                                         .w(value_col_w)
                                         .flex_shrink_0()
                                         .truncate()
-                                        .text_size(px(28.0))
+                                        .text_size(px(20.0))
                                         .line_height(gpui_kit::relative(1.2))
                                         .font_weight(FontWeight::BOLD)
                                         .font_family(ThemeTokens::mono_font_family())
@@ -215,7 +215,7 @@ fn render_local_identity_card(
                                     div()
                                         .w(value_col_w)
                                         .flex_shrink_0()
-                                        .text_size(px(18.0))
+                                        .text_size(px(15.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.foreground)
                                         .child(password_state),
@@ -241,6 +241,15 @@ fn render_local_identity_card(
                         .flex_col()
                         .gap(px(14.0))
                         .child(render_account_panel(view, theme, cx))
+                        .when_some(view.server_probe_note.clone(), |col, (ok, text)| {
+                            col.child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(theme.text_xs)
+                                    .text_color(if ok { theme.success_text } else { theme.danger })
+                                    .child(text),
+                            )
+                        })
                         .when(controlled_count > 0, |col| {
                             col.child(render_controlled_message_card(controlled_count, theme, cx))
                         }),

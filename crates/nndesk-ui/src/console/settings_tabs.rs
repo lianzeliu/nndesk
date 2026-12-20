@@ -32,32 +32,18 @@ pub(crate) fn render_server_relay_section(
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let probe_busy = view.server_probe_busy;
-    let probe_note = view.server_probe_note.clone();
     div()
         .flex()
         .flex_col()
         .gap(px(10.0))
         .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .text_size(px(16.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child("自建服务器 / 中继"),
-                )
-                .when_some(probe_note, |col, (ok, text)| {
-                    col.child(
-                        div()
-                            .min_w_0()
-                            .text_size(theme.text_xs)
-                            .text_color(if ok { theme.success_text } else { theme.danger })
-                            .child(text),
-                    )
-                }),
+            div().flex().flex_col().gap(px(4.0)).child(
+                div()
+                    .text_size(px(16.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child("自建服务器 / 中继"),
+            ),
         )
         .child(
             div()
