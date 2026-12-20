@@ -175,9 +175,9 @@ fn slow_sender_drift_rebuffers_at_most_once() {
     assert!(r.max_delta < 0.2, "波形阶跃过大: {}", r.max_delta);
 }
 
-/// 预缓冲门控：环形缓冲不足 300ms 时静音，攒够后起播。
+/// 预缓冲门控：环形缓冲不足 500ms 时静音，攒够后起播。
 #[test]
-fn prebuffer_gate_holds_until_300ms() {
+fn prebuffer_gate_holds_until_500ms() {
     let packets = encode_packets(1);
     let shared = Arc::new(PlaybackSharedState::new(48_000, 2, false, 1.0, None));
     let mut producer = shared.take_ring_producer().expect("producer");
@@ -198,7 +198,7 @@ fn prebuffer_gate_holds_until_300ms() {
     pipeline.pump_into_ring(&mut producer, 200_000);
     renderer.render_into_f32(&mut out);
     assert!(out.iter().all(|s| *s == 0.0), "200ms 不应起播");
-    for seq in 20..40u32 {
+    for seq in 20..60u32 {
         let frame = AudioFrame {
             seq,
             timestamp_us: u64::from(seq) * 10_000,
@@ -209,9 +209,9 @@ fn prebuffer_gate_holds_until_300ms() {
         };
         pipeline.push_frame_at(&frame, u64::from(seq) * 10_000);
     }
-    pipeline.pump_into_ring(&mut producer, 400_000);
+    pipeline.pump_into_ring(&mut producer, 600_000);
     renderer.render_into_f32(&mut out);
-    assert!(out.iter().any(|s| s.abs() > 0.01), "400ms 应起播");
+    assert!(out.iter().any(|s| s.abs() > 0.01), "600ms 应起播");
 }
 
 /// 常量测试解码器：载荷单 f32，解码为 480 帧常量。
@@ -258,7 +258,7 @@ fn receive_buffer_reorder_late_gap_restart_wrap() {
     assert_eq!(rb.stats().late_dropped_packets, 1);
     // 长缺口：4..23 缺失，24 到达后 flush 超时 -> PLC 10 帧 + 跳 10 帧
     rb.push_packet_at(24, 10, &pkt(24.0), 50_000, &mut dec);
-    rb.flush_at(50_000 + 61_000, &mut dec);
+    rb.flush_at(50_000 + 201_000, &mut dec);
     assert_eq!(rb.stats().plc_concealed_frames, 10);
     assert_eq!(rb.stats().skipped_gap_frames, 10);
     let mut dst = vec![0.0f32; 480 * 11];
@@ -283,6 +283,37 @@ fn receive_buffer_reorder_late_gap_restart_wrap() {
 fn relay_burst_100ms_no_crackle() {
     let r = simulate_burst(120, 0, 5_000, 0, 100);
     assert_eq!(r.underrun_events, 0);
+    assert_eq!(r.silent_after_start_frames, 0);
+    assert!(r.max_delta < 0.2, "波形阶跃过大: {}", r.max_delta);
+}
+
+/// WiFi 成批迟到：缺口包迟到 150ms（省电/重传量级）仍应等到真包解码，
+/// 不得在 60ms 时就 PLC 合成把波形打烂。
+#[test]
+fn wifi_late_packet_within_200ms_not_plc() {
+    let mut rb = ReceiveBuffer::new(48_000, 1);
+    let mut dec = ConstDecoder;
+    let pkt = |v: f32| v.to_le_bytes().to_vec();
+    rb.push_packet_at(0, 10, &pkt(0.0), 0, &mut dec);
+    // 1 号包被 WiFi 扣住，2..=10 先到；150ms 后 1 号才到。
+    for seq in 2..=10u32 {
+        rb.push_packet_at(seq, 10, &pkt(seq as f32), u64::from(seq) * 10_000, &mut dec);
+    }
+    rb.flush_at(160_000, &mut dec);
+    assert_eq!(rb.stats().plc_concealed_frames, 0, "200ms 内不得 PLC");
+    rb.push_packet_at(1, 10, &pkt(1.0), 170_000, &mut dec);
+    assert_eq!(rb.stats().plc_concealed_frames, 0);
+    assert_eq!(rb.stats().late_dropped_packets, 0);
+    let mut dst = vec![0.0f32; 480 * 11];
+    assert_eq!(rb.pop_pcm(&mut dst), 480 * 11);
+    assert_eq!(dst[480], 1.0, "迟到真包应按序解码");
+}
+
+/// WiFi 突发仿真：250ms 成批到达 + ±80ms 抖动 + 2% 丢包，零欠载。
+#[test]
+fn wifi_burst_250ms_loss_no_underrun() {
+    let r = simulate_burst(120, 0, 80_000, 20, 250);
+    assert_eq!(r.underrun_events, 0, "WiFi 突发不应欠载");
     assert_eq!(r.silent_after_start_frames, 0);
     assert!(r.max_delta < 0.2, "波形阶跃过大: {}", r.max_delta);
 }

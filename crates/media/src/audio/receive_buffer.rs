@@ -1,6 +1,6 @@
 //! RustDesk 式极简接收缓冲（重写版，替代原自适应抖动缓冲全套补丁）：
 //! - 到包即按序号解码进 PCM 队列，不设播放截止锚点、不算自适应目标、不做漂移 PI；
-//! - 乱序只等一个小窗口（60ms 或 6 包），超时缺口用 Opus PLC 补齐（上限 100ms），
+//! - 乱序等 WiFi 成批迟到窗口（200ms 或 20 包），超时缺口用 Opus PLC 补齐（上限 100ms），
 //!   更长断流直接跳到最早有效包；迟到包丢弃，绝不回头拼接；
 //! - 稳定性全部交给下游大环形缓冲 + 预缓冲门控（见 player.rs），这里只保证
 //!   解码顺序正确、波形连续、内存有界。
@@ -11,8 +11,12 @@ use std::collections::{BTreeMap, VecDeque};
 
 use nndesk_application::AppError;
 
-/// 乱序等待上限：缺口后首个未来包到达超过该时长仍未等到缺包，即 PLC 补齐。
-pub const REORDER_WAIT_US: u64 = 60_000;
+/// 乱序等待上限：WiFi 省电/重传会让包成批迟到 100ms 量级，60ms 窗口会把
+/// 迟到包判死走 PLC 合成（电流声形态）；等满 200ms 仍未到才 PLC 补齐，
+/// 延迟代价只发生在真缺口时且被下游 500ms 预缓冲吸收。
+pub const REORDER_WAIT_US: u64 = 200_000;
+/// 缺口后未来包攒够该数量即证明缺包不会来（200ms 音频量），立即补齐不等超时。
+const REORDER_RESOLVE_PACKETS: usize = 20;
 /// 乱序窗口包数上限（50 包 × 10ms = 500ms），超出丢最远未来包防内存膨胀。
 const MAX_REORDER_PACKETS: usize = 50;
 /// 单次缺口 PLC 上限（10 帧 × 10ms = 100ms），更长直接跳过。
@@ -242,13 +246,13 @@ impl ReceiveBuffer {
         }
         self.drain_in_order(decoder);
         // 缺口已有足够未来包证明缺包不会来了（窗口深度超等待包数），立即补齐不等超时。
-        if self.reorder.len() >= 6 {
+        if self.reorder.len() >= REORDER_RESOLVE_PACKETS {
             self.resolve_gap(decoder);
         }
         self.cap_pcm();
     }
 
-    /// 周期调用：缺口等待超时（60ms）后 PLC 补齐/跳过，保证断流恢复不卡死。
+    /// 周期调用：缺口等待超时（200ms）后 PLC 补齐/跳过，保证断流恢复不卡死。
     pub fn flush_at<D: PacketDecoder>(&mut self, now_us: u64, decoder: &mut D) {
         let Some(expected) = self.expected else {
             return;
