@@ -1,13 +1,13 @@
-//! 音频诊断落盘（默认关闭）：程序目录 `.nndesk/audio_diag.txt` 存在即开启，
-//! WAV 写到同目录 `.nndesk/diag/`。用文件开关而非环境变量，因为被控采集跑在
-//! Windows 系统服务进程里，用户在桌面进程设的环境变量传不进去；服务与桌面
-//! 同在程序目录，开关文件两边都读得到。环境变量 `NNDESK_AUDIO_DIAG_DIR`
-//! 指向目录时也可开启（开发调试用，优先级更高）。
+//! 音频诊断落盘（默认开启）：WAV 自动写到程序目录 `.nndesk/diag/`，
+//! 用户无需任何操作（被控采集跑在 Windows 系统服务进程里，环境变量/开关
+//! 文件都传不进去且麻烦）。环境变量 `NNDESK_AUDIO_DIAG_DIR` 指向目录时
+//! 改写到该目录（开发调试用，优先级更高），设为 `off` 可关闭。
 //! 被控端把送入 Opus 编码前的原始 PCM、控制端把解码后（含 PLC）PCM
 //! 分别写成 48kHz 双声道 16-bit WAV。两边同开、复现后对比两个文件即可
 //! 定界：采集文件已变质=采集源问题；采集干净解码变质=编解码/传输问题；
 //! 两边都干净但听感变质=播放端问题。
-//! 限时 5 分钟自动停写防塞满磁盘；每秒回写 WAV 头，进程被杀文件也可播。
+//! 限时 5 分钟自动停写防塞满磁盘；新建文件前自动清理旧诊断文件只留最近几个；
+//! 每秒回写 WAV 头，进程被杀文件也可播。
 //!
 //! @author kongweiguang
 
@@ -20,18 +20,18 @@ use std::{
 
 use tracing::{info, warn};
 
-/// 诊断开关环境变量：值为落盘目录，未设置或为空则看开关文件。
+/// 诊断目录环境变量：值为落盘目录，`off` 关闭，未设置/为空则默认开启。
 pub const AUDIO_DIAG_DIR_ENV: &str = "NNDESK_AUDIO_DIAG_DIR";
-/// 程序目录下诊断开关文件相对路径：存在即开启（内容不限，空文件即可）。
-pub const AUDIO_DIAG_SWITCH_REL: &str = ".nndesk/audio_diag.txt";
-/// 开关文件开启时的落盘目录相对路径（与开关同在 `.nndesk` 下）。
+/// 默认落盘目录相对路径（程序目录 `.nndesk` 下）。
 pub const AUDIO_DIAG_OUT_REL: &str = ".nndesk/diag";
+/// 自动清理后保留的旧诊断文件个数（不含本次新建）。
+const MAX_OLD_DIAG_FILES: usize = 5;
 /// 单文件最长落盘时长（秒），到限停写。
 const MAX_DIAG_SECONDS: u64 = 300;
 /// WAV 头回写间隔（帧数，10ms/帧约 1 秒）。
 const HEADER_PATCH_FRAMES: u64 = 100;
 
-/// 诊断 WAV 写出器：48kHz 双声道 16-bit，构造时按开关文件/环境变量决定是否启用。
+/// 诊断 WAV 写出器：48kHz 双声道 16-bit，默认启用（环境变量 `off` 可关）。
 pub struct DiagWavWriter {
     inner: Option<BufWriter<File>>,
     data_bytes: u64,
@@ -40,9 +40,8 @@ pub struct DiagWavWriter {
 }
 
 impl DiagWavWriter {
-    /// 按开关创建写出器；未开启返回空写出器（write 为无操作）。
-    /// role 用于文件名区分（如 capture / decoded）。开关在采集/接收对象
-    /// 构造时（即连接建立时）读取：连接前放好开关文件即可，服务无需重启。
+    /// 默认创建写出器落盘到程序目录 `.nndesk/diag/`，用户零操作。
+    /// role 用于文件名区分（如 capture / decoded）。
     pub fn new(role: &str) -> Self {
         Self::in_dir(role, resolve_diag_dir())
     }
@@ -63,6 +62,7 @@ impl DiagWavWriter {
             warn!(dir = %dir.display(), "音频诊断目录创建失败，诊断落盘关闭：{err}");
             return disabled;
         }
+        prune_old_diag_files(&dir);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = dir.join(format!(
             "nndesk-audio-{role}-{}-{n}.wav",
@@ -173,23 +173,43 @@ impl Drop for DiagWavWriter {
     }
 }
 
-/// 解析诊断落盘目录：环境变量优先；否则看程序目录开关文件
-/// `.nndesk/audio_diag.txt`，存在则落盘到 `.nndesk/diag/`。
+/// 解析诊断落盘目录：默认开启落盘到程序目录 `.nndesk/diag/`；
+/// 环境变量可改目录或以 `off` 关闭（开发调试用）。
 fn resolve_diag_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os(AUDIO_DIAG_DIR_ENV).filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(dir));
+        return (dir != "off").then(|| PathBuf::from(dir));
     }
     let exe = std::env::current_exe().ok()?;
-    diag_dir_for_exe_dir(exe.parent()?)
+    Some(diag_dir_for_exe_dir(exe.parent()?))
 }
 
-/// 按程序目录判断开关：`.nndesk/audio_diag.txt` 存在才返回落盘目录。
-/// 独立成纯路径函数便于回归测试不依赖真实 exe 位置。
-pub fn diag_dir_for_exe_dir(exe_dir: &Path) -> Option<PathBuf> {
-    exe_dir
-        .join(AUDIO_DIAG_SWITCH_REL)
-        .is_file()
-        .then(|| exe_dir.join(AUDIO_DIAG_OUT_REL))
+/// 程序目录下默认落盘目录。独立成纯路径函数便于回归测试不依赖真实 exe 位置。
+pub fn diag_dir_for_exe_dir(exe_dir: &Path) -> PathBuf {
+    exe_dir.join(AUDIO_DIAG_OUT_REL)
+}
+
+/// 自动清理旧诊断文件：只保留最近 `MAX_OLD_DIAG_FILES` 个
+/// `nndesk-audio-*.wav`，其余删除，防默认开启塞满磁盘。清理失败忽略。
+fn prune_old_diag_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with("nndesk-audio-") && n.ends_with(".wav"))
+        })
+        .filter_map(|e| {
+            let modified = e.metadata().ok()?.modified().ok()?;
+            Some((modified, e.path()))
+        })
+        .collect();
+    files.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
+    for (_, path) in files.into_iter().skip(MAX_OLD_DIAG_FILES) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// 构造 48kHz 双声道 16-bit PCM WAV 头（44 字节）。
