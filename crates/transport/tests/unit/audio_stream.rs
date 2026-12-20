@@ -15,6 +15,8 @@ fn audio_packet_classification() {
         timestamp_us: 0,
         channels: 2,
         frame_ms: 10,
+        discontinuity: false,
+        stream_restart: false,
         payload: vec![0],
     };
     let mouse = DatagramPacket::MouseMove {

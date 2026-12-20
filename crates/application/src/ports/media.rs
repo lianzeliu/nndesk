@@ -250,6 +250,10 @@ pub struct AudioFrame {
     pub sample_rate: u32,
     pub channels: u8,
     pub frame_ms: u8,
+    /// 采集时间轴断裂：播放端淡入且不 PLC 硬补本帧前缺口。
+    pub discontinuity: bool,
+    /// 音频流重开首帧：播放端重置解码器与缓冲。
+    pub stream_restart: bool,
     pub payload: Vec<u8>,
 }
 

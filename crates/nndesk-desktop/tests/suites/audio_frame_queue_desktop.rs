@@ -17,6 +17,8 @@ fn frame(seq: u32) -> AudioFrame {
         sample_rate: 48_000,
         channels: 2,
         frame_ms: 10,
+        discontinuity: false,
+        stream_restart: false,
         payload: vec![seq as u8],
     }
 }

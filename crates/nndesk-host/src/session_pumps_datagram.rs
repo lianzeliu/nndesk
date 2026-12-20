@@ -116,6 +116,8 @@ pub(crate) fn spawn_datagram_rx_task(mut args: DatagramRxArgs) -> JoinHandle<()>
                     timestamp_us,
                     channels,
                     frame_ms,
+                    discontinuity,
+                    stream_restart,
                     payload,
                 } if args.granted_mode == AccessMode::FullControl
                     && (args.mic_passthrough_enabled.load(Ordering::Relaxed)
@@ -127,6 +129,8 @@ pub(crate) fn spawn_datagram_rx_task(mut args: DatagramRxArgs) -> JoinHandle<()>
                         sample_rate: STREAM_AUDIO_SAMPLE_RATE,
                         channels,
                         frame_ms,
+                        discontinuity,
+                        stream_restart,
                         payload,
                     };
                     let mut guard = args.mic_player.lock().unwrap_or_else(|p| p.into_inner());

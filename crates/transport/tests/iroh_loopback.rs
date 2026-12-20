@@ -191,6 +191,8 @@ async fn plane1_datagrams_roundtrip_without_blocking_control()
             timestamp_us: 98_765,
             channels: 2,
             frame_ms: 10,
+            discontinuity: false,
+            stream_restart: false,
             payload: vec![0x5A; 160],
         },
         DatagramPacket::TelemetryPing {
@@ -239,6 +241,8 @@ async fn audio_reliable_stream_ordered_roundtrip() -> Result<(), Box<dyn std::er
                 timestamp_us: u64::from(seq) * 10_000,
                 channels: 2,
                 frame_ms: 10,
+                discontinuity: false,
+                stream_restart: false,
                 payload: vec![(seq % 251) as u8; 320],
             })
             .await?;

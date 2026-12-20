@@ -1,8 +1,7 @@
 //! RustDesk 式极简接收缓冲（重写版，替代原自适应抖动缓冲全套补丁）：
 //! - 到包即按序号解码进 PCM 队列，不设播放截止锚点、不算自适应目标、不做漂移 PI；
-//! - 音频走可靠有序流，乱序仅剩路径切换瞬态，小窗口（60ms 或 6 包）足够，
-//!   超时缺口用 Opus PLC 补齐（上限 100ms），
-//!   更长断流直接跳到最早有效包；迟到包丢弃，绝不回头拼接；
+//! - 音频走可靠有序流，乱序仅剩路径切换瞬态，小窗口（60ms 或 6 包）足够；
+//!   小缺口（≤30ms）PLC 补齐，大缺口/不连续/流重开跳过重置淡入，PLC 长猜必变质；
 //! - 稳定性全部交给下游大环形缓冲 + 预缓冲门控（见 player.rs），这里只保证
 //!   解码顺序正确、波形连续、内存有界。
 //!
@@ -18,13 +17,21 @@ pub const REORDER_WAIT_US: u64 = 60_000;
 const REORDER_RESOLVE_PACKETS: usize = 6;
 /// 乱序窗口包数上限（50 包 × 10ms = 500ms），超出丢最远未来包防内存膨胀。
 const MAX_REORDER_PACKETS: usize = 50;
-/// 单次缺口 PLC 上限（10 帧 × 10ms = 100ms），更长直接跳过。
-pub const MAX_PLC_FRAMES: usize = 10;
+/// 单次缺口 PLC 上限（3 帧 × 10ms = 30ms）：超过即跳过重置淡入，PLC 长猜必变质。
+pub const MAX_PLC_FRAMES: usize = 3;
 /// PCM 队列上限帧数（1.2s @48kHz）；下游环形缓冲正常消费时远达不到，
 /// 达到说明播放端已停滞，丢最旧保最新防延迟无限累积。
 const MAX_PCM_FRAMES: usize = 57_600;
 /// 无包间隔超过该时长后序号回跳视为发送端重启。
 const RESTART_GAP_US: u64 = 300_000;
+
+/// 包标志：采集不连续 / 流重开首帧，播放端据此淡入或重置而非 PLC 硬补。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PacketMeta {
+    pub generation: Option<u64>,
+    pub discontinuity: bool,
+    pub stream_restart: bool,
+}
 
 /// 供接收缓冲驱动的解码策略（真 Opus FEC/PLC 及测试解码器）。
 pub trait PacketDecoder {
@@ -67,6 +74,7 @@ pub struct ReceiveStats {
 struct QueuedPacket {
     payload: Vec<u8>,
     arrival_us: u64,
+    discontinuity: bool,
 }
 
 /// 极简接收缓冲：序号重排 + 到包解码 + PLC 补缺口，输出连续 PCM。
@@ -82,6 +90,8 @@ pub struct ReceiveBuffer {
     generation: Option<u64>,
     last_arrival_us: u64,
     decode_scratch: Vec<f32>,
+    /// 不连续/大缺口后待淡入帧数（每声道样本数），解码输出逐帧爬升。
+    fade_in_remaining: usize,
     diag_decoded: crate::audio::diag_dump::DiagWavWriter,
     stats: ReceiveStats,
 }
@@ -102,6 +112,7 @@ impl ReceiveBuffer {
             generation: None,
             last_arrival_us: 0,
             decode_scratch: Vec::new(),
+            fade_in_remaining: 0,
             diag_decoded: crate::audio::diag_dump::DiagWavWriter::from_env("decoded"),
             stats: ReceiveStats::default(),
         }
@@ -126,7 +137,27 @@ impl ReceiveBuffer {
         now_us: u64,
         decoder: &mut D,
     ) {
-        self.push_internal(seq, frame_ms, payload, now_us, None, decoder);
+        self.push_internal(
+            seq,
+            frame_ms,
+            payload,
+            now_us,
+            PacketMeta::default(),
+            decoder,
+        );
+    }
+
+    /// 推入带采集不连续/流重开标志的包：重开即重置解码与缓冲，不连续则淡入不 PLC。
+    pub fn push_packet_with_flags_at<D: PacketDecoder>(
+        &mut self,
+        seq: u32,
+        frame_ms: u8,
+        payload: &[u8],
+        now_us: u64,
+        meta: PacketMeta,
+        decoder: &mut D,
+    ) {
+        self.push_internal(seq, frame_ms, payload, now_us, meta, decoder);
     }
 
     /// 推入带 stream generation 的包；generation 变化即权威重启边界。
@@ -139,7 +170,17 @@ impl ReceiveBuffer {
         generation: u64,
         decoder: &mut D,
     ) {
-        self.push_internal(seq, frame_ms, payload, now_us, Some(generation), decoder);
+        self.push_internal(
+            seq,
+            frame_ms,
+            payload,
+            now_us,
+            PacketMeta {
+                generation: Some(generation),
+                ..PacketMeta::default()
+            },
+            decoder,
+        );
     }
 
     fn push_internal<D: PacketDecoder>(
@@ -148,9 +189,12 @@ impl ReceiveBuffer {
         frame_ms: u8,
         payload: &[u8],
         now_us: u64,
-        generation: Option<u64>,
+        meta: PacketMeta,
         decoder: &mut D,
     ) {
+        let generation = meta.generation;
+        let discontinuity = meta.discontinuity;
+        let stream_restart = meta.stream_restart;
         if payload.is_empty() {
             return;
         }
@@ -162,6 +206,12 @@ impl ReceiveBuffer {
             self.stats.decode_errors += 1;
             return;
         }
+        if stream_restart && self.anchor_raw.is_some() {
+            // 流重开首帧是权威新流边界：清旧缓冲重置解码，序号断层不当大缺口 PLC。
+            self.begin_stream(seq, now_us, decoder, true);
+            self.enqueue(i64::from(seq), frame_ms, payload, now_us, true, decoder);
+            return;
+        }
         if let Some(generation_value) = generation {
             if self.generation.is_some_and(|g| g != generation_value) && self.anchor_raw.is_some() {
                 self.begin_stream(seq, now_us, decoder, true);
@@ -170,7 +220,14 @@ impl ReceiveBuffer {
         }
         let Some(anchor_raw) = self.anchor_raw else {
             self.begin_stream(seq, now_us, decoder, false);
-            self.enqueue(i64::from(seq), frame_ms, payload, now_us, decoder);
+            self.enqueue(
+                i64::from(seq),
+                frame_ms,
+                payload,
+                now_us,
+                discontinuity,
+                decoder,
+            );
             return;
         };
         // 序号展开：以最近锚点为基准做 wrapping 差分，天然处理 u32 回绕。
@@ -183,7 +240,14 @@ impl ReceiveBuffer {
                 && expected - unwrapped > MAX_REORDER_PACKETS as i64
             {
                 self.begin_stream(seq, now_us, decoder, true);
-                self.enqueue(i64::from(seq), frame_ms, payload, now_us, decoder);
+                self.enqueue(
+                    i64::from(seq),
+                    frame_ms,
+                    payload,
+                    now_us,
+                    discontinuity,
+                    decoder,
+                );
             } else {
                 self.stats.late_dropped_packets += 1;
             }
@@ -193,7 +257,7 @@ impl ReceiveBuffer {
             self.anchor_raw = Some(seq);
             self.anchor_unwrapped = unwrapped;
         }
-        self.enqueue(unwrapped, frame_ms, payload, now_us, decoder);
+        self.enqueue(unwrapped, frame_ms, payload, now_us, discontinuity, decoder);
     }
 
     fn begin_stream<D: PacketDecoder>(
@@ -221,6 +285,7 @@ impl ReceiveBuffer {
         frame_ms: u8,
         payload: &[u8],
         now_us: u64,
+        discontinuity: bool,
         decoder: &mut D,
     ) {
         self.last_arrival_us = now_us;
@@ -234,6 +299,7 @@ impl ReceiveBuffer {
             .or_insert_with(|| QueuedPacket {
                 payload: payload.to_vec(),
                 arrival_us: now_us,
+                discontinuity,
             });
         while self.reorder.len() > MAX_REORDER_PACKETS {
             let Some((&furthest, _)) = self.reorder.last_key_value() else {
@@ -271,7 +337,7 @@ impl ReceiveBuffer {
         }
     }
 
-    /// 补齐当前缺口：先 FEC/PLC（上限 100ms），更长直接跳到最早有效包。
+    /// 补齐当前缺口：小缺口 FEC/PLC（上限 30ms），大缺口跳过重置淡入。
     fn resolve_gap<D: PacketDecoder>(&mut self, decoder: &mut D) {
         let Some(expected) = self.expected else {
             return;
@@ -284,12 +350,20 @@ impl ReceiveBuffer {
             return;
         }
         let gap = (next - expected) as usize;
-        let plc_frames = gap.min(MAX_PLC_FRAMES);
-        for i in 0..plc_frames {
-            self.conceal_one(decoder, i == gap - 1);
-        }
-        if gap > plc_frames {
-            self.stats.skipped_gap_frames += (gap - plc_frames) as u64;
+        let next_discontinuity = self
+            .reorder
+            .first_key_value()
+            .is_some_and(|(_, pkt)| pkt.discontinuity);
+        if gap <= MAX_PLC_FRAMES && !next_discontinuity {
+            for i in 0..gap {
+                self.conceal_one(decoder, i == gap - 1);
+            }
+        } else {
+            // 大缺口或采集不连续：PLC 长猜波形必变质成电流声，直接跳过、
+            // 重置解码器历史并对下一帧淡入，一次干净断续代替数秒震荡。
+            self.stats.skipped_gap_frames += gap as u64;
+            decoder.reset();
+            self.fade_in_remaining = self.frame_samples_per_ch / 2;
         }
         self.expected = Some(next);
         self.drain_in_order(decoder);
@@ -358,10 +432,34 @@ impl ReceiveBuffer {
                 }
                 self.stats.plc_concealed_frames += 1;
             }
+            if pkt.discontinuity && self.fade_in_remaining == 0 {
+                self.fade_in_remaining = self.frame_samples_per_ch / 2;
+            }
+            self.apply_fade_in();
             // 诊断落盘：解码后（含 PLC）PCM（默认关闭，见 diag_dump）。
             self.diag_decoded.write_frame(&self.decode_scratch);
             self.pcm.extend(self.decode_scratch.iter().copied());
             self.expected = Some(expected + 1);
+        }
+    }
+
+    /// 对刚解码 PCM 做 5ms 线性淡入（不连续/大缺口/流重开后防拼接爆音）。
+    fn apply_fade_in(&mut self) {
+        if self.fade_in_remaining == 0 {
+            return;
+        }
+        let total = self.frame_samples_per_ch / 2;
+        let frames = self.decode_scratch.len() / self.channels;
+        for frame in 0..frames {
+            if self.fade_in_remaining == 0 {
+                break;
+            }
+            let done = total.saturating_sub(self.fade_in_remaining);
+            let gain = (done + 1) as f32 / (total + 1) as f32;
+            for c in 0..self.channels {
+                self.decode_scratch[frame * self.channels + c] *= gain;
+            }
+            self.fade_in_remaining -= 1;
         }
     }
 

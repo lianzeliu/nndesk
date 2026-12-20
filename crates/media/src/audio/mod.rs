@@ -53,7 +53,7 @@ pub use devices::{
     resolve_paired_virtual_mic_devices, try_open_with_default_fallback,
 };
 pub use receive_buffer::{
-    MAX_PLC_FRAMES, PacketDecoder, REORDER_WAIT_US, ReceiveBuffer, ReceiveStats,
+    MAX_PLC_FRAMES, PacketDecoder, PacketMeta, REORDER_WAIT_US, ReceiveBuffer, ReceiveStats,
 };
 /// 5ms 线性交叉淡化窗口（播放回调欠载/恢复防爆音）。
 pub const DECLICK_CROSSFADE_MS: usize = 5;
@@ -322,6 +322,8 @@ pub fn build_pcm_audio_frame(
         sample_rate: STREAM_AUDIO_SAMPLE_RATE,
         channels,
         frame_ms,
+        discontinuity: false,
+        stream_restart: false,
         payload,
     }
 }

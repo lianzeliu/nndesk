@@ -58,9 +58,9 @@ use crate::audio::{
 
 /// 采集工作线程有界停机等待上限。
 const WORKER_STOP_TIMEOUT: Duration = Duration::from_millis(500);
-/// 采集侧已分帧 PCM 块队列上限（30 × 10ms = 300ms）：吸收编码线程被视频负载
-/// 短暂抢占的抖动，而不是丢块硬拼接；真丢块时序号缺口透传给接收端做 PLC。
-const MAX_QUEUED_PCM_CHUNKS: usize = 30;
+/// 采集侧已分帧 PCM 块队列上限（200 × 10ms = 2s）：多级小队列各自丢旧制造序号
+/// 缺口是爆音主因之一，这里一次吸收数秒级编码线程抢占，宁可延迟由播放端裁剪追赶。
+const MAX_QUEUED_PCM_CHUNKS: usize = 200;
 /// 采集事件等待超时（10ms，与帧长同拍）：无包时醒来泵静默保活并检查停止，
 /// 绝不按超时猜测补零；50ms 等待会让保活泵送与出包节奏变稀，恢复 cb445b4 前节拍。
 const CAPTURE_WAIT_TIMEOUT_MS: u32 = OPUS_AUDIO_FRAME_MS as u32;

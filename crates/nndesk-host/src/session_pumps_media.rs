@@ -592,9 +592,8 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
     })
 }
 
-/// 可丢弃音频帧队列上限（30 × 10ms = 300ms，满时丢弃最旧帧保留最新音频）：
-/// 发送任务被视频负载短暂抢占时靠队列吸收抖动，真丢帧时序号缺口透传接收端 PLC。
-const MAX_QUEUED_HEADLESS_AUDIO_FRAMES: usize = 30;
+/// 音频帧队列上限（200 × 10ms = 2s）：吸收数秒抖动，避免丢旧制造序号缺口。
+const MAX_QUEUED_HEADLESS_AUDIO_FRAMES: usize = 200;
 /// 连续发送失败退避阈值与退避时长（仅短暂退避，绝不永久退出音频发送泵）。
 const HEADLESS_SEND_ERROR_BACKOFF_THRESHOLD: u32 = 10;
 const HEADLESS_SEND_ERROR_BACKOFF: Duration = Duration::from_millis(100);
@@ -637,6 +636,10 @@ impl HeadlessAudioFrameQueue {
         if state.frames.len() >= self.capacity {
             state.frames.pop_front();
             self.dropped_frames.fetch_add(1, Ordering::Relaxed);
+            // 丢旧已制造序号缺口：标记新的队首帧不连续，接收端跳过 PLC 硬补直接淡入。
+            if let Some(front) = state.frames.front_mut() {
+                front.discontinuity = true;
+            }
         }
         state.frames.push_back(frame);
         drop(state);
@@ -788,6 +791,8 @@ pub(super) fn spawn_audio_tx_task(
                     timestamp_us: frame.timestamp_us,
                     channels: frame.channels,
                     frame_ms: frame.frame_ms,
+                    discontinuity: frame.discontinuity,
+                    stream_restart: frame.stream_restart,
                     payload: frame.payload,
                 };
                 let send_result = webrtc_slot

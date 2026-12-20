@@ -11,7 +11,7 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 /// 有界原始 10ms PCM 采集块队列上限（30 帧 × 10ms = 300ms）：
 /// 编码线程被视频负载短暂抢占时靠队列吸收抖动，而不是丢块硬拼接爆音；
 /// 真丢块时块序号缺口透传给接收端做 PLC。
-pub(super) const MAX_QUEUED_RAW_PCM_CHUNKS: usize = 30;
+pub(super) const MAX_QUEUED_RAW_PCM_CHUNKS: usize = 200;
 
 /// 固定的可回收 PCM 帧缓冲池。所有 Vec 在流建立期分配，RT 回调只借出/归还，绝不增长堆内存。
 pub(super) struct CaptureFramePool {

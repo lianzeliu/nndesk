@@ -369,6 +369,8 @@ impl AudioCapturer for CpalAudioCapturer {
                     sample_rate: STREAM_AUDIO_SAMPLE_RATE,
                     channels: STREAM_AUDIO_CHANNELS,
                     frame_ms: OPUS_AUDIO_FRAME_MS,
+                    discontinuity: chunk.discontinuity,
+                    stream_restart: false,
                     payload: self.opus_payload_scratch.clone(),
                 }))
             }

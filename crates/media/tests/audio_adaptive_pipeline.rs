@@ -10,7 +10,7 @@ use std::{f32::consts::TAU, sync::Arc};
 
 use nndesk_application::{AppError, ports::media::AudioFrame};
 use nndesk_media::audio::{
-    OpusAudioEncoder, PacketDecoder, ReceiveBuffer,
+    OpusAudioEncoder, PacketDecoder, PacketMeta, ReceiveBuffer,
     player::{PlaybackPipeline, PlaybackSharedState, RealtimeAudioRenderer},
 };
 
@@ -119,6 +119,8 @@ fn simulate_burst(
                 sample_rate: 48_000,
                 channels: 2,
                 frame_ms: 10,
+                discontinuity: false,
+                stream_restart: false,
                 payload: packets[seq as usize].clone(),
             };
             pipeline.push_frame_at(&frame, now);
@@ -191,6 +193,8 @@ fn prebuffer_gate_holds_until_500ms() {
             sample_rate: 48_000,
             channels: 2,
             frame_ms: 10,
+            discontinuity: false,
+            stream_restart: false,
             payload: packets[seq as usize].clone(),
         };
         pipeline.push_frame_at(&frame, u64::from(seq) * 10_000);
@@ -205,6 +209,8 @@ fn prebuffer_gate_holds_until_500ms() {
             sample_rate: 48_000,
             channels: 2,
             frame_ms: 10,
+            discontinuity: false,
+            stream_restart: false,
             payload: packets[seq as usize].clone(),
         };
         pipeline.push_frame_at(&frame, u64::from(seq) * 10_000);
@@ -256,14 +262,19 @@ fn receive_buffer_reorder_late_gap_restart_wrap() {
     // 迟到包丢弃
     rb.push_packet_at(2, 10, &pkt(9.0), 40_000, &mut dec);
     assert_eq!(rb.stats().late_dropped_packets, 1);
-    // 长缺口：4..23 缺失，24 到达后 flush 超时 -> PLC 10 帧 + 跳 10 帧
+    // 长缺口：4..23 缺失，24 到达后 flush 超时 -> 不 PLC 长猜，整段跳过重置淡入
     rb.push_packet_at(24, 10, &pkt(24.0), 50_000, &mut dec);
     rb.flush_at(50_000 + 201_000, &mut dec);
-    assert_eq!(rb.stats().plc_concealed_frames, 10);
-    assert_eq!(rb.stats().skipped_gap_frames, 10);
-    let mut dst = vec![0.0f32; 480 * 11];
-    assert_eq!(rb.pop_pcm(&mut dst), 480 * 11);
-    assert_eq!(dst[480 * 10], 24.0);
+    assert_eq!(rb.stats().plc_concealed_frames, 0);
+    assert_eq!(rb.stats().skipped_gap_frames, 20);
+    let mut dst = vec![0.0f32; 480];
+    assert_eq!(rb.pop_pcm(&mut dst), 480);
+    assert!(
+        dst[0] < 24.0 && dst[479] > 20.0,
+        "大缺口后应淡入: {} -> {}",
+        dst[0],
+        dst[479]
+    );
     // generation 重启
     rb.push_packet_with_generation_at(0, 10, &pkt(7.0), 200_000, 1, &mut dec);
     rb.push_packet_with_generation_at(0, 10, &pkt(8.0), 210_000, 2, &mut dec);
@@ -303,4 +314,44 @@ fn stream_reset_gap_resolves_fast() {
     assert_eq!(rb.stats().late_dropped_packets, 1);
     let mut dst = vec![0.0f32; 480 * 10];
     assert_eq!(rb.pop_pcm(&mut dst), 480 * 10);
+}
+
+/// 采集不连续/流重开标志：不 PLC 硬补，流重开干净重置序号。
+#[test]
+fn discontinuity_and_stream_restart_skip_plc() {
+    let mut rb = ReceiveBuffer::new(48_000, 1);
+    let mut dec = ConstDecoder;
+    let pkt = |v: f32| v.to_le_bytes().to_vec();
+    rb.push_packet_at(0, 10, &pkt(1.0), 0, &mut dec);
+    // 1..=2 缺失，3 号带不连续标志：跳过缺口不 PLC
+    rb.push_packet_with_flags_at(
+        3,
+        10,
+        &pkt(1.0),
+        30_000,
+        PacketMeta {
+            generation: None,
+            discontinuity: true,
+            stream_restart: false,
+        },
+        &mut dec,
+    );
+    rb.flush_at(30_000 + 201_000, &mut dec);
+    assert_eq!(rb.stats().plc_concealed_frames, 0);
+    assert_eq!(rb.stats().skipped_gap_frames, 2);
+    // 流重开首帧序号回跳：重置而非当大缺口
+    rb.push_packet_with_flags_at(
+        0,
+        10,
+        &pkt(2.0),
+        300_000,
+        PacketMeta {
+            generation: None,
+            discontinuity: false,
+            stream_restart: true,
+        },
+        &mut dec,
+    );
+    assert_eq!(rb.stats().sequence_resets, 1);
+    assert_eq!(rb.stats().plc_concealed_frames, 0);
 }

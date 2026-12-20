@@ -65,7 +65,9 @@ fn encode_frame(payload: &[u8], out: &mut Vec<u8>) {
 pub(crate) struct AudioStreamSender {
     stream: Option<(u64, QuicSendStream)>,
     written: u64,
+    /// 每条流独占的 ack 账本：重开时换新 Arc，旧流迟到 ack 写不进新账本。
     acked: Arc<AtomicU64>,
+    ack_task: Option<tokio::task::JoinHandle<()>>,
     frame_buf: Vec<u8>,
 }
 
@@ -75,6 +77,7 @@ impl AudioStreamSender {
             stream: None,
             written: 0,
             acked: Arc::new(AtomicU64::new(0)),
+            ack_task: None,
             frame_buf: Vec::with_capacity(MAX_AUDIO_FRAME_BYTES),
         }
     }
@@ -85,7 +88,11 @@ impl AudioStreamSender {
             debug!(reason, "音频可靠流已重置重开（丢陈旧追赶实时）");
         }
         self.written = 0;
-        self.acked.store(0, Ordering::Relaxed);
+        // 换新账本并取消旧 ack 任务：旧流迟到 ack 不得污染新流积压判断。
+        self.acked = Arc::new(AtomicU64::new(0));
+        if let Some(task) = self.ack_task.take() {
+            task.abort();
+        }
     }
 
     /// 发送一包已编码音频。失败返回 Err 由发送泵计数跳过，下一包自动重开流。
@@ -121,17 +128,18 @@ impl AudioStreamSender {
                 .await
                 .map_err(|_| AppError::Transport("写入音频流标签超时".to_owned()))?
                 .map_err(|err| AppError::Transport(format!("写入音频流标签失败：{err}")))?;
-            // ack 读取任务：反向半流回累计已收字节（u64 BE）。
+            // ack 读取任务：反向半流回累计已收字节（u64 BE）。每条流新建账本，
+            // 任务句柄留存以便 reset 时取消，杜绝跨代次 ack 竞态。
+            self.acked = Arc::new(AtomicU64::new(0));
             let acked = Arc::clone(&self.acked);
-            tokio::spawn(async move {
+            self.ack_task = Some(tokio::spawn(async move {
                 let mut buf = [0u8; 8];
                 while recv.read_exact(&mut buf).await.is_ok() {
                     acked.store(u64::from_be_bytes(buf), Ordering::Relaxed);
                 }
-            });
+            }));
             self.stream = Some((epoch, send));
             self.written = 0;
-            self.acked.store(0, Ordering::Relaxed);
         }
         encode_frame(encoded, &mut self.frame_buf);
         let frame_len = self.frame_buf.len() as u64;
@@ -164,6 +172,10 @@ pub(crate) async fn run_audio_stream_reader(
 ) {
     let mut received_bytes: u64 = 0;
     let mut frames_since_ack: u64 = 0;
+    // 本流首帧（系统音频/麦克风各一）打 stream_restart，同步给接收缓冲做干净重置，
+    // 序号断层不再被当大缺口 PLC 硬补。
+    let mut seen_system_audio = false;
+    let mut seen_mic_audio = false;
     let mut len_buf = [0u8; 2];
     let mut payload = vec![0u8; MAX_AUDIO_FRAME_BYTES];
     loop {
@@ -198,7 +210,20 @@ pub(crate) async fn run_audio_stream_reader(
             }
         }
         let item = DatagramPacket::decode(&payload[..len])
-            .map(Some)
+            .map(|mut packet| {
+                match &mut packet {
+                    DatagramPacket::OpusAudio { stream_restart, .. } if !seen_system_audio => {
+                        seen_system_audio = true;
+                        *stream_restart = true;
+                    }
+                    DatagramPacket::MicAudio { stream_restart, .. } if !seen_mic_audio => {
+                        seen_mic_audio = true;
+                        *stream_restart = true;
+                    }
+                    _ => {}
+                }
+                Some(packet)
+            })
             .map_err(AppError::from);
         if tx.send(item).await.is_err() {
             break;

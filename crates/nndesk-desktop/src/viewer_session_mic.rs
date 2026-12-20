@@ -373,6 +373,8 @@ impl LiveViewerSession {
                         timestamp_us: frame.timestamp_us,
                         channels: frame.channels,
                         frame_ms: frame.frame_ms,
+                        discontinuity: false,
+                        stream_restart: false,
                         payload: frame.payload,
                     })
                     .await
