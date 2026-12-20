@@ -277,8 +277,8 @@ pub fn windows_host_capabilities(
         supports_voice_intercom: true,
         supports_display_mode_switch: true,
         supports_display_scale_switch: true,
-        supports_quick_launch: true,
-        supports_remote_terminal: true,
+        supports_quick_launch: false,
+        supports_remote_terminal: false,
         missing_permissions: Vec::new(),
     }
 }

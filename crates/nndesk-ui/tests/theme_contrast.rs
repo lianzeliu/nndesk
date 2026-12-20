@@ -663,15 +663,8 @@ fn semantic_decorative_tokens_are_not_used_as_text_foregrounds_in_views() {
     collect_rs_files(&src_root, &mut files);
 
     // 白名单仅含已核实的装饰图标调用：
-    // - settings_update_progress.rs 中 Shield 图标容器的 success 着色；
     // - overlays.rs 中 Shield Icon 自身的 warning 着色。
-    let decorative_allowlist = [
-        (
-            "console/settings_update_progress.rs",
-            ".text_color(theme.success)",
-        ),
-        ("session/overlays.rs", ".text_color(theme.warning)"),
-    ];
+    let decorative_allowlist = [("session/overlays.rs", ".text_color(theme.warning)")];
 
     let mut violations = Vec::new();
     for file in files {

@@ -11,7 +11,7 @@ use nndesk_application::{
     AuthMethod, ControlMessage, FileTransferService, StreamNegotiation, ViewerSessionSnapshot,
     ports::{media::VirtualDisplaySpec, transport::PeerTransport},
 };
-use nndesk_domain::{DeviceId, QuickLaunchApp, SessionId, SessionPhase, StreamProfile};
+use nndesk_domain::{DeviceId, SessionId, SessionPhase, StreamProfile};
 use nndesk_ui::MacKeyMapping;
 
 use super::{LiveViewerSession, MacKeyMappingReader, OPTIMISTIC_PROFILE_GUARD_WINDOW};
@@ -146,14 +146,6 @@ impl LiveViewerSession {
         self.sync_profile_from_negotiated(&negotiation);
         let _ = self.orchestrator.update_negotiated(generation, negotiation);
         self.notify_all_session_windows();
-    }
-
-    /// 配置建链成功后自动派发的快速启动应用。
-    pub fn set_launch_app_on_connect(&self, app: Option<QuickLaunchApp>) {
-        *self
-            .launch_app_on_connect
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = app;
     }
 
     /// 配置建链成功后自动切换的预设目标显示器 ID。

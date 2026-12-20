@@ -1,4 +1,4 @@
-//! Plane 0 v3 扩展能力值类型：扩展特性位、远端文件供给、移动端窗口适配参数、增强应用目录、
+//! Plane 0 v3 扩展能力值类型：扩展特性位、远端文件供给、移动端窗口适配参数、已退役应用目录线缆类型、
 //! WebRTC 信令类型，以及诊断测速用 `xorshift64` 确定性抗压缩填充纯函数。
 //!
 //! 这些类型只出现在 `ControlMessage` 末尾追加的扩展变体中；一经发布同样严禁增删改字段。
@@ -15,7 +15,7 @@ pub const FEAT_DIAG_PROBE: u64 = 1 << 0;
 pub const FEAT_REMOTE_FILE_OFFER: u64 = 1 << 1;
 /// 特性位：支持移动端窗口就地适配 `MobileViewportFitRequest` / `MobileViewportFitAck`。
 pub const FEAT_MOBILE_VIEWPORT_FIT: u64 = 1 << 2;
-/// 特性位：支持增强应用目录 `ListAppsCatalogV2` / `AppsCatalogV2`。
+/// 特性位（已退役，保留位号防复用）：旧版增强应用目录 `ListAppsCatalogV2` / `AppsCatalogV2`，不再宣告。
 pub const FEAT_APPS_CATALOG_V2: u64 = 1 << 3;
 /// 特性位（已退役，保留位号防复用）：旧版 WebRTC P2P 升级信令 `WebRtcSignal`，不再宣告。
 pub const FEAT_WEBRTC_SIGNAL: u64 = 1 << 4;
@@ -23,17 +23,19 @@ pub const FEAT_WEBRTC_SIGNAL: u64 = 1 << 4;
 pub const FEAT_BIDIR_VIRTUAL_FILE_TREE: u64 = 1 << 5;
 /// 特性位：双方可经既有控制流协商带外 UDP 直连升级。
 pub const FEAT_OOB_P2P_UPGRADE: u64 = 1 << 6;
+/// 特性位（已退役，保留位号防复用）：旧版独立应用（单应用发布），不再宣告。
 pub const FEAT_STANDALONE_APP: u64 = 1 << 7;
+/// 特性位（已退役，保留位号防复用）：旧版应用图标拉取，不再宣告。
 pub const FEAT_APP_ICONS: u64 = 1 << 8;
-/// 特性位：支持按宿主单应用启动规则筛选的独立应用目录。
+/// 特性位（已退役，保留位号防复用）：旧版独立应用目录，不再宣告。
 pub const FEAT_STANDALONE_APP_CATALOG: u64 = 1 << 9;
 /// 特性位：双方先交换当前套接字 NAT 观测再提交协同打洞计划（Traversal V2）。
 pub const FEAT_TRAVERSAL_V2: u64 = 1 << 10;
-/// 特性位：独立应用支持软暂停保活与实时画幅预览，暂停软提示不销毁视频流。
+/// 特性位（已退役，保留位号防复用）：旧版独立应用软暂停保活与实时画幅预览，不再宣告。
 pub const FEAT_STANDALONE_LIVE_PREVIEW: u64 = 1 << 11;
 /// 特性位：系统控制支持请求序号关联、实际生效模式与恢复责任回传。
 pub const FEAT_SYSTEM_CONTROL_TRACKED_ACK: u64 = 1 << 12;
-/// 独立应用输入携带连续重绑 epoch，过期释放不会跨终止边界误伤新持键。
+/// 特性位（已退役，保留位号防复用）：旧版独立应用输入连续重绑 epoch，不再宣告。
 pub const FEAT_STANDALONE_INPUT_EPOCH: u64 = 1 << 13;
 /// 光标呈现协商与按流状态同步能力；暂不并入 `KNOWN_FEATURE_BITS`，由组合根接线后显式宣告。
 pub const FEAT_CURSOR_PRESENTATION: u64 = 1 << 14;
@@ -41,16 +43,10 @@ pub const FEAT_CURSOR_PRESENTATION: u64 = 1 << 14;
 pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_REMOTE_FILE_OFFER
     | FEAT_MOBILE_VIEWPORT_FIT
-    | FEAT_APPS_CATALOG_V2
     | FEAT_BIDIR_VIRTUAL_FILE_TREE
     | FEAT_OOB_P2P_UPGRADE
-    | FEAT_STANDALONE_APP
-    | FEAT_APP_ICONS
-    | FEAT_STANDALONE_APP_CATALOG
     | FEAT_TRAVERSAL_V2
-    | FEAT_STANDALONE_LIVE_PREVIEW
-    | FEAT_SYSTEM_CONTROL_TRACKED_ACK
-    | FEAT_STANDALONE_INPUT_EPOCH;
+    | FEAT_SYSTEM_CONTROL_TRACKED_ACK;
 
 pub const MAX_APP_ICONS: usize = 32;
 pub const MAX_APP_ICON_BYTES: usize = 64 * 1024;

@@ -1,5 +1,5 @@
 //! Wave-3B 回归测试：覆盖本机双栏文件浏览与目录创建安全校验、`TransferManager` 暂停/恢复/取消/清空状态机、
-//! `DesktopUiBridge` 快速启动应用持久化与窗口指令派发，以及 `LiveViewerSession` 协商档位同步/音量/锁屏/退出关窗闭环。
+//! `DesktopUiBridge` 窗口指令派发，以及 `LiveViewerSession` 协商档位同步/音量/锁屏/退出关窗闭环。
 //!
 //! @author kongweiguang
 
@@ -15,17 +15,16 @@ use chrono::Utc;
 use crossbeam_channel::unbounded;
 use nndesk_application::{
     AppError, AuthMethod, BulkChannelKind, CodecCapabilities, ControlMessage,
-    DisplayModeDescriptor, FileTransferService, InstalledAppDescriptor, StreamNegotiation,
-    ViewerConnectRequest,
+    DisplayModeDescriptor, FileTransferService, StreamNegotiation, ViewerConnectRequest,
     ports::transport::{
         BulkStream, IncomingVideoFrame, PeerAddress, PeerConnectionStats, PeerTransport,
         TransportEndpoint,
     },
 };
 use nndesk_domain::{
-    AccessMode, ChromaSubsampling, ColorDepth, DeviceId, DeviceOs, EndpointIdentity,
-    QuickLaunchApp, StreamProfile, TransferDirection, TransferState, TransferTask,
-    TransferTaskSpec, TransportPathKind, VideoCodecKind,
+    AccessMode, ChromaSubsampling, ColorDepth, DeviceId, DeviceOs, EndpointIdentity, StreamProfile,
+    TransferDirection, TransferState, TransferTask, TransferTaskSpec, TransportPathKind,
+    VideoCodecKind,
 };
 use nndesk_infrastructure::DataDirLayout;
 use nndesk_protocol::{
@@ -36,7 +35,6 @@ use nndesk_transport::{EndpointConfig, IrohTransportEndpoint};
 use nndesk_ui::{SessionCommandBridge, SystemControlAck};
 use tempfile::TempDir;
 use tokio::sync::Notify;
-use uuid::Uuid;
 
 use nndesk_desktop::{
     file_browser_client::{
@@ -211,7 +209,7 @@ fn transfer_manager_pause_resume_cancel_and_clear_transitions() {
 
 /// 先核对文件传输命令，再发起异步建链，避免后续状态通知干扰不同窗口的断言。
 #[test]
-fn desktop_ui_bridge_persists_quick_apps_and_opens_file_transfer_window() {
+fn desktop_ui_bridge_opens_file_transfer_window() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -225,7 +223,7 @@ fn desktop_ui_bridge_persists_quick_apps_and_opens_file_transfer_window() {
         .take_window_command_receiver()
         .expect("window command rx");
 
-    let target_ep = EndpointIdentity::parse("wave3b_quick_app_peer_0123456789abcdef").expect("ep");
+    let target_ep = EndpointIdentity::parse("wave3b_file_peer_0123456789abcdef").expect("ep");
     let device = rt
         .block_on(
             desktop
@@ -235,100 +233,6 @@ fn desktop_ui_bridge_persists_quick_apps_and_opens_file_transfer_window() {
         .expect("add device");
 
     let bridge = desktop.ui_bridge();
-    let app_id = Uuid::new_v4();
-    let quick_app = QuickLaunchApp {
-        launch_mode: Default::default(),
-        app_id: None,
-        id: app_id,
-        name: "记事本".to_owned(),
-        executable_path: r"C:\Windows\System32\notepad.exe".to_owned(),
-        args: vec!["notes.txt".to_owned()],
-        icon_key: Some("editor".to_owned()),
-    };
-
-    let updated = bridge
-        .upsert_quick_app(device.id, quick_app.clone())
-        .expect("upsert quick app");
-    assert_eq!(updated.quick_apps.len(), 1);
-    assert_eq!(updated.quick_apps[0].name, "记事本");
-
-    // 重新查询设备列表确认已真正落盘 SQLite。
-    let reloaded = bridge
-        .devices()
-        .into_iter()
-        .find(|d| d.id == device.id)
-        .expect("device reloaded");
-    assert_eq!(reloaded.quick_apps.len(), 1);
-    assert_eq!(reloaded.quick_apps[0].id, app_id);
-
-    let standalone = nndesk_domain::QuickAppLaunchMode::StandaloneApp;
-    let first = QuickLaunchApp {
-        id: Uuid::new_v4(),
-        launch_mode: standalone,
-        app_id: Some("notepad".into()),
-        ..quick_app.clone()
-    };
-    let second = QuickLaunchApp {
-        id: Uuid::new_v4(),
-        name: "编辑器".into(),
-        executable_path: "editor.exe".into(),
-        app_id: Some("editor".into()),
-        ..first.clone()
-    };
-    bridge
-        .batch_add_quick_apps(device.id, standalone, vec![first.clone(), second.clone()])
-        .unwrap();
-    bridge
-        .set_device_last_app_tab(device.id, standalone)
-        .unwrap();
-    assert!(
-        bridge
-            .reorder_quick_apps(device.id, standalone, vec![first.id])
-            .is_err()
-    );
-    let sorted = bridge
-        .reorder_quick_apps(device.id, standalone, vec![second.id, first.id])
-        .unwrap();
-    assert_eq!(sorted.last_app_tab, standalone);
-    assert_eq!(
-        sorted.quick_apps_for_mode(standalone).next().unwrap().id,
-        second.id
-    );
-    bridge.remove_quick_app(device.id, first.id).unwrap();
-    let remaining = bridge.remove_quick_app(device.id, second.id).unwrap();
-    assert_eq!(remaining.quick_apps, vec![quick_app.clone()]);
-    bridge
-        .set_device_last_app_tab(device.id, Default::default())
-        .unwrap();
-
-    // 删除快速启动应用并验证持久化同步移除。
-    let after_remove = bridge
-        .remove_quick_app(device.id, app_id)
-        .expect("remove quick app");
-    assert!(after_remove.quick_apps.is_empty());
-    assert!(bridge.remove_quick_app(device.id, app_id).is_err());
-    let mut lan = nndesk_domain::Device::new(
-        "临时电脑",
-        EndpointIdentity::parse("test-lan-12345").unwrap(),
-        DeviceOs::Windows,
-        Utc::now(),
-    )
-    .unwrap();
-    desktop.set_cached_devices(vec![device.clone(), lan.clone()]);
-    let saved = bridge
-        .upsert_quick_app(lan.id, quick_app)
-        .expect("persist temporary device");
-    assert_eq!(saved.id, lan.id);
-    assert_eq!(
-        saved.discovery_source,
-        nndesk_domain::DeviceDiscoverySource::Saved
-    );
-    assert!(
-        bridge
-            .devices()
-            .iter()
-            .any(|item| item.id == lan.id && item.quick_apps.len() == 1)
-    );
 
     // 校验打开独立双栏文件传输窗口指令已投递到 GPUI 窗口编排通道。
     bridge
@@ -342,42 +246,6 @@ fn desktop_ui_bridge_persists_quick_apps_and_opens_file_transfer_window() {
         WindowCommand::OpenFileTransferWindow { device_id } if device_id == device.id
     ));
 
-    let mut missing_id = first.clone();
-    missing_id.app_id = None;
-    assert!(
-        bridge
-            .launch_standalone_app(device.id, missing_id)
-            .unwrap_err()
-            .contains("稳定标识")
-    );
-    assert!(cmd_rx.is_empty());
-    bridge
-        .launch_standalone_app(device.id, first.clone())
-        .expect("受理独立应用请求");
-    let WindowCommand::Standalone(command) = cmd_rx
-        .recv_timeout(Duration::from_secs(2))
-        .expect("派发单应用窗口命令")
-    else {
-        panic!("单独打开不能派发桌面窗口命令");
-    };
-    let nndesk_desktop::windowing::StandaloneCommand::Upsert {
-        snapshot,
-        bridge,
-        frames,
-        ..
-    } = *command
-    else {
-        panic!("首次启动应创建独立应用窗口");
-    };
-    assert_eq!(snapshot.app_name, first.name);
-    assert!(matches!(
-        snapshot.status,
-        nndesk_ui::StandaloneAppWindowStatus::Connecting { .. }
-    ));
-    assert!(snapshot.stream_slot.is_none());
-    assert!(frames.is_none());
-    bridge.detach_and_close();
-
     rt.block_on(
         desktop.shutdown(nndesk_application::ShutdownDeadline::from_timeout(
             Duration::from_secs(4),
@@ -386,9 +254,9 @@ fn desktop_ui_bridge_persists_quick_apps_and_opens_file_transfer_window() {
     .expect("shutdown desktop runtime");
 }
 
-/// 校验 `LiveViewerSession` 与 `DesktopSessionBridge` 的锁屏开关、音量夹紧、显示模式/应用列表缓存与退出关窗指令。
+/// 校验 `LiveViewerSession` 与 `DesktopSessionBridge` 的锁屏开关、音量夹紧、显示模式缓存与退出关窗指令。
 #[tokio::test]
-async fn viewer_session_bridge_wiring_volume_lock_apps_and_close_window() {
+async fn viewer_session_bridge_wiring_volume_lock_and_close_window() {
     let tmp = TempDir::new().expect("temp dir");
     let endpoint = Arc::new(
         IrohTransportEndpoint::bind(EndpointConfig::loopback())
@@ -438,7 +306,7 @@ async fn viewer_session_bridge_wiring_volume_lock_apps_and_close_window() {
     assert!(session.take_lock_on_disconnect());
     assert!(!session.lock_on_disconnect());
 
-    // 3. 远端显示器可选模式与已安装应用等待器。
+    // 3. 远端显示器可选模式。
     session.update_display_modes(
         0,
         vec![DisplayModeDescriptor {
@@ -450,29 +318,6 @@ async fn viewer_session_bridge_wiring_volume_lock_apps_and_close_window() {
     let modes = bridge.available_display_modes(0);
     assert_eq!(modes.len(), 1);
     assert_eq!(modes[0].refresh_hz, 144);
-
-    let apps_rx = session.register_installed_apps_waiter();
-    session.update_installed_apps(vec![InstalledAppDescriptor {
-        name: "VS Code".to_owned(),
-        executable_path: r"C:\Program Files\Microsoft VS Code\Code.exe".to_owned(),
-        icon_key: None,
-    }]);
-    let apps = apps_rx.await.expect("installed apps waiter notified");
-    assert_eq!(apps.len(), 1);
-    assert_eq!(apps[0].name, "VS Code");
-    session.update_apps_catalog_v2(vec![nndesk_application::AppCatalogEntryV2 {
-        name: "记事本".into(),
-        english_name: Some("Notepad".into()),
-        executable_path: "notepad.exe".into(),
-        is_running: true,
-        window_titles: vec!["笔记".into()],
-        icon_key: None,
-    }]);
-    let enhanced = session.cached_apps_catalog_v2();
-    assert_eq!(enhanced[0].english_name.as_deref(), Some("Notepad"));
-    assert!(enhanced[0].is_running);
-    assert_eq!(enhanced[0].window_titles, ["笔记"]);
-    assert_eq!(session.cached_installed_apps()[0].name, "记事本");
 
     // 4. 协商降级同步回会话配置，避免重启或快照失真。
     session.sync_profile_from_negotiated(&StreamNegotiation {

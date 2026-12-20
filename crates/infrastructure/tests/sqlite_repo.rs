@@ -7,8 +7,7 @@ use std::{error::Error, sync::Arc};
 use chrono::{SubsecRound, Utc};
 use nndesk_application::{AppError, DeviceDirectoryService, ports::storage::DeviceRepository};
 use nndesk_domain::{
-    AccessMode, Device, DeviceOs, DeviceStatus, EndpointIdentity, MacAddress, QuickLaunchApp,
-    QuickLaunchPreset, StreamProfile, WakeOnLanConfig,
+    Device, DeviceOs, DeviceStatus, EndpointIdentity, MacAddress, StreamProfile, WakeOnLanConfig,
 };
 use nndesk_infrastructure::{CURRENT_DEVICE_DB_SCHEMA_VERSION, SqliteDeviceRepository};
 use rusqlite::Connection;
@@ -47,7 +46,7 @@ async fn sqlite_initializes_wal_foreign_keys_and_migrations() -> TestResult {
     Ok(())
 }
 
-/// 验证设备完整字段（收藏、最后在线时间、WoL、默认画质与多个快速启动预设）的事务持久化与查询往返。
+/// 验证设备完整字段（收藏、最后在线时间、WoL 与默认画质）的事务持久化与查询往返。
 #[tokio::test]
 async fn sqlite_roundtrips_full_device_aggregate_and_groups() -> TestResult {
     let dir = tempdir()?;
@@ -69,28 +68,6 @@ async fn sqlite_roundtrips_full_device_aggregate_and_groups() -> TestResult {
         now,
     )?;
     device.notes = Some("主开发机 4K 120Hz".to_owned());
-    device.upsert_preset(
-        QuickLaunchPreset {
-            id: Uuid::new_v4(),
-            name: "代码真彩".to_owned(),
-            description: "HEVC 4:4:4 办公模式".to_owned(),
-            profile: StreamProfile::office_true_color(),
-            preferred_display_id: Some(1),
-            access_mode: AccessMode::FullControl,
-        },
-        now,
-    )?;
-    device.upsert_preset(
-        QuickLaunchPreset {
-            id: Uuid::new_v4(),
-            name: "高刷游戏".to_owned(),
-            description: "144Hz 相对锁鼠".to_owned(),
-            profile: StreamProfile::high_refresh_game(),
-            preferred_display_id: Some(2),
-            access_mode: AccessMode::ViewOnly,
-        },
-        now,
-    )?;
 
     repo.save_device(&device).await?;
     assert!(
@@ -108,9 +85,6 @@ async fn sqlite_roundtrips_full_device_aggregate_and_groups() -> TestResult {
         .ok_or("应按主键查询到设备")?;
     assert_eq!(loaded, device);
     assert_eq!(loaded.status, DeviceStatus::Online);
-    assert_eq!(loaded.presets.len(), 2);
-    assert_eq!(loaded.presets[0].name, "代码真彩");
-    assert_eq!(loaded.presets[1].name, "高刷游戏");
 
     let by_ep = repo
         .find_by_endpoint(&ep)
@@ -133,7 +107,7 @@ async fn sqlite_roundtrips_full_device_aggregate_and_groups() -> TestResult {
     Ok(())
 }
 
-/// 验证删除设备时通过外键 `ON DELETE CASCADE` 自动清理快速启动预设，且重复 `endpoint_id` 返回 `Conflict`。
+/// 验证删除设备后保留表无孤儿行，且重复 `endpoint_id` 返回 `Conflict`。
 #[tokio::test]
 async fn sqlite_enforces_unique_endpoint_and_cascade_delete() -> TestResult {
     let dir = tempdir()?;
@@ -142,18 +116,7 @@ async fn sqlite_enforces_unique_endpoint_and_cascade_delete() -> TestResult {
 
     let now = Utc::now();
     let ep = endpoint("node-unique-99887766")?;
-    let mut first = Device::new("主机一", ep.clone(), DeviceOs::Linux, now)?;
-    first.upsert_preset(
-        QuickLaunchPreset {
-            id: Uuid::new_v4(),
-            name: "默认预设".to_owned(),
-            description: "均衡画质".to_owned(),
-            profile: StreamProfile::balanced(),
-            preferred_display_id: None,
-            access_mode: AccessMode::FullControl,
-        },
-        now,
-    )?;
+    let first = Device::new("主机一", ep.clone(), DeviceOs::Linux, now)?;
     repo.save_device(&first).await?;
 
     let duplicate = Device::new("主机二", ep, DeviceOs::Linux, now)?;
@@ -297,7 +260,6 @@ async fn sqlite_migrates_v1_database_to_current_and_preserves_existing_rows() ->
     assert_eq!(devices.len(), 1);
     assert_eq!(devices[0].id.0, legacy_id);
     assert_eq!(devices[0].name, "旧版办公机");
-    assert!(devices[0].quick_apps.is_empty());
 
     let conn = Connection::open(&db_path)?;
     let v2_count: i64 = conn.query_row(
@@ -306,74 +268,6 @@ async fn sqlite_migrates_v1_database_to_current_and_preserves_existing_rows() ->
         |row| row.get(0),
     )?;
     assert_eq!(v2_count, 1);
-    Ok(())
-}
-
-/// 验证 `Device.quick_apps` 的完整保存、有序读取、覆盖更新与删除设备时的外键级联清理。
-#[tokio::test]
-async fn sqlite_roundtrips_and_cascade_deletes_device_quick_apps() -> TestResult {
-    let dir = tempdir()?;
-    let db_path = dir.path().join("quick_apps.sqlite");
-    let repo = SqliteDeviceRepository::open(&db_path)?;
-
-    let now = Utc::now().trunc_subsecs(3);
-    let ep = endpoint("node-quickapps-44556677")?;
-    let mut device = Device::new("游戏与办公主机", ep, DeviceOs::Windows, now)?;
-
-    let app_vscode = QuickLaunchApp {
-        launch_mode: Default::default(),
-        app_id: None,
-        id: Uuid::new_v4(),
-        name: "Visual Studio Code".to_owned(),
-        executable_path: r"C:\Users\kong\AppData\Local\Programs\Microsoft VS Code\Code.exe"
-            .to_owned(),
-        args: vec!["--new-window".to_owned(), r"C:\workspace".to_owned()],
-        icon_key: Some("editor".to_owned()),
-    };
-    let app_edge = QuickLaunchApp {
-        launch_mode: Default::default(),
-        app_id: None,
-        id: Uuid::new_v4(),
-        name: "Microsoft Edge".to_owned(),
-        executable_path: r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe".to_owned(),
-        args: Vec::new(),
-        icon_key: Some("browser".to_owned()),
-    };
-    device.upsert_quick_app(app_vscode.clone(), now)?;
-    device.upsert_quick_app(app_edge.clone(), now)?;
-
-    repo.save_device(&device).await?;
-
-    let loaded = repo
-        .get_device(device.id)
-        .await?
-        .ok_or("应按主键读取到含 quick_apps 的设备")?;
-    assert_eq!(
-        loaded.quick_apps,
-        vec![app_vscode.clone(), app_edge.clone()]
-    );
-
-    let listed = repo.list_devices().await?;
-    assert_eq!(listed.len(), 1);
-    assert_eq!(listed[0].quick_apps.len(), 2);
-
-    // 移除其中一项并重存，确认旧行被事务内原子替换。
-    assert!(device.remove_quick_app(app_vscode.id, now));
-    repo.save_device(&device).await?;
-    let updated = repo
-        .get_device(device.id)
-        .await?
-        .ok_or("更新 quick_apps 后应可读取设备")?;
-    assert_eq!(updated.quick_apps, vec![app_edge]);
-
-    // 删除设备后，关联的 `device_quick_apps` 必须通过外键 `ON DELETE CASCADE` 自动清空。
-    assert!(repo.delete_device(device.id).await?);
-    let conn = Connection::open(&db_path)?;
-    let remaining_apps: i64 =
-        conn.query_row("SELECT COUNT(*) FROM device_quick_apps", [], |row| {
-            row.get(0)
-        })?;
-    assert_eq!(remaining_apps, 0);
     Ok(())
 }
 

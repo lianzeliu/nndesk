@@ -281,13 +281,13 @@ pub struct WinSendInputInjector {
     pressed_mouse_buttons: HashSet<MouseButton>,
     uipi_probe: UipiTargetProbe,
     worker: Arc<WinSendInputWorker>,
-    owner: super::win_window_input::InputOwner,
+    owner: super::win_input_owner::InputOwner,
 }
 
 impl Drop for WinSendInputInjector {
-    /// 仅在仍持有当前归属时释放其持键；RemoteApp 前台时关闭桌面不影响其输入。
+    /// 仅在仍持有当前归属时释放其持键；其他桌面会话前台时关闭本会话不影响其输入。
     fn drop(&mut self) {
-        super::win_window_input::release_desktop_input(
+        super::win_input_owner::release_desktop_input(
             &self.owner,
             &self.pressed_keys,
             &self.pressed_mouse_buttons,
@@ -296,7 +296,7 @@ impl Drop for WinSendInputInjector {
 }
 
 /// 桌面注入事件是否允许申请输入归属：抬起、空文本、空滚轮与 `ReleaseAllModifiers` 一律不得
-/// 驱逐 RemoteApp 归属，避免延迟到达的尾部事件抢走前台会话的持键。
+/// 驱逐当前归属，避免延迟到达的尾部事件抢走前台会话的持键。
 pub(super) fn desktop_event_claims_ownership(event: &ReliableInputEvent) -> bool {
     match event {
         ReliableInputEvent::Key { state, .. } | ReliableInputEvent::MouseButton { state, .. } => {
@@ -331,7 +331,7 @@ impl WinSendInputInjector {
             pressed_mouse_buttons: HashSet::new(),
             uipi_probe: UipiTargetProbe::new(),
             worker,
-            owner: super::win_window_input::desktop_input_owner(),
+            owner: super::win_input_owner::desktop_input_owner(),
         };
         injector.apply_display_topology(displays);
         injector
@@ -342,7 +342,7 @@ impl WinSendInputInjector {
         &mut self,
         operation: impl FnOnce(&mut Self) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
-        let mut guard = super::win_window_input::enter_desktop_input(&self.owner)?;
+        let mut guard = super::win_input_owner::enter_desktop_input(&self.owner)?;
         if guard.reset_local() {
             self.pressed_keys.clear();
             self.pressed_mouse_buttons.clear();
@@ -352,10 +352,10 @@ impl WinSendInputInjector {
         result
     }
 
-    /// 按事件语义决定是否申请归属：抬键/抬鼠标/空移动/空滚轮绝不驱逐 RemoteApp 归属。
+    /// 按事件语义决定是否申请归属：抬键/抬鼠标/空移动/空滚轮绝不驱逐当前归属。
     ///
-    /// 根因：桌面注入器原来对每条事件都调用 `with_owner`，于是 RemoteApp 前台时一条迟到的
-    /// key-up 或 `(0,0)` 相对移动就能把归属抢回来并释放 RemoteApp 按住的键。
+    /// 根因：桌面注入器原来对每条事件都调用 `with_owner`，于是另一会话前台时一条迟到的
+    /// key-up 或 `(0,0)` 相对移动就能把归属抢回来并释放其按住的键。
     fn run_as_owner(
         &mut self,
         acquire: bool,
@@ -364,7 +364,7 @@ impl WinSendInputInjector {
         if acquire {
             return self.with_owner(operation);
         }
-        let Some(mut guard) = super::win_window_input::enter_desktop_input_if_owner(&self.owner)
+        let Some(mut guard) = super::win_input_owner::enter_desktop_input_if_owner(&self.owner)
         else {
             self.pressed_keys.clear();
             self.pressed_mouse_buttons.clear();
@@ -439,6 +439,10 @@ impl WinSendInputInjector {
 
 #[path = "win_held_inputs.rs"]
 pub(super) mod held;
+
+#[cfg(test)]
+#[path = "../../tests/unit/desktop_input_ownership.rs"]
+mod desktop_input_ownership_tests;
 
 impl InputInjector for WinSendInputInjector {
     /// 鼠标先核验设备，再成批投递移动和按键；仅成功投递且通过完整性校验的事件改变账本。
@@ -574,15 +578,15 @@ impl InputInjector for WinSendInputInjector {
 
     /// 注入器创建后立即绑定真实会话身份，避免所有桌面连接共享占位归属。
     fn set_input_owner_session(&mut self, session_id: SessionId, generation: u64) {
-        self.owner = super::win_window_input::InputOwner::Desktop {
+        self.owner = super::win_input_owner::InputOwner::Desktop {
             session_id,
             generation,
         };
     }
 
-    /// 批量释放与前台检查共同成功才清空快照，失败时仍能补发；非当前归属只清旧本地账本，不抢 RemoteApp 输入。
+    /// 批量释放与前台检查共同成功才清空快照，失败时仍能补发；非当前归属只清旧本地账本，不抢当前会话输入。
     fn release_all_modifiers(&mut self) -> Result<(), AppError> {
-        let Some(mut guard) = super::win_window_input::enter_desktop_input_if_owner(&self.owner)
+        let Some(mut guard) = super::win_input_owner::enter_desktop_input_if_owner(&self.owner)
         else {
             self.pressed_keys.clear();
             self.pressed_mouse_buttons.clear();

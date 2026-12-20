@@ -19,8 +19,9 @@ pub mod input;
 pub use auth::compute_auth_proof_digest;
 pub use bulk::{
     BulkChannelKind, BulkFrame, DEFAULT_VIRTUAL_STREAM_WINDOW_BYTES, FileBrowserFrame,
-    FileTransferFrame, MAX_BULK_FRAME_BYTES, PortForwardFrame, RemoteFsEntry, RemoteFsEntryKind,
-    RemoteTerminalFrame, decode_bulk_frame, encode_bulk_frame, try_decode_bulk_frame,
+    FileTransferFrame, MAX_BULK_FRAME_BYTES, MAX_PERSISTENT_TERMINAL_SESSIONS, PortForwardFrame,
+    RemoteFsEntry, RemoteFsEntryKind, RemoteTerminalFrame, TerminalSessionInfo, decode_bulk_frame,
+    encode_bulk_frame, try_decode_bulk_frame,
 };
 pub use control::{
     AppCatalogEntryV2, AppIconPayload, AppLaunchStatus, AppWindowInputEvent, AppWindowPauseReason,
@@ -56,6 +57,5 @@ pub use hid::{
 pub use input::{KeyState, ModifierFlags, MouseButton, NormalizedCoord, ReliableInputEvent};
 pub use nndesk_domain::{
     AudioDeviceBrief, CursorCaptureMode, CursorFallbackReason, CursorMode, CursorPresentation,
-    LinkDiagReport, MAX_PERSISTENT_TERMINAL_SESSIONS, NatTopologyKind, PeerNetEnvSnapshot,
-    TerminalSessionInfo, VirtualDisplayMode,
+    LinkDiagReport, NatTopologyKind, PeerNetEnvSnapshot, VirtualDisplayMode,
 };

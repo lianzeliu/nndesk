@@ -235,45 +235,6 @@ impl RemoteSessionView {
         );
     }
 
-    /// 打开绑定当前会话的独立原生 GPUI 远程终端窗口（对应 `Ctrl+Alt+T` 与工具菜单）；
-    /// 成功打开新窗时释放钩子避免跨窗抢夺光标，能力不足或桥接失败时完整归还画布焦点与键鼠捕获态。
-    pub(crate) fn open_remote_terminal_window(
-        &mut self,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let decision = self.feature_capability(SessionFeature::RemoteTerminal);
-        if !decision.enabled {
-            if let Some(window) = window {
-                self.close_control_center_with_focus(window, cx);
-            } else {
-                self.close_control_center(cx);
-            }
-            self.show_error_banner(
-                decision
-                    .disabled_reason
-                    .unwrap_or_else(|| "远端被控主机暂未开启远程终端".to_owned()),
-                cx,
-            );
-            return;
-        }
-        match self.bridge.open_remote_terminal() {
-            Ok(()) => {
-                self.close_control_center(cx);
-                self.reset_os_input_hooks();
-                self.show_banner_note("已打开远程持久化终端窗口", cx);
-            }
-            Err(err) => {
-                if let Some(window) = window {
-                    self.close_control_center_with_focus(window, cx);
-                } else {
-                    self.close_control_center(cx);
-                }
-                self.show_error_banner(err, cx);
-            }
-        }
-    }
-
     /// 从控制中心外设菜单跳转打开主控台「设置 → 键盘」快捷键页；
     /// 成功跳转时释放钩子避免跨窗抢夺光标，桥接失败时恢复画布焦点与键鼠捕获态。
     pub(crate) fn open_shortcut_settings_from_menu(
@@ -533,9 +494,6 @@ impl RemoteSessionView {
             LocalShortcutAction::ToggleTelemetryHud => self.toggle_telemetry_hud(cx),
             LocalShortcutAction::SendCtrlAltDel => self.send_ctrl_alt_del(Some(window), cx),
             LocalShortcutAction::ToggleMiniWindow => self.toggle_mini_window_mode(window, cx),
-            LocalShortcutAction::OpenRemoteTerminal => {
-                self.open_remote_terminal_window(Some(window), cx)
-            }
             LocalShortcutAction::ToggleViewOnly => self.toggle_view_only_mode(Some(window), cx),
         }
     }

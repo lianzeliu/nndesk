@@ -19,30 +19,19 @@ pub const LOCAL_CAPTURE_KEY_CONTEXT: &str = "NndeskRemoteCaptured";
 pub const REMOTE_CANVAS_KEY_CONTEXT: &str = "NndeskRemoteCanvas";
 /// 捕获态同时匹配透传与本地快捷键，静态组合避免渲染时拼接字符串。
 pub const REMOTE_CANVAS_CAPTURED_KEY_CONTEXT: &str = "NndeskRemoteCanvas NndeskRemoteCaptured";
-/// 独立远程应用画布基础键盘上下文。
-pub const REMOTE_APP_KEY_CONTEXT: &str = "NndeskRemoteAppCanvas";
-/// 独立远程应用捕获态上下文（包含 `NndeskRemoteCaptured` 标记）。
-pub const REMOTE_APP_CAPTURED_KEY_CONTEXT: &str = "NndeskRemoteAppCanvas NndeskRemoteCaptured";
-/// 终端仅在正常输入时屏蔽 Root，让重命名和菜单保留本地行为。
-pub const REMOTE_TERMINAL_KEY_CONTEXT: &str = "NndeskRemoteTerminal";
-
-/// 两种远程输入上下文共用同一组 NoAction，使按键绕过 Root 动作并到达 on_key_down。
+/// 远程输入上下文使用同一组 NoAction，使按键绕过 Root 动作并到达 on_key_down。
 pub fn remote_passthrough_key_bindings() -> Vec<gpui_pre::KeyBinding> {
     use gpui_pre::{KeyBinding, NoAction};
     #[cfg(target_os = "macos")]
     let copy_key = "cmd-c";
     #[cfg(not(target_os = "macos"))]
     let copy_key = "ctrl-c";
-    [
-        REMOTE_CANVAS_KEY_CONTEXT,
-        REMOTE_TERMINAL_KEY_CONTEXT,
-        REMOTE_APP_KEY_CONTEXT,
-    ]
-    .into_iter()
-    .flat_map(|context| {
-        ["tab", "shift-tab", copy_key].map(|key| KeyBinding::new(key, NoAction, Some(context)))
-    })
-    .collect()
+    [REMOTE_CANVAS_KEY_CONTEXT]
+        .into_iter()
+        .flat_map(|context| {
+            ["tab", "shift-tab", copy_key].map(|key| KeyBinding::new(key, NoAction, Some(context)))
+        })
+        .collect()
 }
 
 /// 在 gpui-kit 初始化后注册，使远程上下文能覆盖已安装的 Root 默认绑定。
@@ -82,7 +71,6 @@ pub const fn format_shortcut_for_os(action: LocalShortcutAction, os: DeviceOs) -
         (DeviceOs::MacOs, LocalShortcutAction::ToggleTelemetryHud) => "⌃⌥H",
         (DeviceOs::MacOs, LocalShortcutAction::SendCtrlAltDel) => "⌃⌥⌫",
         (DeviceOs::MacOs, LocalShortcutAction::ToggleMiniWindow) => "⌃⌥U",
-        (DeviceOs::MacOs, LocalShortcutAction::OpenRemoteTerminal) => "⌃⌥T",
         (DeviceOs::MacOs, LocalShortcutAction::ToggleViewOnly) => "⌥⇧V",
         (DeviceOs::Linux, LocalShortcutAction::PrevDisplay) => "Ctrl+Alt+← / [",
         (DeviceOs::Linux, LocalShortcutAction::NextDisplay) => "Ctrl+Alt+→ / ]",
@@ -95,7 +83,6 @@ pub const fn format_shortcut_for_os(action: LocalShortcutAction, os: DeviceOs) -
         (_, LocalShortcutAction::ToggleTelemetryHud) => "Ctrl+Alt+H",
         (_, LocalShortcutAction::SendCtrlAltDel) => "Ctrl+Alt+End",
         (_, LocalShortcutAction::ToggleMiniWindow) => "Ctrl+Alt+U",
-        (_, LocalShortcutAction::OpenRemoteTerminal) => "Ctrl+Alt+T",
         (_, LocalShortcutAction::ToggleViewOnly) => "Alt+Shift+V",
     }
 }
@@ -106,14 +93,13 @@ pub const fn format_local_shortcut(action: LocalShortcutAction) -> &'static str 
 }
 
 /// 设置页同时展示全屏主键和备用键，便于与截图工具共用，紧凑的主快捷键标签独立保留。
-pub const fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'static str); 10] {
+pub const fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'static str); 9] {
     match os {
         DeviceOs::MacOs => [
             ("打开 / 关闭控制中心", "⌃⌥M"),
             ("锁定 / 解锁游戏鼠标", "⌃⌥↩"),
             ("切换上一个 / 下一个屏幕", "⌃⌥← / →"),
             ("紧凑小窗模式", "⌃⌥U"),
-            ("打开远程终端", "⌃⌥T"),
             ("只读观看模式", "⌥⇧V"),
             ("显示 / 隐藏性能监控浮窗", "⌃⌥H"),
             ("隐藏全屏顶部提示条", "⌃⌥G"),
@@ -125,7 +111,6 @@ pub const fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'
             ("锁定 / 解锁游戏鼠标", "Ctrl + Alt + Enter"),
             ("切换上一个 / 下一个屏幕", "Ctrl + Alt + ← / → 或 [ / ]"),
             ("紧凑小窗模式", "Ctrl + Alt + U"),
-            ("打开远程终端", "Ctrl + Alt + T"),
             ("只读观看模式", "Alt + Shift + V"),
             ("显示 / 隐藏性能监控浮窗", "Ctrl + Alt + H"),
             ("隐藏全屏顶部提示条", "Ctrl + Alt + G"),
@@ -137,7 +122,6 @@ pub const fn settings_shortcut_labels_for_os(os: DeviceOs) -> [(&'static str, &'
             ("锁定 / 解锁游戏鼠标", "Ctrl + Alt + Enter"),
             ("切换上一个 / 下一个屏幕", "Ctrl + Alt + ← / →"),
             ("紧凑小窗模式", "Ctrl + Alt + U"),
-            ("打开远程终端", "Ctrl + Alt + T"),
             ("只读观看模式", "Alt + Shift + V"),
             ("显示 / 隐藏性能监控浮窗", "Ctrl + Alt + H"),
             ("隐藏全屏顶部提示条", "Ctrl + Alt + G"),

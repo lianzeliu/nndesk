@@ -398,7 +398,7 @@ struct ViewerDisplayState {
     shape_cache: BTreeMap<u64, Arc<CursorBitmap>>,
 }
 
-/// 返回流Scope对应的查看方槽位与绑定代次；独立应用使用其唯一 `stream_slot`。
+/// 返回流 Scope 对应的查看方槽位与绑定代次（退役的独立应用 Scope 不再受理，见 `prepare_display`）。
 fn scope_identity(scope: &CursorStreamScope) -> (u16, u64) {
     match scope {
         CursorStreamScope::Display {
@@ -650,6 +650,10 @@ impl ViewerCursorCoordinator {
 
     /// 校验并准备流状态；低代次或相同代次的不同 Scope 一律拒绝。
     fn prepare_display(&mut self, scope: &CursorStreamScope) -> Option<&mut ViewerDisplayState> {
+        // 独立应用已删除：旧端发来的 AppWindow 光标流直接忽略，不占用显示器槽位。
+        if matches!(scope, CursorStreamScope::AppWindow { .. }) {
+            return None;
+        }
         let (display_id, generation) = scope_identity(scope);
         let replace = match self.displays.get(&display_id) {
             None => true,

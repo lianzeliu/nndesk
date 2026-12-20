@@ -1,4 +1,4 @@
-//! 设备聚合与网络标识值对象：涵盖 `EndpointIdentity`、WoL 魔术包、快速启动预设与设备簿不变量。
+//! 设备聚合与网络标识值对象：涵盖 `EndpointIdentity`、WoL 魔术包与设备簿不变量。
 //!
 //! @author kongweiguang
 
@@ -8,34 +8,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{
-    error::DomainError,
-    session::{AccessMode, StreamProfile},
-};
-
-/// 单台设备允许保存的最大快速启动预设数量，防止界面与存储无界膨胀。
-pub const MAX_QUICK_LAUNCH_PRESETS: usize = 16;
-
-/// 每台设备的每个启动模式独享额度，切换模式不挤占另一列表。
-pub const MAX_QUICK_LAUNCH_APPS: usize = 24;
-
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QuickAppLaunchMode {
-    #[default]
-    DesktopQuick,
-    StandaloneApp,
-}
-
-impl QuickAppLaunchMode {
-    /// 固定持久化拼写，避免重命名 Rust 枚举破坏旧设备簿。
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::DesktopQuick => "desktop_quick",
-            Self::StandaloneApp => "standalone_app",
-        }
-    }
-}
+use crate::{error::DomainError, session::StreamProfile};
 
 /// 设备簿条目的稳定主键。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
@@ -240,92 +213,8 @@ impl WakeOnLanConfig {
     }
 }
 
-/// 绑定特定画质档位、访问模式与目标显示器的快速启动预设。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct QuickLaunchPreset {
-    pub id: Uuid,
-    pub name: String,
-    pub description: String,
-    pub profile: StreamProfile,
-    pub preferred_display_id: Option<u16>,
-    pub access_mode: AccessMode,
-}
-
-impl QuickLaunchPreset {
-    /// 校验预设名称与内嵌串流配置均合法，防止把损坏预设写入设备簿。
-    pub fn validate(&self) -> Result<(), DomainError> {
-        let name = self.name.trim();
-        if name.is_empty() || name.chars().count() > 48 {
-            return Err(DomainError::invalid_argument(
-                "preset.name",
-                "预设名称长度必须在 1 到 48 个字符之间",
-            ));
-        }
-        self.profile.validate()
-    }
-}
-
-/// 绑定远端可执行程序路径的快速启动应用条目，供主控制台设备详情页一键进入桌面并拉起应用。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct QuickLaunchApp {
-    pub id: Uuid,
-    #[serde(default)]
-    pub launch_mode: QuickAppLaunchMode,
-    #[serde(default)]
-    pub app_id: Option<String>,
-    pub name: String,
-    pub executable_path: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
-    pub icon_key: Option<String>,
-}
-
-impl QuickLaunchApp {
-    /// 旧目录没有稳定标识，以路径补齐匹配；不能让两个空标识互相命中。
-    fn matches(&self, other: &Self) -> bool {
-        self.launch_mode == other.launch_mode
-            && (self.id == other.id
-                || self.app_id.is_some() && self.app_id == other.app_id
-                || self
-                    .executable_path
-                    .trim()
-                    .replace('/', "\\")
-                    .to_lowercase()
-                    == other
-                        .executable_path
-                        .trim()
-                        .replace('/', "\\")
-                        .to_lowercase())
-    }
-
-    /// 校验快速启动应用名称与可执行路径非空且长度受控，防止恶意超长参数污染设备簿。
-    pub fn validate(&self) -> Result<(), DomainError> {
-        let name = self.name.trim();
-        if name.is_empty() || name.chars().count() > 64 {
-            return Err(DomainError::invalid_argument(
-                "quick_app.name",
-                "应用名称长度必须在 1 到 64 个字符之间",
-            ));
-        }
-        let path = self.executable_path.trim();
-        if path.is_empty() || path.chars().count() > 512 {
-            return Err(DomainError::invalid_argument(
-                "quick_app.executable_path",
-                "应用路径长度必须在 1 到 512 个字符之间",
-            ));
-        }
-        if self.args.len() > 32 {
-            return Err(DomainError::invalid_argument(
-                "quick_app.args",
-                "启动参数数量不能超过 32 项",
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// 设备簿中的远端设备聚合根，负责维护名称、WoL 配置、快速启动应用与预设的一致性不变量。
+/// 设备簿中的远端设备聚合根，负责维护名称、WoL 配置与默认串流档位的一致性不变量。
+/// 旧设备簿 JSON 中的 `presets` / `quick_apps` / `last_app_tab` 字段靠 serde 默认忽略未知字段兼容解析。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Device {
     pub id: DeviceId,
@@ -341,11 +230,6 @@ pub struct Device {
     pub updated_at: DateTime<Utc>,
     pub wol: Option<WakeOnLanConfig>,
     pub default_profile: StreamProfile,
-    pub presets: Vec<QuickLaunchPreset>,
-    #[serde(default)]
-    pub quick_apps: Vec<QuickLaunchApp>,
-    #[serde(default)]
-    pub last_app_tab: QuickAppLaunchMode,
     pub notes: Option<String>,
     /// 经自定义 ID（alias）保存的对端标识；重连时重新向服务端解析，不依赖 endpoint 快照。
     /// 本账号同步设备为 `None`（或其自身 alias），侧栏据此与同步集划分「其他设备」分组。
@@ -376,9 +260,6 @@ impl Device {
             updated_at: now,
             wol: None,
             default_profile: StreamProfile::balanced(),
-            presets: Vec::new(),
-            quick_apps: Vec::new(),
-            last_app_tab: QuickAppLaunchMode::default(),
             notes: None,
             custom_alias: None,
         })
@@ -419,130 +300,6 @@ impl Device {
         self.wol = wol;
         self.updated_at = now;
         Ok(())
-    }
-
-    /// 新增或按 ID 覆盖快速启动预设，同时限制单设备预设总数避免界面溢出。
-    pub fn upsert_preset(
-        &mut self,
-        mut preset: QuickLaunchPreset,
-        now: DateTime<Utc>,
-    ) -> Result<(), DomainError> {
-        preset.name = preset.name.trim().to_owned();
-        preset.validate()?;
-        if let Some(existing) = self.presets.iter_mut().find(|item| item.id == preset.id) {
-            *existing = preset;
-        } else {
-            if self.presets.len() >= MAX_QUICK_LAUNCH_PRESETS {
-                return Err(DomainError::RuleConflict {
-                    reason: format!("单台设备最多保留 {MAX_QUICK_LAUNCH_PRESETS} 个快速启动预设"),
-                });
-            }
-            self.presets.push(preset);
-        }
-        self.updated_at = now;
-        Ok(())
-    }
-
-    /// 按主键移除快速启动预设，返回是否确实移除了条目。
-    pub fn remove_preset(&mut self, preset_id: Uuid, now: DateTime<Utc>) -> bool {
-        let before = self.presets.len();
-        self.presets.retain(|item| item.id != preset_id);
-        let removed = self.presets.len() != before;
-        if removed {
-            self.updated_at = now;
-        }
-        removed
-    }
-
-    /// 保留列表内的相对次序，不向调用者暴露可绕过容量约束的可变引用。
-    pub fn quick_apps_for_mode(
-        &self,
-        mode: QuickAppLaunchMode,
-    ) -> impl Iterator<Item = &QuickLaunchApp> {
-        self.quick_apps
-            .iter()
-            .filter(move |item| item.launch_mode == mode)
-    }
-
-    /// 只接受完整排列，拒绝过期拖动覆盖期间新增的条目，且不移动另一模式的槽位。
-    pub fn reorder_quick_apps_for_mode(
-        &mut self,
-        mode: QuickAppLaunchMode,
-        ordered_ids: &[Uuid],
-        now: DateTime<Utc>,
-    ) -> Result<(), DomainError> {
-        let mut remaining: std::collections::HashMap<_, _> = self
-            .quick_apps_for_mode(mode)
-            .map(|item| (item.id, item.clone()))
-            .collect();
-        let sorted: Option<Vec<_>> = ordered_ids.iter().map(|id| remaining.remove(id)).collect();
-        let Some(sorted) = sorted.filter(|_| remaining.is_empty()) else {
-            return Err(DomainError::RuleConflict {
-                reason: "应用列表已变化或排序包含重复项".to_owned(),
-            });
-        };
-        for (slot, item) in self
-            .quick_apps
-            .iter_mut()
-            .filter(|item| item.launch_mode == mode)
-            .zip(sorted)
-        {
-            *slot = item;
-        }
-        self.updated_at = now;
-        Ok(())
-    }
-
-    /// 同模式按行号、稳定标识或路径匹配并保留原行号；跨模式共享软件但不共享行号。
-    pub fn upsert_quick_app(
-        &mut self,
-        mut app: QuickLaunchApp,
-        now: DateTime<Utc>,
-    ) -> Result<Uuid, DomainError> {
-        app.name = app.name.trim().to_owned();
-        app.executable_path = app.executable_path.trim().to_owned();
-        app.app_id = app
-            .app_id
-            .map(|id| id.trim().to_lowercase())
-            .filter(|id| !id.is_empty());
-        app.validate()?;
-        let mut matches = self.quick_apps.iter_mut().filter(|item| item.matches(&app));
-        let existing = matches.next();
-        if matches.next().is_some() {
-            return Err(DomainError::RuleConflict {
-                reason: "应用标识与路径命中了不同条目".to_owned(),
-            });
-        }
-        let row_id;
-        if let Some(existing) = existing {
-            row_id = existing.id;
-            app.id = row_id;
-            *existing = app;
-        } else {
-            if self.quick_apps_for_mode(app.launch_mode).count() >= MAX_QUICK_LAUNCH_APPS {
-                return Err(DomainError::RuleConflict {
-                    reason: format!("每个模式最多保留 {MAX_QUICK_LAUNCH_APPS} 个快速启动应用"),
-                });
-            }
-            if self.quick_apps.iter().any(|item| item.id == app.id) {
-                app.id = Uuid::new_v4();
-            }
-            row_id = app.id;
-            self.quick_apps.push(app);
-        }
-        self.updated_at = now;
-        Ok(row_id)
-    }
-
-    /// 用全局唯一行号删除，避免按共享的软件标识误删另一模式的条目。
-    pub fn remove_quick_app(&mut self, app_id: Uuid, now: DateTime<Utc>) -> bool {
-        let before = self.quick_apps.len();
-        self.quick_apps.retain(|item| item.id != app_id);
-        let removed = self.quick_apps.len() != before;
-        if removed {
-            self.updated_at = now;
-        }
-        removed
     }
 
     /// 标记设备在线并记录最近活跃时间与局域网直连地址列表。

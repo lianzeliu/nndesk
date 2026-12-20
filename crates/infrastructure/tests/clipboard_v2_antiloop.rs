@@ -364,7 +364,7 @@ fn clipboard_payload_budget_leaves_control_frame_margin() {
     );
 }
 
-/// 两个消费者（Desktop / RemoteApp）各自持有文件游标时都必须看到同一次 Explorer 复制。
+/// 两个桌面会话消费者各自持有文件游标时都必须看到同一次 Explorer 复制。
 #[test]
 fn per_consumer_file_cursor_does_not_steal_offers() -> TestResult {
     let backend = Arc::new(MemoryClipboardBackend::new());

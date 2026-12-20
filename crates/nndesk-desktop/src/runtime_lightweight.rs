@@ -7,15 +7,13 @@
 
 use std::{
     sync::{Arc, atomic::Ordering},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use nndesk_application::{
-    AppError, AuthMethod, ControlMessage, InstalledAppDescriptor, ShutdownDeadline,
-    ViewerConnectRequest,
+    AppError, AuthMethod, ControlMessage, ShutdownDeadline, ViewerConnectRequest,
     ports::{
         storage::DeviceRepository,
-        system::RemoteAppCatalogEntry,
         transport::{PeerAddress, PeerTransport, TransportEndpoint},
     },
     viewer::handshake::{execute_viewer_auth, execute_viewer_stream_negotiation},
@@ -70,14 +68,6 @@ impl DesktopRuntime {
             return;
         }
         if self
-            .active_terminal_devices
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(&device_id)
-        {
-            return;
-        }
-        if self
             .active_transfer_devices
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -91,10 +81,7 @@ impl DesktopRuntime {
         {
             return;
         }
-        self.app_resources.with_idle_device(device_id, || {
-            self.force_evict_file_transport_for_device(device_id);
-            true
-        });
+        self.force_evict_file_transport_for_device(device_id);
     }
 
     /// 兼容入口：委托调用 `reclaim_idle_file_transport` 执行多消费者感知的空闲轻量连接回收。
@@ -133,158 +120,6 @@ impl DesktopRuntime {
         count
     }
 
-    /// 零阻塞读取指定设备在轻量 Plane 0+3 缓存连接中已获取的远端已安装应用列表。
-    pub fn cached_lightweight_installed_apps(
-        &self,
-        device_id: DeviceId,
-    ) -> Vec<InstalledAppDescriptor> {
-        self.cached_lightweight_apps_v2(device_id)
-            .into_iter()
-            .map(Into::into)
-            .collect()
-    }
-
-    /// 读取当前轻量连接的完整快照，断线后不复用已取消代次。
-    pub fn cached_lightweight_apps_v2(&self, device_id: DeviceId) -> Vec<RemoteAppCatalogEntry> {
-        let guard = self
-            .file_transports
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        guard
-            .values()
-            .find(|entry| entry.device_id == device_id && !entry.cancel.is_cancelled())
-            .map(|entry| entry.catalog.cached())
-            .unwrap_or_default()
-    }
-
-    /// 未开启远程桌面窗口时通过免视频轻量 Plane 0+3 会话查询目标设备已安装应用列表。
-    pub async fn query_installed_apps_via_lightweight(
-        self: &Arc<Self>,
-        device_id: DeviceId,
-    ) -> Result<Vec<InstalledAppDescriptor>, String> {
-        Ok(self
-            .query_apps_v2(device_id)
-            .await?
-            .into_iter()
-            .map(Into::into)
-            .collect())
-    }
-
-    /// 按实际返回的连接选择接收泵，不能因存在非活跃会话而把轻量响应送错等待队列。
-    pub async fn query_apps_v2(
-        self: &Arc<Self>,
-        device_id: DeviceId,
-    ) -> Result<Vec<RemoteAppCatalogEntry>, String> {
-        let _guard = self.app_resources.for_device(device_id).await;
-        self.with_catalog(device_id, |catalog, transport| {
-            Box::pin(async move { catalog.query(transport.as_ref()).await })
-        })
-        .await
-    }
-
-    /// 复用设备连接与目录锁，使单应用目录请求不会与其他应用查询相互回收。
-    pub async fn query_standalone_apps(
-        self: &Arc<Self>,
-        device_id: DeviceId,
-    ) -> Result<Vec<RemoteAppCatalogEntry>, String> {
-        let _guard = self.app_resources.for_device(device_id).await;
-        self.with_catalog(device_id, |catalog, transport| {
-            Box::pin(async move { catalog.query_standalone(transport.as_ref()).await })
-        })
-        .await
-    }
-
-    /// 缓存命中不拨号；一次建链服务所有缺失图标批次。
-    pub async fn query_app_icons(
-        self: &Arc<Self>,
-        device_id: DeviceId,
-        paths: Vec<String>,
-    ) -> Result<crate::app_catalog::Icons, String> {
-        let mut cache = self.app_resources.for_device(device_id).await;
-        crate::app_catalog::cached_icons(&mut cache, paths, |missing| async move {
-            self.with_catalog(device_id, move |catalog, transport| {
-                Box::pin(async move {
-                    catalog
-                        .request_icons(missing, |request| {
-                            let transport = transport.clone();
-                            async move { transport.send_control(&request).await }
-                        })
-                        .await
-                })
-            })
-            .await
-        })
-        .await
-    }
-
-    /// 把请求绑定到实际接收泵，确保两类查询在失败时也回收空闲轻量连接。
-    async fn with_catalog<Output>(
-        self: &Arc<Self>,
-        device_id: DeviceId,
-        query: impl for<'request> FnOnce(
-            &'request crate::app_catalog::AppCatalog,
-            Arc<dyn PeerTransport>,
-        ) -> std::pin::Pin<
-            Box<dyn Future<Output = Result<Output, String>> + Send + 'request>,
-        >,
-    ) -> Result<Output, String> {
-        let _lease = self.app_resource_lease(device_id);
-        let (endpoint_id, transport, lightweight) = self
-            .get_or_connect_file_transport(device_id)
-            .await
-            .map_err(|err| format!("无法连接远端应用目录：{err}"))?;
-        if !lightweight {
-            let session = self
-                .find_viewer_session_for_effective_device(device_id)
-                .into_iter()
-                .chain(self.active_sessions_for_device(device_id, endpoint_id.as_str()))
-                .find(|session| {
-                    session
-                        .active_transport()
-                        .is_some_and(|active| Arc::ptr_eq(&active, &transport))
-                })
-                .ok_or_else(|| "桌面会话已断开".to_owned())?;
-            session.catalog.capabilities.send_replace(
-                session
-                    .orchestrator
-                    .remote_capabilities_ext()
-                    .map(|info| info.feature_bits),
-            );
-            return query(&session.catalog, transport).await;
-        }
-
-        async {
-            let catalog = {
-                let guard = self
-                    .file_transports
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                let entry = guard
-                    .get(&endpoint_id)
-                    .filter(|entry| {
-                        !entry.cancel.is_cancelled() && Arc::ptr_eq(&entry.transport, &transport)
-                    })
-                    .ok_or_else(|| "轻量会话连接已断开，请重试或手动填写应用路径".to_owned())?;
-                Arc::clone(&entry.catalog)
-            };
-            query(&catalog, transport).await
-        }
-        .await
-    }
-
-    /// 查询取消时仍归还借用并尝试空闲回收，不让异常路径遗留轻量连接。
-    pub(crate) fn app_resource_lease(
-        self: &Arc<Self>,
-        device_id: DeviceId,
-    ) -> crate::app_catalog::AppResourceLease {
-        let runtime = Arc::downgrade(self);
-        self.app_resources.lease(device_id, move || {
-            if let Some(runtime) = runtime.upgrade() {
-                runtime.reclaim_idle_file_transport(device_id);
-            }
-        })
-    }
-
     /// 获取目标设备（或一次性协助会话）的 Plane 3 传输句柄：
     /// 1. **会话优先**：若存在匹配 `effective_device_id` / `device_id` 的活跃 `LiveViewerSession`，直接复用其 `SessionMultiplexer`；
     /// 2. **缓存复用**：若已有存活的免视频轻量 Plane 0+3 连接则直接返回；
@@ -293,7 +128,7 @@ impl DesktopRuntime {
         self: &Arc<Self>,
         device_id: DeviceId,
     ) -> Result<(EndpointIdentity, Arc<dyn PeerTransport>, bool), String> {
-        let _connection_guard = self.app_resources.connect_device(device_id).await;
+        let _connection_guard = lightweight_connect_guard(device_id).await;
         if let Some(session) = self.find_viewer_session_for_effective_device(device_id)
             && let Some(transport) = session.active_transport()
         {
@@ -391,11 +226,10 @@ impl DesktopRuntime {
                     "对端仅授予观看权限，无法开启文件传输、端口映射或远程终端".to_owned(),
                 ));
             }
+            // 轻量工具会话不广告任何扩展能力（应用目录已删除）。
             transport
                 .send_control(&ControlMessage::PeerCapabilitiesExt {
-                    feature_bits: nndesk_application::FEAT_APPS_CATALOG_V2
-                        | nndesk_protocol::FEAT_APP_ICONS
-                        | nndesk_protocol::FEAT_STANDALONE_APP_CATALOG,
+                    feature_bits: 0,
                     hw_encode: false,
                     capture_backend: String::new(),
                 })
@@ -429,11 +263,6 @@ impl DesktopRuntime {
         );
 
         let cancel = CancellationToken::new();
-        let catalog = Arc::new(crate::app_catalog::AppCatalog::new(
-            bootstrap
-                .remote_capabilities_ext
-                .map(|info| info.feature_bits),
-        ));
         let my_generation = self
             .file_transport_generation
             .fetch_add(1, Ordering::AcqRel);
@@ -448,7 +277,6 @@ impl DesktopRuntime {
                     device_id,
                     transport: Arc::clone(&transport),
                     cancel: cancel.clone(),
-                    catalog: Arc::clone(&catalog),
                 },
             );
         if let Some(old) = previous {
@@ -476,13 +304,6 @@ impl DesktopRuntime {
                         }
                     }
                     res = drain_transport.recv_control() => match res {
-                        Ok(Some(ControlMessage::InstalledAppsList { apps })) => catalog.publish(apps),
-                        Ok(Some(ControlMessage::AppsCatalogV2 { apps })) => catalog.publish(apps),
-                        Ok(Some(ControlMessage::StandaloneApps { request_id, apps, error })) => catalog.publish_standalone(request_id, apps, error),
-                        Ok(Some(ControlMessage::AppIconsResponse { icons })) => catalog.publish_icons(icons),
-                        Ok(Some(ControlMessage::PeerCapabilitiesExt { feature_bits, .. })) => {
-                            catalog.capabilities.send_replace(Some(feature_bits));
-                        }
                         Ok(Some(ControlMessage::HostInfo {
                             host_os,
                             host_name,
@@ -524,4 +345,20 @@ impl DesktopRuntime {
 
         Ok((endpoint_id, transport, true))
     }
+}
+
+/// 按设备串行化轻量会话建链，避免并发消费者重复拨号互相顶替缓存连接。
+async fn lightweight_connect_guard(device_id: DeviceId) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::collections::HashMap;
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<HashMap<DeviceId, Arc<tokio::sync::Mutex<()>>>>,
+    > = std::sync::OnceLock::new();
+    let lock = {
+        let mut guard = LOCKS
+            .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        Arc::clone(guard.entry(device_id).or_default())
+    };
+    lock.lock_owned().await
 }

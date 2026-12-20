@@ -1,13 +1,12 @@
-//! 远程画布和终端的按键分发与编码回归。
+//! 远程画布的按键分发回归。
 //!
 //! @author kongweiguang
 
 use nndesk_application::{KeyState, ModifierFlags, ReliableInputEvent};
 use nndesk_domain::AccessMode;
 use nndesk_ui::{
-    InputBridge, KeyDispatchOutcome, LOCAL_CAPTURE_KEY_CONTEXT, REMOTE_APP_CAPTURED_KEY_CONTEXT,
-    REMOTE_APP_KEY_CONTEXT, REMOTE_CANVAS_CAPTURED_KEY_CONTEXT, REMOTE_CANVAS_KEY_CONTEXT,
-    REMOTE_TERMINAL_KEY_CONTEXT, encode_terminal_keystroke,
+    InputBridge, KeyDispatchOutcome, LOCAL_CAPTURE_KEY_CONTEXT, REMOTE_CANVAS_CAPTURED_KEY_CONTEXT,
+    REMOTE_CANVAS_KEY_CONTEXT,
     gpui_kit::{Keystroke, Modifiers},
     gpui_pre::{KeyBinding, KeyContext, Keymap},
     remote_passthrough_key_bindings,
@@ -38,11 +37,6 @@ fn remote_contexts_suppress_root_navigation_and_copy() {
     );
     let canvas_captured_ctx = KeyContext::parse(REMOTE_CANVAS_CAPTURED_KEY_CONTEXT)
         .expect("parse captured canvas context");
-    let terminal_ctx =
-        KeyContext::parse(REMOTE_TERMINAL_KEY_CONTEXT).expect("parse terminal context");
-    let app_ctx = KeyContext::parse(REMOTE_APP_KEY_CONTEXT).expect("parse app context");
-    let app_captured_ctx =
-        KeyContext::parse(REMOTE_APP_CAPTURED_KEY_CONTEXT).expect("parse captured app context");
 
     for key in ["tab", "shift-tab", copy_key] {
         let input = [Keystroke::parse(key).expect("parse keystroke")];
@@ -54,42 +48,13 @@ fn remote_contexts_suppress_root_navigation_and_copy() {
             1,
             "Root 应保留 {key}"
         );
-        for remote in [
-            &canvas_ctx,
-            &canvas_captured_ctx,
-            &terminal_ctx,
-            &app_ctx,
-            &app_captured_ctx,
-        ] {
+        for remote in [&canvas_ctx, &canvas_captured_ctx] {
             let stack = [root_ctx.clone(), remote.clone()];
             assert!(
                 keymap.bindings_for_input(&input, &stack).0.is_empty(),
                 "{remote:?} 应压制 {key}"
             );
         }
-    }
-}
-
-/// 保留终端补全和中断字节，避免平台快捷键中的字符键和特殊键泄漏到 PTY。
-#[test]
-fn terminal_passthrough_encodes_navigation_and_interrupt() {
-    for (key, expected) in [
-        ("tab", Some(b"\t".as_slice())),
-        ("shift-tab", Some(b"\x1b[Z".as_slice())),
-        ("ctrl-c", Some([0x03].as_slice())),
-        ("cmd-c", None),
-        ("cmd-tab", None),
-        ("cmd-enter", None),
-        ("cmd-backspace", None),
-        ("cmd-left", None),
-        ("cmd-space", None),
-    ] {
-        let stroke = Keystroke::parse(key).expect("parse keystroke");
-        assert_eq!(
-            encode_terminal_keystroke(&stroke).as_deref(),
-            expected,
-            "{key}"
-        );
     }
 }
 

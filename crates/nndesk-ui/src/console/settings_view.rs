@@ -100,7 +100,6 @@ pub fn render(
         SettingsTab::Drivers => settings_drivers::render_drivers_tab(view, theme, cx),
         SettingsTab::About => settings_about::render_about_tab(view, theme, cx),
     };
-    let has_actionable_update = view.update_status.has_actionable_update();
 
     div()
         .id("console-pane-settings")
@@ -134,21 +133,15 @@ pub fn render(
                         )
                         .child(render_save_status_banner(view, theme)),
                 )
-                .child(render_tabs_bar(
-                    effective_tab,
-                    has_actionable_update,
-                    theme,
-                    cx,
-                )),
+                .child(render_tabs_bar(effective_tab, theme, cx)),
         )
         .child(tab_body)
         .into_any_element()
 }
 
-/// 渲染顶部紧凑下划线分页栏：`常规` | `安全` | `键盘` | `网络` | `驱动` | `关于`；有可用更新时在「关于」旁显示强调色提示圆点。
+/// 渲染顶部紧凑下划线分页栏：`常规` | `安全` | `键盘` | `网络` | `驱动` | `关于`。
 fn render_tabs_bar(
     active: SettingsTab,
-    has_actionable_update: bool,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
@@ -162,7 +155,6 @@ fn render_tabs_bar(
 
     for &(tab, id, label) in SettingsTab::visible_tabs() {
         let is_active = tab == active;
-        let show_dot = tab == SettingsTab::About && has_actionable_update;
         bar = bar.child(
             div()
                 .id(id)
@@ -188,9 +180,6 @@ fn render_tabs_bar(
                         view.hardware_codec_status = view.bridge.hardware_codec_status();
                     } else if tab == SettingsTab::Security {
                         view.sync_security_tab_snapshot();
-                    } else if tab == SettingsTab::About {
-                        view.update_status = view.bridge.update_status();
-                        view.update_panel.dismiss(&view.update_status);
                     } else if tab == SettingsTab::Drivers {
                         settings_drivers_actions::trigger_silent_refresh_peripheral_drivers(
                             view, window, cx,
@@ -199,9 +188,6 @@ fn render_tabs_bar(
                     cx.notify();
                 }))
                 .child(label)
-                .when(show_dot, |el| {
-                    el.child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(theme.accent))
-                })
                 .when(is_active, |el| {
                     el.child(
                         div()

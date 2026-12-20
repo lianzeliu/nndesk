@@ -471,7 +471,7 @@ fn legacy_backend_inference_and_connection_reset_prevent_ghost_state() {
     viewer.clear_display(0);
 }
 
-/// 低绑定代次与同代次不同 Scope 都被拒绝，较高代次重绑则从空白 epoch 重新开始。
+/// 低绑定代次与同代次不同 Scope 都被拒绝；退役的独立应用 Scope 一律忽略。
 #[test]
 fn stream_binding_generation_rejects_stale_and_cross_scope_updates() {
     let mut viewer = ViewerCursorCoordinator::new();
@@ -519,10 +519,10 @@ fn stream_binding_generation_rejects_stale_and_cross_scope_updates() {
         stream_slot: 0,
         generation: 2,
     };
-    assert!(viewer.on_presentation_update(rebound, 0));
+    assert!(!viewer.on_presentation_update(rebound, 0));
     assert_eq!(
         viewer.effective_capture_mode(0),
-        CursorCaptureMode::Excluded
+        CursorCaptureMode::Separate
     );
 }
 

@@ -4,7 +4,6 @@
 //! - `--run-console`：前台调试与 Linux systemd 服务运行模式；
 //! - `--run-service`：Windows SCM 服务控制分发模式；
 //! - `--worker`：由 Session 0 服务派生在活跃控制台会话中的交互式采集/输入子进程模式；
-//! - `--terminal-helper`：仅在真实非 `SYSTEM` 登录用户会话内常驻托管持久化 PTY 池的守护进程模式；
 //! - `--install-service` / `--uninstall-service`：Windows SCM 服务注册与卸载；
 //! - `--setup-vdd` / `--uninstall-vdd` / `--setup-steam-audio`：受控虚拟显示器与 Steam 虚拟声卡驱动运维。
 //!
@@ -13,8 +12,6 @@
 use std::path::PathBuf;
 
 use nndesk_infrastructure::NNDESK_SERVICE_NAME;
-
-use crate::terminal_security::is_non_system_interactive_user_sid;
 
 /// 无头被控端进程运行模式。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -27,12 +24,6 @@ pub enum HostRunMode {
     RunWorker {
         session_id: Option<u32>,
         desktop: Option<String>,
-    },
-    /// 登录用户会话持久化终端守护进程模式（跨 UAC/锁屏常驻，严禁在 SYSTEM 令牌下启动）。
-    RunTerminalHelper {
-        session_id: u32,
-        pipe_name: String,
-        user_sid: String,
     },
     /// 向 Windows SCM 注册自启动宿主服务。
     InstallService,
@@ -56,7 +47,6 @@ pub struct HostCliOptions {
     pub service_name: String,
     pub loopback_only: bool,
     pub disable_hw_codec: bool,
-    pub terminal_pipe: Option<String>,
 }
 
 impl Default for HostCliOptions {
@@ -67,7 +57,6 @@ impl Default for HostCliOptions {
             service_name: NNDESK_SERVICE_NAME.to_owned(),
             loopback_only: false,
             disable_hw_codec: false,
-            terminal_pipe: None,
         }
     }
 }
@@ -78,7 +67,6 @@ enum PendingModeTag {
     RunConsole,
     RunService,
     RunWorker,
-    RunTerminalHelper,
     InstallService,
     UninstallService,
     SetupVdd,
@@ -86,7 +74,7 @@ enum PendingModeTag {
     SetupSteamAudio,
 }
 
-/// 解析命令行参数列表（不含 `argv[0]`），拒绝未知选项、重复互斥模式、SYSTEM SID 及非法会话编号。
+/// 解析命令行参数列表（不含 `argv[0]`），拒绝未知选项、重复互斥模式及非法会话编号。
 pub fn parse_cli_args<I, S>(args: I) -> Result<HostCliOptions, String>
 where
     I: IntoIterator<Item = S>,
@@ -99,8 +87,6 @@ where
     let mut disable_hw_codec = false;
     let mut session_id: Option<u32> = None;
     let mut worker_desktop: Option<String> = None;
-    let mut terminal_pipe: Option<String> = None;
-    let mut helper_user_sid: Option<String> = None;
     let mut driver_dir: Option<PathBuf> = None;
 
     let mut iter = args.into_iter().map(|s| s.as_ref().to_owned());
@@ -110,9 +96,6 @@ where
             "--run-console" => set_exclusive_tag(&mut mode_tag, PendingModeTag::RunConsole)?,
             "--run-service" => set_exclusive_tag(&mut mode_tag, PendingModeTag::RunService)?,
             "--worker" => set_exclusive_tag(&mut mode_tag, PendingModeTag::RunWorker)?,
-            "--terminal-helper" => {
-                set_exclusive_tag(&mut mode_tag, PendingModeTag::RunTerminalHelper)?;
-            }
             "--install-service" => {
                 set_exclusive_tag(&mut mode_tag, PendingModeTag::InstallService)?;
             }
@@ -178,26 +161,6 @@ where
                 }
                 worker_desktop = Some(raw);
             }
-            "--terminal-pipe" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| "参数 `--terminal-pipe` 缺少命名管道路径".to_owned())?;
-                if raw.trim().is_empty() {
-                    return Err("参数 `--terminal-pipe` 不能为空".to_owned());
-                }
-                terminal_pipe = Some(raw);
-            }
-            "--user-sid" => {
-                let raw = iter
-                    .next()
-                    .ok_or_else(|| "参数 `--user-sid` 缺少交互登录用户 SID".to_owned())?;
-                if !is_non_system_interactive_user_sid(&raw) {
-                    return Err(format!(
-                        "拒绝非法的或特权系统 `--user-sid`（严禁 SYSTEM 提权）：{raw}"
-                    ));
-                }
-                helper_user_sid = Some(raw);
-            }
             other => {
                 return Err(format!("未知命令行参数：{other}（使用 `--help` 查看用法）"));
             }
@@ -210,42 +173,13 @@ where
     }
 
     let resolved_mode = match selected_tag {
-        PendingModeTag::RunWorker => {
-            if helper_user_sid.is_some() {
-                return Err("`--user-sid` 仅可配合 `--terminal-helper` 使用".to_owned());
-            }
-            HostRunMode::RunWorker {
-                session_id,
-                desktop: worker_desktop,
-            }
-        }
-        PendingModeTag::RunTerminalHelper => {
-            if worker_desktop.is_some() {
-                return Err("`--desktop` 仅可配合 `--worker` 使用".to_owned());
-            }
-            let sid = session_id
-                .ok_or_else(|| "`--terminal-helper` 必须同时指定 `--session-id`".to_owned())?;
-            let pipe = terminal_pipe
-                .take()
-                .ok_or_else(|| "`--terminal-helper` 必须同时指定 `--terminal-pipe`".to_owned())?;
-            let user_sid = helper_user_sid.ok_or_else(|| {
-                "`--terminal-helper` 必须同时指定非 SYSTEM `--user-sid`".to_owned()
-            })?;
-            HostRunMode::RunTerminalHelper {
-                session_id: sid,
-                pipe_name: pipe,
-                user_sid,
-            }
-        }
+        PendingModeTag::RunWorker => HostRunMode::RunWorker {
+            session_id,
+            desktop: worker_desktop,
+        },
         other => {
-            if session_id.is_some()
-                || worker_desktop.is_some()
-                || helper_user_sid.is_some()
-                || terminal_pipe.is_some()
-            {
-                return Err(
-                    "`--session-id`、`--desktop`、`--terminal-pipe` 与 `--user-sid` 仅可配合 `--worker` 或 `--terminal-helper` 使用".to_owned(),
-                );
+            if session_id.is_some() || worker_desktop.is_some() {
+                return Err("`--session-id` 与 `--desktop` 仅可配合 `--worker` 使用".to_owned());
             }
             match other {
                 PendingModeTag::ShowHelp => HostRunMode::ShowHelp,
@@ -256,7 +190,7 @@ where
                 PendingModeTag::SetupVdd => HostRunMode::SetupVdd { driver_dir },
                 PendingModeTag::UninstallVdd => HostRunMode::UninstallVdd,
                 PendingModeTag::SetupSteamAudio => HostRunMode::SetupSteamAudio,
-                PendingModeTag::RunWorker | PendingModeTag::RunTerminalHelper => unreachable!(),
+                PendingModeTag::RunWorker => unreachable!(),
             }
         }
     };
@@ -267,7 +201,6 @@ where
         service_name,
         loopback_only,
         disable_hw_codec,
-        terminal_pipe,
     })
 }
 
@@ -277,8 +210,7 @@ pub fn format_usage() -> &'static str {
 用法：\n\
   nndesk-host --run-console [--config-root <DIR>] [--loopback-only] [--disable-hw-codec]\n\
   nndesk-host --run-service [--service-name <NAME>] [--config-root <DIR>] [--disable-hw-codec]\n\
-  nndesk-host --worker [--session-id <ID>] [--desktop <NAME>] [--terminal-pipe <PIPE>] [--config-root <DIR>] [--disable-hw-codec]\n\
-  nndesk-host --terminal-helper --session-id <ID> --terminal-pipe <PIPE> --user-sid <SID> [--config-root <DIR>]\n\
+  nndesk-host --worker [--session-id <ID>] [--desktop <NAME>] [--config-root <DIR>] [--disable-hw-codec]\n\
   nndesk-host --install-service [--service-name <NAME>] [--config-root <DIR>]\n\
   nndesk-host --uninstall-service [--service-name <NAME>]\n\
   nndesk-host --setup-vdd [--driver-dir <DIR>]\n\

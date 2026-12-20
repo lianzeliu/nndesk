@@ -1,53 +1,20 @@
-//! 防窥保护幕视觉素材解码、封面裁剪、SDF 抗锯齿光栅、原生文本测量与 DPI 自适应布局回归测试。
+//! 防窥保护幕品牌图标解码、纯黑背景、SDF 抗锯齿光栅、原生文本测量与 DPI 自适应布局回归测试。
 //!
 //! @author kongweiguang
 
-use std::{
-    error::Error,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::error::Error;
 
-use nndesk_domain::PrivacyScreenMode;
 use nndesk_infrastructure::{
-    BRAND_ICON_PNG, CURTAIN_ARTWORK_PNG, CURTAIN_FALLBACK_BG_RGB, OverlayRect,
-    compute_cover_crop_rect, compute_overlay_layout, compute_overlay_layout_with_measured,
-    decode_brand_icon_bgra_from_bytes, decode_curtain_artwork_bgra_from_bytes,
-    decode_default_curtain_artwork_bgra, fallback_measured_text, load_curtain_artwork_for_mode,
-    rasterize_aa_rounded_rect_bgra, rasterize_radial_glow_bgra,
+    BRAND_ICON_PNG, CURTAIN_FALLBACK_BG_RGB, OverlayRect, compute_overlay_layout,
+    compute_overlay_layout_with_measured, decode_brand_icon_bgra_from_bytes,
+    fallback_measured_text, rasterize_aa_rounded_rect_bgra, rasterize_radial_glow_bgra,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-/// 内嵌壁纸必须为不透明 16:9 BGRA 位图，品牌图标需成功解码为预乘 BGRA。
+/// 品牌图标需成功解码为预乘 BGRA，黑幕背景必须为纯黑。
 #[test]
-fn embedded_privacy_artwork_and_brand_icon_decode_cleanly() -> TestResult {
-    let artwork = decode_default_curtain_artwork_bgra()?;
-    assert!(artwork.width >= 640 && artwork.height >= 360);
-    assert_eq!(
-        u64::from(artwork.width) * 9,
-        u64::from(artwork.height) * 16,
-        "内嵌壁纸必须保持 16:9 比例，实际 {}x{}",
-        artwork.width,
-        artwork.height
-    );
-    assert_eq!(
-        artwork.bgra.len(),
-        artwork.width as usize * artwork.height as usize * 4
-    );
-    assert!(
-        artwork
-            .bgra
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|px| px[3] == 0xFF),
-        "壁纸必须是完全不透明位图"
-    );
-    assert!(
-        CURTAIN_ARTWORK_PNG.starts_with(&[0x89, b'P', b'N', b'G']),
-        "内嵌壁纸必须是合法 PNG 字节流"
-    );
-
+fn embedded_brand_icon_decodes_cleanly_and_background_is_pure_black() -> TestResult {
     let brand = decode_brand_icon_bgra_from_bytes(BRAND_ICON_PNG)?;
     assert_eq!((brand.width, brand.height), (256, 256));
     assert_eq!(brand.bgra.len(), 256 * 256 * 4);
@@ -63,59 +30,7 @@ fn embedded_privacy_artwork_and_brand_icon_decode_cleanly() -> TestResult {
         );
     }
     assert!(has_translucent, "品牌图标圆角/阴影必须保留透明通道");
-    assert_eq!(CURTAIN_FALLBACK_BG_RGB, (0x06, 0x0D, 0x1B));
-    Ok(())
-}
-
-/// 覆盖 16:9 / 16:10 / 21:9 / 32:9 / 4:3 / 9:16 竖屏的居中 aspect-fill 裁剪与零尺寸保护。
-#[test]
-fn cover_crop_rect_covers_all_aspect_ratios_without_stretch_or_letterbox() -> TestResult {
-    let src_w = 1344u32;
-    let src_h = 756u32;
-
-    let same = compute_cover_crop_rect(src_w, src_h, 1920, 1080).ok_or("16:9 应返回裁剪")?;
-    assert_eq!((same.x, same.y, same.width, same.height), (0, 0, 1344, 756));
-
-    let wide_16_10 = compute_cover_crop_rect(src_w, src_h, 1920, 1200).ok_or("16:10 应返回裁剪")?;
-    assert_eq!(wide_16_10.height, 756);
-    assert!(wide_16_10.width < 1344);
-    assert_eq!(wide_16_10.x, (1344 - wide_16_10.width) / 2);
-    assert_eq!(wide_16_10.y, 0);
-
-    for (dst_w, dst_h) in [(3440, 1440), (3840, 1080)] {
-        let ultra =
-            compute_cover_crop_rect(src_w, src_h, dst_w, dst_h).ok_or("超宽屏应返回裁剪")?;
-        assert_eq!(ultra.width, 1344);
-        assert!(ultra.height < 756);
-        assert_eq!(ultra.x, 0);
-        assert_eq!(ultra.y, (756 - ultra.height) / 2);
-    }
-
-    let standard_4_3 = compute_cover_crop_rect(src_w, src_h, 1024, 768).ok_or("4:3 应返回裁剪")?;
-    assert_eq!(standard_4_3.height, 756);
-    assert_eq!(standard_4_3.width, 1008);
-    assert_eq!(standard_4_3.x, 168);
-    assert_eq!(standard_4_3.y, 0);
-
-    let portrait =
-        compute_cover_crop_rect(src_w, src_h, 1080, 1920).ok_or("9:16 竖屏应返回裁剪")?;
-    assert_eq!(portrait.height, 756);
-    assert!(portrait.width < 1344);
-    assert_eq!(portrait.x, (1344 - portrait.width) / 2);
-    assert_eq!(portrait.y, 0);
-
-    for (sw, sh, dw, dh) in [
-        (0, 756, 1920, 1080),
-        (1344, 0, 1920, 1080),
-        (1344, 756, 0, 1080),
-        (1344, 756, 1920, 0),
-    ] {
-        assert_eq!(
-            compute_cover_crop_rect(sw, sh, dw, dh),
-            None,
-            "零尺寸输入必须安全返回 None：{sw}x{sh} -> {dw}x{dh}"
-        );
-    }
+    assert_eq!(CURTAIN_FALLBACK_BG_RGB, (0, 0, 0));
     Ok(())
 }
 
@@ -289,41 +204,14 @@ fn radial_glow_fades_to_zero_with_premultiplied_bgra() {
     assert_eq!(prev_alpha, 0, "边缘处辉光必须完全衰减为 0");
 }
 
-/// 损坏 PNG 字节必须返回可读错误以触发深海军蓝回退，绝不 panic。
+/// 损坏 PNG 字节必须返回可读错误以触发文字回退，绝不 panic。
 #[test]
 fn invalid_png_bytes_return_clean_error_for_fallback() {
-    let err = decode_curtain_artwork_bgra_from_bytes(b"not a png").expect_err("损坏壁纸应报错");
+    let err = decode_brand_icon_bgra_from_bytes(b"not a png").expect_err("损坏图标应报错");
     assert!(err.contains("PNG") || err.contains("解码"));
     let err = decode_brand_icon_bgra_from_bytes(&[0x89, b'P', b'N', b'G', 0, 1, 2])
         .expect_err("损坏图标应报错");
     assert!(err.contains("PNG") || err.contains("解码"));
-}
-
-/// `MonitorPowerOff` 与 `Off` 必须完全绕过壁纸解码器，仅黑幕模式触发一次解码。
-#[test]
-fn monitor_power_off_render_mode_bypasses_artwork_decode_completely() -> TestResult {
-    let calls = AtomicUsize::new(0);
-    let result = load_curtain_artwork_for_mode(PrivacyScreenMode::MonitorPowerOff, || {
-        calls.fetch_add(1, Ordering::SeqCst);
-        decode_default_curtain_artwork_bgra()
-    })?;
-    assert!(result.is_none());
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-
-    let result = load_curtain_artwork_for_mode(PrivacyScreenMode::Off, || {
-        calls.fetch_add(1, Ordering::SeqCst);
-        decode_default_curtain_artwork_bgra()
-    })?;
-    assert!(result.is_none());
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-
-    let result = load_curtain_artwork_for_mode(PrivacyScreenMode::BlackoutCurtain, || {
-        calls.fetch_add(1, Ordering::SeqCst);
-        decode_default_curtain_artwork_bgra()
-    })?;
-    assert!(result.is_some());
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    Ok(())
 }
 
 /// Windows 原生 GDI 离屏渲染与 `GetTextExtentPoint32W` 零裁剪验证（可选导出 1920×1080 预览 PNG）。
@@ -336,6 +224,7 @@ fn native_gdi_curtain_render_and_measured_text_fit() -> TestResult {
         assert_eq!((frame.width, frame.height), (1920, 1080));
         assert_eq!(frame.bgra.len(), 1920 * 1080 * 4);
         let first = &frame.bgra[..3];
+        assert_eq!(first, [0, 0, 0], "黑幕背景必须为纯黑（{dpi} DPI）");
         assert!(
             frame
                 .bgra

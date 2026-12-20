@@ -745,7 +745,6 @@ fn open_security_settings_tab(
 ) {
     view.active_modal = None;
     view.pending_root_focus = !focus_password_input;
-    view.update_status = view.bridge.update_status();
     view.settings_tab = SettingsTab::Security;
     view.select_nav(ConsoleNav::Settings, cx);
     view.sync_security_tab_snapshot();

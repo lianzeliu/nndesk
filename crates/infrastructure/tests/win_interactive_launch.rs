@@ -1,4 +1,4 @@
-//! Windows 交互式登录用户进程启动器与 `.lnk` / 环境块 / 锁屏态纯逻辑回归测试。
+//! Windows 交互式登录用户进程启动器与环境块 / 锁屏态纯逻辑回归测试。
 //!
 //! @author kongweiguang
 
@@ -14,91 +14,12 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use nndesk_infrastructure::platform::win_user_process::InteractiveUserContext;
 use nndesk_infrastructure::platform::{
-    win_apps::{AppScanDirInputs, decide_app_scan_dirs, decide_user_local_appdata, lnk},
     win_session::{SessionLockState, parse_session_lock_state},
     win_user_process::{self, InteractiveTokenChoice},
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-/// 构造带 LinkInfo 与可选 StringData 的最小 MS-SHLLINK 字节流。
-fn build_lnk_with_string_data(
-    target: &str,
-    working_dir: Option<&str>,
-    arguments: Option<&str>,
-    unicode: bool,
-) -> Vec<u8> {
-    let mut flags = 0x2u32;
-    if working_dir.is_some() {
-        flags |= 0x10;
-    }
-    if arguments.is_some() {
-        flags |= 0x20;
-    }
-    if unicode {
-        flags |= 0x80;
-    }
-    let mut out = vec![0u8; 0x4C];
-    let put = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
-    put(&mut out, 0, 0x4C);
-    put(&mut out, 0x14, flags);
-    let header_size = if unicode { 0x24 } else { 0x1C };
-    let mut info = vec![0u8; header_size as usize];
-    let vol_off = info.len() as u32;
-    info.extend_from_slice(&[16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
-    let base_off = info.len() as u32;
-    info.extend_from_slice(target.as_bytes());
-    info.push(0);
-    let suffix_off = info.len() as u32;
-    info.push(0);
-    if unicode {
-        let push_u16 = |buf: &mut Vec<u8>, s: &str| -> u32 {
-            let off = buf.len() as u32;
-            s.encode_utf16()
-                .chain(std::iter::once(0))
-                .for_each(|u| buf.extend_from_slice(&u.to_le_bytes()));
-            off
-        };
-        let (u_base, u_suffix) = (push_u16(&mut info, target), push_u16(&mut info, ""));
-        put(&mut info, 28, u_base);
-        put(&mut info, 32, u_suffix);
-    }
-    for (o, v) in [
-        (0, info.len() as u32),
-        (4, header_size),
-        (8, 1),
-        (12, vol_off),
-        (16, base_off),
-        (24, suffix_off),
-    ] {
-        put(&mut info, o, v);
-    }
-    out.extend_from_slice(&info);
-    let append_string = |buf: &mut Vec<u8>, value: &str| {
-        if unicode {
-            let units: Vec<u16> = value.encode_utf16().collect();
-            buf.extend_from_slice(&(units.len() as u16).to_le_bytes());
-            units
-                .iter()
-                .for_each(|u| buf.extend_from_slice(&u.to_le_bytes()));
-        } else {
-            buf.extend_from_slice(&(value.len() as u16).to_le_bytes());
-            buf.extend_from_slice(value.as_bytes());
-        }
-    };
-    if let Some(dir) = working_dir {
-        append_string(&mut out, dir);
-    }
-    if let Some(args) = arguments {
-        append_string(&mut out, args);
-    }
-    out
-}
-
-/// 验证 WTS 锁屏态显式分类：查询失败/字段异常一律 `Unknown`，身份敏感启动必须拿到 `Unlocked`。
-///
-/// 关键回归：Windows SDK `WTS_SESSIONSTATE_LOCK = 0`（已锁定）、`WTS_SESSIONSTATE_UNLOCK = 1`（已解锁），
-/// 两者语义与数值方向完全相反——写反会让解锁的桌面被当成锁屏而拒绝启动一切用户应用。
 #[test]
 fn session_lock_unknown_is_never_treated_as_unlocked_for_launch() {
     assert_eq!(parse_session_lock_state(1, 0), SessionLockState::Locked);
@@ -596,102 +517,6 @@ fn shell_activation_runs_target_in_dir_with_spaces_and_unicode() -> TestResult {
         launched.pid()
     );
     Ok(())
-}
-
-/// 验证 `.lnk` 扩展解析能补齐工作目录/参数并支持 Unicode StringData。
-#[test]
-fn lnk_parser_resolves_target_arguments_and_working_directory() -> TestResult {
-    let ansi = build_lnk_with_string_data(
-        r"C:\Apps\Demo\demo.exe",
-        Some(r"C:\Work\Project"),
-        Some(r#"--profile "C:\Users\alice\Profile" -n"#),
-        false,
-    );
-    let parsed = lnk::parse_lnk(&ansi).ok_or("ANSI lnk parse")?;
-    assert_eq!(
-        parsed.target_path.as_deref(),
-        Some(r"C:\Apps\Demo\demo.exe")
-    );
-    assert_eq!(
-        parsed.working_directory.as_deref(),
-        Some(r"C:\Work\Project")
-    );
-    assert_eq!(
-        parsed.arguments.as_deref(),
-        Some(r#"--profile "C:\Users\alice\Profile" -n"#)
-    );
-
-    let unicode = build_lnk_with_string_data(
-        r"C:\工具\微信\WeChat.exe",
-        Some(r"C:\用户\工作"),
-        Some("--name 微信"),
-        true,
-    );
-    let parsed = lnk::parse_lnk(&unicode).ok_or("Unicode lnk parse")?;
-    assert_eq!(
-        parsed.target_path.as_deref(),
-        Some(r"C:\工具\微信\WeChat.exe")
-    );
-    assert_eq!(parsed.working_directory.as_deref(), Some(r"C:\用户\工作"));
-    assert_eq!(parsed.arguments.as_deref(), Some("--name 微信"));
-
-    let temp = tempfile::tempdir()?;
-    let file = temp.path().join("demo.lnk");
-    fs::write(&file, &ansi)?;
-    assert_eq!(
-        lnk::read_lnk(&file)
-            .and_then(|p| p.working_directory)
-            .as_deref(),
-        Some(r"C:\Work\Project")
-    );
-    Ok(())
-}
-
-/// 验证 ProfileList 兜底只命中已核实预期用户 SID，绝不漂移到其他本机用户或 SYSTEM 目录。
-#[test]
-fn catalog_profile_fallback_is_limited_to_expected_user() {
-    let pb = PathBuf::from;
-    let base = AppScanDirInputs {
-        program_data: Some(pb(r"C:\ProgramData")),
-        public_dir: Some(pb(r"C:\Users\Public")),
-        expected_user_sid: Some("S-1-5-21-100-200-300-1001".to_owned()),
-        profile_sid_entries: vec![
-            ("S-1-5-21-100-200-300-1002".to_owned(), pb(r"C:\Users\bob")),
-            (
-                "S-1-5-21-100-200-300-1001".to_owned(),
-                pb(r"C:\Users\alice"),
-            ),
-        ],
-        ..Default::default()
-    };
-    let dirs = decide_app_scan_dirs(&base);
-    assert_eq!(
-        dirs,
-        [
-            r"C:\Users\alice\AppData\Roaming\Microsoft\Windows\Start Menu\Programs",
-            r"C:\Users\alice\Desktop",
-            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs",
-            r"C:\Users\Public\Desktop",
-        ]
-        .map(pb)
-    );
-    assert_eq!(
-        decide_user_local_appdata(&base),
-        Some(pb(r"C:\Users\alice\AppData\Local"))
-    );
-
-    let mut unknown_expected = base.clone();
-    unknown_expected.expected_user_sid = None;
-    let dirs = decide_app_scan_dirs(&unknown_expected);
-    assert_eq!(
-        dirs,
-        [
-            r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs",
-            r"C:\Users\Public\Desktop",
-        ]
-        .map(pb)
-    );
-    assert_eq!(decide_user_local_appdata(&unknown_expected), None);
 }
 
 /// Windows 实际启动探针：以当前交互用户环境块创建子进程并验证其环境变量不是 `systemprofile`。

@@ -169,11 +169,6 @@ pub trait BulkStream: Send + Sync {
 /// 单条 P2P 对端四平面复用连接端口。
 #[async_trait::async_trait]
 pub trait PeerTransport: Send + Sync {
-    /// 只信任传输层协商的用途；未扩展的旧适配器仅支持桌面。
-    fn connection_purpose(&self) -> ConnectionPurpose {
-        ConnectionPurpose::Desktop
-    }
-
     /// 实时策略可以在既有中继连接上开启，必须立即约束正在准备的升级轮次。
     fn set_p2p_force_relay(&self, _enabled: bool) {}
     /// 三个组合入口共用相同分派，能力帧继续交给应用层保存，专属升级信令在此消费。
@@ -275,21 +270,6 @@ pub trait TransportEndpoint: Send + Sync {
         deadline: Instant,
     ) -> Result<Box<dyn PeerTransport>, AppError>;
 
-    /// 未实现独立 ALPN 的端点必须失败，禁止退回桌面拨号。
-    async fn connect_with_purpose(
-        &self,
-        target: PeerAddress,
-        purpose: ConnectionPurpose,
-        deadline: Instant,
-    ) -> Result<Box<dyn PeerTransport>, AppError> {
-        match purpose {
-            ConnectionPurpose::Desktop => self.connect(target, deadline).await,
-            ConnectionPurpose::StandaloneApp => {
-                Err(AppError::Transport("端点不支持独立应用 ALPN".into()))
-            }
-        }
-    }
-
     /// 等待并接受下一个入站 P2P 连接。
     async fn accept(&self) -> Result<Box<dyn PeerTransport>, AppError>;
 
@@ -297,45 +277,30 @@ pub trait TransportEndpoint: Send + Sync {
     async fn shutdown(&self, deadline: Instant) -> Result<(), AppError>;
 }
 
-/// 用途在 TLS 协商时固定，不能由 Hello 或会话内控制消息切换。
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ConnectionPurpose {
-    #[default]
-    Desktop,
-    StandaloneApp,
-}
-
-impl ConnectionPurpose {
-    /// 在阻塞式显示操作、诊断快速路径和普通路由之前共用白名单，新增桌面消息默认拒绝。
-    pub fn allows_host_control(self, message: &ControlMessage) -> bool {
-        if matches!(message, ControlMessage::SessionReconnectClaim { .. }) {
-            return false;
-        }
-        match self {
-            Self::Desktop => {
-                message.required_feature_bit()
-                    & (nndesk_protocol::FEAT_STANDALONE_APP
-                        | nndesk_protocol::FEAT_STANDALONE_INPUT_EPOCH)
-                    == 0
-            }
-            Self::StandaloneApp => matches!(
-                message,
-                ControlMessage::AppLaunchOrAttach { .. }
-                    | ControlMessage::AppReattach { .. }
-                    | ControlMessage::AppCancelLaunch { .. }
-                    | ControlMessage::AppWindowInput { .. }
-                    | ControlMessage::AppWindowInputEpoch { .. }
-                    | ControlMessage::AppWindowCommand { .. }
-                    | ControlMessage::GetAppIcons { .. }
-                    | ControlMessage::PeerCapabilitiesExt { .. }
-                    | ControlMessage::UpdateProfile(_)
-                    | ControlMessage::RequestIdr { .. }
-                    | ControlMessage::Ping { .. }
-                    | ControlMessage::Pong { .. }
-                    | ControlMessage::SessionClosing { .. }
-                    | ControlMessage::ClipboardUpdate(_)
-                    | ControlMessage::ClipboardVirtualFilesOffer { .. }
-            ),
-        }
-    }
+/// 整桌面远控控制消息白名单：已退役的独立应用/应用目录/快捷启动消息一律忽略，
+/// 新增桌面消息默认放行（权限门禁在路由层另行执行），重连声明只允许出现在握手期。
+pub fn host_control_allowed(message: &ControlMessage) -> bool {
+    !matches!(
+        message,
+        ControlMessage::SessionReconnectClaim { .. }
+            | ControlMessage::ListInstalledApps
+            | ControlMessage::InstalledAppsList { .. }
+            | ControlMessage::LaunchRemoteApp { .. }
+            | ControlMessage::ListAppsCatalogV2
+            | ControlMessage::AppsCatalogV2 { .. }
+            | ControlMessage::GetAppIcons { .. }
+            | ControlMessage::AppIconsResponse { .. }
+            | ControlMessage::AppLaunchOrAttach { .. }
+            | ControlMessage::AppLaunchResult { .. }
+            | ControlMessage::AppWindowCatalogUpdate { .. }
+            | ControlMessage::AppWindowStreamBound { .. }
+            | ControlMessage::AppWindowCommand { .. }
+            | ControlMessage::AppWindowInput { .. }
+            | ControlMessage::AppWindowPauseNotice { .. }
+            | ControlMessage::AppCancelLaunch { .. }
+            | ControlMessage::AppReattach { .. }
+            | ControlMessage::ListStandaloneApps { .. }
+            | ControlMessage::StandaloneApps { .. }
+            | ControlMessage::AppWindowInputEpoch { .. }
+    )
 }

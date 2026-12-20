@@ -8,7 +8,6 @@ pub mod display_slots;
 pub mod host_orchestrator;
 mod incoming_handshake;
 mod slot_ownership;
-pub mod standalone_app;
 mod topology_sync;
 
 pub use auth::{

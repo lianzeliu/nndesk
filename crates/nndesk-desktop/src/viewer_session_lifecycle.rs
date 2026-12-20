@@ -8,7 +8,7 @@ use std::{
 };
 
 use nndesk_application::{
-    AppError, ControlMessage, PeerCapabilitiesExtInfo, ShutdownDeadline, ViewerSessionSnapshot,
+    AppError, PeerCapabilitiesExtInfo, ShutdownDeadline, ViewerSessionSnapshot,
 };
 use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
 use tokio_util::sync::CancellationToken;
@@ -122,7 +122,6 @@ impl LiveViewerSession {
         self.notify_transport_ready();
         let final_snapshot = self.apply_preferred_display_if_needed(snapshot).await;
         self.resubscribe_detached_displays().await;
-        self.dispatch_pending_launch_app().await;
         Ok(final_snapshot)
     }
 
@@ -355,31 +354,6 @@ impl LiveViewerSession {
                 Some(self.effective_device_id()),
                 transport,
             );
-        }
-    }
-
-    /// 若本次会话携带建链后立即启动的快速启动应用，则在进入推流态后立即派发 `LaunchRemoteApp`。
-    async fn dispatch_pending_launch_app(&self) {
-        let app = self
-            .launch_app_on_connect
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
-        let Some(app) = app else {
-            return;
-        };
-        let Some(transport) = self.active_transport() else {
-            return;
-        };
-        if let Err(err) = transport
-            .send_control(&ControlMessage::LaunchRemoteApp {
-                name: app.name,
-                executable_path: app.executable_path,
-                args: app.args,
-            })
-            .await
-        {
-            warn!("建链后派发快速启动应用指令失败：{err}");
         }
     }
 

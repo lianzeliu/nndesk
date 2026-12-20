@@ -1,6 +1,5 @@
 //! 设备详情页主视图（Apple HIG 原生工作台美学）：
 //! - 顶部设备指挥卡 + 模块化 2×2 快捷工具网格（`device_hero.rs` / `device_hero_preview.rs`）；
-//! - 紧凑水平常用应用微卡片区（`quick_apps.rs`）；
 //! - 弹出菜单打开时在视口内挂载透明 `.occlude()` 拦截层，点击空白处安全关闭且绝不穿透触发主操作。
 //!
 //! @author kongweiguang
@@ -14,7 +13,7 @@ use nndesk_domain::{Device, DeviceId, DeviceStatus};
 use crate::{
     console::{
         MainConsoleView, NoticeKind, device_hero::render_hero_card, modals::ConsoleModal,
-        quick_apps::render_quick_apps_section, sidebar::create_shortcut_for_device,
+        sidebar::create_shortcut_for_device,
     },
     theme::{
         ThemeTokens,
@@ -30,13 +29,6 @@ pub fn render_device_detail(
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    if let Some(device) = view.devices.iter().find(|item| item.id == device_id) {
-        let paths = device
-            .quick_apps_for_mode(device.last_app_tab)
-            .map(|app| app.executable_path.clone())
-            .collect();
-        view.request_icons(device_id, paths, cx);
-    }
     let Some(device) = view.devices.iter().find(|item| item.id == device_id) else {
         return div()
             .flex_1()
@@ -87,8 +79,7 @@ pub fn render_device_detail(
                     default_profile,
                     theme,
                     cx,
-                ))
-                .child(render_quick_apps_section(view, device, theme, cx)),
+                )),
         )
         .when(any_popover_open, |host| {
             // 透明全屏拦截层位于 deferred(priority=1) 弹出菜单之下、正文工作台之上，

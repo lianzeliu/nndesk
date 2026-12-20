@@ -1,4 +1,4 @@
-//! 主控制台本机节点状态、设备簿增删改、预设管理与会话聚焦/断开实现（`ui_bridge` 子模块）：
+//! 主控制台本机节点状态、设备簿增删改与会话聚焦/断开实现（`ui_bridge` 子模块）：
 //! GPUI 主线程零阻塞乐观更新内存缓存并后台持久化，非 GUI 线程走有界 `await_off_gui`。
 //!
 //! @author kongweiguang
@@ -9,7 +9,7 @@ use nndesk_application::{
     ControlMessage, RemotePowerAction, ShutdownDeadline,
     ports::transport::{RelayPolicy, TransportEndpoint},
 };
-use nndesk_domain::{AccessMode, Device, DeviceId, QuickLaunchPreset};
+use nndesk_domain::{AccessMode, Device, DeviceId};
 use nndesk_ui::LocalNodeStatus;
 use tracing::warn;
 
@@ -391,52 +391,6 @@ impl DesktopUiBridge {
                     rt.set_cached_devices(fresh);
                 }
                 Ok(())
-            },
-        )
-    }
-
-    /// 新增或更新设备快捷启动预设。
-    pub(super) fn upsert_preset_impl(
-        &self,
-        device_id: DeviceId,
-        preset: QuickLaunchPreset,
-    ) -> Result<Device, String> {
-        if is_real_gui_thread() {
-            let mut list = self.runtime.cached_devices();
-            let dev = list
-                .iter_mut()
-                .find(|d| d.id == device_id)
-                .ok_or_else(|| "未找到目标设备".to_owned())?;
-            dev.upsert_preset(preset.clone(), chrono::Utc::now())
-                .map_err(|e| e.to_string())?;
-            let updated = dev.clone();
-            self.runtime.set_cached_devices(list);
-            let rt = Arc::clone(&self.runtime);
-            self.runtime.runtime_handle.spawn(async move {
-                let _ = rt
-                    .directory
-                    .upsert_quick_launch_preset(device_id, preset)
-                    .await;
-                let _ = rt
-                    .window_cmd_tx
-                    .send(WindowCommand::RefreshConsoleSnapshots);
-            });
-            return Ok(updated);
-        }
-        let rt = Arc::clone(&self.runtime);
-        await_off_gui(
-            &self.runtime.runtime_handle,
-            Duration::from_secs(6),
-            async move {
-                let updated = rt
-                    .directory
-                    .upsert_quick_launch_preset(device_id, preset)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                if let Ok(fresh) = rt.directory.list_merged_devices().await {
-                    rt.set_cached_devices(fresh);
-                }
-                Ok(updated)
             },
         )
     }

@@ -60,7 +60,6 @@ use crate::{
         current_device_os, display_infos_to_descriptors, generate_pin_entropy,
         resolve_effective_device_name,
     },
-    terminal_ipc::RemoteTerminalBackend,
 };
 
 pub(super) const SESSION_RECLAIM_TIMEOUT: Duration = Duration::from_secs(3);
@@ -334,7 +333,7 @@ impl HeadlessHostRuntime {
             )
         };
 
-        let mut ep_config = if config.loopback_only {
+        let ep_config = if config.loopback_only {
             EndpointConfig::loopback().with_secret_key(*seed)
         } else {
             EndpointConfig::default()
@@ -346,8 +345,6 @@ impl HeadlessHostRuntime {
                 // 系统服务控制面管道需在 ~1s 内就绪供桌面端接管，中继在后台持续异步重连，不在此长时间阻塞。
                 .with_online_timeout(Duration::from_secs(1))
         };
-        ep_config.accept_standalone_app =
-            cfg!(windows) && crate::session_vclip_bridge::is_windows_interactive_desktop_session();
         let endpoint = Arc::new(IrohTransportEndpoint::bind(ep_config).await?);
 
         let host_config = HostSessionConfig {
@@ -364,7 +361,6 @@ impl HeadlessHostRuntime {
                 Arc::new(DefaultHostAuthVerifier),
                 Some(Arc::clone(&virtual_display)),
             )?
-            .with_interactive_desktop(crate::host_net_diag::standalone_app_authorized)
             .with_clock(Arc::new(Utc::now)),
         );
 
@@ -395,10 +391,6 @@ impl HeadlessHostRuntime {
             persisted_prefs.keep_virtual_displays_on_disconnect,
         );
 
-        let terminal_enabled = !matches!(
-            config.terminal_backend,
-            RemoteTerminalBackend::Disabled { .. }
-        );
         let platform_capabilities = config.platform_capabilities_override.unwrap_or_else(|| {
             let mut caps = system_control.capabilities();
             caps.supports_virtual_display = caps.supports_virtual_display && has_virtual_display;
@@ -407,7 +399,7 @@ impl HeadlessHostRuntime {
             caps.supports_clipboard = clipboard.is_some();
             caps.supports_mic_passthrough = has_paired_virtual_mic_endpoint();
             caps.supports_voice_intercom = has_audio_playback_endpoint();
-            caps.supports_remote_terminal = terminal_enabled;
+            caps.supports_remote_terminal = false;
             if caps.missing_permissions.is_empty() {
                 caps.missing_permissions = create_permission_checker()
                     .check_permissions()
@@ -447,7 +439,6 @@ impl HeadlessHostRuntime {
             system_control: Arc::clone(&system_control),
             audio_endpoint: config.audio_endpoint.clone(),
             preferred_virtual_mic: Arc::clone(&preferred_virtual_mic),
-            terminal_backend: config.terminal_backend,
             default_profile: settings.default_profile.clone(),
             displays: displays.clone(),
             displays_override,

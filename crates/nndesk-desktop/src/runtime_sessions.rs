@@ -19,7 +19,7 @@ use nndesk_application::{
         transport::{PeerAddress, PeerTransport, RelayPolicy, TransportEndpoint},
     },
 };
-use nndesk_domain::{DeviceId, EndpointIdentity, QuickLaunchApp, SessionId};
+use nndesk_domain::{DeviceId, EndpointIdentity, SessionId};
 use nndesk_transport::{IrohPeerTransport, IrohTransportEndpoint, PeerConnectOptions};
 use nndesk_ui::SessionLaunchRequest;
 use tracing::warn;
@@ -239,19 +239,11 @@ impl DesktopRuntime {
         Ok(code)
     }
 
-    /// 启动一条新的主控端实时会话并通知 GPUI 前台打开独立原生会话窗口。
+    /// 启动一条新的主控端实时会话并通知 GPUI 前台打开独立原生会话窗口，
+    /// 绑定 `PortForwardRuntime` 断线重连热替换钩子与 `IrohPeerTransport` 捕获槽。
     pub fn launch_viewer_session(
         self: &Arc<Self>,
         req: SessionLaunchRequest,
-    ) -> Result<Arc<LiveViewerSession>, AppError> {
-        self.launch_viewer_session_with_app(req, None)
-    }
-
-    /// 启动一条主控端实时会话，绑定 `PortForwardRuntime` 断线重连热替换钩子与 `IrohPeerTransport` 捕获槽。
-    pub fn launch_viewer_session_with_app(
-        self: &Arc<Self>,
-        req: SessionLaunchRequest,
-        launch_app: Option<QuickLaunchApp>,
     ) -> Result<Arc<LiveViewerSession>, AppError> {
         let mut ticket = self.directory.parse_connect_target(&req.target_input)?;
         if let Some(ref svc) = self.service_host
@@ -361,7 +353,6 @@ impl DesktopRuntime {
         session.set_system_clipboard(Some(Arc::clone(&self.clipboard)));
         session.set_preferred_display_id(req.preferred_display_id);
         session.set_fallback_auth_method(fallback_auth_method);
-        session.set_launch_app_on_connect(launch_app);
         session.set_local_display_spec(primary_local_display_spec(&self.displays));
         let prefs_for_mapping = Arc::clone(&self.prefs);
         session.set_mac_key_mapping_reader(Arc::new(move || {
@@ -488,25 +479,10 @@ impl DesktopRuntime {
         if let Some(ref svc) = self.service_host {
             svc.shutdown();
         }
-        self.update_manager.shutdown();
         self.account_sync.shutdown().await;
         self.port_forward_runtime.shutdown_all().await;
         self.prefs.reset_sleep_state();
-        let _ = self.terminal_port.kill_all_sessions();
         let _ = self.audio_endpoint.restore_original_default_mic();
-        let standalone: Vec<_> = self
-            .standalone_sessions
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner())
-            .values()
-            .cloned()
-            .collect();
-        for session in &standalone {
-            session.cancel();
-        }
-        for session in standalone {
-            session.shutdown(deadline.as_instant()).await;
-        }
         let cached_files: Vec<CachedFileTransport> = self
             .file_transports
             .lock()

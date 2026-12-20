@@ -234,7 +234,6 @@ pub(crate) struct ClipboardTxArgs {
     pub clipboard_sync_enabled: Arc<AtomicBool>,
     /// 出站剪贴板摘要去重代次：远端覆写本机剪贴板后必须作废旧摘要。
     pub clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard,
-    pub clip_gate: Option<Arc<crate::session_pumps::clip_bulk::ClipGate>>,
     pub cancel: CancellationToken,
 }
 
@@ -261,8 +260,6 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                     if !args.orchestrator.owns_clipboard_sync(args.session_id) {
                         continue;
                     }
-                    let epoch = args.clip_gate.as_ref().and_then(|gate| gate.token());
-                    if args.clip_gate.is_some() && epoch.is_none() { continue; }
                     let seq_before = args.clipboard.change_sequence();
                     if seq_before.is_some() && seq_before == last_polled_seq {
                         continue;
@@ -275,22 +272,11 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             let fg = Arc::clone(&args.file_guard);
                             let shelf = Arc::clone(&args.virtual_clip_shelf);
                             let caps = peer_caps.clone();
-                            let gate = args.clip_gate.clone();
-                            let offer_epoch = epoch.clone();
                             if let Ok(Some(offer_msg)) = tokio::task::spawn_blocking(move || {
-                                if let (Some(gate), Some(token)) = (gate, offer_epoch) {
-                                    gate.with_epoch(&token, || crate::session_vclip_bridge::collect_virtual_clipboard_tree_offer(&sc, &fg, &shelf, &caps)).flatten()
-                                } else {
-                                    crate::session_vclip_bridge::collect_virtual_clipboard_tree_offer(&sc, &fg, &shelf, &caps)
-                                }
+                                crate::session_vclip_bridge::collect_virtual_clipboard_tree_offer(&sc, &fg, &shelf, &caps)
                             })
                             .await
                             {
-                                if epoch.as_ref().is_some_and(|token| token.is_cancelled()) {
-                                    args.virtual_clip_shelf.clear_and_withdraw();
-                                    args.file_guard.clear_clipboard_offered_files();
-                                    continue;
-                                }
                                 if args
                                     .webrtc_slot
                                     .send_control_prefer_p2p(&args.peer, &offer_msg)
@@ -311,7 +297,6 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             })
                             .await
                             {
-                                if epoch.as_ref().is_some_and(|token| token.is_cancelled()) { continue; }
                                 let offer_id = next_offer_id;
                                 next_offer_id = next_offer_id.saturating_add(1);
                                 if args
@@ -333,7 +318,6 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                     }
                     match args.clipboard.read().await {
                         Ok(Some(payload)) => {
-                            if epoch.as_ref().is_some_and(|token| token.is_cancelled()) { continue; }
                             args.file_guard.clear_clipboard_offered_files();
                             let _ = args.virtual_clip_shelf.clear_and_withdraw();
                             let mut hasher = blake3::Hasher::new();

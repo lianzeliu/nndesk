@@ -43,7 +43,7 @@ use crate::{
             apply_true_power_off_or_cursor_fallback, is_privacy_takeover_active,
             release_true_power_off_and_cursor, release_true_power_off_and_cursor_detailed,
         },
-        win_privacy_curtain_render::clear_curtain_artwork_cache,
+        win_privacy_curtain_render::clear_curtain_brand_cache,
         win_privacy_curtain_wnd::*,
     },
 };
@@ -790,7 +790,7 @@ fn rollback_new_curtain_windows_after_stale_ticket(
     let now = Instant::now();
     match destroy_all_curtain_windows(curtain_hwnds, pending_reclaim) {
         Ok(()) => {
-            clear_curtain_artwork_cache();
+            clear_curtain_brand_cache();
             sync_tls_curtains(&[]);
             with_lifecycle(|c| {
                 for resource in [
@@ -933,7 +933,7 @@ fn apply_mode_step(
             // 新建幕布后若底层熄屏/光标隐藏失败，必须同步销毁新建全屏黑幕再交还错误，避免屏幕被黑幕卡死。
             if created_new_windows {
                 let _ = destroy_all_curtain_windows(curtain_hwnds, pending_reclaim);
-                clear_curtain_artwork_cache();
+                clear_curtain_brand_cache();
                 sync_tls_curtains(&[]);
             } else {
                 with_lifecycle(|c| restore_lifecycle_resources(c, &previously_active));
@@ -1081,7 +1081,7 @@ fn teardown_and_confirm_on_gui_thread(
     let windows_res = destroy_all_curtain_windows(curtain_hwnds, pending_reclaim);
     if windows_res.is_ok() {
         with_lifecycle(|c| c.confirm_resource_recovered(PrivacyResource::CurtainWindows));
-        clear_curtain_artwork_cache();
+        clear_curtain_brand_cache();
         sync_tls_curtains(&[]);
     } else if let Err(err) = &windows_res {
         failures.push(err.to_string());

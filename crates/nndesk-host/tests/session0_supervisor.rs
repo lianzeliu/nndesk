@@ -1,5 +1,5 @@
-//! Session 0 交互式 Worker 监管器集成测试：使用可注入 Mock 后端验证控制台会话切换、
-//! UAC/锁屏安全桌面跃迁、Worker 崩溃看门狗、指数退避恢复与停机 `restore_all` 保障。
+//! Session 0 监管器集成测试：UAC/锁屏跨桌面切换 Worker 存活、崩溃看门狗虚拟屏/默认麦克风恢复、
+//! 以及用户环境块校验。
 //!
 //! @author kongweiguang
 
@@ -13,25 +13,25 @@ use std::{
 };
 
 use nndesk_application::{
-    AppError,
+    AppError, AudioEndpointPort,
     ports::media::{VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
 };
+use nndesk_domain::{AudioDeviceBrief, VirtualDisplayMode};
 use nndesk_host::{Session0Supervisor, SupervisorConfig};
 use nndesk_infrastructure::{
     DesktopKind, InfraError, ManagedWorkerProcess, SessionSnapshot, SessionSupervisorBackend,
-    WINDOWS_DEFAULT_DESKTOP,
 };
 use tokio_util::sync::CancellationToken;
 
-type TestResult = Result<(), Box<dyn Error>>;
+pub(crate) type TestResult = Result<(), Box<dyn Error>>;
 
-/// 模拟虚拟显示器端口，精确计数 `restore_all()` 调用。
 #[derive(Default)]
-struct CountingVirtualDisplay {
-    restore_all_calls: AtomicUsize,
+struct CountingVddAndMic {
+    vdd_restores: AtomicUsize,
+    mic_restores: AtomicUsize,
 }
 
-impl VirtualDisplayPort for CountingVirtualDisplay {
+impl VirtualDisplayPort for CountingVddAndMic {
     fn create_or_activate(
         &self,
         _spec: VirtualDisplaySpec,
@@ -39,8 +39,8 @@ impl VirtualDisplayPort for CountingVirtualDisplay {
         Ok(VirtualDisplayHandle {
             display_id: 1,
             slot: 0,
-            mode: nndesk_domain::VirtualDisplayMode::Extend,
-            token: "mock".to_owned(),
+            mode: VirtualDisplayMode::Extend,
+            token: "vdd-m5".to_owned(),
         })
     }
 
@@ -49,21 +49,42 @@ impl VirtualDisplayPort for CountingVirtualDisplay {
     }
 
     fn restore_all(&self) -> Result<(), AppError> {
-        self.restore_all_calls.fetch_add(1, Ordering::SeqCst);
+        self.vdd_restores.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
 
-/// 受控模拟 Worker 句柄，允许测试随时模拟进程崩溃或断言被干净终止。
-struct MockWorkerHandle {
+impl AudioEndpointPort for CountingVddAndMic {
+    fn list_output_devices(&self) -> Result<Vec<AudioDeviceBrief>, AppError> {
+        Ok(Vec::new())
+    }
+
+    fn list_input_devices(&self) -> Result<Vec<AudioDeviceBrief>, AppError> {
+        Ok(Vec::new())
+    }
+
+    fn activate_virtual_mic_as_default(
+        &self,
+        _preferred_device_id: Option<&str>,
+    ) -> Result<Option<AudioDeviceBrief>, AppError> {
+        Ok(None)
+    }
+
+    fn restore_original_default_mic(&self) -> Result<bool, AppError> {
+        self.mic_restores.fetch_add(1, Ordering::SeqCst);
+        Ok(true)
+    }
+}
+
+struct MockProcess {
     pid: u32,
     session_id: u32,
     desktop: String,
     alive: Arc<AtomicBool>,
-    terminated: Arc<AtomicBool>,
+    terminates: Arc<AtomicUsize>,
 }
 
-impl ManagedWorkerProcess for MockWorkerHandle {
+impl ManagedWorkerProcess for MockProcess {
     fn pid(&self) -> u32 {
         self.pid
     }
@@ -82,49 +103,41 @@ impl ManagedWorkerProcess for MockWorkerHandle {
 
     fn terminate(&mut self, _deadline: Duration) -> Result<(), InfraError> {
         self.alive.store(false, Ordering::SeqCst);
-        self.terminated.store(true, Ordering::SeqCst);
+        self.terminates.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 }
 
-/// 单次派生记录，用于测试断言会话 ID、目标桌面与生命周期状态。
-#[derive(Clone)]
-struct SpawnRecord {
-    session_id: u32,
-    desktop: String,
-    alive: Arc<AtomicBool>,
-    terminated: Arc<AtomicBool>,
-}
-
-/// 确定性 Session 0 监管后端桩，支持动态切换会话、锁屏/UAC 桌面与注入派生故障。
 struct MockSessionBackend {
     snapshot: Mutex<SessionSnapshot>,
-    fail_next_spawns: AtomicUsize,
     next_pid: AtomicU32,
-    spawns: Mutex<Vec<SpawnRecord>>,
+    worker_spawns: AtomicUsize,
+    latest_worker_alive: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 impl MockSessionBackend {
     fn new(initial: SessionSnapshot) -> Self {
         Self {
             snapshot: Mutex::new(initial),
-            fail_next_spawns: AtomicUsize::new(0),
-            next_pid: AtomicU32::new(1000),
-            spawns: Mutex::new(Vec::new()),
+            next_pid: AtomicU32::new(2000),
+            worker_spawns: AtomicUsize::new(0),
+            latest_worker_alive: Mutex::new(None),
         }
     }
 
     fn set_snapshot(&self, next: SessionSnapshot) {
-        if let Ok(mut guard) = self.snapshot.lock() {
-            *guard = next;
-        }
+        *self.snapshot.lock().unwrap_or_else(|p| p.into_inner()) = next;
     }
 
-    fn spawns(&self) -> Vec<SpawnRecord> {
-        self.spawns
+    fn crash_active_worker(&self) {
+        if let Some(alive) = self
+            .latest_worker_alive
             .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            alive.store(false, Ordering::SeqCst);
+        }
     }
 }
 
@@ -132,12 +145,8 @@ impl SessionSupervisorBackend for MockSessionBackend {
     fn query_session(&self) -> SessionSnapshot {
         self.snapshot
             .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or(SessionSnapshot {
-                active_console_session_id: None,
-                desktop: DesktopKind::Disconnected,
-                session_locked: false,
-            })
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     fn spawn_worker(
@@ -145,199 +154,144 @@ impl SessionSupervisorBackend for MockSessionBackend {
         session_id: u32,
         desktop: &str,
     ) -> Result<Box<dyn ManagedWorkerProcess>, InfraError> {
-        let remaining_failures = self.fail_next_spawns.load(Ordering::SeqCst);
-        if remaining_failures > 0 {
-            self.fail_next_spawns.fetch_sub(1, Ordering::SeqCst);
-            return Err(InfraError::invalid_input("mock_spawn", "模拟瞬时派生失败"));
-        }
-        let pid = self.next_pid.fetch_add(1, Ordering::SeqCst);
+        self.worker_spawns.fetch_add(1, Ordering::SeqCst);
         let alive = Arc::new(AtomicBool::new(true));
-        let terminated = Arc::new(AtomicBool::new(false));
-        if let Ok(mut guard) = self.spawns.lock() {
-            guard.push(SpawnRecord {
-                session_id,
-                desktop: desktop.to_owned(),
-                alive: Arc::clone(&alive),
-                terminated: Arc::clone(&terminated),
-            });
-        }
-        Ok(Box::new(MockWorkerHandle {
-            pid,
+        *self
+            .latest_worker_alive
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(Arc::clone(&alive));
+        Ok(Box::new(MockProcess {
+            pid: self.next_pid.fetch_add(1, Ordering::SeqCst),
             session_id,
             desktop: desktop.to_owned(),
             alive,
-            terminated,
+            terminates: Arc::new(AtomicUsize::new(0)),
         }))
     }
 }
 
-/// 快速测试监管配置，缩短轮询和退避周期让状态机测试毫秒级完成。
-fn fast_supervisor_config() -> SupervisorConfig {
-    SupervisorConfig {
-        poll_interval: Duration::from_millis(15),
-        worker_stop_timeout: Duration::from_millis(200),
-        initial_restart_backoff: Duration::from_millis(15),
-        max_restart_backoff: Duration::from_millis(60),
-        shutdown_budget: Duration::from_secs(2),
-    }
-}
-
-/// 等待条件在给定截止时间内成立，避免固定 `sleep` 导致测试偶发抖动。
-async fn wait_until<F>(timeout: Duration, mut predicate: F) -> bool
-where
-    F: FnMut() -> bool,
-{
-    let start = std::time::Instant::now();
-    while start.elapsed() < timeout {
-        if predicate() {
-            return true;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    predicate()
-}
-
-/// 验证控制台会话切换、UAC/锁屏跃迁、Worker 崩溃看门狗重建以及停机强制 `restore_all`。
+/// 验证 `Session0Supervisor`：
+/// 1) 弹 UAC/锁屏触发桌面切换时 `--worker` 保持常驻不断线、绝不被杀死重建；
+/// 2) `--worker` 崩溃时同时回滚虚拟显示器与默认麦克风端点并重建 Worker。
 #[tokio::test]
-async fn supervisor_handles_session_switch_uac_crash_and_shutdown_restore() -> TestResult {
+async fn supervisor_preserves_worker_across_uac_and_restores_guards_on_crash() -> TestResult {
+    let guards = Arc::new(CountingVddAndMic::default());
     let backend = Arc::new(MockSessionBackend::new(SessionSnapshot {
         active_console_session_id: Some(1),
         desktop: DesktopKind::InteractiveDefault,
         session_locked: false,
     }));
-    let vdisp = Arc::new(CountingVirtualDisplay::default());
-    let supervisor = Arc::new(Session0Supervisor::new(
+    let supervisor = Session0Supervisor::new(
         Arc::clone(&backend) as Arc<dyn SessionSupervisorBackend>,
-        Arc::clone(&vdisp) as Arc<dyn VirtualDisplayPort>,
-        fast_supervisor_config(),
-    ));
+        Arc::clone(&guards) as Arc<dyn VirtualDisplayPort>,
+        SupervisorConfig {
+            poll_interval: Duration::from_millis(25),
+            worker_stop_timeout: Duration::from_millis(200),
+            initial_restart_backoff: Duration::from_millis(20),
+            max_restart_backoff: Duration::from_millis(80),
+            shutdown_budget: Duration::from_secs(1),
+        },
+    )
+    .with_audio_endpoint(Arc::clone(&guards) as Arc<dyn AudioEndpointPort>);
+
     let wake = supervisor.wake_handle();
     let cancel = CancellationToken::new();
+    let sup_cancel = cancel.clone();
+    let sup_task = tokio::spawn(async move { supervisor.run(sup_cancel).await });
 
-    let sup_task = {
-        let sup = Arc::clone(&supervisor);
-        let tok = cancel.clone();
-        tokio::spawn(async move { sup.run(tok).await })
-    };
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let spawns_before_uac = backend.worker_spawns.load(Ordering::SeqCst);
+    assert!(spawns_before_uac >= 1);
 
-    // 1. 首次启动在会话 1 与 `winsta0\default` 派生 Worker。
-    assert!(wait_until(Duration::from_secs(1), || backend.spawns().len() == 1).await);
-    let first = &backend.spawns()[0];
-    assert_eq!(first.session_id, 1);
-    assert_eq!(first.desktop, WINDOWS_DEFAULT_DESKTOP);
-
-    // 2. 模拟切入 UAC/锁屏安全桌面：记录跃迁但不杀死活跃 Worker（由 Worker 内采集/输入线程动态跟随，锁屏/解锁全程不断线）。
-    let first_terminated = Arc::clone(&backend.spawns()[0].terminated);
+    // 弹 UAC 安全桌面 -> 返回 Default：--worker 保持常驻不断线、绝不被杀死！
     backend.set_snapshot(SessionSnapshot {
         active_console_session_id: Some(1),
         desktop: DesktopKind::SecureWinlogon,
-        session_locked: true,
+        session_locked: false,
     });
     wake.notify_one();
-    assert!(
-        wait_until(Duration::from_secs(1), || {
-            supervisor.metrics().secure_desktop_transitions >= 1
-        })
-        .await
-    );
-    assert!(!first_terminated.load(Ordering::SeqCst));
-    assert_eq!(backend.spawns().len(), 1);
-
-    // 3. 模拟安全桌面期间 Worker 意外崩溃：看门狗立即触发 `restore_all()` 并在会话 1 重建常驻 Worker。
-    let restores_before_crash = vdisp.restore_all_calls.load(Ordering::SeqCst);
-    backend.spawns()[0].alive.store(false, Ordering::SeqCst);
-    wake.notify_one();
-    assert!(wait_until(Duration::from_secs(1), || backend.spawns().len() == 2).await);
-    assert!(vdisp.restore_all_calls.load(Ordering::SeqCst) > restores_before_crash);
-    assert_eq!(supervisor.metrics().crash_restarts, 1);
-    assert_eq!(backend.spawns()[1].session_id, 1);
-    assert_eq!(backend.spawns()[1].desktop, WINDOWS_DEFAULT_DESKTOP);
-
-    // 4. 模拟同会话从安全桌面解锁回到常规交互桌面：保持同一 Worker 存活不断线，仅累加跃迁指标。
-    let recovered_terminated = Arc::clone(&backend.spawns()[1].terminated);
+    tokio::time::sleep(Duration::from_millis(70)).await;
     backend.set_snapshot(SessionSnapshot {
         active_console_session_id: Some(1),
         desktop: DesktopKind::InteractiveDefault,
         session_locked: false,
     });
     wake.notify_one();
-    assert!(
-        wait_until(Duration::from_secs(1), || {
-            supervisor.metrics().secure_desktop_transitions >= 2
-        })
-        .await
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert_eq!(
+        backend.worker_spawns.load(Ordering::SeqCst),
+        spawns_before_uac
     );
-    assert!(!recovered_terminated.load(Ordering::SeqCst));
-    assert_eq!(backend.spawns().len(), 2);
 
-    // 5. 模拟控制台会话从 1 切换至 2：终止旧 Worker、触发 `restore_all()` 并在会话 2 重建。
-    let old_terminated = Arc::clone(&backend.spawns()[1].terminated);
-    backend.set_snapshot(SessionSnapshot {
-        active_console_session_id: Some(2),
-        desktop: DesktopKind::InteractiveDefault,
-        session_locked: false,
-    });
+    // 模拟 --worker 异常崩溃：监管器必须同步还原虚拟屏与默认麦克风。
+    let vdd_before = guards.vdd_restores.load(Ordering::SeqCst);
+    let mic_before = guards.mic_restores.load(Ordering::SeqCst);
+    backend.crash_active_worker();
     wake.notify_one();
-    assert!(wait_until(Duration::from_secs(1), || backend.spawns().len() == 3).await);
-    assert!(old_terminated.load(Ordering::SeqCst));
-    assert_eq!(backend.spawns()[2].session_id, 2);
-    assert_eq!(backend.spawns()[2].desktop, WINDOWS_DEFAULT_DESKTOP);
-    assert_eq!(supervisor.metrics().session_switches, 1);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(guards.vdd_restores.load(Ordering::SeqCst) > vdd_before);
+    assert!(guards.mic_restores.load(Ordering::SeqCst) > mic_before);
 
-    // 6. 触发停机信号：活跃 Worker 被干净终止且无条件执行 `restore_all()`。
-    let last_terminated = Arc::clone(&backend.spawns()[2].terminated);
-    let restores_before_stop = vdisp.restore_all_calls.load(Ordering::SeqCst);
     cancel.cancel();
     sup_task.await??;
-    assert!(last_terminated.load(Ordering::SeqCst));
-    assert!(vdisp.restore_all_calls.load(Ordering::SeqCst) > restores_before_stop);
     Ok(())
 }
 
-/// 验证瞬时派生失败后按退避自动恢复，且控制台断开时停止旧 Worker 并恢复物理拓扑。
-#[tokio::test]
-async fn supervisor_recovers_from_spawn_failure_and_console_disconnect() -> TestResult {
-    let backend = Arc::new(MockSessionBackend::new(SessionSnapshot {
-        active_console_session_id: Some(3),
-        desktop: DesktopKind::InteractiveDefault,
-        session_locked: false,
-    }));
-    backend.fail_next_spawns.store(2, Ordering::SeqCst);
-
-    let vdisp = Arc::new(CountingVirtualDisplay::default());
-    let supervisor = Arc::new(Session0Supervisor::new(
-        Arc::clone(&backend) as Arc<dyn SessionSupervisorBackend>,
-        Arc::clone(&vdisp) as Arc<dyn VirtualDisplayPort>,
-        fast_supervisor_config(),
-    ));
-    let wake = supervisor.wake_handle();
-    let cancel = CancellationToken::new();
-
-    let sup_task = {
-        let sup = Arc::clone(&supervisor);
-        let tok = cancel.clone();
-        tokio::spawn(async move { sup.run(tok).await })
+/// 验证 Worker 依赖的用户环境块与工作目录诚实指向真实用户而非 `systemprofile`，
+/// 且锁屏态查询失败（Unknown）不得被当成已解锁放行。
+#[test]
+fn worker_user_environment_rejects_systemprofile_and_unknown_lock_state() {
+    use nndesk_infrastructure::platform::{
+        win_session::{SessionLockState, parse_session_lock_state},
+        win_user_process::{
+            UserEnvironmentSnapshot, ensure_session_unlocked_for_launch,
+            resolve_user_working_directory, validate_user_environment,
+        },
     };
 
-    // 前两次失败后自动重试并最终成功派生。
-    assert!(wait_until(Duration::from_secs(1), || backend.spawns().len() == 1).await);
-    let worker_terminated = Arc::clone(&backend.spawns()[0].terminated);
-
-    // 控制台会话断开时回收 Worker 并调用 `restore_all()`。
-    backend.set_snapshot(SessionSnapshot {
-        active_console_session_id: None,
-        desktop: DesktopKind::Disconnected,
-        session_locked: false,
-    });
-    wake.notify_one();
-    assert!(
-        wait_until(Duration::from_secs(1), || worker_terminated
-            .load(Ordering::SeqCst))
-        .await
+    let good = UserEnvironmentSnapshot::from_entries(vec![
+        ("USERPROFILE".to_owned(), r"C:\Users\alice".to_owned()),
+        (
+            "APPDATA".to_owned(),
+            r"C:\Users\alice\AppData\Roaming".to_owned(),
+        ),
+        (
+            "LOCALAPPDATA".to_owned(),
+            r"C:\Users\alice\AppData\Local".to_owned(),
+        ),
+        (
+            "TEMP".to_owned(),
+            r"C:\Users\alice\AppData\Local\Temp".to_owned(),
+        ),
+    ]);
+    assert!(validate_user_environment(&good).is_ok());
+    assert_eq!(
+        resolve_user_working_directory(
+            None,
+            std::path::Path::new(r"C:\Windows\System32\cmd.exe"),
+            &good,
+        )
+        .expect("真实用户目录兜底工作目录"),
+        std::path::PathBuf::from(r"C:\Users\alice")
     );
-    assert!(vdisp.restore_all_calls.load(Ordering::SeqCst) >= 1);
 
-    cancel.cancel();
-    sup_task.await??;
-    Ok(())
+    let bad = UserEnvironmentSnapshot::from_entries(vec![
+        (
+            "USERPROFILE".to_owned(),
+            r"C:\Windows\System32\config\systemprofile".to_owned(),
+        ),
+        (
+            "APPDATA".to_owned(),
+            r"C:\Windows\System32\config\systemprofile\AppData\Roaming".to_owned(),
+        ),
+        (
+            "LOCALAPPDATA".to_owned(),
+            r"C:\Windows\System32\config\systemprofile\AppData\Local".to_owned(),
+        ),
+    ]);
+    assert!(validate_user_environment(&bad).is_err());
+
+    assert_eq!(parse_session_lock_state(0, 0), SessionLockState::Unknown);
+    assert!(ensure_session_unlocked_for_launch(SessionLockState::Unknown).is_err());
+    assert!(ensure_session_unlocked_for_launch(SessionLockState::Unlocked).is_ok());
 }

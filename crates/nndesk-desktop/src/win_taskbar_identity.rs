@@ -3,7 +3,6 @@
 //! - 打开的远程桌面主会话窗及单连接拆出的独立副屏窗口，在创建瞬间通过
 //!   `SHGetPropertyStoreForWindow` + `PKEY_AppUserModel_ID` 写入与主控制台相同的 `AppUserModelID`，
 //!   使 Windows 任务栏将主控台与全部远控会话窗合并为单一应用图标（Alt+Tab 仍保留独立窗口）；
-//! - 独立远程应用窗口仍使用各自独立 `AppUserModelID`，保持独立任务栏分组语义；
 //! - 窗口关闭前将 `PKEY_AppUserModel_ID` 清回 `VT_EMPTY`，防止长生命周期进程残留窗口属性表条目。
 //!
 //! 参考：`ref/OpenUU/apps/windows/OpenUUApp/Shared/Win32Interop.cs:467-602` 与 Win32 Shell Property Store 规范。
@@ -19,32 +18,6 @@ pub const MAX_APP_USER_MODEL_ID_CHARS: usize = 128;
 
 /// 主控制台与进程级默认 `AppUserModelID`（`Company.Product.SubProduct` 三段式）。
 pub const CONSOLE_TASKBAR_APP_ID: &str = "NNDesk.Desktop.Console";
-
-/// 会话和远端窗口双重隔离，避免同一应用的多个窗口被 Shell 合并。
-pub fn standalone_app_taskbar_app_id(session_id: SessionId, window_id: u64) -> String {
-    format!(
-        "NNDesk.StandaloneApp.S{}.W{window_id}",
-        session_id.0.simple()
-    )
-}
-
-/// 临时代理没有本地启动命令，必须在公布应用身份之前禁止固定。
-pub fn assign_standalone_app_taskbar_identity(
-    target: &SessionWindowTarget,
-    session_id: SessionId,
-    window_id: u64,
-) -> Result<String, String> {
-    if target.session_id != session_id {
-        return Err("窗口与远程应用会话不匹配".to_owned());
-    }
-    let app_id = standalone_app_taskbar_app_id(session_id, window_id);
-    #[cfg(windows)]
-    {
-        let hwnd = crate::win_window_ops::resolve_verified_own_hwnd(target)?;
-        win32_store::set_hwnd_app_user_model_id(hwnd, Some(&app_id), true)?;
-    }
-    Ok(app_id)
-}
 
 /// 远控桌面会话窗口（主会话窗与拆出的独立副屏窗口）统一使用主控制台 `AppUserModelID`。
 ///

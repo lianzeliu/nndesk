@@ -263,7 +263,6 @@ async fn m1_sleep_inhibit_profile_echo_and_m2_single_session_detached_display() 
             system_control: Arc::new(SystemControlAdapter::with_backend(Arc::new(sys_recorder))),
             audio_endpoint: None,
             sleep_inhibitor: Some(Arc::clone(&sleep_inhibitor) as Arc<dyn SleepInhibitPort>),
-            terminal_port: None,
             displays,
             download_dir: dl_dir,
             download_dir_resolver: Arc::new(move || dl_res.clone()),

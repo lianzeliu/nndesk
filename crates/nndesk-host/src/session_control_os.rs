@@ -8,8 +8,7 @@ mod display_ops;
 mod topology;
 
 pub(crate) use display_ops::{
-    spawn_list_display_modes_op, spawn_list_installed_apps_op, spawn_set_display_mode_op,
-    spawn_set_display_scale_op,
+    spawn_list_display_modes_op, spawn_set_display_mode_op, spawn_set_display_scale_op,
 };
 
 use std::{

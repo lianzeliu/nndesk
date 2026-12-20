@@ -5,7 +5,6 @@
 
 pub mod acceptance_capturer;
 pub mod account_sync;
-mod app_catalog;
 pub mod desktop_prefs;
 mod desktop_shortcut;
 pub mod device_hygiene;
@@ -30,12 +29,9 @@ pub mod service_host_client;
 pub mod session_bridge;
 pub mod shared_peer;
 pub mod single_instance;
-mod standalone_viewer;
-pub mod terminal_client;
 pub mod transfer_manager;
 pub mod tray;
 pub mod ui_bridge;
-pub mod update_manager;
 pub mod viewer_clock_sync;
 pub mod viewer_force_relay;
 pub mod viewer_pumps;
@@ -46,7 +42,6 @@ pub mod virtual_clip_bridge;
 pub mod win_cursor_lock;
 pub mod win_key_hook;
 pub mod win_taskbar_identity;
-pub mod win_window_icon;
 pub mod win_window_ops;
 pub mod windowing;
 
@@ -117,8 +112,7 @@ fn run_as_primary(
     single_instance: Option<SingleInstanceGuard>,
     connect_target: Option<String>,
 ) -> bool {
-    let _installer_mutex_guard =
-        nndesk_infrastructure::updater::acquire_windows_installer_app_mutex();
+    let _installer_mutex_guard = nndesk_infrastructure::acquire_windows_installer_app_mutex();
 
     let tokio_rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()

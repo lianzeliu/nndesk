@@ -1,5 +1,5 @@
 //! macOS 宿主机电源与系统控制适配入口：防休眠（`sleep`）、默认输出静音（`mute`）、锁屏/注销/重启/关机（`native`）、
-//! 两阶段零泄密防窥与真熄屏（`mac_privacy_curtain`）、虚拟显示器能力上报与 `.app` 应用枚举。
+//! 两阶段零泄密防窥与真熄屏（`mac_privacy_curtain`）、虚拟显示器能力上报。
 //!
 //! 设计取舍：
 //! - 严禁假开关：`capabilities()` 在运行时动态反射检测 `CGVirtualDisplay` 与两阶段防窥排除协调器绑定状态，诚实上报能力；
@@ -8,9 +8,6 @@
 //!
 //! @author kongweiguang
 
-pub mod app_names;
-pub mod app_running;
-pub mod apps;
 pub mod mute;
 #[cfg(target_os = "macos")]
 mod native;
@@ -22,15 +19,13 @@ use std::sync::{
 };
 
 use nndesk_application::{
-    AppCatalogEntryV2, AppError, MobileViewportFitOutcome, MobileViewportFitParams,
+    AppError, MobileViewportFitOutcome, MobileViewportFitParams,
     ports::system::{
-        HostPlatformCapabilities, HostPowerControlPort, InstalledAppDescriptor,
-        PlatformPermissionPort, RemotePowerAction,
+        HostPlatformCapabilities, HostPowerControlPort, PlatformPermissionPort, RemotePowerAction,
     },
 };
 use nndesk_domain::PrivacyScreenMode;
 
-pub use apps::list_mac_installed_apps_v2;
 pub use mute::{
     HostMuteProbe, HostMuteSupportMode, MacAudioBaseline, MacAudioTransactionStatus,
     MacChannelValue, apply_mac_mute_targets, apply_mac_mute_transaction,
@@ -63,7 +58,6 @@ use crate::{
             PrivacyResource, notify_privacy_state_push_callbacks,
         },
         viewport_ledger::HostViewportFitController,
-        win_apps::validate_launch_path,
     },
 };
 
@@ -107,8 +101,8 @@ pub fn mac_host_capabilities(missing_permissions: Vec<String>) -> HostPlatformCa
         supports_voice_intercom: false,
         supports_display_mode_switch: false,
         supports_display_scale_switch: false,
-        supports_quick_launch: true,
-        supports_remote_terminal: true,
+        supports_quick_launch: false,
+        supports_remote_terminal: false,
         missing_permissions,
     }
 }
@@ -1527,59 +1521,6 @@ impl HostPowerControlPort for MacPowerControl {
     /// 用户选择断开后不恢复远端声音设置时放弃已捕获的 CoreAudio 基线，防止 `Drop` 反向取消静音。
     fn discard_saved_audio_state(&self) -> Result<(), AppError> {
         self.mute.discard_saved_audio_state()
-    }
-
-    /// 枚举 `/Applications` 与 `~/Applications` 下已安装的 `.app` 应用列表。
-    fn list_installed_apps(&self) -> Result<Vec<InstalledAppDescriptor>, AppError> {
-        Ok(apps::list_mac_installed_apps())
-    }
-
-    /// 通过 macOS `open` 非阻塞启动目标 `.app` 或可执行程序。
-    fn launch_remote_app(
-        &self,
-        name: &str,
-        executable_path: &str,
-        args: &[String],
-    ) -> Result<(), AppError> {
-        let trimmed = validate_launch_path(executable_path).map_err(AppError::from)?;
-        #[cfg(target_os = "macos")]
-        {
-            let mut cmd = std::process::Command::new("open");
-            cmd.arg(trimmed);
-            if !args.is_empty() {
-                cmd.arg("--args").args(args);
-            }
-            cmd.spawn().map(|_| ()).map_err(|err| {
-                AppError::from(InfraError::SystemControl {
-                    action: "launch_remote_app",
-                    reason: format!("macOS 启动应用 {name}（{trimmed}）失败：{err}"),
-                })
-            })
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (name, trimmed, args);
-            Err(AppError::from(InfraError::Unsupported {
-                feature: "quick_launch",
-                reason: "当前非 macOS 平台，无法调用 macOS open 启动应用".to_owned(),
-            }))
-        }
-    }
-
-    /// 枚举 macOS 增强应用目录 V2。
-    fn list_apps_catalog_v2(&self) -> Result<Vec<AppCatalogEntryV2>, AppError> {
-        let entries = apps::list_mac_installed_apps_v2().map_err(AppError::from)?;
-        Ok(entries
-            .into_iter()
-            .map(|entry| AppCatalogEntryV2 {
-                name: entry.name,
-                english_name: entry.english_name,
-                executable_path: entry.executable_path,
-                icon_key: entry.icon_key,
-                is_running: entry.is_running,
-                window_titles: entry.window_titles,
-            })
-            .collect())
     }
 
     /// 执行 macOS 活动窗口就地自适应或全量还原。

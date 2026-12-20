@@ -170,23 +170,6 @@ impl MainConsoleView {
                 }
             }
         }
-        let next_update = self.bridge.update_status();
-        let update_changed = next_update != self.update_status;
-        if update_changed {
-            self.update_status = next_update;
-            ui_changed = true;
-        }
-        let suppress_update_panel = self.is_viewing_about_settings();
-        let panel_was_open = self.update_panel.is_open();
-        self.update_panel
-            .sync_with_snapshot(&self.update_status, suppress_update_panel);
-        if self.update_panel.is_open() != panel_was_open {
-            ui_changed = true;
-        }
-        if self.update_panel.take_up_to_date_notice() {
-            self.show_notice(NoticeKind::Success, "当前已是最新版本", cx);
-            ui_changed = true;
-        }
         let next_host_service = self.bridge.host_service_status();
         if next_host_service != self.host_service_status {
             self.host_service_status = next_host_service;
@@ -319,9 +302,6 @@ impl MainConsoleView {
                 }
             }
         }
-        if self.is_viewing_about_settings() && self.update_panel.is_open() {
-            self.update_panel.dismiss(&self.update_status);
-        }
         clear_transient_overlays_for_nav(
             &mut self.active_modal,
             &mut self.device_menu_open,
@@ -329,7 +309,6 @@ impl MainConsoleView {
             &mut self.file_drawer_open,
         );
         self.rename_error = None;
-        self.picker = Default::default();
         self.app_return_focus = None;
         self.port_forward_error = None;
         self.confirming_cancel_transfer = None;
@@ -340,7 +319,6 @@ impl MainConsoleView {
     pub fn open_keyboard_settings_tab(&mut self, cx: &mut Context<Self>) {
         self.active_modal = None;
         self.pending_root_focus = true;
-        self.update_status = self.bridge.update_status();
         self.settings_tab = crate::console::settings_view::SettingsTab::Keyboard;
         self.select_nav(ConsoleNav::Settings, cx);
     }
@@ -359,48 +337,18 @@ impl MainConsoleView {
         self.select_nav(ConsoleNav::BeingControlled, cx);
     }
 
-    /// 顶部标题栏设置入口切换：非设置页时进入 6 分页设置并同步更新状态快照，已在设置页时切回先前页面。
+    /// 顶部标题栏设置入口切换：非设置页时进入 6 分页设置，已在设置页时切回先前页面。
     pub(crate) fn toggle_settings_nav(&mut self, cx: &mut Context<Self>) {
         if self.active_nav == ConsoleNav::Settings {
             let fallback = self.resolve_fallback_nav();
             self.select_nav(fallback, cx);
         } else {
-            self.update_status = self.bridge.update_status();
             if self.peripheral_driver_busy.is_none() {
                 self.peripheral_drivers = self.bridge.peripheral_driver_snapshot();
                 self.driver_selects_dirty = true;
             }
             self.select_nav(ConsoleNav::Settings, cx);
         }
-    }
-
-    /// 判断当前主视图是否正停留在「设置 → 关于」完整更新卡片页（此时抑制右下角小浮层自动重复弹出）。
-    pub(crate) fn is_viewing_about_settings(&self) -> bool {
-        self.active_nav == ConsoleNav::Settings
-            && self.settings_tab == crate::console::settings_view::SettingsTab::About
-    }
-
-    /// 响应标题栏按需「更新」图标点击：刷新更新快照并切换右下角非阻塞更新浮层的展开/收起。
-    pub(crate) fn toggle_update_panel_from_titlebar(&mut self, cx: &mut Context<Self>) {
-        self.update_status = self.bridge.update_status();
-        self.update_panel.toggle_from_titlebar(&self.update_status);
-        cx.notify();
-    }
-
-    /// 点击更新浮层「稍后 / 后台下载 / ×」或按 `Esc` 收起当前阶段浮层，保留顶栏更新图标以便随时再次点开。
-    pub(crate) fn dismiss_update_panel(&mut self, cx: &mut Context<Self>) {
-        self.update_panel.dismiss(&self.update_status);
-        cx.notify();
-    }
-
-    /// 从轻量更新浮层点击「更新详情」直达主控台「设置 → 关于」完整应用更新卡片，并收起右下角浮层避免双卡片重叠。
-    pub fn open_about_settings_tab(&mut self, cx: &mut Context<Self>) {
-        self.active_modal = None;
-        self.pending_root_focus = true;
-        self.update_status = self.bridge.update_status();
-        self.update_panel.dismiss(&self.update_status);
-        self.settings_tab = crate::console::settings_view::SettingsTab::About;
-        self.select_nav(ConsoleNav::Settings, cx);
     }
 
     /// 记录最近一次手动发起远程协助的目标并按对端 `EndpointIdentity` 保序去重（最多保留 6 条），同步持久化。

@@ -53,8 +53,6 @@ impl ViewportLedger {
         };
 
         self.grace_deadline_ms = None;
-        self.app_restore = None;
-        self.app_restore_exhausted = false;
         self.pending_switch.remove(&id);
         self.active_target = Some(id);
 
@@ -105,7 +103,8 @@ impl ViewportLedger {
         now_ms: u64,
     ) -> Result<(), InfraError> {
         let record = PlacedWindowRecord {
-            app_identity: self.pending_identity.clone(),
+            // 旧账本的独立应用身份字段保留兼容解析，新记录不再写入。
+            app_identity: None,
             window_id: id,
             pid: state.pid,
             original_rect: state.rect,

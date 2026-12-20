@@ -2,10 +2,6 @@
 //!
 //! @author kongweiguang
 
-#[path = "session_standalone_app.rs"]
-pub(crate) mod app;
-#[path = "standalone_clipboard_bulk.rs"]
-pub(crate) mod clip_bulk;
 #[path = "session_pumps_fatal.rs"]
 mod fatal;
 #[path = "session_pumps_media.rs"]
@@ -70,7 +66,6 @@ use crate::{
         spawn_clipboard_tx_task, spawn_control_rx_task,
     },
     session_vclip_bridge::HostVirtualClipboardMount,
-    terminal_ipc::RemoteTerminalBackend,
 };
 
 /// 允许测试注入观测型屏幕采集器工厂。
@@ -93,7 +88,6 @@ pub struct SessionPumpDeps {
     pub system_control: Arc<dyn HostPowerControlPort>,
     pub audio_endpoint: Option<Arc<dyn AudioEndpointPort>>,
     pub preferred_virtual_mic: Arc<std::sync::RwLock<Option<String>>>,
-    pub terminal_backend: RemoteTerminalBackend,
     pub default_profile: StreamProfile,
     pub displays: Vec<DisplayInfo>,
     pub displays_override: Option<Vec<DisplayInfo>>,
@@ -109,7 +103,7 @@ pub struct SessionPumpDeps {
 }
 
 /// 为通过鉴权的单条入站连接拉起受管任务（自动识别 `supported_codecs.is_empty()` 免视频轻量会话）。
-/// 主副屏共用连接配置并由共享预算分配器驱动；应用连接不隐式拉起桌面视频、全局输入或批量工具。
+/// 主副屏共用连接配置并由共享预算分配器驱动。
 pub async fn spawn_session_pumps(
     deps: &SessionPumpDeps,
     parent_cancel: &CancellationToken,
@@ -118,8 +112,6 @@ pub async fn spawn_session_pumps(
 ) -> Result<RunningHostSession, AppError> {
     let session_cancel = parent_cancel.child_token();
     warm_local_net_env_async(&tokio::runtime::Handle::current());
-    let standalone = record.connection_purpose
-        == nndesk_application::ports::transport::ConnectionPurpose::StandaloneApp;
     let interactive = record.owns_interactive_slot();
     let video_free = !record.is_desktop_video_session();
     if interactive && !deps.prefer_hardware_encoder {
@@ -372,38 +364,13 @@ pub async fn spawn_session_pumps(
     let virtual_clip_shelf = Arc::new(VirtualClipboardShelf::new());
     // 出站去重与入站覆写共享同一代次：远端写入本机剪贴板后必须作废旧出站摘要。
     let clipboard_outbound = nndesk_infrastructure::ClipboardOutboundGuard::new();
-    let clip_gate = Arc::new(clip_bulk::ClipGate::new(
-        clipboard_sync_enabled.load(Ordering::SeqCst),
-    ));
     let vclip_mount = Arc::new(HostVirtualClipboardMount::new(deps.clipboard.clone()));
     let reclaim_notify = CancellationToken::new();
-    let app = standalone.then(|| {
-        let shelf = virtual_clip_shelf.clone();
-        let mount = vclip_mount.clone();
-        app::AppPump::start(app::Start {
-            peer: peer.clone(),
-            record: record.clone(),
-            orchestrator: Arc::clone(&deps.orchestrator),
-            system: deps.system_control.clone(),
-            viewport: deps.viewport_fit.clone(),
-            hardware: deps.prefer_hardware_encoder,
-            vram: deps.prefer_vram_zero_copy,
-            config: enc_cfg,
-            abr: abr_cfg,
-            cancel: session_cancel.clone(),
-            withdraw: Box::new(move || {
-                mount.withdraw();
-                shelf.clear_and_withdraw();
-            }),
-        })
-    });
     tasks.push(spawn_control_rx_task(ControlRxArgs {
-        app: app.clone(),
         deps: deps.clone(),
         peer: Arc::clone(&peer),
         webrtc_slot: webrtc_slot.clone(),
         inject_ctrl_rx,
-        file_guard: Arc::clone(&file_guard),
         virtual_clip_shelf: Arc::clone(&virtual_clip_shelf),
         vclip_mount: Arc::clone(&vclip_mount),
         ext_replied: AtomicBool::new(push_initial_ext),
@@ -411,7 +378,6 @@ pub async fn spawn_session_pumps(
         clipboard: deps.clipboard.clone(),
         clipboard_sync_enabled: Arc::clone(&clipboard_sync_enabled),
         clipboard_outbound: clipboard_outbound.clone(),
-        clip_gate: Arc::clone(&clip_gate),
         audio_enabled: Arc::clone(&audio_enabled),
         selected_output_device: Arc::clone(&selected_output_device),
         selected_input_device,
@@ -456,22 +422,11 @@ pub async fn spawn_session_pumps(
             clipboard: Arc::clone(clip),
             clipboard_sync_enabled: Arc::clone(&clipboard_sync_enabled),
             clipboard_outbound,
-            clip_gate: standalone.then(|| Arc::clone(&clip_gate)),
             cancel: session_cancel.clone(),
         }));
     }
 
-    if standalone {
-        tasks.push(clip_bulk::spawn_clipboard_bulk(
-            Arc::clone(&peer),
-            Arc::clone(&deps.file_transfer),
-            Arc::clone(&virtual_clip_shelf),
-            Arc::clone(&clip_gate),
-            session_cancel.clone(),
-        ));
-    }
-
-    if !standalone {
+    {
         tasks.push(spawn_datagram_rx_task(DatagramRxArgs {
             peer: Arc::clone(&peer),
             webrtc_slot: webrtc_slot.clone(),
@@ -494,7 +449,6 @@ pub async fn spawn_session_pumps(
             download_dir: deps.download_dir.clone(),
             file_guard: Some(file_guard),
             virtual_clip_shelf: Some(Arc::clone(&virtual_clip_shelf)),
-            terminal_backend: deps.terminal_backend.clone(),
             granted_mode: record.granted_mode,
             allow_file_transfer: deps.allow_file_transfer,
             cancel: session_cancel.clone(),
@@ -531,7 +485,6 @@ pub async fn spawn_session_pumps(
     }
 
     Ok(RunningHostSession {
-        app,
         interactive,
         session_id: record.session_id,
         peer,

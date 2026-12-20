@@ -106,7 +106,7 @@ fn macos_real_capabilities_never_falsely_disabled_for_virtual_display_or_privacy
         supports_voice_intercom: false,
         supports_display_mode_switch: true,
         supports_display_scale_switch: false,
-        supports_quick_launch: true,
+        supports_quick_launch: false,
         supports_remote_terminal: true,
         missing_permissions: Vec::new(),
     };

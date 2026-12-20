@@ -25,7 +25,7 @@ use crate::{
     theme::ThemeTokens,
 };
 
-/// 设备详情 2×2 快捷工具网格固定标题集合，供测试与审查校验工作台工具入口契约。
+/// 设备详情 快捷工具网格固定标题集合，供测试与审查校验工作台工具入口契约。
 pub const HERO_ACTION_LABELS: [&str; 4] = ["文件传输", "远程终端", "端口映射", "电源与运维"];
 
 /// 渲染 Apple HIG 风格柔和语义状态胶囊：在线采用浅翠绿底+绿点+清晰翠绿字，离线采用柔和中性灰底。
@@ -110,7 +110,7 @@ pub fn render_hero_card(
         .into_any_element()
 }
 
-/// 渲染「快捷工具」分区：两行两列等宽水平交互卡片（间距 `12px`），每张卡片自带柔和图标槽与清晰功能说明。
+/// 渲染「快捷工具」分区：等宽水平交互卡片（间距 `12px`），每张卡片自带柔和图标槽与清晰功能说明。
 fn render_quick_tools_grid(
     view: &MainConsoleView,
     device: &Device,
@@ -124,7 +124,6 @@ fn render_quick_tools_grid(
     let reachable = online || active_sessions > 0;
     let has_wol = device.wol.is_some();
     let files_opening = view.file_transfer_opening_for == Some(device_id);
-    let terminal_opening = view.terminal_opening_for == Some(device_id);
     let pf_modal_active = matches!(
         view.active_modal,
         Some(ConsoleModal::PortForward {
@@ -148,26 +147,6 @@ fn render_quick_tools_grid(
                 view.show_notice(NoticeKind::Info, OFFLINE_HERO_ACTION_NOTE, cx);
             } else if !files_opening {
                 view.open_file_transfer_for(device_id, cx);
-            }
-        }),
-    );
-
-    let terminal_card = render_tool_card(
-        ToolCardSpec {
-            id: "hero-act-terminal",
-            icon: IconName::SquareTerminal,
-            title: "远程终端",
-            subtitle: "多标签原生命令行会话",
-            active: reachable && terminal_opening,
-            dimmed: !reachable,
-            busy_label: terminal_opening.then_some("打开中…"),
-        },
-        theme,
-        cx.listener(move |view, _, _, cx| {
-            if !reachable {
-                view.show_notice(NoticeKind::Info, OFFLINE_HERO_ACTION_NOTE, cx);
-            } else if !terminal_opening {
-                view.open_terminal_for(device_id, cx);
             }
         }),
     );
@@ -260,7 +239,7 @@ fn render_quick_tools_grid(
                         .flex_wrap()
                         .gap(px(12.0))
                         .child(div().flex_1().min_w(px(210.0)).child(files_card))
-                        .child(div().flex_1().min_w(px(210.0)).child(terminal_card)),
+                        .child(div().flex_1().min_w(px(210.0)).child(port_forward_card)),
                 )
                 .child(
                     div()
@@ -268,14 +247,13 @@ fn render_quick_tools_grid(
                         .flex_row()
                         .flex_wrap()
                         .gap(px(12.0))
-                        .child(div().flex_1().min_w(px(210.0)).child(port_forward_card))
                         .child(power_card_host),
                 ),
         )
         .into_any_element()
 }
 
-/// 2×2 快捷工具单张水平交互卡片的参数集合。
+/// 快捷工具单张水平交互卡片的参数集合。
 struct ToolCardSpec {
     id: &'static str,
     icon: IconName,

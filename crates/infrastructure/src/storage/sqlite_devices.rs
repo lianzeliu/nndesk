@@ -1,7 +1,7 @@
 //! 基于 `rusqlite`（bundled SQLite）的生产级设备簿持久化仓储实现。
 //!
 //! 启用 WAL 日志模式、外键级联约束与显式 schema 版本迁移表，保证设备、分组/收藏、
-//! WoL 配置、默认 `StreamProfile` 与 `QuickLaunchPreset` 的事务原子读写。
+//! WoL 配置与默认 `StreamProfile` 的事务原子读写。旧库的预设/快捷应用子表保留不读写。
 //!
 //! @author kongweiguang
 
@@ -13,7 +13,7 @@ use std::{
 
 use chrono::Utc;
 use nndesk_application::{AppError, ports::storage::DeviceRepository};
-use nndesk_domain::{Device, DeviceId, EndpointIdentity, QuickAppLaunchMode, QuickLaunchApp};
+use nndesk_domain::{Device, DeviceId, EndpointIdentity};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use tokio::task;
 use uuid::Uuid;
@@ -22,28 +22,24 @@ use crate::{
     error::InfraError,
     paths::DataDirLayout,
     storage::sqlite_codec::{
-        encode_access_mode, encode_device_os, encode_device_status, encode_discovery_source,
-        hydrate_devices, load_device_rows_with_filter, map_sqlite_write_error,
-        normalize_group_name, validate_device_for_persistence,
+        encode_device_os, encode_device_status, encode_discovery_source, hydrate_devices,
+        load_device_rows_with_filter, map_sqlite_write_error, normalize_group_name,
+        validate_device_for_persistence,
     },
 };
 
 /// 当前设备簿 SQLite schema 版本号；打开高于此版本的库文件必须拒绝写入以防降级破坏。
 pub const CURRENT_DEVICE_DB_SCHEMA_VERSION: u32 = 4;
 
-#[path = "sqlite_apps.rs"]
-mod apps;
 #[path = "sqlite_schema.rs"]
 mod schema;
 use schema::{migrate_schema, read_schema_version};
 
 #[derive(PartialEq)]
 enum SaveScope {
-    Full,
     Details,
     Ensure,
-    /// 账号同步写入：与 `Details` 一样不覆盖页签/快速启动应用，但
-    /// `custom_alias` 以传入值为准（含 `None` 清空），不做旧值兜底。
+    /// 账号同步写入：`custom_alias` 以传入值为准（含 `None` 清空），不做旧值兜底。
     CloudSync,
 }
 
@@ -165,7 +161,7 @@ impl SqliteDeviceRepository {
                 )?,
                 None => load_device_rows_with_filter(&conn, "WHERE group_name IS NULL", None)?,
             };
-            hydrate_devices(&conn, rows)
+            hydrate_devices(rows)
         })
         .await
     }
@@ -202,25 +198,25 @@ impl SqliteDeviceRepository {
 
 #[async_trait::async_trait]
 impl DeviceRepository for SqliteDeviceRepository {
-    /// 列出全部已持久化设备及其快速启动预设，按收藏、在线优先与名称排序。
+    /// 列出全部已持久化设备，按收藏、在线优先与名称排序。
     async fn list_devices(&self) -> Result<Vec<Device>, AppError> {
         let repo = self.clone();
         run_blocking("列出全部设备", move || {
             let conn = repo.lock_conn()?;
             let rows = load_device_rows_with_filter(&conn, "", None)?;
-            hydrate_devices(&conn, rows)
+            hydrate_devices(rows)
         })
         .await
     }
 
-    /// 按主键查询单个设备及其全部快速启动预设。
+    /// 按主键查询单个设备。
     async fn get_device(&self, id: DeviceId) -> Result<Option<Device>, AppError> {
         let repo = self.clone();
         run_blocking("按主键读取设备", move || {
             let conn = repo.lock_conn()?;
             let id_str = id.to_string();
             let rows = load_device_rows_with_filter(&conn, "WHERE id = ?1", Some(&id_str))?;
-            Ok(hydrate_devices(&conn, rows)?.into_iter().next())
+            Ok(hydrate_devices(rows)?.into_iter().next())
         })
         .await
     }
@@ -236,17 +232,19 @@ impl DeviceRepository for SqliteDeviceRepository {
             let conn = repo.lock_conn()?;
             let rows =
                 load_device_rows_with_filter(&conn, "WHERE endpoint_id = ?1", Some(&endpoint))?;
-            Ok(hydrate_devices(&conn, rows)?.into_iter().next())
+            Ok(hydrate_devices(rows)?.into_iter().next())
         })
         .await
     }
 
-    /// 在单个事务内原子保存设备主体及全部快速启动预设；对重复 `endpoint_id` 返回 `AppError::Conflict`。
+    /// 在单个事务内原子保存设备主体；对重复 `endpoint_id` 返回 `AppError::Conflict`。
     async fn save_device(&self, device: &Device) -> Result<(), AppError> {
-        self.save_scoped(device, SaveScope::Full).await.map(|_| ())
+        self.save_scoped(device, SaveScope::Details)
+            .await
+            .map(|_| ())
     }
 
-    /// 资料编辑与双列表分开提交，避免过期设备快照抹除并发编辑。
+    /// 资料编辑入口，避免过期设备快照抹除并发编辑。
     async fn save_device_details(&self, device: &Device) -> Result<(), AppError> {
         self.save_scoped(device, SaveScope::Details)
             .await
@@ -258,45 +256,7 @@ impl DeviceRepository for SqliteDeviceRepository {
         self.save_scoped(device, SaveScope::Ensure).await
     }
 
-    /// 共享批量事务以保持单选、多选的身份判定一致。
-    async fn batch_add_quick_apps_atomic(
-        &self,
-        id: DeviceId,
-        items: Vec<QuickLaunchApp>,
-    ) -> Result<Device, AppError> {
-        self.edit_apps(id, apps::Edit::Upsert(items)).await
-    }
-
-    /// 删除行与同模式序号压紧必须同时生效。
-    async fn remove_quick_app_atomic(
-        &self,
-        id: DeviceId,
-        app_id: Uuid,
-    ) -> Result<Device, AppError> {
-        self.edit_apps(id, apps::Edit::Remove(app_id)).await
-    }
-
-    /// 复制有限的行号列表移交阻塞池，持锁后再核对版本。
-    async fn reorder_quick_apps_atomic(
-        &self,
-        id: DeviceId,
-        mode: QuickAppLaunchMode,
-        ids: &[Uuid],
-    ) -> Result<Device, AppError> {
-        self.edit_apps(id, apps::Edit::Reorder(mode, ids.to_vec()))
-            .await
-    }
-
-    /// 切换页签不涉及子表写入。
-    async fn set_device_last_app_tab_atomic(
-        &self,
-        id: DeviceId,
-        tab: QuickAppLaunchMode,
-    ) -> Result<Device, AppError> {
-        self.edit_apps(id, apps::Edit::Tab(tab)).await
-    }
-
-    /// 在事务中删除设备（通过外键 `ON DELETE CASCADE` 自动级联删除关联预设）。
+    /// 在事务中删除设备（旧子表行由外键 `ON DELETE CASCADE` 一并清理）。
     async fn delete_device(&self, id: DeviceId) -> Result<bool, AppError> {
         let repo = self.clone();
         run_blocking("删除设备", move || {
@@ -311,7 +271,7 @@ impl DeviceRepository for SqliteDeviceRepository {
 }
 
 impl SqliteDeviceRepository {
-    /// 仅显式完整保存覆盖应用；日常元数据刷新和发现认领均不能回写旧列表。
+    /// 保存设备主体；发现认领不覆盖已保存记录。
     async fn save_scoped(&self, device: &Device, scope: SaveScope) -> Result<DeviceId, AppError> {
         validate_device_for_persistence(device)?;
         let repo = self.clone();
@@ -345,11 +305,11 @@ impl SqliteDeviceRepository {
                 "INSERT INTO devices (
                     id, name, endpoint_id, os, status, discovery_source, favorite,
                     lan_addresses_json, last_seen_at, created_at, updated_at,
-                    wol_mac, wol_broadcast_addr, wol_port, default_profile_json, notes, last_app_tab, custom_alias
+                    wol_mac, wol_broadcast_addr, wol_port, default_profile_json, notes, custom_alias
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                     ?8, ?9, ?10, ?11,
-                    ?12, ?13, ?14, ?15, ?16, ?17, ?19
+                    ?12, ?13, ?14, ?15, ?16, ?17
                  )
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
@@ -367,8 +327,7 @@ impl SqliteDeviceRepository {
                     wol_port = excluded.wol_port,
                     default_profile_json = excluded.default_profile_json,
                     notes = excluded.notes,
-                    last_app_tab = CASE WHEN ?18 THEN excluded.last_app_tab ELSE devices.last_app_tab END,
-                    custom_alias = CASE WHEN ?20 THEN excluded.custom_alias
+                    custom_alias = CASE WHEN ?18 THEN excluded.custom_alias
                                         ELSE COALESCE(excluded.custom_alias, devices.custom_alias) END",
                 params![
                     device.id.to_string(),
@@ -387,58 +346,12 @@ impl SqliteDeviceRepository {
                     wol_port,
                     default_profile_json,
                     device.notes,
-                    device.last_app_tab.as_str(),
-                    scope == SaveScope::Full,
                     device.custom_alias,
                     scope == SaveScope::CloudSync,
                 ],
             );
             if let Err(err) = upsert_result {
                 return Err(map_sqlite_write_error("写入设备记录", err));
-            }
-
-            let device_id_str = device.id.to_string();
-            tx.execute(
-                "DELETE FROM quick_launch_presets WHERE device_id = ?1",
-                params![device_id_str],
-            )
-            .map_err(|err| InfraError::database("清理旧快速启动预设", err.to_string()))?;
-
-            {
-                let mut stmt = tx
-                    .prepare(
-                        "INSERT INTO quick_launch_presets (
-                            id, device_id, sort_order, name, description,
-                            profile_json, preferred_display_id, access_mode
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    )
-                    .map_err(|err| InfraError::database("预编译预设插入语句", err.to_string()))?;
-                for (index, preset) in device.presets.iter().enumerate() {
-                    let profile_json = serde_json::to_string(&preset.profile).map_err(|err| {
-                        InfraError::database("序列化预设画质配置", err.to_string())
-                    })?;
-                    let sort_order = i64::try_from(index)
-                        .map_err(|_| InfraError::invalid_input("presets", "预设序号溢出"))?;
-                    stmt.execute(params![
-                        preset.id.to_string(),
-                        device_id_str,
-                        sort_order,
-                        preset.name,
-                        preset.description,
-                        profile_json,
-                        preset.preferred_display_id.map(i64::from),
-                        encode_access_mode(preset.access_mode),
-                    ])
-                    .map_err(|err| map_sqlite_write_error("写入快速启动预设", err))?;
-                }
-            }
-
-            if scope != SaveScope::Details && scope != SaveScope::CloudSync {
-                tx.execute("DELETE FROM device_quick_apps WHERE device_id = ?1", [&device_id_str])
-                    .map_err(|err| InfraError::database("清理旧快速启动应用", err.to_string()))?;
-                for app in &device.quick_apps {
-                    apps::write_app(&tx, &device_id_str, app)?;
-                }
             }
 
             tx.commit()

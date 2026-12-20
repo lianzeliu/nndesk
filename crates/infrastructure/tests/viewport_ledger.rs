@@ -210,66 +210,6 @@ fn assert_unsupported<T: std::fmt::Debug>(res: Result<T, InfraError>) {
     assert!(ok, "{res:?}");
 }
 
-/// 关闭后的恢复只在绝对期限内重试，用户改动和新会话始终优先。
-#[test]
-fn app_restore_retries_are_bounded_and_cancelled_by_reconnect() {
-    let harness = Harness::new();
-    let mut ledger = harness.start(OwnerKind::UserWorker, "app", 0);
-    ledger
-        .fit_window(&harness.be, &req(1, 430, None), 1)
-        .unwrap();
-    harness.be.mutate(|state| state.fail_rect = true);
-    ledger.schedule_app_restore(100);
-    assert!(matches!(
-        ledger.poll(&harness.be, 100).unwrap().entries[0].1,
-        RestoreOutcome::Failed(_)
-    ));
-    assert_eq!(ledger.next_deadline_ms(), Some(400));
-    harness.be.mutate(|state| state.fail_rect = false);
-    harness.be.user_resize(1, WindowRect::new(8, 9, 700, 600));
-    assert_eq!(
-        ledger.poll(&harness.be, 400).unwrap().entries[0].1,
-        RestoreOutcome::SkippedUserOverridden
-    );
-    ledger
-        .fit_window(&harness.be, &req(1, 430, None), 500)
-        .unwrap();
-    ledger.schedule_app_restore(500);
-    ledger.on_reconnect();
-    assert!(ledger.poll(&harness.be, 501).unwrap().is_empty());
-    ledger.schedule_app_restore(1000);
-    assert!(ledger.poll(&harness.be, 121000).unwrap().is_empty());
-    assert_eq!(ledger.next_deadline_ms(), None);
-    ledger.schedule_app_restore(122000);
-    ledger
-        .fit_window(&harness.be, &req(1, 500, None), 122001)
-        .unwrap();
-    assert!(ledger.poll(&harness.be, 122002).unwrap().is_empty());
-}
-
-/// 锁屏期间失败后解锁，账本应在期限内恢复原始尺寸并结束重试。
-#[test]
-fn app_restore_recovers_after_transient_failure() {
-    let harness = Harness::new();
-    let mut ledger = harness.start(OwnerKind::UserWorker, "app", 0);
-    ledger
-        .fit_window(&harness.be, &req(1, 430, None), 1)
-        .unwrap();
-    harness.be.mutate(|state| state.fail_rect = true);
-    ledger.schedule_app_restore(100);
-    assert!(matches!(
-        ledger.poll(&harness.be, 100).unwrap().entries[0].1,
-        RestoreOutcome::Failed(_)
-    ));
-    harness.be.mutate(|state| state.fail_rect = false);
-    assert_eq!(
-        ledger.poll(&harness.be, 400).unwrap().entries[0].1,
-        RestoreOutcome::Restored
-    );
-    assert_eq!(harness.be.state(1).rect, ORIG_1);
-    assert_eq!(ledger.next_deadline_ms(), None);
-}
-
 #[test]
 fn write_ahead_persists_before_touch_and_write_failure_refuses() {
     let h = Harness::new();
@@ -461,11 +401,11 @@ fn disconnect_grace_15s_reconnect_cap_and_immediate_zero() {
 
 /// 摘除只恢复单窗，另一窗保留直到宽限期到期，手动移动的第三窗不能被覆盖。
 #[test]
-fn app_windows_detach_yield_and_grace_are_independent() {
+fn windows_detach_yield_and_grace_are_independent() {
     let harness = Harness::new();
     harness.be.add(2, 11, ORIG_2, false, false);
     harness.be.add(3, 12, ORIG_1, false, false);
-    let mut ledger = harness.start(OwnerKind::UserWorker, "app", 0);
+    let mut ledger = harness.start(OwnerKind::UserWorker, "desktop", 0);
     for id in 1..=3 {
         ledger
             .fit_window(&harness.be, &req(id, 740, None), 10)

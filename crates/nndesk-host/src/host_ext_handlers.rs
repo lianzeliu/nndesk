@@ -1,4 +1,4 @@
-//! 被控端扩展指令执行器（`MobileViewportFitRequest` 与 `ListAppsCatalogV2`）。
+//! 被控端扩展指令执行器（`MobileViewportFitRequest`）。
 //!
 //! WebRTC P2P 旁路已移除：全部数据面走 Iroh QUIC 四平面。`WebRtcSessionSlot`
 //! 仅保留既有调用面的 QUIC 直通垫片，旧主控发来 Offer 时回 `FallbackRelay`。
@@ -8,9 +8,7 @@
 #[path = "host_ext_ops.rs"]
 mod ext_ops;
 
-pub(crate) use ext_ops::{
-    spawn_list_apps_catalog_v2_op, spawn_list_standalone_apps_op, spawn_mobile_viewport_fit_op,
-};
+pub(crate) use ext_ops::spawn_mobile_viewport_fit_op;
 
 use std::sync::Arc;
 

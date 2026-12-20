@@ -21,7 +21,6 @@ use nndesk_application::{
         media::DisplayInfo,
         storage::{AppSettings, SecretVault},
         system::{ClipboardPort, HostPowerControlPort, PlatformPermissionPort},
-        terminal::PersistentTerminalPort,
     },
 };
 use nndesk_domain::{DeviceId, PortMappingRule};
@@ -272,7 +271,7 @@ pub(super) async fn probe_drivers_and_apply_host_capabilities(
         platform_caps.supports_voice_intercom = playback_ok;
     }
     platform_caps.supports_clipboard = true;
-    platform_caps.supports_remote_terminal = true;
+    platform_caps.supports_remote_terminal = false;
     if platform_caps.missing_permissions.is_empty() {
         platform_caps.missing_permissions =
             permission_checker.check_permissions().missing_permissions;
@@ -299,7 +298,6 @@ pub(super) struct HostServiceStartParams {
     pub(super) clipboard: Arc<SystemClipboardPort>,
     pub(super) power_control: Arc<dyn HostPowerControlPort>,
     pub(super) audio_endpoint: Arc<dyn AudioEndpointPort>,
-    pub(super) terminal_port: Arc<dyn PersistentTerminalPort>,
     pub(super) prefs: Arc<DesktopPrefsManager>,
     pub(super) vault: Arc<EncryptedSecretVault>,
     pub(super) cached_settings: Arc<Mutex<AppSettings>>,
@@ -338,7 +336,6 @@ pub(super) fn build_and_start_host_service(
         params.power_control,
     );
     host_deps.audio_endpoint = (!params.loopback_only).then_some(params.audio_endpoint);
-    host_deps.terminal_port = Some(params.terminal_port);
     host_deps.sleep_inhibitor = (!params.loopback_only).then(create_sleep_inhibitor);
     let prefs_for_dir = params.prefs;
     host_deps.download_dir_resolver = Arc::new(move || prefs_for_dir.resolve_download_dir());
@@ -443,9 +440,9 @@ pub(super) fn build_and_start_host_service(
     host_service
 }
 
-/// 只在 Windows 交互进程提供应用协议，安全桌面和 Session 0 默认拒绝。
+/// 当前进程是否处于 Windows 交互桌面（供编排器交互桌面判定垫片，独立应用已删除）。
 pub(super) fn interactive_app_desktop() -> bool {
-    crate::host_net_diag::standalone_app_authorized()
+    crate::host_net_diag::interactive_app_desktop()
 }
 
 /// 构造桌面端 Iroh P2P 端点启动配置（服务委派模式下关闭本进程入站监听防双监听脑裂）。
@@ -467,9 +464,6 @@ pub(super) fn build_startup_endpoint_config(
     };
     if is_service_delegated {
         ep_config.accept_incoming = false;
-    } else {
-        ep_config.accept_standalone_app =
-            cfg!(windows) && crate::virtual_clip_bridge::is_interactive_desktop_session();
     }
     ep_config
 }

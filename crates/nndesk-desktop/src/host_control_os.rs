@@ -16,8 +16,7 @@ pub use elevation::{
     finalize_elevation_success_with, is_physical_display_mode_mismatch,
 };
 pub(crate) use elevation::{
-    spawn_list_display_modes_op, spawn_list_installed_apps_op, spawn_request_input_elevation_op,
-    spawn_set_display_scale_op,
+    spawn_list_display_modes_op, spawn_request_input_elevation_op, spawn_set_display_scale_op,
 };
 
 use std::{collections::HashSet, sync::Arc, time::Duration};

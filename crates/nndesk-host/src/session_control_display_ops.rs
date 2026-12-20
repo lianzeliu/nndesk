@@ -1,4 +1,4 @@
-//! 无头被控端物理屏分辨率、DPI 缩放与已安装应用目录后台操作（`session_control_os` 子模块）。
+//! 无头被控端物理屏分辨率与 DPI 缩放后台操作（`session_control_os` 子模块）。
 //!
 //! @author kongweiguang
 
@@ -203,21 +203,5 @@ pub(crate) fn spawn_set_display_scale_op(
                 .await;
             }
         }
-    });
-}
-
-/// 异步枚举已安装应用并经 P2P 优先控制通道回发 `InstalledAppsList`。
-pub(crate) fn spawn_list_installed_apps_op(ctx: Arc<ControlContext>) {
-    tokio::spawn(async move {
-        let control = Arc::clone(&ctx.system_control);
-        let apps = run_blocking_bounded("枚举已安装应用", move || {
-            control.list_installed_apps()
-        })
-        .await
-        .unwrap_or_default();
-        let _ = ctx
-            .webrtc_slot
-            .send_control_prefer_p2p(&ctx.peer, &ControlMessage::InstalledAppsList { apps })
-            .await;
     });
 }

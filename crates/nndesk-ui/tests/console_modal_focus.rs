@@ -1,5 +1,5 @@
 //! 主控制台统一 `ConsoleModal` 键盘焦点生命周期集成回归测试：
-//! 覆盖全部模态变体的对话框焦点围栏、尾哨兵唯一挂载、统一 IME 守卫的 Escape 路由与选择器快捷键边界。
+//! 覆盖全部模态变体的对话框焦点围栏、尾哨兵唯一挂载与统一 IME 守卫的 Escape 路由。
 //!
 //! @author kongweiguang
 
@@ -16,8 +16,6 @@ fn every_console_modal_variant_participates_in_dialog_focus_containment() {
             "RenameLocalDevice",
             "ConfirmDeleteDevice",
             "ConfirmPowerAction",
-            "QuickAppPicker",
-            "QuickAppManager",
             "PortForward",
             "ConfirmDisableHostService",
             "ConfirmClearUnattendedPassword",
@@ -39,43 +37,11 @@ fn every_console_modal_variant_participates_in_dialog_focus_containment() {
             "{} 必须挂载唯一的 app_modal_end 尾哨兵",
             policy.kind()
         );
-        let wrapper_sentinel = policy.wrapper_mounts_end_sentinel();
-        let child_sentinel = policy.child_embeds_end_sentinel();
         assert!(
-            wrapper_sentinel ^ child_sentinel,
-            "{} 的尾哨兵不得缺失或重复挂载",
+            policy.wrapper_mounts_end_sentinel(),
+            "{} 的尾哨兵必须由统一外壳挂载",
             policy.kind()
         );
-    }
-}
-
-#[test]
-fn end_sentinel_ownership_matches_quick_app_child_views() {
-    let policies = MainConsoleView::console_modal_focus_policies();
-    let policy_for = |kind: &str| {
-        policies
-            .iter()
-            .find(|policy| policy.kind() == kind)
-            .expect("missing console modal policy")
-    };
-    for kind in [
-        "RenameDevice",
-        "RenameLocalDevice",
-        "ConfirmDeleteDevice",
-        "ConfirmPowerAction",
-        "PortForward",
-        "ConfirmDisableHostService",
-        "ConfirmClearUnattendedPassword",
-    ] {
-        let policy = policy_for(kind);
-        assert!(policy.wrapper_mounts_end_sentinel(), "{kind}");
-        assert!(!policy.child_embeds_end_sentinel(), "{kind}");
-    }
-
-    for kind in ["QuickAppPicker", "QuickAppManager"] {
-        let policy = policy_for(kind);
-        assert!(!policy.wrapper_mounts_end_sentinel(), "{kind}");
-        assert!(policy.child_embeds_end_sentinel(), "{kind}");
     }
 }
 
@@ -106,20 +72,12 @@ fn all_modals_use_unified_ime_guarded_escape_and_tab_routing() {
         );
     }
 
-    let quick_inputs = [
-        "quick_app_search",
-        "quick_app_name_input",
-        "quick_app_path_input",
-    ];
     let port_forward_inputs = [
         "pf_rule_name_input",
         "pf_local_port_input",
         "pf_remote_host_input",
         "pf_remote_port_input",
     ];
-    for kind in ["QuickAppPicker", "QuickAppManager"] {
-        assert_eq!(policy_for(kind).ime_guard_inputs(), quick_inputs, "{kind}");
-    }
     for kind in ["RenameDevice", "RenameLocalDevice"] {
         assert_eq!(
             policy_for(kind).ime_guard_inputs(),
@@ -142,7 +100,7 @@ fn all_modals_use_unified_ime_guarded_escape_and_tab_routing() {
 }
 
 #[test]
-fn picker_shortcuts_and_confirm_classification_stay_scoped() {
+fn confirm_classification_stays_scoped() {
     let policies = MainConsoleView::console_modal_focus_policies();
     let policy_for = |kind: &str| {
         policies
@@ -150,15 +108,6 @@ fn picker_shortcuts_and_confirm_classification_stay_scoped() {
             .find(|policy| policy.kind() == kind)
             .expect("missing console modal policy")
     };
-    for policy in &policies {
-        assert_eq!(
-            policy.uses_picker_shortcuts(),
-            policy.kind() == "QuickAppPicker",
-            "{} 的列表快捷键归属错误",
-            policy.kind()
-        );
-    }
-
     for kind in [
         "ConfirmDeleteDevice",
         "ConfirmPowerAction",
@@ -167,13 +116,7 @@ fn picker_shortcuts_and_confirm_classification_stay_scoped() {
     ] {
         assert!(policy_for(kind).is_confirm(), "{kind}");
     }
-    for kind in [
-        "RenameDevice",
-        "RenameLocalDevice",
-        "QuickAppPicker",
-        "QuickAppManager",
-        "PortForward",
-    ] {
+    for kind in ["RenameDevice", "RenameLocalDevice", "PortForward"] {
         assert!(!policy_for(kind).is_confirm(), "{kind}");
     }
 }

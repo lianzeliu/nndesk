@@ -441,23 +441,3 @@ pub(crate) fn spawn_set_display_scale_op(
         }
     });
 }
-
-/// 异步派发 `ListInstalledApps`。
-pub(crate) fn spawn_list_installed_apps_op(ctx: Arc<ControlRxContext>) {
-    tokio::spawn(async move {
-        let sys = Arc::clone(&ctx.system_control);
-        let apps =
-            match run_blocking_bounded("枚举已安装应用", move || sys.list_installed_apps()).await
-            {
-                Ok(list) => list,
-                Err(reason) => {
-                    warn!(session_id = %ctx.session_id, "{reason}");
-                    Vec::new()
-                }
-            };
-        let _ = ctx
-            .webrtc_slot
-            .send_control_prefer_p2p(&ctx.peer_ctrl, &ControlMessage::InstalledAppsList { apps })
-            .await;
-    });
-}

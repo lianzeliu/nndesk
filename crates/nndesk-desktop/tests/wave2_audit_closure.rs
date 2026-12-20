@@ -1,7 +1,7 @@
 //! Wave 2 桌面端深度根因审查闭环测试：
 //! 1. **Bug A**：`add_port_forward_rule` 按需建立轻量 Plane 0+3 隧道转发真实 TCP 字节，且新增/启停/删除均以 0ms 置位 `LiveViewerSession::take_force_ui_refresh` 同步顶栏 `🔗 N` 徽章；
 //! 2. **Bug B**：关闭「使用硬件编解码」后发送 `UpdateProfile(Hevc + Yuv444 + Bit10)` 严格钳制回 `H264 + Yuv420 + Bit8`（含中文原因），同时同步主屏与拆出副屏运行器不断流；
-//! 3. **Bug C**：未开桌面窗时通过轻量 Plane 0+3 扫描远端已安装应用、一次性协助会话（`device_id == None`）全套工具零报错路由，以及粘贴本机自身协助码自回环建链。
+//! 3. **Bug C**：未开桌面窗时通过轻量 Plane 0+3 使用工具、一次性协助会话（`device_id == None`）全套工具零报错路由，以及粘贴本机自身协助码自回环建链。
 //!
 //! @author kongweiguang
 
@@ -16,7 +16,7 @@ use std::{
 use chrono::Utc;
 use nndesk_application::{
     AppError, DefaultHostAuthVerifier, FileTransferService, HostSessionConfig,
-    HostSessionOrchestrator, InstalledAppDescriptor, ShutdownDeadline,
+    HostSessionOrchestrator, ShutdownDeadline,
     ports::{storage::DeviceRepository, system::HostPowerControlPort},
 };
 use nndesk_desktop::{
@@ -24,16 +24,12 @@ use nndesk_desktop::{
     runtime::{DesktopRuntime, WindowCommand},
     session_bridge::DesktopSessionBridge,
     shared_peer::current_device_os,
-    terminal_client::DesktopTerminalBridge,
 };
 use nndesk_domain::{
     AccessMode, AccessPolicy, Device, DeviceId, DeviceOs, SessionPhase, StreamProfile, TrustRecord,
     VideoCodecKind,
 };
-use nndesk_infrastructure::{
-    DataDirLayout, HostPlatformCapabilities, create_host_power_control,
-    create_persistent_terminal_port,
-};
+use nndesk_infrastructure::{DataDirLayout, HostPlatformCapabilities, create_host_power_control};
 use nndesk_protocol::CodecCapabilities;
 use nndesk_transport::{EndpointConfig, IrohTransportEndpoint, TransportEndpoint};
 use nndesk_ui::{SessionCommandBridge, SessionLaunchRequest};
@@ -55,73 +51,6 @@ fn h264_software_caps() -> CodecCapabilities {
         max_fps: 60,
         prefers_constrained_baseline: true,
         ..CodecCapabilities::default()
-    }
-}
-
-struct AppListingPowerControl {
-    inner: Arc<dyn HostPowerControlPort>,
-    apps: Vec<InstalledAppDescriptor>,
-}
-
-impl HostPowerControlPort for AppListingPowerControl {
-    fn capabilities(&self) -> HostPlatformCapabilities {
-        let mut caps = self.inner.capabilities();
-        caps.supports_quick_launch = true;
-        caps
-    }
-    fn execute_power_action(
-        &self,
-        action: nndesk_application::RemotePowerAction,
-    ) -> Result<(), AppError> {
-        self.inner.execute_power_action(action)
-    }
-    fn set_input_locked(&self, locked: bool) -> Result<(), AppError> {
-        self.inner.set_input_locked(locked)
-    }
-    fn set_privacy_screen(&self, enabled: bool) -> Result<(), AppError> {
-        self.inner.set_privacy_screen(enabled)
-    }
-    fn set_privacy_mode(&self, mode: nndesk_domain::PrivacyScreenMode) -> Result<(), AppError> {
-        self.inner.set_privacy_mode(mode)
-    }
-    fn set_host_audio_muted(&self, muted: bool) -> Result<(), AppError> {
-        self.inner.set_host_audio_muted(muted)
-    }
-    fn restore_host_audio_state(&self) -> Result<(), AppError> {
-        self.inner.restore_host_audio_state()
-    }
-    fn list_display_modes(
-        &self,
-        display_id: u16,
-    ) -> Result<Vec<nndesk_application::DisplayModeDescriptor>, AppError> {
-        self.inner.list_display_modes(display_id)
-    }
-    fn set_display_mode(
-        &self,
-        display_id: u16,
-        width: u32,
-        height: u32,
-        refresh_hz: u16,
-    ) -> Result<(), AppError> {
-        self.inner
-            .set_display_mode(display_id, width, height, refresh_hz)
-    }
-    fn set_display_scale(&self, display_id: u16, scale_percent: u16) -> Result<(), AppError> {
-        self.inner.set_display_scale(display_id, scale_percent)
-    }
-    fn restore_display_settings(&self) -> Result<(), AppError> {
-        self.inner.restore_display_settings()
-    }
-    fn list_installed_apps(&self) -> Result<Vec<InstalledAppDescriptor>, AppError> {
-        Ok(self.apps.clone())
-    }
-    fn launch_remote_app(
-        &self,
-        name: &str,
-        executable_path: &str,
-        args: &[String],
-    ) -> Result<(), AppError> {
-        self.inner.launch_remote_app(name, executable_path, args)
     }
 }
 
@@ -161,7 +90,7 @@ fn port_forward_dials_lightweight_and_wakes_session_badge_and_adhoc_tools_work()
         .expect("start viewer rt");
     let ui_bridge = viewer_rt.ui_bridge();
 
-    // 构造信任 viewer_rt 的被控端服务（支持终端、文件浏览与已安装应用列表）
+    // 构造信任 viewer_rt 的被控端服务（支持文件浏览）
     let (host_ep, host_orch, host_svc, pin) = tokio_rt.block_on(async {
         let ep = Arc::new(
             IrohTransportEndpoint::bind(EndpointConfig::loopback())
@@ -189,8 +118,8 @@ fn port_forward_dials_lightweight_and_wakes_session_badge_and_adhoc_tools_work()
                 .expect("host orch"),
         );
         orch.set_platform_capabilities(HostPlatformCapabilities {
-            supports_remote_terminal: true,
-            supports_quick_launch: true,
+            supports_remote_terminal: false,
+            supports_quick_launch: false,
             ..HostPlatformCapabilities::default()
         });
         let pin = orch
@@ -200,14 +129,7 @@ fn port_forward_dials_lightweight_and_wakes_session_badge_and_adhoc_tools_work()
             .to_owned();
         let dl_dir = host_dir.path().join("dl");
         let dl_res = dl_dir.clone();
-        let power: Arc<dyn HostPowerControlPort> = Arc::new(AppListingPowerControl {
-            inner: create_host_power_control(),
-            apps: vec![InstalledAppDescriptor {
-                name: "VS Code".to_owned(),
-                executable_path: "C:\\Tools\\Code.exe".to_owned(),
-                icon_key: Some("code".to_owned()),
-            }],
-        });
+        let power: Arc<dyn HostPowerControlPort> = create_host_power_control();
         let deps = HostRuntimeDeps {
             endpoint: Arc::clone(&ep),
             orchestrator: Arc::clone(&orch),
@@ -215,7 +137,6 @@ fn port_forward_dials_lightweight_and_wakes_session_badge_and_adhoc_tools_work()
             clipboard: None,
             system_control: power,
             audio_endpoint: None,
-            terminal_port: Some(create_persistent_terminal_port()),
             sleep_inhibitor: None,
             displays: dual_displays(),
             download_dir: dl_dir,
@@ -239,7 +160,7 @@ fn port_forward_dials_lightweight_and_wakes_session_badge_and_adhoc_tools_work()
         (ep, orch, svc, pin)
     });
 
-    // 1. 未开启远程桌面窗口时：扫描远端已安装应用 + 新增端口映射均自动建立轻量 Plane 0+3 通道！
+    // 1. 未开启远程桌面窗口时：新增端口映射自动建立轻量 Plane 0+3 通道！
     let host_addr = host_ep.local_peer_address().expect("host addr");
     let mut saved_dev = Device::new(
         "trusted-host",
@@ -257,12 +178,6 @@ fn port_forward_dials_lightweight_and_wakes_session_badge_and_adhoc_tools_work()
         ))
         .expect("save dev");
     viewer_rt.set_cached_devices(vec![saved_dev]);
-
-    let apps = ui_bridge
-        .list_remote_installed_apps(saved_id)
-        .expect("lightweight list_remote_installed_apps");
-    assert_eq!(apps.len(), 1);
-    assert_eq!(apps[0].name, "VS Code");
 
     let local_pf_port = ui_bridge.recommend_available_local_port(23100);
     let created_pf = ui_bridge
@@ -340,17 +255,6 @@ fn port_forward_dials_lightweight_and_wakes_session_badge_and_adhoc_tools_work()
         .list_remote_roots(adhoc_dev_id)
         .expect("adhoc list_remote_roots");
     assert!(!roots.entries.is_empty());
-    let adhoc_apps = ui_bridge
-        .list_remote_installed_apps(adhoc_dev_id)
-        .expect("adhoc installed apps");
-    assert_eq!(adhoc_apps.len(), 1);
-    let term_bridge = tokio_rt
-        .block_on(DesktopTerminalBridge::connect_and_prefetch(
-            Arc::clone(&viewer_rt),
-            adhoc_dev_id,
-        ))
-        .expect("adhoc terminal connect");
-    term_bridge.shutdown();
     sess_bridge
         .open_shortcut_settings()
         .expect("open shortcut settings");

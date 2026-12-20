@@ -56,7 +56,6 @@ impl AcceptanceLoopbackHost {
         let power_control = Arc::clone(&desktop_runtime.power_control);
         let permission_checker = Arc::clone(&desktop_runtime.permission_checker);
         let clip_port: Option<Arc<dyn ClipboardPort>> = Some(desktop_runtime.clipboard.clone());
-        let terminal_port = Arc::clone(&desktop_runtime.terminal_port);
         rt.block_on(rt.spawn(async move {
             let dxgi_probe_err = tokio::task::spawn_blocking(|| {
                 let pool = FrameBufferPool::new(1, 16 * 1024 * 1024);
@@ -114,7 +113,7 @@ impl AcceptanceLoopbackHost {
             platform_caps.supports_mic_passthrough = has_paired_virtual_mic_endpoint();
             platform_caps.supports_voice_intercom = has_audio_playback_endpoint();
             platform_caps.supports_clipboard = true;
-            platform_caps.supports_remote_terminal = true;
+            platform_caps.supports_remote_terminal = false;
             if platform_caps.missing_permissions.is_empty() {
                 platform_caps.missing_permissions =
                     permission_checker.check_permissions().missing_permissions;
@@ -135,7 +134,6 @@ impl AcceptanceLoopbackHost {
                 download_dir,
                 power_control,
             );
-            deps.terminal_port = Some(terminal_port);
             if use_synthetic_fallback {
                 deps.prefer_vram_zero_copy = false;
                 deps.enable_audio_capture = false;

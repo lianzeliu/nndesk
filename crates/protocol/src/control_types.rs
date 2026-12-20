@@ -89,6 +89,7 @@ pub struct HostPlatformCapabilities {
     pub supports_display_mode_switch: bool,
     #[serde(default)]
     pub supports_display_scale_switch: bool,
+    /// 已退役的快速启动/独立应用能力位：字段保留线缆兼容，发送端永远填 `false`。
     #[serde(default)]
     pub supports_quick_launch: bool,
     #[serde(default)]

@@ -320,7 +320,6 @@ impl ClipboardHarness {
             ))),
             audio_endpoint: None,
             sleep_inhibitor: None,
-            terminal_port: None,
             displays: vec![DisplayInfo {
                 id: 0,
                 name: "Clipboard Display".to_owned(),

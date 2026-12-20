@@ -2,12 +2,8 @@
 //!
 //! @author kongweiguang
 
-use nndesk_domain::{
-    AccessPolicy, Device, DeviceId, DeviceOs, EndpointIdentity, QuickAppLaunchMode, QuickLaunchApp,
-    StreamProfile,
-};
+use nndesk_domain::{AccessPolicy, Device, DeviceId, DeviceOs, EndpointIdentity, StreamProfile};
 use serde::{Deserialize, Serialize};
-use uuid::Uuid;
 
 use crate::{error::AppError, ports::transport::RelayPolicy};
 
@@ -154,7 +150,7 @@ pub trait DeviceRepository: Send + Sync {
     /// 新增或覆盖保存设备聚合。
     async fn save_device(&self, device: &Device) -> Result<(), AppError>;
 
-    /// 普通资料编辑不得把旧快照中的应用覆盖回库；无独立子表的实现可复用聚合保存。
+    /// 普通资料编辑入口；无独立子表的实现可复用聚合保存。
     async fn save_device_details(&self, device: &Device) -> Result<(), AppError> {
         self.save_device(device).await
     }
@@ -166,52 +162,6 @@ pub trait DeviceRepository: Send + Sync {
         }
         self.save_device(device).await?;
         Ok(device.id)
-    }
-
-    /// 单条与批量共用同一事务入口，避免额度校验分叉。
-    async fn upsert_quick_app_atomic(
-        &self,
-        id: DeviceId,
-        app: QuickLaunchApp,
-    ) -> Result<Device, AppError> {
-        self.batch_add_quick_apps_atomic(id, vec![app]).await
-    }
-
-    /// 未实现事务的仓储明确拒绝写入，不能退回有丢更新风险的读改写。
-    async fn batch_add_quick_apps_atomic(
-        &self,
-        _id: DeviceId,
-        _apps: Vec<QuickLaunchApp>,
-    ) -> Result<Device, AppError> {
-        Err(AppError::InvalidState("仓储不支持原子添加应用".into()))
-    }
-
-    /// 仅删除目标行，并压紧所属模式的序号。
-    async fn remove_quick_app_atomic(
-        &self,
-        _id: DeviceId,
-        _app_id: Uuid,
-    ) -> Result<Device, AppError> {
-        Err(AppError::InvalidState("仓储不支持原子删除应用".into()))
-    }
-
-    /// 排序需在写锁内核对完整列表，防止过期排序丢失并发新增项。
-    async fn reorder_quick_apps_atomic(
-        &self,
-        _id: DeviceId,
-        _mode: QuickAppLaunchMode,
-        _ordered_ids: &[Uuid],
-    ) -> Result<Device, AppError> {
-        Err(AppError::InvalidState("仓储不支持原子排序应用".into()))
-    }
-
-    /// 页签独立于应用列表，不能触发任何应用重写。
-    async fn set_device_last_app_tab_atomic(
-        &self,
-        _id: DeviceId,
-        _tab: QuickAppLaunchMode,
-    ) -> Result<Device, AppError> {
-        Err(AppError::InvalidState("仓储不支持记忆应用页签".into()))
     }
 
     /// 按主键删除设备；不存在时返回 `Ok(false)`。

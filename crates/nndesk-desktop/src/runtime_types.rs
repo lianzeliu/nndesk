@@ -67,7 +67,6 @@ fn gui_optimistic_transaction_hook() -> &'static Mutex<Option<GuiOptimisticTrans
 }
 
 pub enum WindowCommand {
-    Standalone(Box<crate::windowing::StandaloneCommand>),
     OpenSessionWindow {
         session: Arc<LiveViewerSession>,
     },
@@ -109,14 +108,10 @@ pub enum WindowCommand {
         cleared: bool,
         result: Result<(), String>,
     },
-    AppEditFailed(String),
     /// 后台异步保存核心设置落盘失败后，向主控制台报告回滚与真实失败原因。
     SettingsSaveFailed(String),
     RefreshTransferSnapshots,
     OpenFileTransferWindow {
-        device_id: DeviceId,
-    },
-    OpenTerminalWindow {
         device_id: DeviceId,
     },
     OpenConsoleFileDrawer {
@@ -790,7 +785,7 @@ impl DesktopRuntime {
             .unwrap_or_else(|p| p.into_inner()) = Instant::now();
         let rt = Arc::clone(self);
         self.runtime_handle.spawn(async move {
-            let _guard = rt.app_edit_lock.lock().await;
+            let _guard = rt.device_refresh_lock.lock().await;
             if let Ok(raw_fresh) = rt.directory.list_merged_devices().await {
                 let fresh = rt.filter_out_self_devices(raw_fresh);
                 let changed = {
@@ -914,23 +909,6 @@ impl DesktopRuntime {
         self.resolve_device_record(device_id)
             .map(|dev| dev.name)
             .unwrap_or_else(|| "远端设备".to_owned())
-    }
-
-    /// 标记指定设备的独立持久化远程终端窗口已打开（引用计数持有轻量 Plane 0+3 连接）。
-    pub fn mark_terminal_window_open(&self, device_id: DeviceId) {
-        self.active_terminal_devices
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(device_id);
-    }
-
-    /// 标记指定设备的独立持久化远程终端窗口已关闭，并在无其余消费者时立即回收空闲轻量连接。
-    pub fn mark_terminal_window_closed(&self, device_id: DeviceId) {
-        self.active_terminal_devices
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&device_id);
-        self.reclaim_idle_file_transport(device_id);
     }
 
     /// 标记指定设备的独立双栏文件传输窗口已打开（引用计数持有轻量 Plane 0+3 连接）。

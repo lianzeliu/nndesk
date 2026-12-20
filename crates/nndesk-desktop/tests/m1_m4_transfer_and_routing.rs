@@ -16,8 +16,7 @@ use chrono::Utc;
 use common::{CountingInjector, RecordingSystemControl, h264_software_caps};
 use nndesk_application::{
     AppError, BulkChannelKind, DefaultHostAuthVerifier, FileTransferService, HostSessionConfig,
-    HostSessionOrchestrator, PersistentTerminalPort, ShutdownDeadline, TerminalOutputChunk,
-    ViewerConnectRequest, ViewerSessionOrchestrator,
+    HostSessionOrchestrator, ShutdownDeadline, ViewerConnectRequest, ViewerSessionOrchestrator,
     ports::transport::{BulkStream, TransportEndpoint},
 };
 use nndesk_desktop::{
@@ -31,7 +30,7 @@ use nndesk_desktop::{
 };
 use nndesk_domain::{
     AccessMode, AccessPolicy, DeviceId, PortForwardDirection, PortMappingRule, PortProtocol,
-    SessionId, StreamProfile, TerminalSessionInfo, TransferId,
+    SessionId, StreamProfile, TransferId,
 };
 use nndesk_infrastructure::SystemControlAdapter;
 use nndesk_protocol::{
@@ -81,82 +80,6 @@ fn make_duplex_bulk() -> (DuplexBulk, DuplexBulk) {
             rx: tokio::sync::Mutex::new(b_rx),
         },
     )
-}
-
-#[derive(Default)]
-struct MiniTerminalPort;
-
-impl PersistentTerminalPort for MiniTerminalPort {
-    fn list_sessions(&self) -> Result<Vec<TerminalSessionInfo>, AppError> {
-        Ok(Vec::new())
-    }
-
-    fn open_session(
-        &self,
-        session_id: String,
-        name: String,
-        shell: Option<String>,
-        rows: u16,
-        cols: u16,
-    ) -> Result<TerminalSessionInfo, AppError> {
-        Ok(TerminalSessionInfo {
-            session_id,
-            name,
-            shell: shell.unwrap_or_else(|| "pwsh".into()),
-            rows,
-            cols,
-            created_at_unix_secs: 1_700_000_000,
-            alive: true,
-        })
-    }
-
-    fn attach_session(
-        &self,
-        session_id: &str,
-        rows: u16,
-        cols: u16,
-    ) -> Result<(TerminalSessionInfo, Vec<u8>), AppError> {
-        Ok((
-            TerminalSessionInfo {
-                session_id: session_id.to_owned(),
-                name: "终端 1".into(),
-                shell: "pwsh".into(),
-                rows,
-                cols,
-                created_at_unix_secs: 1_700_000_000,
-                alive: true,
-            },
-            b"ready> ".to_vec(),
-        ))
-    }
-
-    fn rename_session(&self, _session_id: &str, _new_name: String) -> Result<(), AppError> {
-        Ok(())
-    }
-
-    fn write_stdin(&self, _session_id: &str, _data: &[u8]) -> Result<(), AppError> {
-        Ok(())
-    }
-
-    fn resize_session(&self, _session_id: &str, _rows: u16, _cols: u16) -> Result<(), AppError> {
-        Ok(())
-    }
-
-    fn drain_output(&self, session_id: &str) -> Result<Vec<TerminalOutputChunk>, AppError> {
-        Ok(vec![TerminalOutputChunk::Stdout {
-            session_id: session_id.to_owned(),
-            is_replay: false,
-            data: b"pong\r\n".to_vec(),
-        }])
-    }
-
-    fn kill_session(&self, _session_id: &str) -> Result<(), AppError> {
-        Ok(())
-    }
-
-    fn kill_all_sessions(&self) -> Result<(), AppError> {
-        Ok(())
-    }
 }
 
 /// 验证 `send_file_for_download_request` 与 `download_file_streaming_controlled`：
@@ -283,7 +206,6 @@ async fn zero_preread_download_executes_real_file_seek_resume_and_tail_blake3() 
             ))),
             audio_endpoint: None,
             sleep_inhibitor: None,
-            terminal_port: Some(Arc::new(MiniTerminalPort)),
             displays: Vec::new(),
             download_dir: h_dl,
             download_dir_resolver: Arc::new(move || h_dl_res.clone()),
@@ -335,7 +257,7 @@ async fn zero_preread_download_executes_real_file_seek_resume_and_tail_blake3() 
         .expect("video-free connect");
     let transport = viewer_orch.active_transport().expect("transport");
 
-    // 免视频流轻量会话同时支持文件浏览、断点续传下载与持久化终端！
+    // 免视频流轻量会话同时支持文件浏览与断点续传下载！
     let roots = remote_list_roots(&*transport).await.expect("list roots");
     assert!(!roots.entries.is_empty());
 
@@ -379,9 +301,10 @@ async fn zero_preread_download_executes_real_file_seek_resume_and_tail_blake3() 
         .expect("timeout")
         .expect("recv")
         .expect("frame");
+    // 远程终端已删除：旧版对端打开该子通道应收到 Exit 不支持回执，而非挂起。
     assert!(matches!(
         first_reply,
-        BulkFrame::RemoteTerminal(RemoteTerminalFrame::SessionsListed { .. })
+        BulkFrame::RemoteTerminal(RemoteTerminalFrame::Exit { .. })
     ));
 
     let stop = ShutdownDeadline::from_timeout(Duration::from_secs(3));

@@ -290,7 +290,7 @@ impl SystemClipboardPort {
         Ok(files)
     }
 
-    /// 面向单消费者的文件列表增量读取：游标由调用方各自持有，Desktop 与 RemoteApp 并发轮询同一
+    /// 面向单消费者的文件列表增量读取：游标由调用方各自持有，多个桌面会话并发轮询同一
     /// `SystemClipboardPort` 时不会互相吞掉 Explorer 文件复制。
     ///
     /// 设计约束：共享单一文件游标会让先到达的会话把序列号消费掉，另一个会话再也看不到本次复制，

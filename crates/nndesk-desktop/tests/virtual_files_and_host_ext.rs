@@ -12,9 +12,8 @@ use std::{
 };
 
 use nndesk_application::{
-    AppCatalogEntryV2, AppError, AuthMethod, BulkChannelKind, ControlMessage,
-    DisplayModeDescriptor, HostPlatformCapabilities, InstalledAppDescriptor,
-    MobileViewportFitOutcome, RemotePowerAction,
+    AppError, AuthMethod, BulkChannelKind, ControlMessage, DisplayModeDescriptor,
+    HostPlatformCapabilities, MobileViewportFitOutcome, RemotePowerAction,
     ports::{
         system::HostPowerControlPort,
         transport::{BulkStream, IncomingVideoFrame, PeerConnectionStats, PeerTransport},
@@ -25,7 +24,7 @@ use nndesk_desktop::{
     host_file_security::build_desktop_file_access_guard,
     host_net_diag::{
         HOST_EXT_FEATURE_BITS, build_host_peer_capabilities_ext,
-        default_platform_capture_backend_label, interactive_app_desktop, read_local_net_env_fast,
+        default_platform_capture_backend_label, read_local_net_env_fast,
     },
     viewer_virtual_files::{Plane3VirtualFileChunkSource, build_virtual_descriptors},
 };
@@ -270,7 +269,7 @@ fn plane3_virtual_file_source_streams_64kib_chunks_and_propagates_cancel_without
     let _ = TransferId::default();
 }
 
-/// 除虚拟文件名安全外，逐项校验仅限 Windows 交互桌面的独立应用与目录能力，防止环境差异掩盖其余位的增减。
+/// 除虚拟文件名安全外，逐项校验扩展能力位：退役的独立应用/目录位永不广告，其余位不增减。
 #[test]
 fn virtual_descriptors_filter_unsafe_names_and_host_ext_declares_all_features() {
     let (descs, valid) = build_virtual_descriptors(vec![
@@ -299,23 +298,15 @@ fn virtual_descriptors_filter_unsafe_names_and_host_ext_declares_all_features() 
 
     let msg = build_host_peer_capabilities_ext(false, default_platform_capture_backend_label());
     let ext = PeerCapabilitiesExtInfo::from_message(&msg).expect("PeerCapabilitiesExt");
-    let interactive = cfg!(windows) && interactive_app_desktop();
-    assert_eq!(ext.supports(FEAT_STANDALONE_APP), interactive);
-    assert_eq!(ext.supports(FEAT_STANDALONE_APP_CATALOG), interactive);
-    assert_eq!(ext.supports(FEAT_STANDALONE_LIVE_PREVIEW), interactive);
-    assert_eq!(ext.supports(FEAT_STANDALONE_INPUT_EPOCH), interactive);
-    assert_eq!(
-        ext.feature_bits
-            | FEAT_STANDALONE_APP
-            | FEAT_STANDALONE_APP_CATALOG
-            | FEAT_STANDALONE_LIVE_PREVIEW
-            | FEAT_STANDALONE_INPUT_EPOCH,
-        HOST_EXT_FEATURE_BITS
-    );
+    assert!(!ext.supports(FEAT_STANDALONE_APP));
+    assert!(!ext.supports(FEAT_STANDALONE_APP_CATALOG));
+    assert!(!ext.supports(FEAT_STANDALONE_LIVE_PREVIEW));
+    assert!(!ext.supports(FEAT_STANDALONE_INPUT_EPOCH));
+    assert_eq!(ext.feature_bits, HOST_EXT_FEATURE_BITS);
     assert!(ext.supports(FEAT_DIAG_PROBE));
     assert!(ext.supports(FEAT_REMOTE_FILE_OFFER));
     assert!(ext.supports(FEAT_MOBILE_VIEWPORT_FIT));
-    assert!(ext.supports(FEAT_APPS_CATALOG_V2));
+    assert!(!ext.supports(FEAT_APPS_CATALOG_V2));
     assert!(!ext.supports(FEAT_WEBRTC_SIGNAL));
     assert!(!ext.hw_encode);
     assert!(!ext.capture_backend.is_empty());
@@ -367,12 +358,6 @@ impl HostPowerControlPort for RecordingPowerPort {
     fn restore_display_settings(&self) -> Result<(), AppError> {
         Ok(())
     }
-    fn list_installed_apps(&self) -> Result<Vec<InstalledAppDescriptor>, AppError> {
-        Ok(Vec::new())
-    }
-    fn list_apps_catalog_v2(&self) -> Result<Vec<AppCatalogEntryV2>, AppError> {
-        Ok(Vec::new())
-    }
     fn apply_mobile_viewport_fit(
         &self,
         params: MobileViewportFitParams,
@@ -381,14 +366,6 @@ impl HostPowerControlPort for RecordingPowerPort {
             self.force_restored.store(true, Ordering::Release);
         }
         Ok(MobileViewportFitOutcome::default())
-    }
-    fn launch_remote_app(
-        &self,
-        _name: &str,
-        _executable_path: &str,
-        _args: &[String],
-    ) -> Result<(), AppError> {
-        Ok(())
     }
 }
 

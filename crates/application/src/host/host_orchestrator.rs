@@ -3,7 +3,7 @@
 //! @author kongweiguang
 
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, Weak},
 };
 
@@ -66,7 +66,6 @@ pub struct HostSessionRecord {
     pub session_id: SessionId,
     pub logical_session_id: uuid::Uuid,
     pub session_generation: u64,
-    pub connection_purpose: crate::ports::transport::ConnectionPurpose,
     pub peer_endpoint: EndpointIdentity,
     pub client_name: String,
     pub client_os: DeviceOs,
@@ -95,16 +94,14 @@ impl HostSessionRecord {
         self.negotiated.display_id = display_id;
     }
 
-    /// 只有桌面视频可以唤屏、枚举设备和挂载虚拟显示器。
+    /// 只有桌面视频可以唤屏、枚举设备和挂载虚拟显示器；免视频轻量工具不占交互槽位。
     pub fn is_desktop_video_session(&self) -> bool {
-        self.connection_purpose == crate::ports::transport::ConnectionPurpose::Desktop
-            && !self.peer_capabilities.supported_codecs.is_empty()
+        !self.peer_capabilities.supported_codecs.is_empty()
     }
 
-    /// 应用即使尚未绑定窗口也独占交互桌面，轻量工具不占位。
+    /// 桌面视频会话独占交互桌面槽位，轻量工具不占位。
     pub fn owns_interactive_slot(&self) -> bool {
-        self.connection_purpose == crate::ports::transport::ConnectionPurpose::StandaloneApp
-            || self.is_desktop_video_session()
+        self.is_desktop_video_session()
     }
 }
 
@@ -196,8 +193,6 @@ pub(crate) struct HostInternalState {
     pub discarded_retained_displays: Vec<VirtualDisplayHandle>,
     pub sessions: HashMap<SessionId, ActiveHostSession>,
     pub clipboard_owners: HashMap<EndpointIdentity, SessionId>,
-    pub revoked_app_claims: VecDeque<(EndpointIdentity, uuid::Uuid)>,
-    pub replaced_app_sessions: VecDeque<(SessionId, EndpointIdentity, uuid::Uuid)>,
 }
 
 impl HostInternalState {
@@ -207,23 +202,11 @@ impl HostInternalState {
         self.topology_generation
     }
 
-    /// 保留最近的单应用物理编号供主动踢出定位；普通断线本身不撤权。
+    /// 移出活跃表并清理其剪贴板归属登记。
     pub(crate) fn remove_session(&mut self, session_id: SessionId) -> Option<ActiveHostSession> {
         let session = self.sessions.remove(&session_id)?;
         self.clipboard_owners
             .retain(|_, owner| *owner != session_id);
-        if session.record.connection_purpose
-            == crate::ports::transport::ConnectionPurpose::StandaloneApp
-        {
-            if self.replaced_app_sessions.len() == 4096 {
-                self.replaced_app_sessions.pop_front();
-            }
-            self.replaced_app_sessions.push_back((
-                session.record.session_id,
-                session.record.peer_endpoint.clone(),
-                session.record.logical_session_id,
-            ));
-        }
         Some(session)
     }
 }
@@ -231,7 +214,6 @@ impl HostInternalState {
 /// 被控端核心编排器：强制执行访问策略、防爆破锁定、能力协商、多槽位虚拟屏归属隔离与同对端重连顶替回收。
 pub struct HostSessionOrchestrator {
     pub(crate) admission: tokio::sync::Mutex<()>,
-    pub(crate) interactive_desktop: fn() -> bool,
     pub(crate) virtual_display_op_lock: Mutex<()>,
     pub(crate) peer_handshake_locks: Mutex<HashMap<EndpointIdentity, Weak<tokio::sync::Mutex<()>>>>,
     pub(crate) state: Mutex<HostInternalState>,
@@ -263,7 +245,6 @@ impl HostSessionOrchestrator {
         };
         Ok(Self {
             admission: tokio::sync::Mutex::new(()),
-            interactive_desktop: || false,
             virtual_display_op_lock: Mutex::new(()),
             peer_handshake_locks: Mutex::new(HashMap::new()),
             state: Mutex::new(HostInternalState {
@@ -282,8 +263,6 @@ impl HostSessionOrchestrator {
                 discarded_retained_displays: Vec::new(),
                 sessions: HashMap::new(),
                 clipboard_owners: HashMap::new(),
-                revoked_app_claims: VecDeque::new(),
-                replaced_app_sessions: VecDeque::new(),
             }),
             verifier,
             virtual_display_port,
@@ -303,9 +282,8 @@ impl HostSessionOrchestrator {
         self.display_enumerator.clone()
     }
 
-    /// 组合根注入实时检查，避免把启动时未锁屏误当成永久授权。
-    pub fn with_interactive_desktop(mut self, check: fn() -> bool) -> Self {
-        self.interactive_desktop = check;
+    /// 兼容旧组合根的交互桌面注入调用：独立应用删除后桌面准入不再依赖该检查，保留空转签名。
+    pub fn with_interactive_desktop(self, _check: fn() -> bool) -> Self {
         self
     }
 
@@ -954,7 +932,7 @@ impl HostSessionOrchestrator {
             .unwrap_or_default()
     }
 
-    /// 记录最近获得前台输入/焦点活动的会话为同对端共享剪贴板唯一所有者，避免桌面与单应用互写抢焦点。
+    /// 记录最近获得前台输入/焦点活动的会话为同对端共享剪贴板唯一所有者，避免多个桌面会话互写抢焦点。
     ///
     /// 返回 `false` 表示该会话不存在或无权转移归属（例如观看模式、已结束会话），调用方不得据此推断成功。
     pub fn set_clipboard_owner(&self, session_id: SessionId) -> bool {
@@ -1212,45 +1190,6 @@ impl HostSessionOrchestrator {
         mutex
     }
 
-    /// 撤权与准入串行，旧编号只映射同一对端及逻辑会话；记录限最近 4096 项。
-    pub async fn revoke_standalone_session(&self, session_id: SessionId) -> Option<SessionId> {
-        let _admission = self.admission.lock().await;
-        let mut state = self.state.lock().expect("host state mutex poisoned");
-        let claim = state
-            .sessions
-            .get(&session_id)
-            .map(|session| &session.record)
-            .filter(|record| {
-                record.connection_purpose
-                    == crate::ports::transport::ConnectionPurpose::StandaloneApp
-            })
-            .map(|record| (record.peer_endpoint.clone(), record.logical_session_id))
-            .or_else(|| {
-                state
-                    .replaced_app_sessions
-                    .iter()
-                    .find(|(id, _, _)| *id == session_id)
-                    .map(|(_, peer, logical)| (peer.clone(), *logical))
-            })?;
-        let active = state
-            .sessions
-            .values()
-            .find(|session| {
-                session.record.connection_purpose
-                    == crate::ports::transport::ConnectionPurpose::StandaloneApp
-                    && session.record.peer_endpoint == claim.0
-                    && session.record.logical_session_id == claim.1
-            })
-            .map(|session| session.record.session_id);
-        if !state.revoked_app_claims.contains(&claim) {
-            if state.revoked_app_claims.len() == 4096 {
-                state.revoked_app_claims.pop_front();
-            }
-            state.revoked_app_claims.push_back(claim);
-        }
-        active
-    }
-
     /// 断开并回收单个入站会话（被动断网/通道结束路径）：移出活跃表、按常驻开关策略处理虚拟屏，再有界关闭底层传输。
     pub async fn disconnect_session(
         &self,
@@ -1262,19 +1201,14 @@ impl HostSessionOrchestrator {
             .await
     }
 
-    /// 主动踢出先封禁单应用逻辑身份并定位最新连接，桌面则只强制卸载指定会话的虚拟屏。
+    /// 主动踢出指定会话并强制卸载其虚拟屏。
     pub async fn revoke_session(
         &self,
         session_id: SessionId,
         reason: &str,
         deadline: ShutdownDeadline,
     ) -> Result<bool, AppError> {
-        let revoke = self.revoke_standalone_session(session_id);
-        let target = tokio::time::timeout(deadline.remaining(), revoke)
-            .await
-            .map_err(|_| AppError::Timeout("等待交互会话撤权超时".into()))?
-            .unwrap_or(session_id);
-        self.disconnect_session_inner(target, reason, deadline, true)
+        self.disconnect_session_inner(session_id, reason, deadline, true)
             .await
     }
 

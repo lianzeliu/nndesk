@@ -1,4 +1,4 @@
-//! 主控制台轻量模态弹层：设备重命名、删除设备二次确认、重启/关机危险电源确认与快速启动应用管理。
+//! 主控制台轻量模态弹层：设备重命名、删除设备二次确认与重启/关机危险电源确认。
 //!
 //! 所有模态弹层严格遮挡底层点击（`.occlude()` + `stop_propagation`），点击遮罩背景不会关闭弹层，
 //! 仅允许通过右上角 `X`、底部确认/取消按钮或 `Esc` 键关闭，彻底杜绝点击穿透到 Hero 卡片。
@@ -6,8 +6,8 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FocusHandle, Focusable as _, FontWeight, Hsla, Pixels, SharedString,
-    Window,
+    AnyElement, Context, FocusHandle, Focusable as _, FontWeight, Hsla, KeyDownEvent, Pixels,
+    SharedString, Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _,
@@ -24,9 +24,7 @@ use nndesk_domain::{AccessMode, DeviceId, StreamProfile};
 use crate::bridge::SetCustomAliasError;
 
 use crate::{
-    console::{
-        MainConsoleView, NoticeKind, port_forward_drawer, quick_apps_manage, quick_apps_picker,
-    },
+    console::{MainConsoleView, NoticeKind, port_forward_drawer},
     theme::{ThemeTokens, ui_popup::popup_surface},
 };
 
@@ -34,9 +32,7 @@ use crate::{
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ConsoleModal {
     /// 设备重命名输入框（自动聚焦，回车保存、Esc 取消）。
-    RenameDevice {
-        device_id: DeviceId,
-    },
+    RenameDevice { device_id: DeviceId },
     /// 本机对外显示名称修改弹层（同步更新设置、被控编排器与云端注册）。
     RenameLocalDevice,
     /// 删除设备二次确认弹层。
@@ -50,29 +46,16 @@ pub(crate) enum ConsoleModal {
         device_name: String,
         action: RemotePowerAction,
     },
-    /// 远端目录多选独立于本地排序，离线也能进入管理页。
-    QuickAppPicker {
-        device_id: DeviceId,
-    },
-    QuickAppManager {
-        device_id: DeviceId,
-    },
     /// 居中端口映射管理弹层（支持自定义规则名称与内网跳板）。
-    PortForward {
-        device_id: Option<DeviceId>,
-    },
+    PortForward { device_id: Option<DeviceId> },
     /// 停用并卸载 Windows 后台系统服务二次确认弹层。
     ConfirmDisableHostService,
     /// 清除固定无人值守密码二次确认弹层（处于仅无人值守密码模式时提示将自动回退临时验证码）。
-    ConfirmClearUnattendedPassword {
-        fallback_to_pin_only: bool,
-    },
+    ConfirmClearUnattendedPassword { fallback_to_pin_only: bool },
     /// 主页更改本机自定义 ID 输入弹层（复用设置页保存逻辑）。
     ChangeCustomAlias,
     /// 自定义 ID 被占用：输入服务器验证码后强制更改。
-    ForceCustomAlias {
-        alias: String,
-    },
+    ForceCustomAlias { alias: String },
     /// 主页更改本机密码（无人值守密码）输入弹层（复用设置页保存逻辑）。
     ChangeUnattendedPassword,
     /// 连接非本账号设备（其他设备）时输入对方无人值守密码。
@@ -100,7 +83,6 @@ pub(crate) fn is_confirm_modal(modal: &ConsoleModal) -> bool {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ModalInputScope {
     None,
-    QuickApps,
     Rename,
     ConnectPassword,
     PortForward,
@@ -111,11 +93,6 @@ impl ModalInputScope {
     pub(crate) const fn ime_input_labels(self) -> &'static [&'static str] {
         match self {
             Self::None => &[],
-            Self::QuickApps => &[
-                "quick_app_search",
-                "quick_app_name_input",
-                "quick_app_path_input",
-            ],
             Self::Rename => &["rename_device_input"],
             Self::ConnectPassword => &["connect_password_input"],
             Self::PortForward => &[
@@ -131,9 +108,6 @@ impl ModalInputScope {
 /// 按弹层类型确定需要检查 IME 组字状态的输入控件集合。
 pub(crate) fn modal_input_scope(modal: &ConsoleModal) -> ModalInputScope {
     match modal {
-        ConsoleModal::QuickAppPicker { .. } | ConsoleModal::QuickAppManager { .. } => {
-            ModalInputScope::QuickApps
-        }
         ConsoleModal::RenameDevice { .. } | ConsoleModal::RenameLocalDevice => {
             ModalInputScope::Rename
         }
@@ -156,11 +130,9 @@ pub struct ConsoleModalFocusPolicy {
     confirm: bool,
     dialog_focus_containment: bool,
     wrapper_mounts_end_sentinel: bool,
-    child_embeds_end_sentinel: bool,
     unified_tab_containment: bool,
     unified_escape_close: bool,
     ime_guarded_escape: bool,
-    picker_shortcuts: bool,
     ime_guard_inputs: &'static [&'static str],
 }
 
@@ -185,14 +157,9 @@ impl ConsoleModalFocusPolicy {
         self.wrapper_mounts_end_sentinel
     }
 
-    /// 指示弹层子视图是否已自带 `app_modal_end` 焦点尾哨兵（快速启动选择器/管理器）。
-    pub fn child_embeds_end_sentinel(&self) -> bool {
-        self.child_embeds_end_sentinel
-    }
-
     /// 指示该弹层是否挂载了唯一的焦点尾哨兵。
     pub fn mounts_end_sentinel(&self) -> bool {
-        self.wrapper_mounts_end_sentinel || self.child_embeds_end_sentinel
+        self.wrapper_mounts_end_sentinel
     }
 
     /// 指示 `app_keys` 是否统一对该弹层执行 Tab/Shift+Tab 焦点围栏。
@@ -210,11 +177,6 @@ impl ConsoleModalFocusPolicy {
         self.ime_guarded_escape
     }
 
-    /// 指示该弹层是否为唯一允许 Up/Down/Space/Enter 选择器快捷键的类型。
-    pub fn uses_picker_shortcuts(&self) -> bool {
-        self.picker_shortcuts
-    }
-
     /// 返回 IME 组字守卫需要检查的输入框标识集合。
     pub fn ime_guard_inputs(&self) -> &'static [&'static str] {
         self.ime_guard_inputs
@@ -228,8 +190,6 @@ fn modal_kind(modal: &ConsoleModal) -> &'static str {
         ConsoleModal::RenameLocalDevice => "RenameLocalDevice",
         ConsoleModal::ConfirmDeleteDevice { .. } => "ConfirmDeleteDevice",
         ConsoleModal::ConfirmPowerAction { .. } => "ConfirmPowerAction",
-        ConsoleModal::QuickAppPicker { .. } => "QuickAppPicker",
-        ConsoleModal::QuickAppManager { .. } => "QuickAppManager",
         ConsoleModal::PortForward { .. } => "PortForward",
         ConsoleModal::ConfirmDisableHostService => "ConfirmDisableHostService",
         ConsoleModal::ConfirmClearUnattendedPassword { .. } => "ConfirmClearUnattendedPassword",
@@ -241,27 +201,84 @@ fn modal_kind(modal: &ConsoleModal) -> &'static str {
 }
 
 /// 从弹层变体推导焦点与键盘策略：所有变体均纳入统一对话框围栏和 Escape 路由，
-/// 仅快速启动选择器保留列表快捷键，且仅已内嵌尾哨兵的快速应用子视图不再由外层重复挂载。
+/// 外层统一挂载焦点尾哨兵。
 pub(crate) fn modal_focus_policy(modal: &ConsoleModal) -> ConsoleModalFocusPolicy {
-    let is_quick_app = matches!(
-        modal,
-        ConsoleModal::QuickAppPicker { .. } | ConsoleModal::QuickAppManager { .. }
-    );
     ConsoleModalFocusPolicy {
         kind: modal_kind(modal),
         confirm: is_confirm_modal(modal),
         dialog_focus_containment: true,
-        wrapper_mounts_end_sentinel: !is_quick_app,
-        child_embeds_end_sentinel: is_quick_app,
+        wrapper_mounts_end_sentinel: true,
         unified_tab_containment: true,
         unified_escape_close: true,
         ime_guarded_escape: true,
-        picker_shortcuts: matches!(modal, ConsoleModal::QuickAppPicker { .. }),
         ime_guard_inputs: modal_input_scope(modal).ime_input_labels(),
     }
 }
 
 impl MainConsoleView {
+    /// 对所有模态弹层统一执行 Tab/Shift+Tab 焦点围栏、IME 组字守卫与 Esc 关闭并归还焦点。
+    pub(super) fn app_keys(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (scope, policy) = {
+            let Some(modal) = self.active_modal.as_ref() else {
+                return;
+            };
+            (modal_input_scope(modal), modal_focus_policy(modal))
+        };
+        let active_input = match scope {
+            ModalInputScope::Rename => [&self.rename_device_input]
+                .into_iter()
+                .find(|input| input.read(cx).focus_handle(cx).is_focused(window)),
+            ModalInputScope::ConnectPassword => [&self.connect_password_input]
+                .into_iter()
+                .find(|input| input.read(cx).focus_handle(cx).is_focused(window)),
+            ModalInputScope::PortForward => [
+                &self.pf_rule_name_input,
+                &self.pf_local_port_input,
+                &self.pf_remote_host_input,
+                &self.pf_remote_port_input,
+            ]
+            .into_iter()
+            .find(|input| input.read(cx).focus_handle(cx).is_focused(window)),
+            ModalInputScope::None => None,
+        };
+        if policy.guards_escape_ime()
+            && active_input.is_some_and(|input| crate::is_ime_composing(input, window, cx))
+        {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if key == "tab" && policy.contains_tab_focus() {
+            let advance = if event.keystroke.modifiers.shift {
+                Window::focus_prev
+            } else {
+                Window::focus_next
+            };
+            advance(window, cx);
+            if !self.app_modal_focus.contains_focused(window, cx) {
+                if event.keystroke.modifiers.shift {
+                    window.focus(&self.app_modal_end, cx);
+                    window.focus_prev(cx);
+                } else {
+                    window.focus(&self.app_modal_focus, cx);
+                    window.focus_next(cx);
+                }
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
+        if matches!(key, "escape" | "esc") && policy.closes_on_escape() {
+            self.close_modal(cx);
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    }
+
     /// 统一模态焦点入口：清除待归还根焦点标记，记录触发前真实焦点供关闭归还，并立即聚焦弹层起始目标。
     pub(crate) fn begin_modal_focus(
         &mut self,
@@ -294,8 +311,6 @@ impl MainConsoleView {
                 device_name: "测试设备".to_owned(),
                 action: RemotePowerAction::Restart,
             },
-            ConsoleModal::QuickAppPicker { device_id },
-            ConsoleModal::QuickAppManager { device_id },
             ConsoleModal::PortForward {
                 device_id: Some(device_id),
             },
@@ -534,7 +549,6 @@ impl MainConsoleView {
         self.active_modal = None;
         self.rename_error = None;
         self.force_alias_error = None;
-        self.picker = Default::default();
         self.port_forward_error = None;
         self.pending_root_focus = true;
         cx.notify();
@@ -870,12 +884,6 @@ pub fn render_console_modal(
                 }),
                 cx,
             )
-        }
-        ConsoleModal::QuickAppManager { device_id } => {
-            quick_apps_manage::render(view, *device_id, theme, window, cx)
-        }
-        ConsoleModal::QuickAppPicker { device_id } => {
-            quick_apps_picker::render(view, *device_id, theme, window, cx)
         }
         ConsoleModal::PortForward { device_id } => {
             port_forward_drawer::render_port_forward_modal_card(view, *device_id, theme, window, cx)

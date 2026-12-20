@@ -290,7 +290,6 @@ pub async fn setup_real_host(download_dir: PathBuf, policy: AccessPolicy) -> Rea
         system_control: Arc::new(SystemControlAdapter::with_backend(Arc::new(recorder))),
         audio_endpoint: None,
         sleep_inhibitor: None,
-        terminal_port: None,
         displays: vec![DisplayInfo {
             id: 0,
             name: "Regression Display".to_owned(),

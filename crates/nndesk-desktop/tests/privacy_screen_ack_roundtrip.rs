@@ -253,7 +253,6 @@ impl ModeHostHarness {
             system_control: Arc::new(SystemControlAdapter::with_backend(backend.clone())),
             audio_endpoint: None,
             sleep_inhibitor: None,
-            terminal_port: None,
             displays: vec![DisplayInfo {
                 id: 0,
                 name: "Privacy Display".to_owned(),

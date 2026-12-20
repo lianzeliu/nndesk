@@ -1,4 +1,4 @@
-//! 无头被控端扩展指令后台操作（`ListAppsCatalogV2` 与 `MobileViewportFitRequest`）。
+//! 无头被控端扩展指令后台操作（`MobileViewportFitRequest`）。
 //!
 //! @author kongweiguang
 
@@ -14,48 +14,10 @@ use nndesk_application::{ControlMessage, ports::system::HostPowerControlPort};
 use nndesk_protocol::MobileViewportFitParams;
 use nndesk_transport::IrohPeerTransport;
 use tokio_util::sync::CancellationToken;
-use tracing::warn;
 
 use crate::host_ext_handlers::WebRtcSessionSlot;
 
 const EXT_OS_OP_TIMEOUT: Duration = Duration::from_secs(6);
-
-#[path = "../../nndesk-desktop/src/host_standalone_catalog.rs"]
-mod standalone_catalog;
-pub(crate) use standalone_catalog::spawn_list_standalone_apps_op;
-
-/// 异步执行 `ListAppsCatalogV2` 并经 P2P 优先控制通道回发 `ControlMessage::AppsCatalogV2`。
-pub(crate) fn spawn_list_apps_catalog_v2_op(
-    peer: Arc<IrohPeerTransport>,
-    webrtc_slot: WebRtcSessionSlot,
-    system_control: Arc<dyn HostPowerControlPort>,
-    cancel: CancellationToken,
-) {
-    tokio::spawn(async move {
-        let task = tokio::task::spawn_blocking(move || system_control.list_apps_catalog_v2());
-        let apps = tokio::select! {
-            _ = cancel.cancelled() => return,
-            res = tokio::time::timeout(EXT_OS_OP_TIMEOUT, task) => match res {
-                Ok(Ok(Ok(list))) => list,
-                Ok(Ok(Err(err))) => {
-                    warn!("无头被控端枚举增强应用目录 V2 失败：{err}");
-                    Vec::new()
-                }
-                Ok(Err(err)) => {
-                    warn!("无头被控端增强应用目录 V2 任务异常：{err}");
-                    Vec::new()
-                }
-                Err(_) => {
-                    warn!("无头被控端增强应用目录 V2 枚举超时（6s）");
-                    Vec::new()
-                }
-            }
-        };
-        let _ = webrtc_slot
-            .send_control_prefer_p2p(&peer, &ControlMessage::AppsCatalogV2 { apps })
-            .await;
-    });
-}
 
 /// 异步执行 `MobileViewportFitRequest`（接入 Write-Ahead 窗口账本）并经 P2P 优先控制通道回发 `MobileViewportFitAck`。
 pub(crate) fn spawn_mobile_viewport_fit_op(

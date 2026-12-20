@@ -4,8 +4,7 @@
 
 use nndesk_domain::{
     AccessMode, AudioDeviceBrief, ChromaSubsampling, ColorDepth, DeviceOs, PortProtocol,
-    PrivacyScreenMode, StreamProfile, TerminalSessionInfo, TransferId, VideoCodecKind,
-    VirtualDisplayMode,
+    PrivacyScreenMode, StreamProfile, TransferId, VideoCodecKind, VirtualDisplayMode,
 };
 use nndesk_protocol::{
     AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ClipboardPayload, CodecCapabilities,
@@ -14,10 +13,10 @@ use nndesk_protocol::{
     HostPlatformCapabilities, IdrReason, KeyState, MAX_CONTROL_FRAME_BYTES,
     MAX_VIDEO_PAYLOAD_BYTES, ModifierFlags, MouseButton, NormalizedCoord, PROTOCOL_ALPN,
     PROTOCOL_VERSION, PortForwardFrame, ProtocolError, ReliableInputEvent, RemotePowerAction,
-    RemoteTerminalFrame, StreamNegotiation, SystemControlKind, VIDEO_FRAME_HEADER_SIZE,
-    VideoFrameHeader, WireVideoCodec, bulk::compute_blake3, compute_frame_delay_ms,
-    decode_bulk_frame, decode_control_frame, encode_bulk_frame, encode_control_frame,
-    try_decode_control_frame,
+    RemoteTerminalFrame, StreamNegotiation, SystemControlKind, TerminalSessionInfo,
+    VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader, WireVideoCodec, bulk::compute_blake3,
+    compute_frame_delay_ms, decode_bulk_frame, decode_control_frame, encode_bulk_frame,
+    encode_control_frame, try_decode_control_frame,
 };
 use uuid::Uuid;
 

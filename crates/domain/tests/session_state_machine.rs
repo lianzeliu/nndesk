@@ -4,12 +4,10 @@
 
 use chrono::{Duration, Utc};
 use nndesk_domain::{
-    AccessMode, ChromaSubsampling, ColorDepth, CursorMode, Device, DeviceOs, DomainErrorCode,
-    EndpointIdentity, MacAddress, QualityPreset, QuickLaunchPreset, RemoteSession,
-    SessionGeneration, SessionPhase, StreamProfile, TelemetrySnapshot, TransportPathKind,
-    VideoCodecKind, WakeOnLanConfig,
+    AccessMode, ChromaSubsampling, ColorDepth, Device, DeviceOs, DomainErrorCode, EndpointIdentity,
+    MacAddress, RemoteSession, SessionGeneration, SessionPhase, StreamProfile, TelemetrySnapshot,
+    TransportPathKind, VideoCodecKind, WakeOnLanConfig,
 };
-use uuid::Uuid;
 
 fn sample_endpoint() -> EndpointIdentity {
     EndpointIdentity::parse("nndesk_node_alpha_0123456789abcdef").expect("valid endpoint")
@@ -206,29 +204,4 @@ fn stream_profile_validation_and_device_aggregate_invariants() {
     device
         .set_wol(Some(WakeOnLanConfig::new(mac)), now)
         .expect("valid wol");
-
-    let preset_id = Uuid::new_v4();
-    let preset = QuickLaunchPreset {
-        id: preset_id,
-        name: "超清办公 4:4:4".to_owned(),
-        description: "写代码专用无色度模糊".to_owned(),
-        profile: StreamProfile {
-            quality_preset: QualityPreset::OfficeTrueColor,
-            target_fps: 60,
-            min_bitrate_kbps: 4_000,
-            max_bitrate_kbps: 45_000,
-            preferred_codec: VideoCodecKind::Hevc,
-            chroma: ChromaSubsampling::Yuv444,
-            color_depth: ColorDepth::Bit8,
-            cursor_mode: CursorMode::DesktopLocal,
-            audio_enabled: true,
-            clipboard_sync: true,
-        },
-        preferred_display_id: Some(0),
-        access_mode: AccessMode::FullControl,
-    };
-    device.upsert_preset(preset, now).expect("preset added");
-    assert_eq!(device.presets.len(), 1);
-    assert!(device.remove_preset(preset_id, now));
-    assert!(device.presets.is_empty());
 }

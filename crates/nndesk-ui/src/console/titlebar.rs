@@ -1,8 +1,7 @@
 //! 主控制台 `40px` 自定义无框极简标题栏：2B 陶瓷白·苹果蓝品牌图标 + `nnDesk`、拖动区、
-//! 按需 `[更新]`、`[设置]` 工具图标簇与原生窗口控制。
+//! `[设置]` 工具图标与原生窗口控制。
 //!
-//! 应用设置收口于标题栏右侧工具簇，账号登录在本机 ID 卡右侧，让左侧边栏纯粹聚焦设备与连接；
-//! 仅在检测到新版本、下载/待安装或更新异常时于设置图标左侧按需展示带语义圆点的「更新」图标，确保日常零噪点。
+//! 应用设置收口于标题栏右侧工具簇，账号登录在本机 ID 卡右侧，让左侧边栏纯粹聚焦设备与连接。
 //!
 //! @author kongweiguang
 
@@ -28,7 +27,7 @@ use crate::{
     window_drag::{TitlebarInteractiveExt, WindowDragRegion},
 };
 
-/// 标题栏右侧常驻工具按钮稳定标识顺序（按需 `[更新]` 图标位于其左侧），供外置测试核验顶栏设置入口契约。
+/// 标题栏右侧常驻工具按钮稳定标识顺序，供外置测试核验顶栏设置入口契约。
 pub const TITLEBAR_FIXED_TOOL_IDS: [&str; 1] = ["titlebar-settings"];
 
 /// 渲染主控制台顶部 `40px` 自定义无框极简标题栏：整条标题栏提升为外层 `WindowDragRegion`，
@@ -42,20 +41,8 @@ pub fn render(
 ) -> AnyElement {
     let height = theme.metrics.titlebar_height;
     let settings_active = view.active_nav == ConsoleNav::Settings;
-    let show_update = view.update_status.has_titlebar_indicator();
-    let update_active = show_update && view.update_panel.is_open();
-    // 仅模态弹窗阻断顶栏拖动；右下角更新浮层自带 `.occlude()` 非阻塞，不得禁用标题栏拖动。
+    // 仅模态弹窗阻断顶栏拖动。
     let overlay_blocked = view.active_modal.is_some();
-    let update_is_error = view.update_status.is_error();
-    let update_tip = view
-        .update_status
-        .titlebar_tooltip()
-        .unwrap_or_else(|| "应用更新".to_owned());
-    let update_dot_color = if update_is_error {
-        theme.danger
-    } else {
-        theme.accent
-    };
     let budget = console_titlebar_budget(
         current_local_os(),
         f32::from(theme.metrics.window_control_width),
@@ -107,22 +94,6 @@ pub fn render(
                 .h_full()
                 .flex_shrink_0()
                 .gap(px(2.0))
-                .when(show_update, |right| {
-                    right.child(titlebar_icon_button(
-                        TitlebarIconButtonSpec {
-                            id: "titlebar-update",
-                            icon: IconName::CircleArrowUp,
-                            tooltip: SharedString::from(update_tip),
-                            active: update_active,
-                            active_color: update_dot_color,
-                            badge_dot_color: Some(update_dot_color),
-                        },
-                        theme,
-                        cx.listener(|view, _, _, cx| {
-                            view.toggle_update_panel_from_titlebar(cx);
-                        }),
-                    ))
-                })
                 .child(titlebar_icon_button(
                     TitlebarIconButtonSpec {
                         id: "titlebar-settings",

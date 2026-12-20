@@ -343,7 +343,7 @@ impl ClipboardLoopSuppressor {
     }
 
     /// 带序列号语义的文件列表评估：`sequence_changed == true` 表示 OS 已确认消费者没见过的新一代剪贴板，
-    /// 此时必须放行（仍拦远端回环），否则第二个消费者（Desktop / RemoteApp）会因共享的文件去重槽
+    /// 此时必须放行（仍拦远端回环），否则第二个桌面会话消费者会因共享的文件去重槽
     /// 被第一个消费者消费而永远错过同一次 Explorer 复制。
     pub fn evaluate_file_list_read_since(
         &mut self,

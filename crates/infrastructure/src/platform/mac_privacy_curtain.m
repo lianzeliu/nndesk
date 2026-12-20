@@ -48,7 +48,6 @@ static uint32_t g_our_virtual_vendor = 0x4E4E;
 static NNDeskMacEmergencyHotkeyFn g_on_hotkey_cb = NULL;
 static NNDeskMacLayoutChangedFn g_on_layout_cb = NULL;
 static NNDeskMacGammaDowngradedFn g_on_gamma_downgraded_cb = NULL;
-static NSImage *g_artwork_image = nil;
 static NSImage *g_brand_image = nil;
 
 static const uint32_t kPlaceholderVendor = 0x756E6B6E;
@@ -283,29 +282,6 @@ static void draw_rounded_rect(NSRect rect, CGFloat radius, NSColor *fill, NSColo
     if (!g_show_notice) {
         return;
     }
-    if (g_artwork_image && g_artwork_image.size.width > 0 && g_artwork_image.size.height > 0) {
-        NSSize src = g_artwork_image.size;
-        CGFloat dst_aspect = bounds.size.width / MAX(bounds.size.height, 1.0);
-        CGFloat src_aspect = src.width / src.height;
-        NSRect from;
-        if (src_aspect > dst_aspect) {
-            CGFloat crop_w = src.height * dst_aspect;
-            from = NSMakeRect((src.width - crop_w) * 0.5, 0, crop_w, src.height);
-        } else {
-            CGFloat crop_h = src.width / dst_aspect;
-            from = NSMakeRect(0, (src.height - crop_h) * 0.5, src.width, crop_h);
-        }
-        [g_artwork_image drawInRect:bounds
-                           fromRect:from
-                          operation:NSCompositingOperationCopy
-                           fraction:1.0
-                    respectFlipped:YES
-                             hints:nil];
-    } else {
-        [srgb_color(6, 13, 27) setFill];
-        NSRectFill(bounds);
-    }
-
     CGFloat w = bounds.size.width;
     CGFloat h = bounds.size.height;
     CGFloat avail_w = MAX(w - 32.0, 1.0);
@@ -937,7 +913,6 @@ static int32_t hide_all_on_main(void) {
     }
     [g_retiring_slots removeAllObjects];
     g_retiring_slots = nil;
-    g_artwork_image = nil;
     g_brand_image = nil;
     return cursor_status;
 }
@@ -946,8 +921,6 @@ static int32_t hide_all_on_main(void) {
 int32_t nndesk_mac_privacy_prepare_hidden(
     bool show_notice,
     uint32_t our_virtual_vendor,
-    const uint8_t *artwork_bytes,
-    size_t artwork_len,
     const uint8_t *brand_bytes,
     size_t brand_len,
     uint32_t *out_window_ids,
@@ -962,12 +935,6 @@ int32_t nndesk_mac_privacy_prepare_hidden(
     bool ran = run_on_appkit_main_sync(^{
         g_show_notice = show_notice;
         g_our_virtual_vendor = our_virtual_vendor;
-        if (show_notice && artwork_bytes && artwork_len > 0) {
-            NSData *data = [NSData dataWithBytes:artwork_bytes length:artwork_len];
-            g_artwork_image = [[NSImage alloc] initWithData:data];
-        } else {
-            g_artwork_image = nil;
-        }
         if (show_notice && brand_bytes && brand_len > 0) {
             NSData *data = [NSData dataWithBytes:brand_bytes length:brand_len];
             g_brand_image = [[NSImage alloc] initWithData:data];

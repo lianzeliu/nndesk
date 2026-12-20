@@ -1,12 +1,10 @@
 //! 操作系统与局域网外围适配模块：跨平台持久剪贴板、Wake-on-LAN、多槽位虚拟显示器（Windows IddCx / macOS CGVirtualDisplay）、
-//! CCD 三级保底拓扑还原、双端真熄屏与防窥保护幕、进程强杀毫秒级自愈看门狗、虚拟麦克风路由与持久化 PTY 池。
+//! CCD 三级保底拓扑还原、双端真熄屏与防窥保护幕、进程强杀毫秒级自愈看门狗、虚拟麦克风路由。
 //!
 //! @author kongweiguang
 
 use std::{path::Path, sync::Arc};
 
-#[cfg(feature = "desktop")]
-use nndesk_application::ports::terminal::PersistentTerminalPort;
 use nndesk_application::ports::{
     audio::AudioEndpointPort,
     system::{AutoStartPort, HostPowerControlPort, PlatformPermissionPort, SleepInhibitPort},
@@ -49,12 +47,6 @@ pub mod privacy_curtain_artwork;
 #[cfg(feature = "desktop")]
 pub mod privacy_lifecycle;
 #[cfg(feature = "desktop")]
-pub mod pty_buffer;
-#[cfg(feature = "desktop")]
-pub(crate) mod pty_reader;
-#[cfg(feature = "desktop")]
-pub mod pty_session;
-#[cfg(feature = "desktop")]
 pub mod state_watchdog;
 pub mod unsupported;
 #[cfg(feature = "desktop")]
@@ -76,8 +68,6 @@ pub(crate) mod virtual_display_win;
 #[cfg(feature = "desktop")]
 pub mod virtual_file_source;
 #[cfg(feature = "desktop")]
-pub mod win_apps;
-#[cfg(feature = "desktop")]
 pub mod win_audio_endpoint;
 #[cfg(feature = "desktop")]
 pub(crate) mod win_audio_state;
@@ -98,7 +88,11 @@ pub mod win_dpi_awareness;
 #[cfg(feature = "desktop")]
 pub use win_dpi_awareness::enable_per_monitor_dpi_awareness;
 #[cfg(feature = "desktop")]
+pub mod installer_mutex;
+#[cfg(feature = "desktop")]
 pub mod mtt_vdd_pool;
+#[cfg(feature = "desktop")]
+pub mod open_url;
 #[cfg(all(feature = "desktop", windows))]
 pub(crate) mod win_driver_pnp;
 #[cfg(feature = "desktop")]
@@ -146,13 +140,13 @@ pub mod win_user_process;
 #[cfg(feature = "desktop")]
 pub mod win_virtual_file_drop;
 #[cfg(feature = "desktop")]
-pub mod win_window_discovery;
-#[cfg(feature = "desktop")]
 pub mod win_window_fit;
 pub mod wol;
 
 #[cfg(feature = "desktop")]
 pub use clipboard::*;
+#[cfg(feature = "desktop")]
+pub use installer_mutex::{WindowsAppMutexGuard, acquire_windows_installer_app_mutex};
 #[cfg(feature = "desktop")]
 pub use linux_power::{
     AlsaMuteBaseline, DualLayerInhibitStatus, LinuxAudioBackend, LinuxAudioBaseline,
@@ -188,10 +182,9 @@ pub use mac_power::{
     MAC_ASSERTION_TYPE_SYSTEM_SLEEP, MacAudioBaseline, MacAudioTransactionStatus, MacChannelValue,
     MacPowerControl, MacSleepInhibitor, apply_mac_mute_targets, apply_mac_mute_transaction,
     apply_mac_value_transaction, decide_host_mute_support, is_valid_core_audio_device_uid,
-    list_mac_installed_apps_v2, mac_host_capabilities, mac_privacy_command_revoked,
-    parse_stream_configuration_channel_count, probe_default_output_mute_support,
-    restore_mac_audio_baseline, restore_mac_audio_transaction, sanitize_mac_assertion_reason,
-    should_reprobe_mac_default_after_set_failure,
+    mac_host_capabilities, mac_privacy_command_revoked, parse_stream_configuration_channel_count,
+    probe_default_output_mute_support, restore_mac_audio_baseline, restore_mac_audio_transaction,
+    sanitize_mac_assertion_reason, should_reprobe_mac_default_after_set_failure,
 };
 #[cfg(feature = "desktop")]
 pub use mac_privacy_curtain::*;
@@ -212,6 +205,8 @@ pub use mac_window_fit::{
 #[cfg(feature = "desktop")]
 pub use mtt_vdd_pool::*;
 #[cfg(feature = "desktop")]
+pub use open_url::open_url_in_browser;
+#[cfg(feature = "desktop")]
 pub use physical_input_lock::{
     PhysicalInputLockLedger, PhysicalInputLockService, PhysicalInputOs, SystemBlockInputOs,
     global_physical_input_lock, global_physical_input_lock_ledger,
@@ -227,14 +222,6 @@ pub use privacy_lifecycle::{
     register_privacy_state_push_callback, unregister_privacy_state_push_callback,
 };
 #[cfg(feature = "desktop")]
-pub use pty_buffer::{
-    ConhostFilterOutcome, ConhostHandshakeFilter, PTY_REATTACH_REDRAW_DELAY,
-    PTY_REPLAY_RING_CAPACITY_BYTES, PtyReplayRingBuffer, ResolvedShellSpec, Utf8ChunkAccumulator,
-    decorate_shell_program, resolve_shell_spec,
-};
-#[cfg(feature = "desktop")]
-pub use pty_session::{PersistentPtyManager, PtyTeardownObserver, PtyTeardownPhase};
-#[cfg(feature = "desktop")]
 pub use state_watchdog::*;
 pub use unsupported::UnsupportedHostPlatformAdapter;
 #[cfg(feature = "desktop")]
@@ -248,8 +235,6 @@ pub use virtual_file_source::{
     VirtualSeekOrigin, VirtualStreamState, sanitize_virtual_file_name,
     validate_virtual_file_descriptors,
 };
-#[cfg(feature = "desktop")]
-pub use win_apps::*;
 #[cfg(feature = "desktop")]
 pub use win_audio_endpoint::*;
 #[cfg(feature = "desktop")]
@@ -316,8 +301,6 @@ pub use win_virtual_file_drop::{
 };
 #[cfg(all(feature = "desktop", windows))]
 pub use win_virtual_file_drop::{create_virtual_file_data_object, create_virtual_file_stream};
-#[cfg(feature = "desktop")]
-pub use win_window_discovery::WinWindowDiscoveryAdapter;
 #[cfg(feature = "desktop")]
 pub use win_window_fit::{WindowsWindowFitBackend, rect_from_ltrb, validate_hwnd_id};
 pub use wol::{MAGIC_PACKET_LEN, UdpWakeOnLanPort, build_magic_packet};
@@ -433,10 +416,4 @@ pub fn create_audio_endpoint_port(config_root: &Path) -> Arc<dyn AudioEndpointPo
         let _ = config_root;
         Arc::new(UnsupportedHostPlatformAdapter::new())
     }
-}
-
-/// 构造基于 `portable-pty` 的命名持久化终端会话池适配器。
-#[cfg(feature = "desktop")]
-pub fn create_persistent_terminal_port() -> Arc<dyn PersistentTerminalPort> {
-    Arc::new(PersistentPtyManager::new())
 }

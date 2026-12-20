@@ -26,8 +26,7 @@ use std::{
 
 use nndesk_application::{
     AppError, AuthMethod, CursorShapeUpdate, DisplayModeDescriptor, FileTransferService,
-    InstalledAppDescriptor, StreamNegotiation, ViewerConnectRequest, ViewerCursorCoordinator,
-    ViewerSessionOrchestrator,
+    StreamNegotiation, ViewerConnectRequest, ViewerCursorCoordinator, ViewerSessionOrchestrator,
     ports::{
         media::{DecodedFrame, VirtualDisplaySpec},
         system::ClipboardPort,
@@ -35,8 +34,7 @@ use nndesk_application::{
     },
 };
 use nndesk_domain::{
-    DeviceId, DeviceOs, EndpointIdentity, QuickLaunchApp, SessionGeneration, SessionId,
-    StreamProfile,
+    DeviceId, DeviceOs, EndpointIdentity, SessionGeneration, SessionId, StreamProfile,
 };
 use nndesk_infrastructure::{SystemClipboardPort, VirtualFileDragHandle};
 use nndesk_media::{AtomicLatestFrameSlot, audio::AudioRenderReferenceTap};
@@ -44,7 +42,7 @@ use nndesk_protocol::OfferedRemoteFile;
 use nndesk_transport::{DiagProbeRouter, IrohPeerTransport};
 use nndesk_ui::{AckOutcome, MacKeyMapping, SystemControlAck, SystemControlAckTracker};
 use tokio::{
-    sync::{Mutex as AsyncMutex, Notify, oneshot},
+    sync::{Mutex as AsyncMutex, Notify},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -209,9 +207,6 @@ pub struct LiveViewerSession {
     pub(crate) synced_negotiated_profile: Mutex<Option<StreamNegotiation>>,
     pub(crate) optimistic_profile: Mutex<Option<(Instant, StreamProfile)>>,
     pub(crate) display_modes: Mutex<HashMap<u16, Vec<DisplayModeDescriptor>>>,
-    pub(crate) catalog: crate::app_catalog::AppCatalog,
-    pub(crate) installed_apps_waiters: Mutex<Vec<oneshot::Sender<Vec<InstalledAppDescriptor>>>>,
-    pub(crate) launch_app_on_connect: Mutex<Option<QuickLaunchApp>>,
     pub(crate) preferred_display_id: Mutex<Option<u16>>,
     pub(crate) fallback_auth_method: Mutex<Option<AuthMethod>>,
     pub(crate) local_display_spec: Mutex<Option<VirtualDisplaySpec>>,
@@ -362,9 +357,6 @@ impl LiveViewerSession {
             synced_negotiated_profile: Mutex::new(None),
             optimistic_profile: Mutex::new(None),
             display_modes: Mutex::new(HashMap::new()),
-            catalog: crate::app_catalog::AppCatalog::new(None),
-            installed_apps_waiters: Mutex::new(Vec::new()),
-            launch_app_on_connect: Mutex::new(None),
             preferred_display_id: Mutex::new(None),
             fallback_auth_method: Mutex::new(None),
             local_display_spec: Mutex::new(None),

@@ -1,17 +1,13 @@
 //! UI 层与应用层解耦桥接契约：定义主控制台窗口所需的纯同步/无运行时业务端口与共享值对象。
 //!
 //! 本模块严禁引入 `tokio`、`iroh`、`rusqlite` 或平台系统依赖；桌面端组合根（`nndesk-desktop`）
-//! 通过实现 `UiAppBridge`、`SessionCommandBridge` 与 `TerminalSessionBridge` 注入真实服务。
+//! 通过实现 `UiAppBridge` 与 `SessionCommandBridge` 注入真实服务。
 //!
 //! @author kongweiguang
 
-use std::collections::HashMap;
-
-pub use nndesk_application::ports::system::RemoteAppCatalogEntry;
 pub use nndesk_application::{
-    CursorShapeUpdate, DisplayModeDescriptor, HostPlatformCapabilities, InstalledAppDescriptor,
-    MacKeyMapping, MacModifierTarget, RemoteFsEntry, RemoteFsEntryKind, SystemControlKind,
-    UpdatePhase, UpdateStatusSnapshot,
+    CursorShapeUpdate, DisplayModeDescriptor, HostPlatformCapabilities, MacKeyMapping,
+    MacModifierTarget, RemoteFsEntry, RemoteFsEntryKind, SystemControlKind,
 };
 use nndesk_application::{
     LinkDiagReport, PeerNetEnvSnapshot, RemotePowerAction,
@@ -20,9 +16,7 @@ use nndesk_application::{
         system::{PermissionStatus, PlatformPermissionState},
     },
 };
-use nndesk_domain::{
-    Device, DeviceId, QuickAppLaunchMode, QuickLaunchApp, QuickLaunchPreset, SessionId, TransferId,
-};
+use nndesk_domain::{Device, DeviceId, SessionId, TransferId};
 use uuid::Uuid;
 
 #[path = "bridge_memory.rs"]
@@ -46,69 +40,6 @@ pub use types::{
 
 /// 主控制台窗口业务动作桥接接口，由组合根注入真实 `application` 服务实现。
 pub trait UiAppBridge: Send + Sync {
-    /// 未实现专用目录时明确拒绝，避免把不可独立附着的应用展示为可选项。
-    fn list_remote_standalone_apps(
-        &self,
-        _device_id: DeviceId,
-    ) -> Result<Vec<RemoteAppCatalogEntry>, String> {
-        Err("远端版本不支持单应用目录，请升级".to_owned())
-    }
-    /// 旧桥也能提供稳定标识，不能凭空补全窗口或运行状态。
-    fn list_remote_apps_v2(
-        &self,
-        device_id: DeviceId,
-    ) -> Result<Vec<RemoteAppCatalogEntry>, String> {
-        self.list_remote_installed_apps(device_id)
-            .map(|apps| apps.into_iter().map(Into::into).collect())
-    }
-
-    /// 缺少图标能力时保留语义图标，不将可选能力当作目录错误。
-    fn fetch_remote_app_icons(
-        &self,
-        _device_id: DeviceId,
-        _paths: Vec<String>,
-    ) -> Result<HashMap<String, Vec<u8>>, String> {
-        Ok(HashMap::new())
-    }
-
-    /// 批量保存必须整体提交，旧桥不可循环单写制造部分成功。
-    fn batch_add_quick_apps(
-        &self,
-        _device_id: DeviceId,
-        _mode: QuickAppLaunchMode,
-        _apps: Vec<QuickLaunchApp>,
-    ) -> Result<Device, String> {
-        Err("当前环境不支持批量添加应用".into())
-    }
-
-    /// 仅传当前模式的行主键，避免覆盖另一模式的并发修改。
-    fn reorder_quick_apps(
-        &self,
-        _device_id: DeviceId,
-        _mode: QuickAppLaunchMode,
-        _ordered_ids: Vec<Uuid>,
-    ) -> Result<Device, String> {
-        Err("当前环境不支持应用排序".into())
-    }
-
-    /// 设备偏好独立于应用列表，空列表也需记忆。
-    fn set_device_last_app_tab(
-        &self,
-        _device_id: DeviceId,
-        _mode: QuickAppLaunchMode,
-    ) -> Result<(), String> {
-        Err("当前环境不支持保存应用页签".into())
-    }
-
-    /// 单独窗口不可隐式降级成整桌面会话。
-    fn launch_standalone_app(
-        &self,
-        _device_id: DeviceId,
-        _app: QuickLaunchApp,
-    ) -> Result<(), String> {
-        Err("单独打开尚不可用：未接入独立窗口会话管理器".into())
-    }
-
     /// 返回本机节点状态胶囊数据与 `EndpointIdentity`。
     fn local_node_status(&self) -> LocalNodeStatus;
     /// 返回本机可分享的完整协助票据（`nnd1:...`）。
@@ -168,20 +99,12 @@ pub trait UiAppBridge: Send + Sync {
     }
     /// 从设备簿移除指定设备。
     fn remove_device(&self, device_id: DeviceId) -> Result<(), String>;
-    /// 新增或更新指定设备的快速启动预设。
-    fn upsert_preset(
-        &self,
-        device_id: DeviceId,
-        preset: QuickLaunchPreset,
-    ) -> Result<Device, String>;
     /// 向远端设备下发电源或锁屏指令。
     fn send_power_action(
         &self,
         device_id: DeviceId,
         action: RemotePowerAction,
     ) -> Result<(), String>;
-    /// 打开指定设备的独立原生远程终端窗口（尚未建立会话时按需建轻量通道）。
-    fn open_terminal(&self, device_id: DeviceId) -> Result<(), String>;
     /// 打开指定设备的端口映射管理弹框。
     fn open_port_forward(&self, device_id: DeviceId) -> Result<(), String>;
     /// 触发向目标设备上传本地文件。
@@ -424,33 +347,6 @@ pub trait UiAppBridge: Send + Sync {
         Err("当前平台尚未接入系统权限设置跳转，请手动在系统设置中授予权限".to_owned())
     }
 
-    /// 新增或更新指定设备的快速启动远端应用。
-    fn upsert_quick_app(
-        &self,
-        _device_id: DeviceId,
-        _app: QuickLaunchApp,
-    ) -> Result<Device, String> {
-        Err("当前尚未接入快速启动应用保存服务".to_owned())
-    }
-
-    /// 从设备簿移除指定设备的快速启动远端应用。
-    fn remove_quick_app(&self, _device_id: DeviceId, _app_id: Uuid) -> Result<Device, String> {
-        Err("当前尚未接入快速启动应用删除服务".to_owned())
-    }
-
-    /// 查询目标设备已安装的桌面应用列表。
-    fn list_remote_installed_apps(
-        &self,
-        _device_id: DeviceId,
-    ) -> Result<Vec<InstalledAppDescriptor>, String> {
-        Ok(Vec::new())
-    }
-
-    /// 一键连接并在目标设备上启动指定的快速启动应用。
-    fn launch_quick_app(&self, _device_id: DeviceId, _app: QuickLaunchApp) -> Result<(), String> {
-        Err("当前尚未接入远程快速启动应用服务".to_owned())
-    }
-
     /// 打开指定设备的独立双栏文件传输窗口。
     fn open_file_transfer_window(&self, _device_id: DeviceId) -> Result<(), String> {
         Err("当前尚未接入独立文件传输窗口".to_owned())
@@ -490,30 +386,6 @@ pub trait UiAppBridge: Send + Sync {
         Err("当前尚未接入远端文件浏览服务".to_owned())
     }
 
-    /// 读取应用内签名自更新状态快照。
-    fn update_status(&self) -> UpdateStatusSnapshot {
-        UpdateStatusSnapshot::default()
-    }
-    /// 触发一次异步签名更新清单检查。
-    fn check_for_updates(&self) -> Result<(), String> {
-        Err("当前构建尚未接入应用内更新服务".to_owned())
-    }
-    /// 开始下载并校验最近一次检查命中的更新归档包。
-    fn download_update(&self) -> Result<(), String> {
-        Err("当前无待下载的更新版本".to_owned())
-    }
-    /// 取消进行中的更新包下载。
-    fn cancel_update_download(&self) -> Result<(), String> {
-        Ok(())
-    }
-    /// 应用已完成验签与解压的更新载荷并重启应用。
-    fn install_update_and_restart(&self) -> Result<(), String> {
-        Err("当前无已就绪的更新包可供安装".to_owned())
-    }
-    /// 在系统默认浏览器中打开官方 GitHub Releases 发布页。
-    fn open_releases_page(&self) -> Result<(), String> {
-        Err("当前构建暂不支持直接打开系统浏览器".to_owned())
-    }
     /// 读取本机虚拟显示器与虚拟麦克风驱动的只读健康状态快照。
     fn peripheral_driver_snapshot(&self) -> PeripheralDriverSnapshot {
         PeripheralDriverSnapshot::default()

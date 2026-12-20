@@ -62,12 +62,10 @@ use crate::{
 
 /// Plane 0 控制消息接收任务所需聚合参数。
 pub(crate) struct ControlRxArgs {
-    pub(crate) app: Option<crate::session_pumps::app::AppPump>,
     pub(crate) deps: SessionPumpDeps,
     pub(crate) peer: Arc<IrohPeerTransport>,
     pub(crate) webrtc_slot: WebRtcSessionSlot,
     pub(crate) inject_ctrl_rx: mpsc::Receiver<ControlMessage>,
-    pub(crate) file_guard: Arc<nndesk_infrastructure::HostFileAccessGuard>,
     pub(crate) virtual_clip_shelf: Arc<VirtualClipboardShelf>,
     pub(crate) vclip_mount: Arc<HostVirtualClipboardMount>,
     pub(crate) ext_replied: AtomicBool,
@@ -76,7 +74,6 @@ pub(crate) struct ControlRxArgs {
     pub(crate) clipboard_sync_enabled: Arc<AtomicBool>,
     /// 出站剪贴板摘要去重代次：远端覆写本机剪贴板后必须作废旧摘要。
     pub(crate) clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard,
-    pub(crate) clip_gate: Arc<crate::session_pumps::clip_bulk::ClipGate>,
     pub(crate) audio_enabled: Arc<AtomicBool>,
     pub(crate) selected_output_device: Arc<Mutex<Option<String>>>,
     pub(crate) selected_input_device: Arc<Mutex<Option<String>>>,
@@ -109,11 +106,9 @@ pub(crate) struct ControlRxArgs {
 
 /// 供非阻塞 Plane 0 循环与独立有界后台任务共享的控制上下文。
 pub(crate) struct ControlContext {
-    pub(crate) app: Option<crate::session_pumps::app::AppPump>,
     pub(crate) deps: SessionPumpDeps,
     pub(crate) peer: Arc<IrohPeerTransport>,
     pub(crate) webrtc_slot: WebRtcSessionSlot,
-    pub(crate) file_guard: Arc<nndesk_infrastructure::HostFileAccessGuard>,
     pub(crate) virtual_clip_shelf: Arc<VirtualClipboardShelf>,
     pub(crate) vclip_mount: Arc<HostVirtualClipboardMount>,
     pub(crate) ext_replied: AtomicBool,
@@ -122,7 +117,6 @@ pub(crate) struct ControlContext {
     pub(crate) clipboard_sync_enabled: Arc<AtomicBool>,
     /// 出站剪贴板摘要去重代次：远端覆写本机剪贴板后必须作废旧摘要。
     pub(crate) clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard,
-    pub(crate) clip_gate: Arc<crate::session_pumps::clip_bulk::ClipGate>,
     pub(crate) audio_enabled: Arc<AtomicBool>,
     pub(crate) selected_output_device: Arc<Mutex<Option<String>>>,
     pub(crate) selected_input_device: Arc<Mutex<Option<String>>>,
@@ -177,7 +171,6 @@ impl From<ControlRxArgs> for ControlContext {
             deps: args.deps,
             peer: args.peer,
             webrtc_slot: args.webrtc_slot,
-            file_guard: args.file_guard,
             virtual_clip_shelf: args.virtual_clip_shelf,
             vclip_mount: args.vclip_mount,
             ext_replied: args.ext_replied,
@@ -185,7 +178,6 @@ impl From<ControlRxArgs> for ControlContext {
             clipboard: args.clipboard,
             clipboard_sync_enabled: args.clipboard_sync_enabled,
             clipboard_outbound: args.clipboard_outbound,
-            clip_gate: args.clip_gate,
             audio_enabled: args.audio_enabled,
             selected_output_device: args.selected_output_device,
             selected_input_device: args.selected_input_device,
@@ -208,7 +200,6 @@ impl From<ControlRxArgs> for ControlContext {
             session_id: args.session_id,
             granted_mode: args.granted_mode,
             video_free: args.video_free,
-            app: args.app,
             cancel: args.cancel,
             reclaim_notify: args.reclaim_notify,
             display_op_lock: new_async_op_lock(),
@@ -252,24 +243,12 @@ fn is_keyboard_injection_message(msg: &ControlMessage) -> bool {
                 state: nndesk_protocol::KeyState::Pressed,
                 ..
             } | nndesk_protocol::ReliableInputEvent::UnicodeText { .. }
-        ) | ControlMessage::AppWindowInput {
-            event: nndesk_protocol::AppWindowInputEvent::Key {
-                state: nndesk_protocol::KeyState::Pressed,
-                ..
-            } | nndesk_protocol::AppWindowInputEvent::Text { .. },
-            ..
-        } | ControlMessage::AppWindowInputEpoch {
-            event: nndesk_protocol::AppWindowInputEvent::Key {
-                state: nndesk_protocol::KeyState::Pressed,
-                ..
-            } | nndesk_protocol::AppWindowInputEvent::Text { .. },
-            ..
-        }
+        )
     )
 }
 
 /// 生成单会话 Plane 0 非阻塞可靠控制消息接收任务。
-/// 在显示操作快速路径前按握手用途过滤，避免绕过应用层权限。
+/// 在显示操作快速路径前按退役消息白名单过滤，避免绕过应用层权限。
 pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
     let mut inject_ctrl_rx = std::mem::replace(&mut args.inject_ctrl_rx, mpsc::channel(1).1);
     let primary_recovery_rx = args.primary_recovery_rx.take();
@@ -297,16 +276,12 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
         let _push_guard = push_guard;
         let _push_worker = push_worker;
-        let mut clip_writer = if ctx.app.is_none() {
-            ctx.clipboard.clone().map(|clip| {
-                let token = ctx.cancel.child_token();
-                let writer = HostLatestClipboardWriter::default();
-                let handle = writer.spawn_worker(clip, token.clone());
-                (writer, handle, token)
-            })
-        } else {
-            None
-        };
+        let clip_writer = ctx.clipboard.clone().map(|clip| {
+            let token = ctx.cancel.child_token();
+            let writer = HostLatestClipboardWriter::default();
+            let handle = writer.spawn_worker(clip, token.clone());
+            (writer, handle, token)
+        });
         // 独立单所有权 QUIC Plane 0 读取任务：避免非取消安全的 `recv_control()` 在 `select!` 中被 WebRTC 帧打断破坏帧边界。
         let (quic_ctrl_tx, mut quic_ctrl_rx) = mpsc::channel::<ControlMessage>(256);
         let peer_quic_reader = Arc::clone(&ctx.peer);
@@ -336,7 +311,7 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 }
             };
 
-            if !ctx.peer.connection_purpose().allows_host_control(&msg) {
+            if !nndesk_application::ports::transport::host_control_allowed(&msg) {
                 continue;
             }
             if let ControlMessage::Ping { seq, client_ts_us } = msg {
@@ -482,23 +457,6 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 );
             }
 
-            if ctx.app.is_some() && matches!(&msg, ControlMessage::ClipboardUpdate(_)) {
-                let epoch = ctx.clip_gate.token();
-                if clip_writer
-                    .as_ref()
-                    .is_some_and(|(_, _, token)| token.is_cancelled())
-                    && let Some((_, handle, _)) = clip_writer.take()
-                {
-                    handle.abort();
-                }
-                if clip_writer.is_none()
-                    && let (Some(token), Some(clip)) = (epoch, ctx.clipboard.clone())
-                {
-                    let writer = HostLatestClipboardWriter::default();
-                    let handle = writer.spawn_worker(clip, token.clone());
-                    clip_writer = Some((writer, handle, token));
-                }
-            }
             dispatch_authorized_control_side_effects(
                 &ctx,
                 clip_writer.as_ref().map(|(w, _, _)| w),
@@ -518,30 +476,6 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
         if let Some((_, handle, token)) = clip_writer {
             token.cancel();
             handle.abort();
-        }
-        if let Some(app) = &ctx.app {
-            if tokio::time::timeout(std::time::Duration::from_secs(2), app.shutdown())
-                .await
-                .is_err()
-            {
-                tracing::warn!("关闭单应用会话超时");
-            }
-            if let Err(error) = ctx
-                .orchestrator
-                .disconnect_session(
-                    ctx.session_id,
-                    "app control ended",
-                    ShutdownDeadline::from_timeout(Duration::from_secs(2)),
-                )
-                .await
-            {
-                tracing::warn!(%error,"关闭应用连接失败");
-            }
-            ctx.reclaim_notify.cancel();
-            if let Some(task) = recovery_task {
-                task.abort();
-            }
-            return;
         }
         ctx.vclip_mount.withdraw();
         let _ = ctx.virtual_clip_shelf.clear_and_withdraw();
@@ -608,7 +542,6 @@ fn system_control_kind_for(msg: &ControlMessage) -> Option<SystemControlKind> {
         ControlMessage::SetDisplayScale { .. } | ControlMessage::SetDisplayDpiScale { .. } => {
             Some(SystemControlKind::DisplayScale)
         }
-        ControlMessage::LaunchRemoteApp { .. } => Some(SystemControlKind::LaunchApp),
         ControlMessage::SetHardwareCodec { .. } => Some(SystemControlKind::HardwareCodec),
         ControlMessage::RequestInputElevation => Some(SystemControlKind::EnableHostService),
         _ => None,

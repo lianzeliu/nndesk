@@ -45,7 +45,6 @@ use nndesk_application::{
         media::{DisplayInfo, VirtualDisplayPort},
         storage::{AppSettings, DeviceRepository, SecretVault, SettingsStore},
         system::{HostPowerControlPort, PlatformPermissionPort, WakeOnLanPort},
-        terminal::PersistentTerminalPort,
         transport::PeerTransport,
     },
 };
@@ -54,7 +53,7 @@ use nndesk_infrastructure::{
     DataDirLayout, DriverHealthReport, EncryptedSecretVault, LocalSealedKeyFileProvider,
     NodeIdentityStore, SqliteDeviceRepository, SystemClipboardPort, SystemVirtualDisplayPort,
     TomlSettingsStore, UdpWakeOnLanPort, UnattendedPasswordStore, create_audio_endpoint_port,
-    create_permission_checker, create_persistent_terminal_port, virtual_display_state_path,
+    create_permission_checker, virtual_display_state_path,
 };
 use nndesk_media::{CaptureFactory, CodecProbeReport};
 use nndesk_transport::IrohTransportEndpoint;
@@ -81,7 +80,6 @@ use crate::{
         resolve_effective_device_name,
     },
     transfer_manager::TransferManager,
-    update_manager::UpdateManager,
     viewer_session::LiveViewerSession,
 };
 
@@ -105,7 +103,6 @@ pub(crate) struct CachedFileTransport {
     pub(crate) device_id: DeviceId,
     pub(crate) transport: Arc<dyn PeerTransport>,
     pub(crate) cancel: CancellationToken,
-    pub(crate) catalog: Arc<crate::app_catalog::AppCatalog>,
 }
 
 /// 桌面端唯一组合根：持有全部六层真实适配实例、共享执行器与活跃主控会话注册表。
@@ -129,7 +126,6 @@ pub struct DesktopRuntime {
     pub wol: Arc<UdpWakeOnLanPort>,
     pub virtual_display: Arc<SystemVirtualDisplayPort>,
     pub audio_endpoint: Arc<dyn AudioEndpointPort>,
-    pub terminal_port: Arc<dyn PersistentTerminalPort>,
     pub endpoint: Arc<IrohTransportEndpoint>,
     pub directory: Arc<DeviceDirectoryService>,
     pub file_transfer: Arc<FileTransferService>,
@@ -140,7 +136,6 @@ pub struct DesktopRuntime {
     pub host_service: Arc<HostRuntimeService>,
     pub service_host: Option<Arc<ServiceHostClient>>,
     pub account_sync: Arc<AccountSyncManager>,
-    pub update_manager: Arc<UpdateManager>,
     allow_file_transfer: Arc<AtomicBool>,
     pub(crate) current_pin: Arc<Mutex<String>>,
     pub(crate) pin_watchdog_cancel: CancellationToken,
@@ -156,15 +151,11 @@ pub struct DesktopRuntime {
     pub(crate) cached_host_service_status: Mutex<HostServiceStatusSnapshot>,
     pub(crate) host_service_status_refreshed_at: Mutex<Instant>,
     pub(crate) cached_devices: RwLock<Vec<Device>>,
-    pub(crate) app_edit_lock: tokio::sync::Mutex<()>,
-    pub(crate) app_resources: crate::app_catalog::AppResources,
+    pub(crate) device_refresh_lock: tokio::sync::Mutex<()>,
     pub(crate) devices_refreshed_at: Mutex<Instant>,
     pub(crate) port_forward_owners: Mutex<HashMap<Uuid, DeviceId>>,
-    pub(crate) active_terminal_devices: Mutex<HashSet<DeviceId>>,
     pub(crate) active_transfer_devices: Mutex<HashSet<DeviceId>>,
     pub(crate) viewer_sessions: Mutex<Vec<Arc<LiveViewerSession>>>,
-    pub(crate) standalone_sessions:
-        Mutex<HashMap<DeviceId, Arc<crate::standalone_viewer::Session>>>,
     pub(crate) file_transports: Mutex<HashMap<EndpointIdentity, CachedFileTransport>>,
     pub(crate) file_transport_generation: AtomicU64,
     pub(crate) window_cmd_tx: Sender<WindowCommand>,
@@ -337,7 +328,6 @@ impl DesktopRuntime {
         if !loopback_only && let Err(err) = audio_endpoint.recover_stale_endpoint_on_startup() {
             warn!("启动自检还原历史默认麦克风端点失败：{err}");
         }
-        let terminal_port = create_persistent_terminal_port();
 
         let mut ep_config = build_startup_endpoint_config(
             loopback_only,
@@ -460,7 +450,6 @@ impl DesktopRuntime {
             clipboard: Arc::clone(&clipboard),
             power_control: Arc::clone(&power_control),
             audio_endpoint: Arc::clone(&audio_endpoint),
-            terminal_port: Arc::clone(&terminal_port),
             prefs: Arc::clone(&prefs),
             vault: Arc::clone(&vault),
             cached_settings: Arc::clone(&cached_settings),
@@ -516,13 +505,6 @@ impl DesktopRuntime {
             );
         }
 
-        let update_manager = UpdateManager::new(
-            layout.root().join("updates"),
-            runtime_handle.clone(),
-            window_cmd_tx.clone(),
-        );
-        update_manager.run_startup_maintenance(!isolated_env);
-
         let initial_host_service_status = if isolated_env {
             HostServiceStatusSnapshot::default()
         } else {
@@ -549,7 +531,6 @@ impl DesktopRuntime {
             wol,
             virtual_display,
             audio_endpoint,
-            terminal_port,
             endpoint,
             directory,
             file_transfer,
@@ -560,7 +541,6 @@ impl DesktopRuntime {
             host_service,
             service_host,
             account_sync,
-            update_manager,
             allow_file_transfer,
             current_pin,
             pin_watchdog_cancel,
@@ -573,14 +553,11 @@ impl DesktopRuntime {
             cached_host_service_status: Mutex::new(initial_host_service_status),
             host_service_status_refreshed_at: Mutex::new(Instant::now()),
             cached_devices: RwLock::new(Vec::new()),
-            app_edit_lock: tokio::sync::Mutex::new(()),
-            app_resources: Default::default(),
+            device_refresh_lock: tokio::sync::Mutex::new(()),
             devices_refreshed_at: Mutex::new(Instant::now()),
             port_forward_owners: Mutex::new(pf_owners),
-            active_terminal_devices: Mutex::new(HashSet::new()),
             active_transfer_devices: Mutex::new(HashSet::new()),
             viewer_sessions: Mutex::new(Vec::new()),
-            standalone_sessions: Mutex::new(HashMap::new()),
             file_transports: Mutex::new(HashMap::new()),
             file_transport_generation: AtomicU64::new(1),
             window_cmd_tx,

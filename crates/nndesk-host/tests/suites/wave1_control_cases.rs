@@ -92,7 +92,7 @@ async fn non_blocking_control_loop_and_selective_disconnect_cleanup() -> TestRes
     .await?;
     assert!(power_ack);
 
-    // 2. 验证 ListDisplayModes / SetDisplayMode / SetDisplayScale / ListInstalledApps / LaunchRemoteApp / SetPrivacyMode。
+    // 2. 验证 ListDisplayModes / SetDisplayMode / SetDisplayScale / SetPrivacyMode。
     transport
         .send_control(&ControlMessage::ListDisplayModes { display_id: 0 })
         .await?;
@@ -153,35 +153,6 @@ async fn non_blocking_control_loop_and_selective_disconnect_cleanup() -> TestRes
     })
     .await?;
     assert!(scale_ack);
-
-    transport
-        .send_control(&ControlMessage::ListInstalledApps)
-        .await?;
-    let apps = wait_for_control(&transport, Duration::from_secs(2), |msg| match msg {
-        ControlMessage::InstalledAppsList { apps } => Some(apps),
-        _ => None,
-    })
-    .await?;
-    assert_eq!(apps.len(), 1);
-    assert_eq!(apps[0].name, "Notepad");
-
-    transport
-        .send_control(&ControlMessage::LaunchRemoteApp {
-            name: "Notepad".to_owned(),
-            executable_path: "C:\\Windows\\notepad.exe".to_owned(),
-            args: vec!["readme.txt".to_owned()],
-        })
-        .await?;
-    let launch_ack = wait_for_control(&transport, Duration::from_secs(2), |msg| match msg {
-        ControlMessage::SystemControlAck {
-            action: SystemControlKind::LaunchApp,
-            accepted,
-            ..
-        } => Some(accepted),
-        _ => None,
-    })
-    .await?;
-    assert!(launch_ack);
 
     // 3. 开启防窥黑幕、关闭断线恢复宿主音频并静音宿主（不触碰键鼠锁定），验证断线按脏标记精准恢复。
     transport

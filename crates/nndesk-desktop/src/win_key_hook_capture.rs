@@ -1,4 +1,4 @@
-//! 统一 Windows 物理键盘捕获路由（桌面与 RemoteApp 共用一套精确 HWND 绑定的按键序列状态机）。
+//! 统一 Windows 物理键盘捕获路由（精确 HWND 绑定的按键序列状态机）。
 //!
 //! 设计原因：
 //! - 旧钩子只拦截 5 类系统键，`Ctrl+1` 等普通应用快捷键会泄漏到本地 GPUI/热键；
@@ -24,8 +24,6 @@ use super::HookPhysicalModifiers;
 pub enum KeyboardCaptureMode {
     /// 远端桌面会话画布。
     Desktop,
-    /// 独立远程应用窗口。
-    RemoteApp,
 }
 
 /// 单个已注册查看器窗口的精确捕获目标描述。
@@ -49,14 +47,8 @@ impl KeyboardCaptureTarget {
 /// 本地保留动作（由组合根在主线程派发到对应查看器）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HookLocalAction {
-    /// 桌面查看器已有本地保留快捷键动作。
+    /// 桌面查看器本地保留快捷键动作。
     LocalShortcut(LocalShortcutAction),
-    /// RemoteApp `Ctrl+Alt+M`：展开/收起本地应用菜单。
-    ToggleAppMenu,
-    /// RemoteApp `Alt+F4`：本地解绑并关闭窗口，保持远端应用进程存活。
-    DetachWindow,
-    /// RemoteApp `Ctrl+Alt+F` / `F11`：切换本地窗口全屏。
-    ToggleAppFullscreen,
 }
 
 /// 单个物理键的捕获策略决策。
@@ -749,36 +741,6 @@ pub fn classify_captured_key(
                 } else {
                     HookCaptureDecision::PassThrough
                 };
-            }
-            if ctrl || alt {
-                return HookCaptureDecision::Remote;
-            }
-        }
-        KeyboardCaptureMode::RemoteApp => {
-            if ctrl && alt && !shift && !meta {
-                match hid_usage {
-                    0x10 => {
-                        return HookCaptureDecision::LocalAction(HookLocalAction::ToggleAppMenu);
-                    }
-                    0x09 | 0x44 => {
-                        return HookCaptureDecision::LocalAction(
-                            HookLocalAction::ToggleAppFullscreen,
-                        );
-                    }
-                    _ => return HookCaptureDecision::Remote,
-                }
-            }
-            if hid_usage == 0x3D && alt && !ctrl && !meta {
-                return HookCaptureDecision::LocalAction(HookLocalAction::DetachWindow);
-            }
-            if meta {
-                return HookCaptureDecision::PassThrough;
-            }
-            if (hid_usage == usage::TAB || hid_usage == usage::ESCAPE) && alt {
-                return HookCaptureDecision::PassThrough;
-            }
-            if hid_usage == 0x46 {
-                return HookCaptureDecision::Remote;
             }
             if ctrl || alt {
                 return HookCaptureDecision::Remote;

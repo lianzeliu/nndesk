@@ -28,7 +28,7 @@ use crate::{
     bridge::{
         AccountSessionSnapshot, IncomingControllerSession, LocalNodeStatus,
         PeripheralDriverSnapshot, PortForwardRuleView, TransferProgressItem, UiAppBridge,
-        UiExtraPreferences, UpdateStatusSnapshot,
+        UiExtraPreferences,
     },
     theme::apply_theme_preference,
 };
@@ -45,12 +45,6 @@ pub mod device_hero;
 pub mod file_drawer;
 mod modals;
 pub mod port_forward_drawer;
-pub mod quick_apps;
-mod quick_apps_actions;
-mod quick_apps_icons;
-mod quick_apps_manage;
-mod quick_apps_picker;
-mod quick_apps_state;
 pub mod quick_assist;
 mod quick_assist_lan;
 pub mod quick_assist_local;
@@ -62,11 +56,9 @@ mod settings_drivers_view;
 pub mod settings_host_service;
 pub mod settings_hw_codec;
 mod settings_tabs;
-mod settings_update;
 pub mod settings_view;
 pub mod sidebar;
 pub mod titlebar;
-pub mod update_panel;
 
 /// 主控制台当前激活的目标页签或设备。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -150,8 +142,6 @@ pub struct MainConsoleView {
     pub(crate) transfers: Vec<TransferProgressItem>,
     pub(crate) port_forward_rules: Vec<PortForwardRuleView>,
     pub(crate) account_snapshot: AccountSessionSnapshot,
-    pub(crate) update_status: UpdateStatusSnapshot,
-    pub(crate) update_panel: update_panel::UpdatePanelUiState,
     pub(crate) host_service_status: crate::bridge::HostServiceStatusSnapshot,
     pub(crate) host_service_busy: Option<settings_host_service::HostServiceActionKind>,
     pub(crate) hardware_codec_status: crate::bridge::HardwareCodecStatusSnapshot,
@@ -223,24 +213,15 @@ pub struct MainConsoleView {
     /// 连接非本账号设备时输入对方无人值守密码的弹层输入框（掩码）。
     pub(crate) connect_password_input: Entity<InputState>,
     pub(crate) connect_password_error: Option<String>,
-    pub(crate) quick_app_name_input: Entity<InputState>,
-    pub(crate) quick_app_path_input: Entity<InputState>,
-    quick_app_search: Entity<InputState>,
     app_modal_focus: FocusHandle,
     app_modal_end: FocusHandle,
     app_return_focus: Option<FocusHandle>,
-    picker: quick_apps_state::Picker,
-    picker_scroll: gpui_kit::UniformListScrollHandle,
-    app_generation: u64,
-    app_icons: quick_apps_icons::AppIcons,
-    tab_pending: Option<(DeviceId, nndesk_domain::QuickAppLaunchMode)>,
     pub(crate) file_drawer_open: bool,
     pub(crate) file_drawer_device_id: Option<DeviceId>,
     pub(crate) file_upload_busy: bool,
     pub(crate) confirming_cancel_transfer: Option<TransferId>,
     pub(crate) session_launching_for: Option<DeviceId>,
     pub(crate) file_transfer_opening_for: Option<DeviceId>,
-    pub(crate) terminal_opening_for: Option<DeviceId>,
     pub(crate) port_forward_drawer_device_id: Option<DeviceId>,
     pub(crate) port_forward_busy: bool,
     pub(crate) pf_rule_name_input: Entity<InputState>,
@@ -278,7 +259,6 @@ impl MainConsoleView {
         let port_forward_rules = bridge.port_forward_rules();
         let settings = bridge.settings();
         let account_snapshot = bridge.account_snapshot();
-        let update_status = bridge.update_status();
         let host_service_status = bridge.host_service_status();
         let hardware_codec_status = bridge.hardware_codec_status();
         let initial_fault =
@@ -417,29 +397,6 @@ impl MainConsoleView {
                 }
             },
         );
-        let quick_app_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("例如：VS Code / Edge"));
-        let quick_app_path_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(r"C:\Program Files\... 或 msedge.exe")
-        });
-        let quick_app_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用…"));
-        let quick_app_sub = cx.subscribe_in(
-            &quick_app_search,
-            window,
-            |view, input, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change)
-                    && matches!(
-                        view.active_modal,
-                        Some(modals::ConsoleModal::QuickAppPicker { .. })
-                    )
-                {
-                    view.picker.filter(&input.read(cx).value());
-                    view.picker_scroll
-                        .scroll_to_item(0, gpui_kit::ScrollStrategy::Top);
-                    cx.notify();
-                }
-            },
-        );
         let actions_diagnostics::ConsolePortForwardInputs {
             rule_name: pf_rule_name_input,
             local_port: pf_local_port_input,
@@ -471,7 +428,6 @@ impl MainConsoleView {
             unattended_pwd_sub,
             rename_sub,
             connect_password_sub,
-            quick_app_sub,
         ];
         input_subs.extend(assist_subs);
         input_subs.extend(pf_subs);
@@ -502,9 +458,6 @@ impl MainConsoleView {
             .map(|d| (d.id, bridge.active_session_count(&d.id)))
             .collect();
         let recent_assist_targets = bridge.recent_assist_targets();
-        let update_panel =
-            update_panel::UpdatePanelUiState::from_initial_snapshot(&update_status, false);
-
         let mut view = Self {
             bridge,
             node_status,
@@ -518,8 +471,6 @@ impl MainConsoleView {
             transfers,
             port_forward_rules,
             account_snapshot,
-            update_status,
-            update_panel,
             host_service_status,
             host_service_busy: None,
             hardware_codec_status,
@@ -580,24 +531,15 @@ impl MainConsoleView {
             rename_error: None,
             connect_password_input,
             connect_password_error: None,
-            quick_app_name_input,
-            quick_app_path_input,
-            quick_app_search,
             app_modal_focus: cx.focus_handle().tab_stop(false),
             app_modal_end: cx.focus_handle().tab_stop(false),
             app_return_focus: None,
-            picker: Default::default(),
-            picker_scroll: Default::default(),
-            app_generation: 0,
-            app_icons: Default::default(),
-            tab_pending: None,
             file_drawer_open: false,
             file_drawer_device_id: None,
             file_upload_busy: false,
             confirming_cancel_transfer: None,
             session_launching_for: None,
             file_transfer_opening_for: None,
-            terminal_opening_for: None,
             port_forward_drawer_device_id: None,
             port_forward_busy: false,
             pf_rule_name_input,

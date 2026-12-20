@@ -1,5 +1,4 @@
-//! 无头被控端运行模式分发器：衔接 CLI 选项、Windows SCM 服务、Session 0 监管器、
-//! 安全持久化 `--terminal-helper` 守护进程与信号优雅停机。
+//! 无头被控端运行模式分发器：衔接 CLI 选项、Windows SCM 服务、Session 0 监管器与信号优雅停机。
 //!
 //! @author kongweiguang
 
@@ -12,10 +11,10 @@ use nndesk_application::{
 use nndesk_infrastructure::{
     DataDirLayout, EncryptedSecretVault, InfraError, LocalSealedKeyFileProvider,
     ServiceDispatchHooks, SystemVirtualDisplayPort, WindowsServiceConfig,
-    WindowsSessionSupervisorBackend, create_audio_endpoint_port, create_persistent_terminal_port,
-    ensure_service_data_dir_acl, find_bundled_vdd_dir, install_or_update_windows_service,
-    run_windows_service_dispatcher, setup_bundled_vdd_driver, setup_steam_virtual_audio,
-    uninstall_managed_vdd_driver, uninstall_windows_service, virtual_display_state_path,
+    WindowsSessionSupervisorBackend, create_audio_endpoint_port, ensure_service_data_dir_acl,
+    find_bundled_vdd_dir, install_or_update_windows_service, run_windows_service_dispatcher,
+    setup_bundled_vdd_driver, setup_steam_virtual_audio, uninstall_managed_vdd_driver,
+    uninstall_windows_service, virtual_display_state_path,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -31,10 +30,6 @@ use crate::{
     },
     host_prefs::HostRuntimePrefs,
     supervisor::{Session0Supervisor, SupervisorConfig},
-    terminal_ipc::{RemoteTerminalBackend, run_terminal_helper_pipe_server},
-    terminal_security::{
-        TerminalHelperSpawner, WindowsTerminalHelperSpawner, ensure_current_process_non_system_user,
-    },
 };
 
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(6);
@@ -140,11 +135,6 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
             session_id,
             desktop,
         } => run_headless_until_signal(options, session_id, desktop, true),
-        HostRunMode::RunTerminalHelper {
-            session_id,
-            pipe_name,
-            user_sid,
-        } => run_terminal_helper_until_signal(&options, session_id, &pipe_name, &user_sid),
         HostRunMode::RunService => run_windows_service_mode(options),
     }
 }
@@ -231,38 +221,6 @@ pub fn resolve_layout(options: &HostCliOptions) -> Result<DataDirLayout, AppErro
     }
 }
 
-fn run_terminal_helper_until_signal(
-    options: &HostCliOptions,
-    session_id: u32,
-    pipe_name: &str,
-    expected_user_sid: &str,
-) -> Result<(), AppError> {
-    // 纵深防御：在创建任何 PTY 前二次校验当前进程令牌绝非 SYSTEM 且与预期登录用户 SID 完全一致！
-    let verified_sid = ensure_current_process_non_system_user(Some(expected_user_sid))?;
-    let _layout = resolve_layout(options)?;
-    let rt = build_tokio_runtime()?;
-    let port = create_persistent_terminal_port();
-
-    rt.block_on(async move {
-        let cancel = CancellationToken::new();
-        let server_cancel = cancel.child_token();
-        let port_for_srv = Arc::clone(&port);
-        let pipe = pipe_name.to_owned();
-        let sid_str = verified_sid.clone();
-        info!(session_id, %pipe, "持久化 --terminal-helper 已通过非 SYSTEM 令牌核验并就绪");
-
-        let srv_task = tokio::spawn(async move {
-            run_terminal_helper_pipe_server(&pipe, &sid_str, port_for_srv, server_cancel).await
-        });
-
-        wait_for_shutdown_signal().await;
-        cancel.cancel();
-        let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
-        let _ = port.kill_all_sessions();
-        Ok(())
-    })
-}
-
 fn run_headless_until_signal(
     options: HostCliOptions,
     worker_session_id: Option<u32>,
@@ -292,28 +250,6 @@ fn run_headless_until_signal(
     let _restore_guard = VirtualDisplayRestoreGuard::new(Arc::clone(&virtual_display))
         .with_audio_endpoint(Arc::clone(&audio_endpoint));
 
-    let terminal_backend = if let Some(ref explicit_pipe) = options.terminal_pipe {
-        RemoteTerminalBackend::NamedPipe {
-            pipe_name: explicit_pipe.clone(),
-        }
-    } else if is_service_worker {
-        match worker_session_id {
-            Some(sid) => RemoteTerminalBackend::ManifestDir {
-                root: layout.root().to_path_buf(),
-                session_id: sid,
-            },
-            None => RemoteTerminalBackend::Disabled {
-                reason: "Worker 缺少目标会话 ID，已拒绝远程终端请求".to_owned(),
-            },
-        }
-    } else if ensure_current_process_non_system_user(None).is_ok() {
-        RemoteTerminalBackend::Local(create_persistent_terminal_port())
-    } else {
-        RemoteTerminalBackend::Disabled {
-            reason: "当前宿主运行于系统特权账户，严禁直接创建本地终端".to_owned(),
-        }
-    };
-
     rt.block_on(async move {
         if let Some(sid) = worker_session_id {
             info!(
@@ -337,7 +273,6 @@ fn run_headless_until_signal(
         cfg.virtual_display = Some(Arc::clone(&virtual_display));
         cfg.system_virtual_display = Some(Arc::clone(&sys_vdisp));
         cfg.audio_endpoint = (!options.loopback_only).then(|| Arc::clone(&audio_endpoint));
-        cfg.terminal_backend = terminal_backend;
         cfg.follow_input_desktop = is_service_worker;
         let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg).await?;
 
@@ -414,18 +349,13 @@ fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
         Arc::clone(&sys_vdisp) as Arc<dyn VirtualDisplayPort>;
     let audio_endpoint = create_audio_endpoint_port(layout.root());
     let _ = audio_endpoint.recover_stale_endpoint_on_startup();
-    let helper_spawner: Arc<dyn TerminalHelperSpawner> = Arc::new(
-        WindowsTerminalHelperSpawner::new(exe_path, layout.root().to_path_buf()),
-    );
-
     let supervisor = Arc::new(
         Session0Supervisor::new(
             backend,
             Arc::clone(&virtual_display),
             SupervisorConfig::default(),
         )
-        .with_audio_endpoint(Arc::clone(&audio_endpoint))
-        .with_terminal_helper(helper_spawner, layout.root().to_path_buf()),
+        .with_audio_endpoint(Arc::clone(&audio_endpoint)),
     );
 
     let stop_cancel = CancellationToken::new();

@@ -60,7 +60,7 @@ use nndesk_application::{
     DisplayDescriptor, HostSessionOrchestrator, HostSessionRecord, ShutdownDeadline,
     ViewerConnectRequest,
     host::host_orchestrator::PendingDisplayAttach,
-    ports::transport::{ConnectionPurpose, PeerAddress, PeerTransport, TransportEndpoint},
+    ports::transport::{PeerAddress, PeerTransport},
     viewer::handshake::execute_viewer_auth,
 };
 use nndesk_domain::{AccessMode, DeviceOs, EndpointIdentity, StreamProfile, VirtualDisplayMode};
@@ -73,33 +73,16 @@ use crate::{
     support::MemoryPeerTransport,
 };
 
-/// 旧端点未实现独立拨号时，默认方法必须在调用桌面 connect 之前拒绝。
-#[tokio::test]
-async fn legacy_endpoint_does_not_downgrade_app_dials() {
-    let target = endpoint_id("legacy_target");
-    let (client, _server) = support::MemoryEndpoint::pair(endpoint_id("viewer"), target.clone());
-    let result = client
-        .connect_with_purpose(
-            PeerAddress::from_endpoint(target),
-            ConnectionPurpose::StandaloneApp,
-            Instant::now() + Duration::from_secs(1),
-        )
-        .await;
-    assert!(matches!(result, Err(AppError::Transport(_))));
-}
-
 /// 直接驱动鉴权后窗口，既能模拟不发送声明的旧端点，也能检查真实拓扑发送行为。
 async fn handshake(
     host: &HostSessionOrchestrator,
     peer: EndpointIdentity,
     pin: &str,
-    purpose: ConnectionPurpose,
     mode: AccessMode,
     claim: Option<(uuid::Uuid, u64)>,
 ) -> Result<(HostSessionRecord, Vec<DisplayDescriptor>), AppError> {
     let target = endpoint_id("host_target");
-    let (client, mut server) = MemoryPeerTransport::pair(peer, target.clone());
-    server.purpose = purpose;
+    let (client, server) = MemoryPeerTransport::pair(peer, target.clone());
     let client: Arc<dyn PeerTransport> = Arc::new(client);
     let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(3));
     let request = ViewerConnectRequest {
@@ -135,7 +118,6 @@ async fn handshake(
                 .await?
                 {
                     ControlMessage::DisplayTopology(list) => {
-                        assert_eq!(purpose, ConnectionPurpose::Desktop);
                         displays = list;
                     }
                     ControlMessage::NegotiateStream(_) => break Ok::<_, AppError>(displays),
@@ -225,7 +207,6 @@ async fn same_peer_reconnect_before_idle_timeout_restores_leaked_vdd_and_shields
         &host,
         mobile_id.clone(),
         pin.code(),
-        ConnectionPurpose::Desktop,
         AccessMode::FullControl,
         Some((rec1.logical_session_id, rec1.session_generation + 1)),
     )
@@ -243,7 +224,6 @@ async fn same_peer_reconnect_before_idle_timeout_restores_leaked_vdd_and_shields
         &host,
         mobile_id,
         pin.code(),
-        ConnectionPurpose::Desktop,
         AccessMode::FullControl,
         Some((rec1.logical_session_id, rec1.session_generation + 1)),
     )
@@ -435,7 +415,6 @@ async fn cross_peer_slot_isolation_and_slow_disconnect_never_tears_down_reassign
         &host,
         peer_b.clone(),
         pin.code(),
-        ConnectionPurpose::Desktop,
         AccessMode::FullControl,
         Some((rec_a.logical_session_id, rec_a.session_generation + 1)),
     )
@@ -461,16 +440,9 @@ async fn cross_peer_slot_isolation_and_slow_disconnect_never_tears_down_reassign
     })
     .await
     .unwrap();
-    let (rec_b, _) = handshake(
-        &host,
-        peer_b,
-        pin.code(),
-        ConnectionPurpose::Desktop,
-        AccessMode::FullControl,
-        None,
-    )
-    .await
-    .unwrap();
+    let (rec_b, _) = handshake(&host, peer_b, pin.code(), AccessMode::FullControl, None)
+        .await
+        .unwrap();
     host.handle_control_message(
         rec_b.session_id,
         &ControlMessage::AttachVirtualDisplay {
@@ -494,144 +466,7 @@ async fn cross_peer_slot_isolation_and_slow_disconnect_never_tears_down_reassign
     );
 }
 
-/// 同一已验证对端可按任一顺序同时持有桌面控制与单应用连接；关闭其一不扰动另一路，竞争对端仍被拒绝。
-#[tokio::test]
-async fn same_peer_desktop_and_remote_app_coexist_both_orders_and_close_independently() {
-    use ConnectionPurpose::{Desktop, StandaloneApp};
-    for (first_purpose, second_purpose) in [(Desktop, StandaloneApp), (StandaloneApp, Desktop)] {
-        let host = build_host(SpyVirtualDisplayPort::new());
-        let pin = host
-            .rotate_temporary_pin([1; 8], Utc::now(), 600, false)
-            .unwrap();
-        let peer = endpoint_id("coexist_owner");
-        let (first, _) = handshake(
-            &host,
-            peer.clone(),
-            pin.code(),
-            first_purpose,
-            AccessMode::FullControl,
-            None,
-        )
-        .await
-        .unwrap();
-        let (second, _) = handshake(
-            &host,
-            peer.clone(),
-            pin.code(),
-            second_purpose,
-            AccessMode::FullControl,
-            None,
-        )
-        .await
-        .unwrap();
-        let active = host.active_sessions();
-        assert_eq!(active.len(), 2);
-        assert!(
-            active
-                .iter()
-                .any(|record| record.session_id == first.session_id)
-        );
-        assert!(
-            active
-                .iter()
-                .any(|record| record.session_id == second.session_id)
-        );
-
-        let intruder = endpoint_id("coexist_intruder");
-        for purpose in [Desktop, StandaloneApp] {
-            let result = handshake(
-                &host,
-                intruder.clone(),
-                pin.code(),
-                purpose,
-                AccessMode::FullControl,
-                None,
-            )
-            .await;
-            assert!(matches!(result, Err(AppError::Conflict(_))));
-            assert_eq!(host.active_sessions().len(), 2);
-        }
-
-        let app_owner = if first_purpose == StandaloneApp {
-            &first
-        } else {
-            &second
-        };
-        let desktop_owner = if first_purpose == Desktop {
-            &first
-        } else {
-            &second
-        };
-        let (app_next, _) = handshake(
-            &host,
-            peer.clone(),
-            pin.code(),
-            StandaloneApp,
-            AccessMode::FullControl,
-            Some((
-                app_owner.logical_session_id,
-                app_owner.session_generation + 1,
-            )),
-        )
-        .await
-        .unwrap();
-        let active = host.active_sessions();
-        assert_eq!(active.len(), 2);
-        assert!(
-            active
-                .iter()
-                .any(|record| record.session_id == app_next.session_id)
-        );
-        assert!(
-            active
-                .iter()
-                .any(|record| record.session_id == desktop_owner.session_id)
-        );
-        assert!(
-            !active
-                .iter()
-                .any(|record| record.session_id == app_owner.session_id)
-        );
-
-        host.set_clipboard_owner(app_next.session_id);
-        assert!(host.owns_clipboard_sync(app_next.session_id));
-        assert!(!host.owns_clipboard_sync(desktop_owner.session_id));
-
-        // 关闭剪贴板同步 / 退为背景的会话必须让位，否则同对端前台会话永远无法同步。
-        host.release_clipboard_owner_if(app_next.session_id);
-        assert!(
-            host.owns_clipboard_sync(desktop_owner.session_id),
-            "释放归属后同对端的其它活跃会话必须能接管"
-        );
-        assert!(!host.owns_clipboard_sync(app_next.session_id));
-        host.set_clipboard_owner(app_next.session_id);
-        assert!(host.owns_clipboard_sync(app_next.session_id));
-
-        host.disconnect_session(
-            app_next.session_id,
-            "close app only",
-            ShutdownDeadline::from_timeout(Duration::from_secs(1)),
-        )
-        .await
-        .unwrap();
-        let remaining = host.active_sessions();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].session_id, desktop_owner.session_id);
-        assert!(host.owns_clipboard_sync(desktop_owner.session_id));
-
-        host.disconnect_session(
-            desktop_owner.session_id,
-            "close desktop only",
-            ShutdownDeadline::from_timeout(Duration::from_secs(1)),
-        )
-        .await
-        .unwrap();
-        assert!(host.active_sessions().is_empty());
-    }
-}
-
-/// 剪贴板归属只能在有权的完整控制会话上转移：观看模式会话不得抢占，
-/// 关闭同步/让位后同对端其它会话可以重新接管。
+/// 剪贴板归属只能授予完全控制会话，观看模式会话不得成为归属。
 #[tokio::test]
 async fn clipboard_ownership_requires_full_control_session() {
     let vdd = SpyVirtualDisplayPort::new();
@@ -640,16 +475,9 @@ async fn clipboard_ownership_requires_full_control_session() {
         .rotate_temporary_pin([9, 8, 7, 6, 5, 4, 3, 2], Utc::now(), 600, false)
         .expect("pin");
     let peer = endpoint_id("peer_clip_owner");
-    let (view_only, _) = handshake(
-        &host,
-        peer.clone(),
-        pin.code(),
-        ConnectionPurpose::Desktop,
-        AccessMode::ViewOnly,
-        None,
-    )
-    .await
-    .expect("view only session");
+    let (view_only, _) = handshake(&host, peer.clone(), pin.code(), AccessMode::ViewOnly, None)
+        .await
+        .expect("view only session");
     assert!(
         !host.set_clipboard_owner(view_only.session_id),
         "观看模式会话绝不能成为剪贴板归属"
@@ -661,16 +489,9 @@ async fn clipboard_ownership_requires_full_control_session() {
     )
     .await
     .expect("close view only session");
-    let (full, _) = handshake(
-        &host,
-        peer,
-        pin.code(),
-        ConnectionPurpose::Desktop,
-        AccessMode::FullControl,
-        None,
-    )
-    .await
-    .expect("full control session");
+    let (full, _) = handshake(&host, peer, pin.code(), AccessMode::FullControl, None)
+        .await
+        .expect("full control session");
     assert!(host.set_clipboard_owner(full.session_id));
     assert!(host.owns_clipboard_sync(full.session_id));
     host.release_clipboard_owner_if(full.session_id);
@@ -684,414 +505,67 @@ async fn clipboard_ownership_requires_full_control_session() {
     assert!(host.active_sessions().is_empty());
 }
 
-/// 同用途仍须更高代次顶替；不同对端跨用途或抢占单应用仍拒绝，撤权不可绕过。
+/// 同对端桌面重连仍须更高代次顶替；其他对端不得借用他人逻辑编号冒领。
 #[tokio::test]
-async fn same_peer_same_purpose_requires_higher_generation_and_other_peer_cross_purpose_conflicts()
-{
-    use ConnectionPurpose::{Desktop, StandaloneApp};
-    for (purpose, other) in [(Desktop, StandaloneApp), (StandaloneApp, Desktop)] {
-        let host = build_host(SpyVirtualDisplayPort::new());
-        let pin = host
-            .rotate_temporary_pin([2; 8], Utc::now(), 600, false)
-            .unwrap();
-        let peer = endpoint_id("same_purpose_owner");
-        let (owner, _) = handshake(
-            &host,
-            peer.clone(),
-            pin.code(),
-            purpose,
-            AccessMode::FullControl,
-            None,
-        )
-        .await
-        .unwrap();
-        let identity = owner.logical_session_id;
-        for claim in [
-            None,
-            Some((identity, owner.session_generation)),
-            Some((uuid::Uuid::new_v4(), 2)),
-        ] {
-            let result = handshake(
-                &host,
-                peer.clone(),
-                pin.code(),
-                purpose,
-                AccessMode::FullControl,
-                claim,
-            )
-            .await;
-            assert!(matches!(result, Err(AppError::Conflict(_))));
-            assert_eq!(host.active_sessions().len(), 1);
-            assert_eq!(host.active_sessions()[0].session_id, owner.session_id);
-        }
-
-        let intruder = endpoint_id("cross_purpose_intruder");
-        let cross = handshake(
-            &host,
-            intruder.clone(),
-            pin.code(),
-            other,
-            AccessMode::FullControl,
-            None,
-        )
-        .await;
-        assert!(matches!(cross, Err(AppError::Conflict(_))));
-        if purpose == StandaloneApp {
-            let competing_app = handshake(
-                &host,
-                intruder,
-                pin.code(),
-                StandaloneApp,
-                AccessMode::FullControl,
-                None,
-            )
-            .await;
-            assert!(matches!(competing_app, Err(AppError::Conflict(_))));
-        }
-        assert_eq!(host.active_sessions().len(), 1);
-
-        let (next, _) = handshake(
-            &host,
-            peer,
-            pin.code(),
-            purpose,
-            AccessMode::FullControl,
-            Some((identity, owner.session_generation + 1)),
-        )
-        .await
-        .unwrap();
-        assert_eq!(next.session_generation, owner.session_generation + 1);
-        assert_ne!(owner.session_id, next.session_id);
-    }
-}
-
-/// 主动撤权在窗口仍在和移除后均拒绝旧认领，普通断线及新会话不受影响。
-#[tokio::test]
-async fn revoked_app_claim_cannot_reconnect_but_new_session_can() {
+async fn same_peer_reconnect_requires_higher_generation_and_other_peer_cannot_claim() {
     let host = build_host(SpyVirtualDisplayPort::new());
     let pin = host
-        .rotate_temporary_pin([7; 8], Utc::now(), 600, false)
+        .rotate_temporary_pin([2; 8], Utc::now(), 600, false)
         .unwrap();
-    let peer = endpoint_id("revoked_app");
+    let peer = endpoint_id("same_purpose_owner");
     let (owner, _) = handshake(
         &host,
         peer.clone(),
         pin.code(),
-        ConnectionPurpose::StandaloneApp,
         AccessMode::FullControl,
         None,
     )
     .await
     .unwrap();
-    assert_eq!(
-        host.revoke_standalone_session(owner.session_id).await,
-        Some(owner.session_id)
-    );
-    let claim = Some((owner.logical_session_id, owner.session_generation + 1));
-    assert!(matches!(
-        handshake(
-            &host,
-            peer.clone(),
-            pin.code(),
-            ConnectionPurpose::StandaloneApp,
-            AccessMode::FullControl,
-            claim
-        )
-        .await,
-        Err(AppError::PermissionDenied(_))
-    ));
-    host.disconnect_session(
-        owner.session_id,
-        "revoked",
-        ShutdownDeadline::from_timeout(Duration::from_secs(2)),
-    )
-    .await
-    .unwrap();
-    assert!(matches!(
-        handshake(
-            &host,
-            peer.clone(),
-            pin.code(),
-            ConnectionPurpose::StandaloneApp,
-            AccessMode::FullControl,
-            claim
-        )
-        .await,
-        Err(AppError::PermissionDenied(_))
-    ));
-    let (fresh, _) = handshake(
-        &host,
-        peer.clone(),
-        pin.code(),
-        ConnectionPurpose::StandaloneApp,
-        AccessMode::FullControl,
+    let identity = owner.logical_session_id;
+    for claim in [
         None,
-    )
-    .await
-    .unwrap();
-    assert_ne!(fresh.logical_session_id, owner.logical_session_id);
-    host.disconnect_session(
-        fresh.session_id,
-        "EOF",
-        ShutdownDeadline::from_timeout(Duration::from_secs(2)),
-    )
-    .await
-    .unwrap();
-    assert!(
-        handshake(
-            &host,
-            peer,
-            pin.code(),
-            ConnectionPurpose::StandaloneApp,
-            AccessMode::FullControl,
-            Some((fresh.logical_session_id, fresh.session_generation + 1))
-        )
-        .await
-        .is_ok()
-    );
-}
-
-/// 重连已替换物理连接后，旧编号踢出仍须撤销并关闭同一逻辑会话。
-#[tokio::test]
-async fn kicking_superseded_app_id_revokes_current_connection() {
-    let host = build_host(SpyVirtualDisplayPort::new());
-    let pin = host
-        .rotate_temporary_pin([8; 8], Utc::now(), 600, false)
-        .unwrap();
-    let peer = endpoint_id("replaced_app");
-    let (old, _) = handshake(
-        &host,
-        peer.clone(),
-        pin.code(),
-        ConnectionPurpose::StandaloneApp,
-        AccessMode::FullControl,
-        None,
-    )
-    .await
-    .unwrap();
-    let (current, _) = handshake(
-        &host,
-        peer.clone(),
-        pin.code(),
-        ConnectionPurpose::StandaloneApp,
-        AccessMode::FullControl,
-        Some((old.logical_session_id, old.session_generation + 1)),
-    )
-    .await
-    .unwrap();
-    assert_ne!(old.session_id, current.session_id);
-    assert_eq!(
-        host.revoke_standalone_session(old.session_id).await,
-        Some(current.session_id)
-    );
-    assert!(
-        host.disconnect_session(
-            current.session_id,
-            "revoked",
-            ShutdownDeadline::from_timeout(Duration::from_secs(2))
-        )
-        .await
-        .unwrap()
-    );
-    assert!(matches!(
-        handshake(
+        Some((identity, owner.session_generation)),
+        Some((uuid::Uuid::new_v4(), 2)),
+    ] {
+        let result = handshake(
             &host,
             peer.clone(),
             pin.code(),
-            ConnectionPurpose::StandaloneApp,
             AccessMode::FullControl,
-            Some((old.logical_session_id, current.session_generation + 1))
+            claim,
         )
-        .await,
-        Err(AppError::PermissionDenied(_))
-    ));
-    let (fresh, _) = handshake(
-        &host,
-        peer,
-        pin.code(),
-        ConnectionPurpose::StandaloneApp,
-        AccessMode::FullControl,
-        None,
-    )
-    .await
-    .unwrap();
-    assert_ne!(fresh.logical_session_id, old.logical_session_id);
-    assert_eq!(host.revoke_standalone_session(old.session_id).await, None);
-    assert!(
-        host.active_sessions()
-            .iter()
-            .any(|record| record.session_id == fresh.session_id)
-    );
-}
-
-/// 连接先结束仍保留旧编号，但只有用户踢出后才撤销逻辑会话。
-#[tokio::test]
-async fn kicking_app_id_after_eof_and_reconnect_revokes_current_connection() {
-    for closing_message in [false, true] {
-        let host = build_host(SpyVirtualDisplayPort::new());
-        let pin = host
-            .rotate_temporary_pin([9; 8], Utc::now(), 600, false)
-            .unwrap();
-        let peer = endpoint_id("eof_app");
-        let (old, _) = handshake(
-            &host,
-            peer.clone(),
-            pin.code(),
-            ConnectionPurpose::StandaloneApp,
-            AccessMode::FullControl,
-            None,
-        )
-        .await
-        .unwrap();
-        if closing_message {
-            host.handle_control_message(
-                old.session_id,
-                &ControlMessage::SessionClosing {
-                    reason: "client closing".into(),
-                },
-                &mut NoopInjector,
-            )
-            .unwrap();
-        } else {
-            host.disconnect_session(
-                old.session_id,
-                "EOF",
-                ShutdownDeadline::from_timeout(Duration::from_secs(2)),
-            )
-            .await
-            .unwrap();
-        }
-        let (current, _) = handshake(
-            &host,
-            peer.clone(),
-            pin.code(),
-            ConnectionPurpose::StandaloneApp,
-            AccessMode::FullControl,
-            Some((old.logical_session_id, old.session_generation + 1)),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            host.revoke_standalone_session(old.session_id).await,
-            Some(current.session_id)
-        );
-        host.disconnect_session(
-            current.session_id,
-            "revoked",
-            ShutdownDeadline::from_timeout(Duration::from_secs(2)),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            handshake(
-                &host,
-                peer,
-                pin.code(),
-                ConnectionPurpose::StandaloneApp,
-                AccessMode::FullControl,
-                Some((old.logical_session_id, current.session_generation + 1))
-            )
-            .await,
-            Err(AppError::PermissionDenied(_))
-        ));
+        .await;
+        assert!(matches!(result, Err(AppError::Conflict(_))));
+        assert_eq!(host.active_sessions().len(), 1);
+        assert_eq!(host.active_sessions()[0].session_id, owner.session_id);
     }
-}
 
-/// 未装配实时交互检查的无头宿主即使凭据正确也不准入应用。
-#[tokio::test]
-async fn noninteractive_host_refuses_standalone() {
-    let host = Arc::try_unwrap(build_host(SpyVirtualDisplayPort::new()))
-        .unwrap_or_else(|_| panic!("unexpected owner"))
-        .with_interactive_desktop(|| false);
-    let pin = host
-        .rotate_temporary_pin([2; 8], Utc::now(), 600, false)
-        .unwrap();
-    let result = handshake(
+    let intruder = endpoint_id("cross_purpose_intruder");
+    let cross = handshake(
         &host,
-        endpoint_id("locked"),
+        intruder,
         pin.code(),
-        ConnectionPurpose::StandaloneApp,
         AccessMode::FullControl,
-        None,
+        Some((identity, owner.session_generation + 1)),
     )
     .await;
-    assert!(matches!(result, Err(AppError::PermissionDenied(_))));
-    assert!(host.active_sessions().is_empty());
-}
+    assert!(matches!(cross, Err(AppError::Conflict(_))));
+    assert_eq!(host.active_sessions().len(), 1);
 
-/// 应用不分配桌面订阅，禁止绕过窗口绑定直接输入、挂屏或触发系统命令。
-#[tokio::test]
-async fn app_requires_full_control_and_never_routes_desktop_actions() {
-    let vdd = SpyVirtualDisplayPort::new();
-    let host = build_host(vdd.clone());
-    let pin = host
-        .rotate_temporary_pin([2; 8], Utc::now(), 600, false)
-        .unwrap();
-    let peer = endpoint_id("app_viewer");
-    let purpose = ConnectionPurpose::StandaloneApp;
-    assert!(matches!(
-        handshake(
-            &host,
-            peer.clone(),
-            pin.code(),
-            purpose,
-            AccessMode::ViewOnly,
-            None
-        )
-        .await,
-        Err(AppError::PermissionDenied(_))
-    ));
-    let (record, displays) = handshake(
+    let (next, _) = handshake(
         &host,
         peer,
         pin.code(),
-        purpose,
         AccessMode::FullControl,
-        None,
+        Some((identity, owner.session_generation + 1)),
     )
     .await
     .unwrap();
-    assert!(displays.is_empty() && record.subscribed_displays.is_empty());
-    assert!(!record.is_desktop_video_session());
-    let mut injector = NoopInjector;
-    for message in [
-        ControlMessage::SwitchDisplay { display_id: 0 },
-        ControlMessage::RestoreDisplays,
-        ControlMessage::AttachVirtualDisplay {
-            slot: 0,
-            width: 800,
-            height: 600,
-            refresh_hz: 60,
-            mode: VirtualDisplayMode::Extend,
-        },
-        ControlMessage::InputReliable(nndesk_protocol::ReliableInputEvent::ReleaseAllModifiers),
-        ControlMessage::PowerAction(nndesk_protocol::RemotePowerAction::LockScreen),
-        ControlMessage::PrivacyScreen { enabled: true },
-        ControlMessage::RequestInputElevation,
-        ControlMessage::SubscribeDisplay {
-            display_id: 1,
-            profile: StreamProfile::balanced(),
-        },
-        ControlMessage::UnsubscribeDisplay { display_id: 1 },
-        ControlMessage::DetachVirtualDisplay { display_id: 1 },
-    ] {
-        assert!(matches!(
-            host.handle_control_message(record.session_id, &message, &mut injector),
-            Err(AppError::PermissionDenied(_))
-        ));
-    }
-    host.handle_control_message(
-        record.session_id,
-        &ControlMessage::UpdateProfile(StreamProfile::balanced()),
-        &mut injector,
-    )
-    .unwrap();
-    assert!(host.subscribed_displays(record.session_id).is_empty());
-    assert!(vdd.active_specs().is_empty());
+    assert_eq!(next.session_generation, owner.session_generation + 1);
+    assert_ne!(owner.session_id, next.session_id);
 }
 
-/// 回归验证（Bug #1）：`AttachVirtualDisplay(3456x2234)` 后若真实 OS 拓扑回落为 `1920x1080`，
-/// `HostSessionOrchestrator::update_displays` 必须同步重算活跃会话的 `negotiated` 宽高为 `1920x1080`。
 #[tokio::test]
 async fn update_displays_recomputes_session_negotiation_after_virtual_display_mode_fallback() {
     let vdd = SpyVirtualDisplayPort::new();
@@ -1249,7 +723,6 @@ async fn startup_sync_replays_the_snapshot_that_raced_the_handshake() {
         &host,
         endpoint_id("startup_sync"),
         pin.code(),
-        ConnectionPurpose::Desktop,
         AccessMode::FullControl,
         None,
     )
@@ -1302,7 +775,6 @@ async fn detach_switch_follows_remapped_screen_even_when_old_id_is_reused() {
         &host,
         endpoint_id("detach_sync"),
         pin.code(),
-        ConnectionPurpose::Desktop,
         AccessMode::FullControl,
         None,
     )
@@ -1380,7 +852,6 @@ async fn stale_attachment_cannot_rebind_before_commit_or_resurrect_a_closed_disp
         &host,
         endpoint_id("attach_sync"),
         pin.code(),
-        ConnectionPurpose::Desktop,
         AccessMode::FullControl,
         None,
     )
@@ -1467,7 +938,6 @@ async fn unconfirmed_attachment_rollback_restores_previous_stream_only() -> Resu
         &host,
         endpoint_id("rollback"),
         pin.code(),
-        ConnectionPurpose::Desktop,
         AccessMode::FullControl,
         None,
     )
@@ -1648,7 +1118,6 @@ async fn confirmed_attachment_survives_a_missing_screen_snapshot() -> Result<(),
         &host,
         endpoint_id("confirmed_attempt"),
         pin.code(),
-        ConnectionPurpose::Desktop,
         AccessMode::FullControl,
         None,
     )
@@ -1765,7 +1234,6 @@ async fn multi_session_topology_sync_retries_failed_delivery_and_rejects_stale_s
         &host,
         endpoint_id("peer_sync_a"),
         pin.code(),
-        ConnectionPurpose::Desktop,
         AccessMode::FullControl,
         None,
     )
@@ -1775,7 +1243,6 @@ async fn multi_session_topology_sync_retries_failed_delivery_and_rejects_stale_s
         &host,
         endpoint_id("peer_sync_b"),
         pin.code(),
-        ConnectionPurpose::Desktop,
         AccessMode::ViewOnly,
         None,
     )

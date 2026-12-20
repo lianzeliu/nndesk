@@ -12,14 +12,13 @@ use std::{
 };
 
 use iroh::{Endpoint, SecretKey, endpoint::VarInt};
-use nndesk_application::ports::transport::ConnectionPurpose;
 use nndesk_application::{
     AppError,
     executor::ShutdownDeadline,
     ports::transport::{PeerAddress, RelayPolicy},
 };
 use nndesk_domain::EndpointIdentity;
-use nndesk_protocol::{APP_PROTOCOL_ALPN, PROTOCOL_ALPN};
+use nndesk_protocol::PROTOCOL_ALPN;
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info, warn};
 
@@ -363,22 +362,17 @@ impl IrohTransportEndpoint {
         options: PeerConnectOptions,
         deadline: Instant,
     ) -> Result<IrohPeerTransport, AppError> {
-        self.connect_peer_with_purpose(target, options, ConnectionPurpose::Desktop, deadline)
-            .await
+        self.connect_peer_inner(target, options, deadline).await
     }
 
-    /// 直连和强制中继只提供一个 ALPN，旧主机不支持应用时必须在建流前失败。
-    pub async fn connect_peer_with_purpose(
+    /// 直连和强制中继只提供整桌面远控 ALPN。
+    async fn connect_peer_inner(
         &self,
         target: PeerAddress,
         options: PeerConnectOptions,
-        purpose: ConnectionPurpose,
         deadline: Instant,
     ) -> Result<IrohPeerTransport, AppError> {
-        let alpn = match purpose {
-            ConnectionPurpose::Desktop => PROTOCOL_ALPN,
-            ConnectionPurpose::StandaloneApp => APP_PROTOCOL_ALPN,
-        };
+        let alpn = PROTOCOL_ALPN;
         let budget = ShutdownDeadline::at(deadline);
         if budget.is_expired() {
             return Err(AppError::Timeout("建链开始前已超过截止时间".to_owned()));
@@ -446,7 +440,7 @@ impl IrohTransportEndpoint {
 
         if conn.alpn() != alpn {
             conn.close(VarInt::from_u32(1), b"unexpected alpn");
-            return Err(AppError::Transport("协商的 ALPN 与请求用途不一致".into()));
+            return Err(AppError::Transport("协商的 ALPN 与整桌面远控不一致".into()));
         }
         match IrohPeerTransport::from_initiator(conn.clone(), self.config.video_queue, budget).await
         {
@@ -476,7 +470,7 @@ impl IrohTransportEndpoint {
         }
     }
 
-    /// 仅为已授权且用途已知的入站连接创建复用器。
+    /// 仅为已授权的整桌面远控入站连接创建复用器。
     pub async fn accept_peer(&self) -> Result<IrohPeerTransport, AppError> {
         loop {
             let endpoint = self.current_endpoint()?;
@@ -499,11 +493,7 @@ impl IrohTransportEndpoint {
                 }
             };
 
-            let purpose = crate::quic_adapter::negotiated_purpose(&conn);
-            if purpose.is_none()
-                || (purpose == Some(ConnectionPurpose::StandaloneApp)
-                    && !self.config.accept_standalone_app)
-            {
+            if !crate::quic_adapter::is_desktop_alpn(&conn) {
                 warn!(
                     alpn = %String::from_utf8_lossy(conn.alpn()),
                     "拒绝非 NNDesk ALPN 的入站连接"

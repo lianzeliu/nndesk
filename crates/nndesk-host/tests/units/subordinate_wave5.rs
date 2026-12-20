@@ -959,7 +959,6 @@ fn host_deps(
         system_control: Arc::new(NoopPowerControl),
         audio_endpoint: None,
         preferred_virtual_mic: Arc::new(std::sync::RwLock::new(None)),
-        terminal_backend: crate::RemoteTerminalBackend::default(),
         default_profile: StreamProfile::balanced(),
         displays: vec![DisplayInfo::default()],
         displays_override: None,

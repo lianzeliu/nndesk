@@ -227,7 +227,6 @@ async fn bidirectional_clipboard_poll_pumps_sync_both_ways_without_echo_loop() {
         ))),
         audio_endpoint: None,
         sleep_inhibitor: None,
-        terminal_port: None,
         displays: vec![DisplayInfo {
             id: 0,
             name: "Clip Display".to_owned(),

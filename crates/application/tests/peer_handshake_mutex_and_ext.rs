@@ -14,10 +14,10 @@ use std::{
 use chrono::Utc;
 use nndesk_application::{
     AppError, AuthMethod, BulkChannelKind, CodecCapabilities, ControlMessage,
-    DefaultHostAuthVerifier, DisplayDescriptor, FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE,
-    HostPlatformCapabilities, HostSessionConfig, HostSessionOrchestrator, InstalledAppDescriptor,
-    MobileViewportFitParams, PeerCapabilitiesExtInfo, ReliableInputEvent, RemotePowerAction,
-    ShutdownDeadline, ViewerConnectRequest, ViewerSessionOrchestrator,
+    DefaultHostAuthVerifier, DisplayDescriptor, FEAT_DIAG_PROBE, HostPlatformCapabilities,
+    HostSessionConfig, HostSessionOrchestrator, MobileViewportFitParams, PeerCapabilitiesExtInfo,
+    ReliableInputEvent, RemotePowerAction, ShutdownDeadline, ViewerConnectRequest,
+    ViewerSessionOrchestrator,
     ports::{
         media::InputInjector,
         system::HostPowerControlPort,
@@ -309,22 +309,11 @@ impl HostPowerControlPort for LegacyOnlyPowerPort {
     fn set_host_audio_muted(&self, _muted: bool) -> Result<(), AppError> {
         Ok(())
     }
-    fn list_installed_apps(&self) -> Result<Vec<InstalledAppDescriptor>, AppError> {
-        Ok(vec![InstalledAppDescriptor {
-            name: "终端".to_owned(),
-            executable_path: "wt.exe".to_owned(),
-            icon_key: None,
-        }])
-    }
 }
 
 #[tokio::test]
 async fn extension_control_routing_enforces_view_only_and_port_defaults_fallback() {
     let port = LegacyOnlyPowerPort;
-    let v2 = port.list_apps_catalog_v2().expect("v2 fallback");
-    assert_eq!(v2.len(), 1);
-    assert_eq!(v2[0].name, "终端");
-    assert!(!v2[0].is_running);
     let fit_outcome = port
         .apply_mobile_viewport_fit(MobileViewportFitParams::default())
         .expect("fit default");
@@ -407,7 +396,7 @@ async fn extension_control_routing_enforces_view_only_and_port_defaults_fallback
     ));
     viewer
         .send_peer_capabilities_ext(PeerCapabilitiesExtInfo {
-            feature_bits: FEAT_DIAG_PROBE | FEAT_APPS_CATALOG_V2,
+            feature_bits: FEAT_DIAG_PROBE,
             hw_encode: false,
             capture_backend: String::new(),
         })

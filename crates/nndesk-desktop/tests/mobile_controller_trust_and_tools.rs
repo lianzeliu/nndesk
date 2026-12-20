@@ -11,9 +11,9 @@ use std::{
 
 use chrono::Utc;
 use nndesk_application::{
-    AppError, AuthMethod, ControlMessage, DefaultHostAuthVerifier, DisplayDescriptor,
-    FileTransferService, HostSessionConfig, HostSessionOrchestrator, InstalledAppDescriptor,
-    ReliableInputEvent, ShutdownDeadline, SystemControlKind, ViewerConnectRequest,
+    AppError, AuthMethod, DefaultHostAuthVerifier, DisplayDescriptor, FileTransferService,
+    HostSessionConfig, HostSessionOrchestrator, ReliableInputEvent, ShutdownDeadline,
+    ViewerConnectRequest,
     ports::{
         media::{CaptureOutcome, DisplayInfo, InputInjector, ScreenCapturer},
         storage::DeviceRepository,

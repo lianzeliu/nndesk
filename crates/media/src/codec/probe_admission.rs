@@ -216,7 +216,7 @@ pub fn try_native_nvenc_if_admitted<T>(
     probe_dll_available().then(create)
 }
 
-/// 判断单应用窗口与系统服务零拷贝路径是否应尝试原生 NVENC：先做零 DLL 加载的护盾与准入判断，
+/// 判断系统服务零拷贝路径是否应尝试原生 NVENC：先做零 DLL 加载的护盾与准入判断，
 /// 仅在通过后才惰性加载 NVENC DLL，避免每次编码尝试都无谓触碰显卡驱动。
 #[cfg(windows)]
 pub fn should_try_native_nvenc(codec: VideoCodecKind) -> bool {

@@ -267,11 +267,6 @@ pub trait SessionCommandBridge: Send + Sync {
     /// 打开端口映射窗口或管理抽屉。
     fn open_port_forward(&self) -> Result<(), String>;
 
-    /// 打开独立远程终端窗口（绑定同一会话连接复用）。
-    fn open_remote_terminal(&self) -> Result<(), String> {
-        Err("当前会话通道尚未就绪独立远程终端窗口".to_owned())
-    }
-
     /// 打开主控制台「设置 → 键盘」快捷键配置页。
     fn open_shortcut_settings(&self) -> Result<(), String> {
         Ok(())

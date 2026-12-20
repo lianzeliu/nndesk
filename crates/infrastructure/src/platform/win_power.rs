@@ -13,12 +13,8 @@ use std::sync::{Arc, Mutex};
 static PRIVACY_MODE_SERIAL: Mutex<()> = Mutex::new(());
 
 use nndesk_application::{
-    AppCatalogEntryV2, AppError, MobileViewportFitOutcome, MobileViewportFitParams,
-    RemotePowerAction,
-    ports::system::{
-        DisplayModeDescriptor, HostPlatformCapabilities, HostPowerControlPort,
-        InstalledAppDescriptor,
-    },
+    AppError, MobileViewportFitOutcome, MobileViewportFitParams, RemotePowerAction,
+    ports::system::{DisplayModeDescriptor, HostPlatformCapabilities, HostPowerControlPort},
 };
 use nndesk_domain::PrivacyScreenMode;
 
@@ -45,9 +41,6 @@ use crate::{
     error::InfraError,
     platform::{
         viewport_ledger::HostViewportFitController,
-        win_apps::{
-            launch_windows_remote_app, list_windows_installed_apps, list_windows_installed_apps_v2,
-        },
         win_display_mode::{
             list_windows_display_modes, restore_windows_display_settings, set_windows_display_mode,
             set_windows_display_scale,
@@ -746,52 +739,6 @@ impl HostPowerControlPort for SystemControlAdapter {
 
     fn restore_display_settings(&self) -> Result<(), AppError> {
         restore_windows_display_settings().map_err(AppError::from)
-    }
-
-    fn list_installed_apps(&self) -> Result<Vec<InstalledAppDescriptor>, AppError> {
-        list_windows_installed_apps().map_err(AppError::from)
-    }
-
-    fn launch_remote_app(
-        &self,
-        name: &str,
-        executable_path: &str,
-        args: &[String],
-    ) -> Result<(), AppError> {
-        launch_windows_remote_app(name, executable_path, args).map_err(AppError::from)
-    }
-
-    /// 将阻塞式 Shell 查询留给按需入口，扫描目录时不分配 GDI 资源。
-    #[cfg(windows)]
-    fn extract_app_icon_png(&self, executable_path: &str) -> Result<Option<Vec<u8>>, AppError> {
-        super::win_apps::icons::extract_app_icon_png(executable_path)
-    }
-
-    /// 单应用目录和实际启动共享快捷方式解析，避免保存不能附着的入口。
-    #[cfg(windows)]
-    fn list_standalone_apps(&self) -> Result<Vec<AppCatalogEntryV2>, AppError> {
-        Ok(self
-            .list_apps_catalog_v2()?
-            .into_iter()
-            .filter(|entry| {
-                super::win_apps::standalone_target_path(&entry.executable_path).is_some()
-            })
-            .collect())
-    }
-
-    fn list_apps_catalog_v2(&self) -> Result<Vec<AppCatalogEntryV2>, AppError> {
-        let entries = list_windows_installed_apps_v2().map_err(AppError::from)?;
-        Ok(entries
-            .into_iter()
-            .map(|entry| AppCatalogEntryV2 {
-                name: entry.name,
-                english_name: entry.english_name,
-                executable_path: entry.executable_path,
-                icon_key: entry.icon_key,
-                is_running: entry.is_running,
-                window_titles: entry.window_titles,
-            })
-            .collect())
     }
 
     fn apply_mobile_viewport_fit(

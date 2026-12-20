@@ -1,19 +1,14 @@
-//! 隐私防窥保护幕跨平台视觉素材、封面裁剪、抗锯齿软件光栅与 DPI 自适应布局纯逻辑模块。
+//! 隐私防窥保护幕跨平台视觉素材、抗锯齿软件光栅与 DPI 自适应布局纯逻辑模块。
 //!
-//! 约束：`MonitorPowerOff`/`Off` 严格绕过图片解码；布局由原生或回退度量驱动并统一等比收缩；
+//! 约束：`BlackoutCurtain` 背景为纯黑、不加载任何背景图片；布局由原生或回退度量驱动并统一等比收缩；
 //! 磨砂玻璃与径向辉光用纯 Rust SDF 预乘 BGRA 光栅生成，跨平台可测且零锯齿 GDI 圆角调用。
 //!
 //! @author kongweiguang
 
-use nndesk_domain::PrivacyScreenMode;
-
-/// 内嵌防窥壁纸 PNG（1344×756，16:9 不透明 sRGB，源图无损转码以控制二进制体积）。
-pub const CURTAIN_ARTWORK_PNG: &[u8] =
-    include_bytes!("../../../../resources/privacy/privacy-curtain.png");
 /// 内嵌 `nnDesk` 256×256 品牌图标 PNG（含透明通道，解码为预乘 BGRA 用于平滑合成）。
 pub const BRAND_ICON_PNG: &[u8] = include_bytes!("../../../../resources/icons/nndesk-256.png");
-/// 防窥壁纸解码失败时的深海军蓝纯色回退背景。
-pub const CURTAIN_FALLBACK_BG_RGB: (u8, u8, u8) = (0x06, 0x0D, 0x1B);
+/// `BlackoutCurtain` 纯黑背景色。
+pub const CURTAIN_FALLBACK_BG_RGB: (u8, u8, u8) = (0, 0, 0);
 
 /// 各排版角色的逻辑字号（DIP），供原生字体创建与跨平台回退度量共享单一真值。
 pub const BRAND_FONT_DIP: f32 = 14.0;
@@ -25,21 +20,12 @@ pub const KEYCAP_FONT_DIP: f32 = 12.5;
 pub const BRAND_ICON_DIP: f32 = 68.0;
 pub const BRAND_GLOW_DIP: f32 = 104.0;
 
-/// 解码后的顶向下 32 位 BGRA 位图：壁纸 alpha 为 255；图标与软件光栅为预乘 alpha。
+/// 解码后的顶向下 32 位 BGRA 位图：图标与软件光栅均为预乘 alpha。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DecodedCurtainBitmap {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
-}
-
-/// 源图到目标区域的居中 `aspect-fill` 裁剪矩形（源图像素坐标）。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct CoverCropRect {
-    pub x: i32,
-    pub y: i32,
-    pub width: i32,
-    pub height: i32,
 }
 
 /// 客户区内的整数像素矩形（左上原点）。
@@ -141,93 +127,25 @@ impl CurtainOverlayLayout {
     }
 }
 
-/// 公共 PNG 解码：不透明模式输出壁纸 BGRA，预乘模式输出适配 `AlphaBlend` 的品牌图标 BGRA。
-fn decode_png_bgra(
-    png_bytes: &[u8],
-    label: &str,
-    premultiply: bool,
-) -> Result<DecodedCurtainBitmap, String> {
+/// 将 PNG 字节解码为预乘 alpha 的顶向下 BGRA 品牌图标位图（适配 `AlphaBlend`，损坏/空尺寸返回可读错误）。
+pub fn decode_brand_icon_bgra_from_bytes(png_bytes: &[u8]) -> Result<DecodedCurtainBitmap, String> {
     let image = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
-        .map_err(|err| format!("解码{label} PNG 失败：{err}"))?;
+        .map_err(|err| format!("解码品牌图标 PNG 失败：{err}"))?;
     let rgba = image.to_rgba8();
     let (width, height) = rgba.dimensions();
     if width == 0 || height == 0 {
-        return Err(format!("{label}尺寸为 0"));
+        return Err("品牌图标尺寸为 0".to_owned());
     }
     let mut bgra = Vec::with_capacity(width as usize * height as usize * 4);
     for px in rgba.pixels() {
         let a = px[3];
-        let pre = |c: u8| {
-            if premultiply {
-                ((u16::from(c) * u16::from(a) + 127) / 255) as u8
-            } else {
-                c
-            }
-        };
-        let out_a = if premultiply { a } else { 0xFF };
-        bgra.extend_from_slice(&[pre(px[2]), pre(px[1]), pre(px[0]), out_a]);
+        let pre = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+        bgra.extend_from_slice(&[pre(px[2]), pre(px[1]), pre(px[0]), a]);
     }
     Ok(DecodedCurtainBitmap {
         width,
         height,
         bgra,
-    })
-}
-
-/// 将 PNG 字节解码为不透明顶向下 BGRA 壁纸位图（损坏/空尺寸返回可读错误走纯色回退）。
-pub fn decode_curtain_artwork_bgra_from_bytes(
-    png_bytes: &[u8],
-) -> Result<DecodedCurtainBitmap, String> {
-    decode_png_bgra(png_bytes, "防窥壁纸", false)
-}
-
-/// 解码内嵌默认防窥壁纸为不透明 BGRA 位图。
-pub fn decode_default_curtain_artwork_bgra() -> Result<DecodedCurtainBitmap, String> {
-    decode_curtain_artwork_bgra_from_bytes(CURTAIN_ARTWORK_PNG)
-}
-
-/// 将 PNG 字节解码为预乘 alpha 的顶向下 BGRA 品牌图标位图（适配 `AlphaBlend`）。
-pub fn decode_brand_icon_bgra_from_bytes(png_bytes: &[u8]) -> Result<DecodedCurtainBitmap, String> {
-    decode_png_bgra(png_bytes, "品牌图标", true)
-}
-
-/// 按模式决定是否执行壁纸解码：`MonitorPowerOff` 与 `Off` 严格绕过解码器，仅黑幕模式加载素材。
-pub fn load_curtain_artwork_for_mode(
-    mode: PrivacyScreenMode,
-    decoder: impl FnOnce() -> Result<DecodedCurtainBitmap, String>,
-) -> Result<Option<DecodedCurtainBitmap>, String> {
-    match mode {
-        PrivacyScreenMode::MonitorPowerOff | PrivacyScreenMode::Off => Ok(None),
-        PrivacyScreenMode::BlackoutCurtain => decoder().map(Some),
-    }
-}
-
-/// 计算源图到目标尺寸的居中 `aspect-fill` 裁剪矩形，保证不拉伸、不留黑边。
-pub fn compute_cover_crop_rect(
-    src_w: u32,
-    src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-) -> Option<CoverCropRect> {
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
-        return None;
-    }
-    let src_aspect = f64::from(src_w) / f64::from(src_h);
-    let dst_aspect = f64::from(dst_w) / f64::from(dst_h);
-    let (crop_w, crop_h) = if src_aspect > dst_aspect {
-        let width = (f64::from(src_h) * dst_aspect).round() as i64;
-        (width.clamp(1, i64::from(src_w)), i64::from(src_h))
-    } else {
-        let height = (f64::from(src_w) / dst_aspect).round() as i64;
-        (i64::from(src_w), height.clamp(1, i64::from(src_h)))
-    };
-    let x = (i64::from(src_w) - crop_w) / 2;
-    let y = (i64::from(src_h) - crop_h) / 2;
-    Some(CoverCropRect {
-        x: x as i32,
-        y: y as i32,
-        width: crop_w as i32,
-        height: crop_h as i32,
     })
 }
 

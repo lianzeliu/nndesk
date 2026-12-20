@@ -124,7 +124,6 @@ async fn six_digit_unattended_password_and_preferred_display_id_take_effect() {
         system_control: Arc::new(MockCrossPlatformPowerPort::default()),
         audio_endpoint: None,
         sleep_inhibitor: None,
-        terminal_port: None,
         displays,
         download_dir: dl_dir,
         download_dir_resolver: Arc::new(move || dl_res.clone()),

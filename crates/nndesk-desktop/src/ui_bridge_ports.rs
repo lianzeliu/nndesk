@@ -329,26 +329,6 @@ impl DesktopUiBridge {
         }
     }
 
-    /// 打开远程终端独立窗口（非 GUI 线程测试路径提前按需建立轻量 Plane 0+3 会话，GPUI 主线程由窗口任务异步建链）。
-    pub(super) fn open_terminal_impl(&self, device_id: DeviceId) -> Result<(), String> {
-        if !is_real_gui_thread() {
-            let rt = Arc::clone(&self.runtime);
-            await_off_gui(
-                &self.runtime.runtime_handle,
-                Duration::from_secs(12),
-                async move {
-                    rt.get_or_connect_file_transport(device_id)
-                        .await
-                        .map(|_| ())
-                },
-            )?;
-        }
-        self.runtime
-            .window_command_sender()
-            .send(crate::runtime::WindowCommand::OpenTerminalWindow { device_id })
-            .map_err(|err| format!("发送打开远程终端窗口指令失败：{err}"))
-    }
-
     /// 保存普通 UI 扩展偏好并同步被控端鉴权模式、文件传输开关、同账号策略与首选驱动偏好。
     ///
     /// 设计约束：硬件编解码开关是独立协调闭环，普通偏好保存必须保留磁盘上的权威

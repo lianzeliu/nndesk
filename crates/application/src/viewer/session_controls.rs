@@ -352,16 +352,6 @@ impl ViewerSessionOrchestrator {
             .await
     }
 
-    /// 请求被控端返回增强应用目录 V2（含英文名、运行态与窗口标题）。
-    pub async fn request_apps_catalog_v2(&self) -> Result<(), AppError> {
-        let transport = self
-            .active_transport()
-            .ok_or_else(|| AppError::InvalidState("会话尚未连接".to_owned()))?;
-        transport
-            .send_control(&ControlMessage::ListAppsCatalogV2)
-            .await
-    }
-
     /// 请求被控端对活动窗口执行或还原移动端画布就地自适应（会改动远端窗口几何，观看模式严格拦截）。
     pub async fn send_mobile_viewport_fit(
         &self,

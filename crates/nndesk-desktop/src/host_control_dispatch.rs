@@ -21,14 +21,12 @@ use super::{
 };
 use crate::{
     host_control_os::{
-        spawn_bounded_system_ack_op, spawn_list_display_modes_op, spawn_list_installed_apps_op,
-        spawn_lock_remote_input_op, spawn_privacy_mode_op, spawn_privacy_screen_op,
-        spawn_request_input_elevation_op, spawn_set_display_mode_op, spawn_set_display_scale_op,
-        spawn_tracked_lock_remote_input_op, spawn_tracked_privacy_mode_op,
+        spawn_bounded_system_ack_op, spawn_list_display_modes_op, spawn_lock_remote_input_op,
+        spawn_privacy_mode_op, spawn_privacy_screen_op, spawn_request_input_elevation_op,
+        spawn_set_display_mode_op, spawn_set_display_scale_op, spawn_tracked_lock_remote_input_op,
+        spawn_tracked_privacy_mode_op,
     },
-    host_ext_handlers::{
-        WebRtcSessionSlot, spawn_list_apps_catalog_v2_op, spawn_mobile_viewport_fit_op,
-    },
+    host_ext_handlers::{WebRtcSessionSlot, spawn_mobile_viewport_fit_op},
     viewer_pumps::LatestClipboardWriter,
 };
 
@@ -55,7 +53,6 @@ pub(super) fn system_control_kind_for(msg: &ControlMessage) -> Option<SystemCont
         ControlMessage::SetDisplayScale { .. } | ControlMessage::SetDisplayDpiScale { .. } => {
             Some(SystemControlKind::DisplayScale)
         }
-        ControlMessage::LaunchRemoteApp { .. } => Some(SystemControlKind::LaunchApp),
         ControlMessage::SetHardwareCodec { .. } => Some(SystemControlKind::HardwareCodec),
         ControlMessage::RequestInputElevation => Some(SystemControlKind::EnableHostService),
         _ => None,
@@ -152,7 +149,6 @@ pub(crate) async fn send_system_control_ack(
 }
 
 /// 分发通过编排器权限校验后的控制消息异步 OS/媒体副作用；所有耗时操作均下沉至独立后台任务以保持 Plane 0 零阻塞。
-/// 应用质量和窗口命令不得复用桌面媒体管线，仅共享剪贴板处理。
 pub(super) fn dispatch_authorized_side_effects(
     ctx: &Arc<ControlRxContext>,
     clip_writer: Option<&LatestClipboardWriter>,
@@ -162,42 +158,6 @@ pub(super) fn dispatch_authorized_side_effects(
     if let ControlMessage::PeerCapabilitiesExt { feature_bits, .. } = &msg {
         ctx.subordinate_runners
             .handle_peer_capabilities(*feature_bits);
-    }
-    if let ControlMessage::GetAppIcons { paths } = msg {
-        crate::host_ext_handlers::spawn_icons(
-            ctx.peer_ctrl.clone(),
-            ctx.system_control.clone(),
-            paths,
-            ctx.cancel_ctrl.clone(),
-            ctx.webrtc_slot.clone(),
-        );
-        return;
-    }
-    if ctx.peer_ctrl.connection_purpose()
-        == nndesk_application::ports::transport::ConnectionPurpose::StandaloneApp
-        && !matches!(
-            msg,
-            ControlMessage::ClipboardUpdate(_) | ControlMessage::ClipboardVirtualFilesOffer { .. }
-        )
-    {
-        if let ControlMessage::UpdateProfile(profile) = &msg
-            && profile.validate().is_ok()
-        {
-            ctx.clipboard_sync
-                .store(profile.clipboard_sync, Ordering::SeqCst);
-            ctx.clip_gate.set_enabled(profile.clipboard_sync);
-            if !profile.clipboard_sync {
-                ctx.local_clip_shelf.clear_and_withdraw();
-                ctx.file_guard.clear_clipboard_offered_files();
-                ctx.vclip_mount.withdraw();
-                // 关闭剪贴板同步的会话不得继续持有剪贴板归属，否则同对端其它会话永远无法同步。
-                ctx.orchestrator.release_clipboard_owner_if(ctx.session_id);
-            }
-        }
-        if let Some(app) = &ctx.app {
-            app.submit(msg);
-        }
-        return;
     }
     if ctx.peer_ctrl.route_p2p_control(&msg) {
         return;
@@ -305,13 +265,12 @@ pub(super) fn dispatch_authorized_side_effects(
         } if ctx.granted_mode == AccessMode::FullControl
             && ctx.clipboard_sync.load(Ordering::Relaxed)
             && ctx.orchestrator.owns_clipboard_sync(ctx.session_id)
-            && (ctx.app.is_none()
-                || ctx
-                    .orchestrator
-                    .peer_capabilities_ext(ctx.session_id)
-                    .is_some_and(|caps| {
-                        caps.supports(nndesk_protocol::FEAT_BIDIR_VIRTUAL_FILE_TREE)
-                    })) =>
+            && ctx
+                .orchestrator
+                .peer_capabilities_ext(ctx.session_id)
+                .is_some_and(|caps| {
+                    caps.supports(nndesk_protocol::FEAT_BIDIR_VIRTUAL_FILE_TREE)
+                }) =>
         {
             if withdrawn || entries.is_empty() {
                 ctx.vclip_mount.withdraw();
@@ -398,27 +357,6 @@ pub(super) fn dispatch_authorized_side_effects(
         } if ctx.granted_mode == AccessMode::FullControl => {
             spawn_set_display_scale_op(Arc::clone(ctx), display_id, scale_percent);
         }
-        ControlMessage::ListInstalledApps => {
-            spawn_list_installed_apps_op(Arc::clone(ctx));
-        }
-        ControlMessage::ListAppsCatalogV2 => {
-            spawn_list_apps_catalog_v2_op(
-                Arc::clone(&ctx.peer_ctrl),
-                ctx.webrtc_slot.clone(),
-                Arc::clone(&ctx.system_control),
-                ctx.cancel_ctrl.clone(),
-            );
-        }
-        ControlMessage::ListStandaloneApps { request_id } => {
-            crate::host_ext_handlers::spawn_list_standalone_apps_op(
-                Arc::clone(&ctx.peer_ctrl),
-                ctx.webrtc_slot.clone(),
-                Arc::clone(&ctx.system_control),
-                ctx.cancel_ctrl.clone(),
-                request_id,
-                ctx.granted_mode == AccessMode::FullControl,
-            );
-        }
         ControlMessage::PeerCapabilitiesExt { .. }
             if ctx.video_free && !ctx.ext_replied.swap(true, Ordering::AcqRel) =>
         {
@@ -449,20 +387,6 @@ pub(super) fn dispatch_authorized_side_effects(
         ControlMessage::WebRtcSignal { kind, payload, .. } => {
             ctx.webrtc_slot
                 .handle_signal(kind, payload, Arc::clone(&ctx.peer_ctrl));
-        }
-        ControlMessage::LaunchRemoteApp {
-            name,
-            executable_path,
-            args,
-        } if ctx.granted_mode == AccessMode::FullControl => {
-            let sys = Arc::clone(&ctx.system_control);
-            spawn_bounded_system_ack_op(
-                Arc::clone(ctx),
-                SystemControlKind::LaunchApp,
-                "远程启动桌面应用",
-                move || sys.launch_remote_app(&name, &executable_path, &args),
-                |_| {},
-            );
         }
         ControlMessage::RequestInputElevation => {
             if ctx.granted_mode == AccessMode::FullControl {

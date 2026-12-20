@@ -311,7 +311,7 @@ async fn host_info_propagates_to_viewer_snapshot_and_enforces_generation_guard()
         supports_voice_intercom: true,
         supports_display_mode_switch: false,
         supports_display_scale_switch: false,
-        supports_quick_launch: true,
+        supports_quick_launch: false,
         supports_remote_terminal: true,
         missing_permissions: vec!["Accessibility".to_owned()],
     };

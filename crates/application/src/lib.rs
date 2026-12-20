@@ -13,7 +13,6 @@ pub mod ports;
 pub mod security_command;
 pub mod tools;
 pub mod viewer;
-pub mod window_foreground;
 
 pub use cursor::{
     CommittedCursorPresentation, ConfirmedCursorPresentationIdentity, HostCursorCoordinator,
@@ -38,29 +37,26 @@ pub use nndesk_domain::{
     CursorFallbackReason, CursorMode, CursorOverlayPlacement, CursorPresentation,
     CursorRenderDecision, DOMESTIC_STUN_HOSTS, DiagHealthLevel, HostCursorResolution,
     LinkDiagReport, LinkDiagnosis, LinkPathMode, LinkQualityVerdict, LinkRootCause,
-    LocalEnvDiagnosis, LocalEnvStatus, MAX_EXTEND_VIRTUAL_DISPLAYS,
-    MAX_PERSISTENT_TERMINAL_SESSIONS, MAX_STREAM_BITRATE_KBPS, MAX_TOTAL_DISPLAYS,
-    NNDESK_DIRECT_PROCESS_NAMES, NatTopologyKind, P2pUpgradePhase, PeerNetEnvSnapshot,
-    ProxyDirectTargets, ProxyRuleFlavor, RttStats, TerminalSessionInfo, ViewerCursorDecisionInput,
+    LocalEnvDiagnosis, LocalEnvStatus, MAX_EXTEND_VIRTUAL_DISPLAYS, MAX_STREAM_BITRATE_KBPS,
+    MAX_TOTAL_DISPLAYS, NNDESK_DIRECT_PROCESS_NAMES, NatTopologyKind, P2pUpgradePhase,
+    PeerNetEnvSnapshot, ProxyDirectTargets, ProxyRuleFlavor, RttStats, ViewerCursorDecisionInput,
     VirtualDisplayMode, build_ai_troubleshoot_prompt, build_fake_ip_filter,
-    build_local_ai_troubleshoot_prompt, build_proxy_direct_rules, char_pinyin,
-    collect_direct_targets, compute_rtt_stats, diagnose_link, diagnose_local_env,
-    evaluate_link_quality, ipv6_status_note, matches_app_query, resolve_host_cursor_capture,
-    resolve_viewer_cursor_decision, throughput_mbps, to_pinyin_full, to_pinyin_initials,
+    build_local_ai_troubleshoot_prompt, build_proxy_direct_rules, collect_direct_targets,
+    compute_rtt_stats, diagnose_link, diagnose_local_env, evaluate_link_quality, ipv6_status_note,
+    resolve_host_cursor_capture, resolve_viewer_cursor_decision, throughput_mbps,
 };
 pub use nndesk_protocol::{
-    AppCatalogEntryV2, AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ClipboardPayload,
-    CodecCapabilities, ControlMessage, CursorBitmap, CursorPresentationUpdate, CursorShapeUpdate,
-    CursorStateUpdate, CursorStreamScope, DisplayDescriptor, DisplayModeDescriptor,
-    FEAT_APPS_CATALOG_V2, FEAT_CURSOR_PRESENTATION, FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT,
-    FEAT_REMOTE_FILE_OFFER, FEAT_WEBRTC_SIGNAL, FileBrowserFrame, HostPlatformCapabilities,
-    IdrReason, InstalledAppDescriptor, KNOWN_FEATURE_BITS, KeyState, MAX_DIAG_PROBE_PAYLOAD_BYTES,
-    MacKeyMapping, MacKeyboardLayout, MacModifierTarget, MobileViewportFitParams, ModifierFlags,
-    ModifierMappingPolicy, MouseButton, NormalizedCoord, OfferedRemoteFile, PROTOCOL_VERSION,
-    PeerCapabilitiesExtInfo, ReliableInputEvent, RemoteFsEntry, RemoteFsEntryKind,
-    RemotePowerAction, RemoteTerminalFrame, StreamNegotiation, SystemControlKind, WebRtcSignalKind,
-    WinScancode, compute_auth_proof_digest, compute_frame_delay_ms, fill_xorshift64_payload, hid,
-    xorshift64_payload,
+    AuthMethod, AuthProof, BulkChannelKind, BulkFrame, ClipboardPayload, CodecCapabilities,
+    ControlMessage, CursorBitmap, CursorPresentationUpdate, CursorShapeUpdate, CursorStateUpdate,
+    CursorStreamScope, DisplayDescriptor, DisplayModeDescriptor, FEAT_CURSOR_PRESENTATION,
+    FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT, FEAT_REMOTE_FILE_OFFER, FEAT_WEBRTC_SIGNAL,
+    FileBrowserFrame, HostPlatformCapabilities, IdrReason, KNOWN_FEATURE_BITS, KeyState,
+    MAX_DIAG_PROBE_PAYLOAD_BYTES, MacKeyMapping, MacKeyboardLayout, MacModifierTarget,
+    MobileViewportFitParams, ModifierFlags, ModifierMappingPolicy, MouseButton, NormalizedCoord,
+    OfferedRemoteFile, PROTOCOL_VERSION, PeerCapabilitiesExtInfo, ReliableInputEvent,
+    RemoteFsEntry, RemoteFsEntryKind, RemotePowerAction, RemoteTerminalFrame, StreamNegotiation,
+    SystemControlKind, WebRtcSignalKind, WinScancode, compute_auth_proof_digest,
+    compute_frame_delay_ms, fill_xorshift64_payload, hid, xorshift64_payload,
 };
 pub use ports::{
     audio::AudioEndpointPort,
@@ -70,9 +66,6 @@ pub use ports::{
         is_placeholder_device_name,
     },
     system::MobileViewportFitOutcome,
-    terminal::{PersistentTerminalPort, TerminalOutputChunk},
-    update::{UpdatePhase, UpdateStatusSnapshot, normalize_version_tag},
-    window_capture::*,
 };
 pub use security_command::{
     SECURITY_RESOURCE_INPUT_LOCK, SECURITY_RESOURCE_PRIVACY_SCREEN, SecurityCommandCredential,
@@ -86,15 +79,10 @@ pub use security_command::{
     security_resource_recovery_pending_for_owner,
 };
 pub use tools::{
-    ClipboardDelivery, DEFAULT_SCROLLBACK_LINES, FileTransferService, PortForwardService,
-    SendBytesOptions, TerminalCell, TerminalCellFlags, TerminalColor, TerminalCursor,
-    TerminalScreenGrid, clipboard_payload_len, deliver_clipboard_control,
+    ClipboardDelivery, FileTransferService, PortForwardService, SendBytesOptions,
+    clipboard_payload_len, deliver_clipboard_control,
 };
 pub use viewer::{
     OLD_TRANSPORT_MICRO_TIMEOUT, ViewerConnectRequest, ViewerSessionOrchestrator,
     ViewerSessionSnapshot,
-};
-pub use window_foreground::{
-    ForegroundFacts, WindowRelationFacts, WindowRelationRole, classify_window_relation,
-    is_owned_effective_foreground, is_transient_popup, relation_allows_parent_input,
 };

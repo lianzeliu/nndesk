@@ -1,7 +1,7 @@
 //! Windows 低级系统键盘钩子（`WH_KEYBOARD_LL`）：统一精确 HWND 绑定的物理键盘捕获模型。
 //!
 //! 设计原因：
-//! - 在桌面远控画布与 RemoteApp 窗口聚焦且满足捕获条件时，统一接管修饰键、`Ctrl/Alt/Win` 组合键与功能键，
+//! - 在桌面远控画布聚焦且满足捕获条件时，统一接管修饰键、`Ctrl/Alt/Win` 组合键与功能键，
 //!   经 `win_scancode_to_hid` 规范映射后按物理按下/抬起顺序转发到远端并抑制本地应用/热键/GPUI 重复消费；
 //! - 未修饰文本/导航键继续透传给 GPUI，保留中文 IME 与 Unicode 输入链路；
 //! - 保留 `classify_system_hook_key` / `resolve_intercepted_hook_events` 等旧纯函数供既有回归测试直接复用。
@@ -18,7 +18,6 @@ use std::{
 
 use nndesk_domain::SessionId;
 use nndesk_protocol::{KeyState, ModifierFlags, ReliableInputEvent};
-use nndesk_ui::app_window::StandaloneCapturePolicy;
 
 #[path = "win_key_hook_capture.rs"]
 mod capture;
@@ -223,15 +222,10 @@ impl KeyboardHookHandle {
     /// 兼容入口：仅更新画布激活态与系统组合键接管开关（保留已绑定的前台 HWND / 模式 / 代次）。
     /// 任一时刻最多只允许一个会话处于活跃接管态；停用或抢占时释放其残留按键并补发屏障。
     pub fn update_state(&self, canvas_active: bool, capture_system_combos: bool) {
-        let policy = if canvas_active {
-            StandaloneCapturePolicy::Active
-        } else {
-            StandaloneCapturePolicy::Inactive
-        };
-        self.update_target_internal(None, None, None, policy, capture_system_combos);
+        self.update_target_internal(None, None, None, canvas_active, capture_system_combos);
     }
 
-    /// 更新精确捕获目标：精确前台 HWND、查看器模式（桌面/RemoteApp）与目标代次，同时同步启用态。
+    /// 更新精确捕获目标：精确前台 HWND、查看器模式与目标代次，同时同步启用态。
     pub fn update_capture_target(
         &self,
         foreground_hwnd: isize,
@@ -240,51 +234,26 @@ impl KeyboardHookHandle {
         canvas_active: bool,
         capture_system_combos: bool,
     ) {
-        let policy = if canvas_active {
-            StandaloneCapturePolicy::Active
-        } else {
-            StandaloneCapturePolicy::Inactive
-        };
         self.update_target_internal(
             Some(foreground_hwnd),
             Some(mode),
             Some(generation),
-            policy,
+            canvas_active,
             capture_system_combos,
         );
     }
 
-    /// 以显式三态策略更新捕获目标：同 `input_epoch` 重绑期间传入 `ReleaseOnly` 仅停新捕获、
-    /// 不调用 `release_owner`，保留 `owned_down` 让物理松开仍按原 owner 配对转发。
-    pub fn update_capture_policy(
-        &self,
-        foreground_hwnd: isize,
-        mode: KeyboardCaptureMode,
-        generation: u64,
-        policy: StandaloneCapturePolicy,
-        capture_system_combos: bool,
-    ) {
-        self.update_target_internal(
-            Some(foreground_hwnd),
-            Some(mode),
-            Some(generation),
-            policy,
-            capture_system_combos,
-        );
-    }
-
-    /// 内部统一更新逻辑：在注册表锁内更新目标并按三态策略决定是否释放持键，解锁后派发远端事件。
+    /// 内部统一更新逻辑：在注册表锁内更新目标并按激活态决定是否释放持键，解锁后派发远端事件。
     fn update_target_internal(
         &self,
         foreground_hwnd: Option<isize>,
         mode: Option<KeyboardCaptureMode>,
         generation: Option<u64>,
-        policy: StandaloneCapturePolicy,
+        canvas_active: bool,
         capture_system_combos: bool,
     ) {
         let mut pending: Vec<PendingHookDispatch> = Vec::new();
         if let Ok(mut reg) = registry().lock() {
-            let canvas_active = policy == StandaloneCapturePolicy::Active;
             if canvas_active {
                 // 新查看器接管时释放其他会话遗留的按住键，避免旧远端卡键或把后续释放发错会话。
                 let drained = reg.capture.release_owners_except(self.registration_id);
@@ -307,13 +276,11 @@ impl KeyboardHookHandle {
                 let was_enabled = entry.target.enabled;
                 entry.target.enabled = canvas_active;
                 entry.target.capture_system_combos = capture_system_combos;
-                policy == StandaloneCapturePolicy::Inactive && was_enabled
+                !canvas_active && was_enabled
             } else {
                 false
             };
-            if policy == StandaloneCapturePolicy::Inactive
-                && (release_self || reg.capture.has_owned_for(self.registration_id))
-            {
+            if !canvas_active && (release_self || reg.capture.has_owned_for(self.registration_id)) {
                 let drained = reg.capture.release_owner(self.registration_id);
                 if !drained.is_empty() {
                     pending.push(PendingHookDispatch::from_deliveries(
@@ -367,7 +334,7 @@ pub fn register_session_keyboard_hook(
     )
 }
 
-/// 注册支持精确 HWND、桌面/RemoteApp 模式与本地动作回调的统一键盘捕获句柄；Windows 下懒启动消息泵线程。
+/// 注册支持精确 HWND、桌面模式与本地动作回调的统一键盘捕获句柄；Windows 下懒启动消息泵线程。
 pub fn register_keyboard_capture_hook(
     session_id: SessionId,
     mode: KeyboardCaptureMode,

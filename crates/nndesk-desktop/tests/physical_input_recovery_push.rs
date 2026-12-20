@@ -47,7 +47,7 @@ impl PhysicalInputOs for RecordingOs {
     }
 }
 
-/// 进程共享 `WinSendInputWorker` 必须同时服务桌面注入器、单应用窗口输入与 BlockInput 物理锁。
+/// 进程共享 `WinSendInputWorker` 必须同时服务桌面注入器与 BlockInput 物理锁。
 #[test]
 fn global_executor_install_is_idempotent_and_worker_thread_matches_block_input() -> TestResult {
     let shared = shared_win_sendinput_worker();
@@ -55,11 +55,6 @@ fn global_executor_install_is_idempotent_and_worker_thread_matches_block_input()
     assert!(
         std::ptr::eq(shared.as_ref(), injector.worker()),
         "桌面 SendInput 注入器必须使用进程级共享输入线程"
-    );
-    let window_engine = nndesk_media::input::win_window_input::WindowInputEngine::default();
-    assert!(
-        std::ptr::eq(shared.as_ref(), window_engine.worker()),
-        "单应用窗口输入引擎必须使用同一进程级共享输入线程"
     );
 
     install_global_physical_input_executor(shared.clone())?;

@@ -20,10 +20,9 @@ use super::{
     privacy_curtain_artwork::{
         BRAND_FONT_DIP, BRAND_ICON_PNG, CURTAIN_FALLBACK_BG_RGB, CurtainOverlayLayout,
         DecodedCurtainBitmap, HINT_FONT_DIP, KEYCAP_FONT_DIP, MeasuredOverlayText, OverlayRect,
-        SUBTITLE_FONT_DIP, TITLE_FONT_DIP, TextExtent, compute_cover_crop_rect,
-        compute_overlay_layout_with_measured, decode_brand_icon_bgra_from_bytes,
-        decode_default_curtain_artwork_bgra, fallback_measured_text, load_curtain_artwork_for_mode,
-        rasterize_aa_rounded_rect_bgra, rasterize_radial_glow_bgra,
+        SUBTITLE_FONT_DIP, TITLE_FONT_DIP, TextExtent, compute_overlay_layout_with_measured,
+        decode_brand_icon_bgra_from_bytes, fallback_measured_text, rasterize_aa_rounded_rect_bgra,
+        rasterize_radial_glow_bgra,
     },
     win_privacy_curtain_gui::active_mode,
 };
@@ -227,58 +226,48 @@ fn resolve_curtain_layout(
     Some((layout, fonts, px_per_dip))
 }
 
-/// 防窥幕布素材缓存：每个 GUI 线程活跃运行期最多解码一次壁纸与品牌图标。
-struct CurtainArtworkCache {
+/// 防窥幕布品牌图标缓存：每个 GUI 线程活跃运行期最多解码一次品牌图标（背景为纯黑，无背景图片）。
+struct CurtainBrandCache {
     loaded: bool,
-    artwork: Option<DecodedCurtainBitmap>,
     brand: Option<DecodedCurtainBitmap>,
 }
 
-impl CurtainArtworkCache {
-    /// 构造尚未加载任何素材的空缓存。
+impl CurtainBrandCache {
+    /// 构造尚未加载品牌图标的空缓存。
     const fn new() -> Self {
         Self {
             loaded: false,
-            artwork: None,
             brand: None,
         }
     }
 
-    /// 仅在黑幕模式下加载一次素材；`MonitorPowerOff` 严格绕过解码器。
-    fn ensure_loaded(&mut self, mode: PrivacyScreenMode) {
-        if mode != PrivacyScreenMode::BlackoutCurtain || self.loaded {
+    /// 仅在黑幕绘制时加载一次品牌图标；解码失败保留 `None` 走文字回退。
+    fn ensure_loaded(&mut self) {
+        if self.loaded {
             return;
         }
         self.loaded = true;
-        self.artwork = load_curtain_artwork_for_mode(mode, decode_default_curtain_artwork_bgra)
-            .ok()
-            .flatten();
-        self.brand = load_curtain_artwork_for_mode(mode, || {
-            decode_brand_icon_bgra_from_bytes(BRAND_ICON_PNG)
-        })
-        .ok()
-        .flatten();
+        self.brand = decode_brand_icon_bgra_from_bytes(BRAND_ICON_PNG).ok();
     }
 
-    /// 释放全部已解码位图缓冲。
+    /// 释放已解码的品牌图标位图缓冲。
     fn clear(&mut self) {
         self.loaded = false;
-        self.artwork = None;
         self.brand = None;
     }
 }
 
 thread_local! {
-    static CURTAIN_ARTWORK_CACHE: RefCell<CurtainArtworkCache> =
-        const { RefCell::new(CurtainArtworkCache::new()) };
+    static CURTAIN_BRAND_CACHE: RefCell<CurtainBrandCache> =
+        const { RefCell::new(CurtainBrandCache::new()) };
 }
 
-/// 释放当前 GUI 线程持有的防窥素材缓存（`Off` 成功与运行期销毁时调用）。
-pub(crate) fn clear_curtain_artwork_cache() {
-    CURTAIN_ARTWORK_CACHE.with(|cache| cache.borrow_mut().clear());
+/// 释放当前 GUI 线程持有的品牌图标缓存（`Off` 成功与运行期销毁时调用）。
+pub(crate) fn clear_curtain_brand_cache() {
+    CURTAIN_BRAND_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
-/// 用纯色填充矩形（纯黑真熄屏回退与壁纸解码失败时的海军蓝兜底）。
+/// 用纯色填充矩形（黑幕纯黑背景与纯黑真熄屏共用）。
 fn fill_solid(hdc: HDC, rect: &RECT, color: COLORREF) {
     // SAFETY: `CreateSolidBrush` 无前置条件，失败返回无效句柄。
     let brush = unsafe { CreateSolidBrush(color) };
@@ -306,53 +295,6 @@ fn top_down_bmi(width: u32, height: u32) -> BITMAPINFO {
         },
         bmiColors: [RGBQUAD::default()],
     }
-}
-
-/// 以 `aspect-fill` 封面裁剪与 `HALFTONE` 缩放绘制全屏壁纸；`StretchDIBits` 失败返回 `false`。
-fn draw_artwork_background(
-    hdc: HDC,
-    width: i32,
-    height: i32,
-    artwork: &DecodedCurtainBitmap,
-) -> bool {
-    let expected = artwork.width as usize * artwork.height as usize * 4;
-    if width <= 0
-        || height <= 0
-        || artwork.width == 0
-        || artwork.height == 0
-        || artwork.bgra.len() != expected
-    {
-        return false;
-    }
-    let Some(crop) =
-        compute_cover_crop_rect(artwork.width, artwork.height, width as u32, height as u32)
-    else {
-        return false;
-    };
-    let bmi = top_down_bmi(artwork.width, artwork.height);
-    // GDI `StretchDIBits` 的 `ySrc` 以位图底部为原点；顶向下 DIB 需换算自底向上行偏移。
-    let src_y = (artwork.height as i32 - crop.y - crop.height).max(0);
-    // SAFETY: 位图缓冲与 DIB 头在调用期间存活，负高度表示顶向下行序。
-    let copied = unsafe {
-        let _ = SetStretchBltMode(hdc, HALFTONE);
-        let _ = SetBrushOrgEx(hdc, 0, 0, None);
-        StretchDIBits(
-            hdc,
-            0,
-            0,
-            width,
-            height,
-            crop.x,
-            src_y,
-            crop.width,
-            crop.height,
-            Some(artwork.bgra.as_ptr().cast::<c_void>()),
-            &bmi,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        )
-    };
-    copied > 0
 }
 
 /// 将顶向下预乘 BGRA 位图通过临时 DIB Section + `AlphaBlend` 平滑合成到目标矩形。
@@ -518,29 +460,23 @@ fn draw_curtain_texts(hdc: HDC, layout: &CurtainOverlayLayout, fonts: &CurtainFo
     d(l.hint_action, HINT_ACTION_TEXT, &f.hint, COLOR_ACTION);
 }
 
-/// 绘制 `BlackoutCurtain` 完整视觉：壁纸或深蓝回退、柔光、品牌图标、磨砂玻璃与文字。
+/// 绘制 `BlackoutCurtain` 完整视觉：纯黑背景、柔光、品牌图标、磨砂玻璃与文字。
 fn paint_blackout_curtain(hdc: HDC, width: i32, height: i32, dpi: u32) {
     if width <= 0 || height <= 0 {
         return;
     }
     let dpi = dpi.max(96);
-    CURTAIN_ARTWORK_CACHE.with(|cell| {
+    let full = RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    let bg = CURTAIN_FALLBACK_BG_RGB;
+    fill_solid(hdc, &full, rgb(bg.0, bg.1, bg.2));
+    CURTAIN_BRAND_CACHE.with(|cell| {
         let mut cache = cell.borrow_mut();
-        cache.ensure_loaded(PrivacyScreenMode::BlackoutCurtain);
-        let backdrop_ok = match cache.artwork.as_ref() {
-            Some(artwork) => draw_artwork_background(hdc, width, height, artwork),
-            None => false,
-        };
-        if !backdrop_ok {
-            let full = RECT {
-                left: 0,
-                top: 0,
-                right: width,
-                bottom: height,
-            };
-            let bg = CURTAIN_FALLBACK_BG_RGB;
-            fill_solid(hdc, &full, rgb(bg.0, bg.1, bg.2));
-        }
+        cache.ensure_loaded();
         let Some((layout, fonts, px_per_dip)) = resolve_curtain_layout(hdc, width, height, dpi)
         else {
             return;

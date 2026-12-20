@@ -34,7 +34,6 @@ use super::HeadlessHostRuntime;
 use crate::{
     session_pumps::{CapturerFactoryFn, InjectorFactoryFn},
     shared_peer::generate_pin_entropy,
-    terminal_ipc::RemoteTerminalBackend,
 };
 
 /// 按当前操作系统与启用模块构建真实宿主机平台能力声明：
@@ -61,8 +60,8 @@ pub fn detect_host_platform_capabilities(
             supports_voice_intercom: intercom_ok,
             supports_display_mode_switch: true,
             supports_display_scale_switch: true,
-            supports_quick_launch: true,
-            supports_remote_terminal: true,
+            supports_quick_launch: false,
+            supports_remote_terminal: false,
             missing_permissions: Vec::new(),
         }
     }
@@ -79,7 +78,7 @@ pub fn detect_host_platform_capabilities(
             supports_clipboard,
             supports_mic_passthrough: mic_ok,
             supports_voice_intercom: intercom_ok,
-            supports_remote_terminal: true,
+            supports_remote_terminal: false,
             ..HostPlatformCapabilities::default()
         }
     }
@@ -96,7 +95,7 @@ pub fn detect_host_platform_capabilities(
             supports_clipboard,
             supports_mic_passthrough: mic_ok,
             supports_voice_intercom: intercom_ok,
-            supports_remote_terminal: true,
+            supports_remote_terminal: false,
             ..HostPlatformCapabilities::default()
         }
     }
@@ -149,7 +148,6 @@ pub struct HeadlessHostConfig {
     pub system_virtual_display: Option<Arc<nndesk_infrastructure::SystemVirtualDisplayPort>>,
     pub audio_endpoint: Option<Arc<dyn AudioEndpointPort>>,
     pub sleep_inhibitor: Option<Arc<dyn SleepInhibitPort>>,
-    pub terminal_backend: RemoteTerminalBackend,
     pub clipboard: Option<Arc<SystemClipboardPort>>,
     pub system_control: Option<SystemControlAdapter>,
     pub power_control_override: Option<Arc<dyn HostPowerControlPort>>,
@@ -179,7 +177,6 @@ impl HeadlessHostConfig {
             system_virtual_display: None,
             audio_endpoint: None,
             sleep_inhibitor: (!loopback_only).then(create_sleep_inhibitor),
-            terminal_backend: RemoteTerminalBackend::default(),
             clipboard: None,
             system_control: None,
             power_control_override: None,

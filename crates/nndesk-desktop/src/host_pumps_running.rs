@@ -34,7 +34,6 @@ use crate::{
 
 /// 单个入站会话后台运行句柄，保证断开、顶替或整机退出时彻底回收主/副屏媒体线程、默认麦克风与系统安全守卫。
 pub struct RunningHostSession {
-    pub(super) app: Option<super::app::AppPump>,
     pub(super) session_id: SessionId,
     pub(super) granted_mode: AccessMode,
     pub(super) video_free: bool,
@@ -102,26 +101,6 @@ impl RunningHostSession {
     async fn shutdown_inner(self, deadline: ShutdownDeadline, active_client_exit: bool) {
         self.cancel.cancel();
         self.reclaim_notify.cancel();
-        if let Some(app) = self.app {
-            if tokio::time::timeout(deadline.remaining(), app.shutdown())
-                .await
-                .is_err()
-            {
-                tracing::error!("独立应用泵关闭超过截止时间");
-            }
-            self.vclip_mount.withdraw();
-            self.local_clip_shelf.clear_and_withdraw();
-            self.webrtc_slot.shutdown();
-            for mut task in self.tasks {
-                if tokio::time::timeout(deadline.remaining(), &mut task)
-                    .await
-                    .is_err()
-                {
-                    task.abort();
-                }
-            }
-            return;
-        }
         self.vclip_mount.withdraw();
         self.local_clip_shelf.clear_and_withdraw();
         self.webrtc_slot.shutdown();

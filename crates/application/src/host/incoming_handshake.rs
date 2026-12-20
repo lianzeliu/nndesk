@@ -19,15 +19,12 @@ use crate::{
             HostSessionRecord,
         },
     },
-    ports::{
-        storage::clean_peer_display_name_for_os,
-        transport::{ConnectionPurpose, PeerTransport},
-    },
+    ports::{storage::clean_peer_display_name_for_os, transport::PeerTransport},
     viewer::handshake::{recv_control_with_deadline, send_control_with_deadline},
 };
 
 impl HostSessionOrchestrator {
-    /// 在准入锁内校验重连代次，协商写完才交接槽位；单应用和免视频工具都不能触发屏幕清理或订阅。
+    /// 在准入锁内校验重连代次，协商写完才交接槽位；免视频工具不能触发屏幕清理或订阅。
     ///
     /// 设计原因：在发送 `AuthChallenge` 前完成空验证方式预检并直接下发可读中文拒绝原因，避免向主控端
     /// 发出空 `methods` 列表；预检与提交阶段分别通过 `resolve_now` 获取基准时间与最新判定时间，并在
@@ -169,16 +166,8 @@ impl HostSessionOrchestrator {
                 return Err(AppError::AuthFailed(reason));
             }
         };
-        let purpose = transport.connection_purpose();
-        let standalone = purpose == ConnectionPurpose::StandaloneApp;
-        let desktop_video = !standalone && !hello.capabilities.supported_codecs.is_empty();
-        let interactive = standalone || desktop_video;
-        if standalone && (granted_mode != AccessMode::FullControl || !(self.interactive_desktop)())
-        {
-            let reason = "独立应用需要完全控制权限和已解锁的交互桌面".to_owned();
-            reject_and_close(&transport, reason.clone(), "app unavailable", deadline).await;
-            return Err(AppError::PermissionDenied(reason));
-        }
+        let desktop_video = !hello.capabilities.supported_codecs.is_empty();
+        let interactive = desktop_video;
 
         send_control_with_deadline(
             &transport,
@@ -210,9 +199,7 @@ impl HostSessionOrchestrator {
                     hw_encode,
                     capture_backend,
                 } if initial_peer_capabilities_ext.is_none() => {
-                    if !standalone {
-                        transport.configure_p2p_upgrade(feature_bits);
-                    }
+                    transport.configure_p2p_upgrade(feature_bits);
                     initial_peer_capabilities_ext = Some(crate::PeerCapabilitiesExtInfo {
                         feature_bits,
                         hw_encode,
@@ -241,13 +228,8 @@ impl HostSessionOrchestrator {
         } else {
             None
         };
-        if standalone && !(self.interactive_desktop)() {
-            let reason = "交互桌面已锁定或断开".to_owned();
-            reject_and_close(&transport, reason.clone(), "desktop locked", deadline).await;
-            return Err(AppError::PermissionDenied(reason));
-        }
         let replaced = if interactive {
-            match self.check_slot_owner(&peer_id, purpose, claim) {
+            match self.check_slot_owner(&peer_id, claim) {
                 Ok(owner) => owner,
                 Err(err) => {
                     reject_and_close(&transport, err.to_string(), "session conflict", deadline)
@@ -263,11 +245,7 @@ impl HostSessionOrchestrator {
         }
         let (displays, host_caps, host_os, host_name, platform_capabilities) = {
             let guard = self.state.lock().expect("host state mutex poisoned");
-            let displays = if standalone {
-                Vec::new()
-            } else {
-                guard.displays_for_admission(replaced)
-            };
+            let displays = guard.displays_for_admission(replaced);
             (
                 displays,
                 guard.config.capabilities.clone(),
@@ -294,14 +272,12 @@ impl HostSessionOrchestrator {
             deadline,
         )
         .await?;
-        if !standalone {
-            send_control_with_deadline(
-                &transport,
-                &ControlMessage::DisplayTopology(displays),
-                deadline,
-            )
-            .await?;
-        }
+        send_control_with_deadline(
+            &transport,
+            &ControlMessage::DisplayTopology(displays),
+            deadline,
+        )
+        .await?;
         send_control_with_deadline(
             &transport,
             &ControlMessage::NegotiateStream(negotiated.clone()),
@@ -324,7 +300,6 @@ impl HostSessionOrchestrator {
             session_id,
             logical_session_id,
             session_generation,
-            connection_purpose: purpose,
             peer_endpoint: peer_id,
             client_name,
             client_os: hello.os,

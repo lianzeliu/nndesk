@@ -19,8 +19,7 @@ mod gesture;
 mod keymap;
 pub use gesture::{MAX_PINCH_STEPS_PER_EVENT, PINCH_MICRO_STEPS_PER_UNIT};
 pub use keymap::{
-    LOCAL_CAPTURE_KEY_CONTEXT, REMOTE_APP_CAPTURED_KEY_CONTEXT, REMOTE_APP_KEY_CONTEXT,
-    REMOTE_CANVAS_CAPTURED_KEY_CONTEXT, REMOTE_CANVAS_KEY_CONTEXT, REMOTE_TERMINAL_KEY_CONTEXT,
+    LOCAL_CAPTURE_KEY_CONTEXT, REMOTE_CANVAS_CAPTURED_KEY_CONTEXT, REMOTE_CANVAS_KEY_CONTEXT,
     bind_remote_passthrough_keys, current_local_os, format_local_shortcut, format_shortcut_for_os,
     hid_to_wire_scancode, is_modifier_hid, key_name_to_scancode, map_mouse_button,
     remote_passthrough_key_bindings, resolve_key_name_to_hid, settings_shortcut_labels_for_os,
@@ -48,8 +47,6 @@ pub enum LocalShortcutAction {
     SendCtrlAltDel,
     /// `Ctrl+Alt+U` / `⌃⌥U`：切换小窗悬浮模式。
     ToggleMiniWindow,
-    /// `Ctrl+Alt+T` / `⌃⌥T`：打开远程持久化终端窗口。
-    OpenRemoteTerminal,
     /// `Alt+Shift+V` / `⌥⇧V`：启用或退出观看模式。
     ToggleViewOnly,
 }
@@ -223,23 +220,7 @@ impl InputBridge {
             0x0A => Some(LocalShortcutAction::ToggleHideFullscreenStrip), // G
             0x0B => Some(LocalShortcutAction::ToggleTelemetryHud),      // H
             0x18 => Some(LocalShortcutAction::ToggleMiniWindow),        // U
-            0x17 => Some(LocalShortcutAction::OpenRemoteTerminal),      // T
             0x4D | 0x48 | 0x2A | 0x4C => Some(LocalShortcutAction::SendCtrlAltDel), // End / Pause / Backspace / Delete
-            _ => None,
-        }
-    }
-
-    /// 识别 RemoteApp 模式保留的本地组合键（菜单 `Ctrl+Alt+M` 与全屏 `Ctrl+Alt+F/F11`）。
-    /// 桌面专属保留键（如 `Ctrl+Alt+T`）不属于 RemoteApp 本地动作，必须发往远端应用。
-    pub fn match_remote_app_local_shortcut(keystroke: &Keystroke) -> Option<LocalShortcutAction> {
-        let m = keystroke.modifiers;
-        if !(m.control && m.alt && !m.shift && !m.platform && !m.function) {
-            return None;
-        }
-        let raw_hid = resolve_key_name_to_hid(&keystroke.key)?;
-        match raw_hid {
-            0x10 => Some(LocalShortcutAction::ToggleControlCenter),
-            0x09 | 0x44 => Some(LocalShortcutAction::ToggleFullscreen),
             _ => None,
         }
     }
@@ -269,42 +250,7 @@ impl InputBridge {
         streaming: bool,
         prefer_character_input: bool,
     ) -> KeyDispatchOutcome {
-        self.on_key_down_inner(
-            keystroke,
-            access_mode,
-            streaming,
-            prefer_character_input,
-            true,
-        )
-    }
-
-    /// RemoteApp 按键按下：跳过桌面专属本地保留动作，仅由窗口层自行处理菜单/全屏/关闭，其余完整发往远端。
-    pub fn on_key_down_remote_app(
-        &mut self,
-        keystroke: &Keystroke,
-        access_mode: AccessMode,
-        streaming: bool,
-        prefer_character_input: bool,
-    ) -> KeyDispatchOutcome {
-        self.on_key_down_inner(
-            keystroke,
-            access_mode,
-            streaming,
-            prefer_character_input,
-            false,
-        )
-    }
-
-    fn on_key_down_inner(
-        &mut self,
-        keystroke: &Keystroke,
-        access_mode: AccessMode,
-        streaming: bool,
-        prefer_character_input: bool,
-        allow_desktop_local_shortcuts: bool,
-    ) -> KeyDispatchOutcome {
-        if allow_desktop_local_shortcuts && let Some(action) = Self::match_local_shortcut(keystroke)
-        {
+        if let Some(action) = Self::match_local_shortcut(keystroke) {
             let pre_events = self.release_for_local_shortcut(access_mode, streaming);
             return KeyDispatchOutcome::LocalShortcut { action, pre_events };
         }

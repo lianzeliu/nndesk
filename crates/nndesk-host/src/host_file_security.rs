@@ -23,8 +23,87 @@ use nndesk_infrastructure::{
 use tracing::warn;
 
 /// 检测当前进程是否运行于 Windows `LocalSystem` 等系统特权服务令牌下。
+/// 仅当进程令牌 SID 为真实交互登录用户（`S-1-5-21-...` / `S-1-12-1-...`）时返回 `false`；
+/// 查询失败或系统/服务账户一律按系统服务处理（文件守卫保守侧）。
 pub fn detect_is_system_service_process() -> bool {
-    cfg!(windows) && crate::terminal_security::ensure_current_process_non_system_user(None).is_err()
+    #[cfg(windows)]
+    {
+        !current_process_is_interactive_user()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(windows)]
+fn current_process_is_interactive_user() -> bool {
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE, LocalFree},
+        Security::{
+            Authorization::ConvertSidToStringSidW, GetTokenInformation, TOKEN_QUERY, TOKEN_USER,
+            TokenUser,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    let mut raw_token: HANDLE = core::ptr::null_mut();
+    // SAFETY: 打开当前进程只读查询令牌，成功后在本函数内关闭。
+    let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
+    if ok == 0 || raw_token.is_null() {
+        return false;
+    }
+    let mut needed = 0u32;
+    // SAFETY: 首次传空缓冲区探测 `TOKEN_USER` 所需字节数。
+    unsafe {
+        let _ = GetTokenInformation(raw_token, TokenUser, core::ptr::null_mut(), 0, &mut needed);
+    }
+    if needed == 0 || needed > 4096 {
+        // SAFETY: 关闭上方成功打开的令牌句柄。
+        unsafe { CloseHandle(raw_token) };
+        return false;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    // SAFETY: `buf` 容量等于 `needed`，令牌句柄有效。
+    let ok = unsafe {
+        GetTokenInformation(
+            raw_token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        )
+    };
+    // SAFETY: 关闭上方成功打开的令牌句柄。
+    unsafe { CloseHandle(raw_token) };
+    if ok == 0 {
+        return false;
+    }
+    // SAFETY: `GetTokenInformation(TokenUser)` 成功后缓冲区起始即为有效 `TOKEN_USER`。
+    let token_user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+    let mut sid_wide_ptr: *mut u16 = core::ptr::null_mut();
+    // SAFETY: `token_user.User.Sid` 有效，转换出的字符串缓冲通过 `LocalFree` 释放。
+    let conv_ok = unsafe { ConvertSidToStringSidW(token_user.User.Sid, &mut sid_wide_ptr) };
+    if conv_ok == 0 || sid_wide_ptr.is_null() {
+        return false;
+    }
+    let mut len = 0usize;
+    // SAFETY: `ConvertSidToStringSidW` 返回以 NUL 结尾的宽字符串。
+    unsafe {
+        while *sid_wide_ptr.add(len) != 0 && len < 256 {
+            len += 1;
+        }
+    }
+    // SAFETY: `sid_wide_ptr[..len]` 在 `LocalFree` 前有效。
+    let sid = String::from_utf16_lossy(unsafe { core::slice::from_raw_parts(sid_wide_ptr, len) });
+    // SAFETY: 释放由 `ConvertSidToStringSidW` 分配的本地堆内存。
+    unsafe {
+        let _ = LocalFree(sid_wide_ptr.cast());
+    }
+    let upper = sid.to_ascii_uppercase();
+    let parts: Vec<&str> = upper.split('-').collect();
+    (upper.starts_with("S-1-5-21-") && parts.len() >= 8)
+        || (upper.starts_with("S-1-12-1-") && parts.len() >= 7)
 }
 
 /// 将鉴权方式映射为文件系统信任等级（同账号免密与无人值守机主为 `TrustedOwner`，临时协助码为 `AssistPin`）。

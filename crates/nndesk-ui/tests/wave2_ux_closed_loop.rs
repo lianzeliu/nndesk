@@ -1,7 +1,7 @@
 //! Wave 2 UI/UX 交互闭环专项回归测试：
 //! 1. 端口映射规则新增与开关切换的诚实反馈（仅在 `enabled && active_local_addr.is_some()` 时报告成功监听，离线未建链时报告 `Info` 提示）；
 //! 2. 软编解码模式（关闭「使用硬件编解码」）下拦截 `HEVC`、`AV1`、`真彩 4:4:4` 与 `HDR` 的乐观假切换并给出明确中文指引；
-//! 3. `Esc` 键在控制中心三级飞出 → 二级子菜单 → 一级主菜单的逐层剥离语义，以及终端重命名/新建下拉展开时拦截 `Esc` 不误发远端 `\x1b`。
+//! 3. `Esc` 键在控制中心三级飞出 → 二级子菜单 → 一级主菜单的逐层剥离语义。
 //!
 //! @author kongweiguang
 
@@ -18,13 +18,10 @@ use nndesk_ui::{
             resolve_port_forward_add_feedback, resolve_port_forward_toggle_feedback,
         },
     },
-    encode_terminal_keystroke,
-    gpui_kit::{Keystroke, Modifiers},
     session::{
         ControlCenterTab, SOFTWARE_CODEC_LIMIT_NOTE, control_center::ControlCenterState,
         guard_software_codec_profile_change, resolve_escape_disconnect_reason,
     },
-    should_consume_terminal_escape,
 };
 
 /// 构造包含单台远端设备的内存桥接夹具，供端口映射反馈测试生成合法的 `PortForwardRuleView`。
@@ -139,9 +136,9 @@ fn software_codec_guard_blocks_hevc_444_hdr_with_clear_guidance_and_allows_h264(
     );
 }
 
-/// 验证控制中心 `Esc` 逐层剥离（展开指定分辨率 → 展开更多缩放 → 控制中心面板 → 空操作）及终端浮层 `Esc` 拦截语义。
+/// 验证控制中心 `Esc` 逐层剥离（展开指定分辨率 → 展开更多缩放 → 控制中心面板 → 空操作）。
 #[test]
-fn escape_peels_control_center_layers_one_by_one_and_terminal_popups_block_pty_esc() {
+fn escape_peels_control_center_layers_one_by_one() {
     let mut state = ControlCenterState::default();
     assert!(!state.dismiss_top_layer());
 
@@ -168,19 +165,6 @@ fn escape_peels_control_center_layers_one_by_one_and_terminal_popups_block_pty_e
 
     // 第 4 次 Esc：控制中心已关闭，不再消费 Esc
     assert!(!state.dismiss_top_layer());
-
-    // 终端视图：重命名或新建 Shell 下拉展开时消费本地 Esc，空闲时才把 Esc 编码为 `\x1b` 发送给远端 PTY
-    assert!(should_consume_terminal_escape(true, false));
-    assert!(should_consume_terminal_escape(false, true));
-    assert!(should_consume_terminal_escape(true, true));
-    assert!(!should_consume_terminal_escape(false, false));
-
-    let esc_stroke = Keystroke {
-        modifiers: Modifiers::default(),
-        key: "escape".to_owned(),
-        key_char: None,
-    };
-    assert_eq!(encode_terminal_keystroke(&esc_stroke), Some(vec![0x1b]));
 }
 
 /// 验证会话窗口在建链握手、`SessionPhase::Failed` 及携带错误原因的 `SessionPhase::Closed` 覆盖层下按 `Esc` 立即断开关闭，

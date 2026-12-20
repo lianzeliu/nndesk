@@ -12,7 +12,6 @@ use crate::{
     console::{
         ConsoleNav, MainConsoleView, NoticeKind, controlled_view, device_detail, file_drawer,
         modals, quick_assist, settings_drivers_actions, settings_view, sidebar, titlebar,
-        update_panel,
     },
     theme::ThemeTokens,
 };
@@ -104,9 +103,6 @@ impl Render for MainConsoleView {
                         view.more_actions_open = false;
                         cx.notify();
                         handled = true;
-                    } else if view.update_panel.is_open() {
-                        view.dismiss_update_panel(cx);
-                        handled = true;
                     }
                     if handled {
                         window.focus(&view.focus_handle, cx);
@@ -128,9 +124,6 @@ impl Render for MainConsoleView {
             )
             .when(self.file_drawer_open, |root| {
                 root.child(file_drawer::render(self, theme, cx))
-            })
-            .when_some(update_panel::render(self, theme, cx), |root, panel| {
-                root.child(panel)
             })
             .when_some(self.active_modal.clone(), |root, modal| {
                 root.child(modals::render_console_modal(
@@ -158,22 +151,12 @@ impl Render for MainConsoleView {
                         theme.border_strong,
                     ),
                 };
-                let update_panel_visible = !self.file_drawer_open && self.update_panel.is_open();
                 root.child(
                     div()
                         .absolute()
                         .bottom(px(20.0))
-                        .left(if update_panel_visible {
-                            px(16.0)
-                        } else {
-                            px(0.0)
-                        })
-                        .right(if update_panel_visible {
-                            // 右下角 360px 更新浮层展开时，将底部轻提示避让至左侧剩余安全区居中，防止 780px 窄窗叠压遮挡浮层按钮。
-                            px(392.0)
-                        } else {
-                            px(0.0)
-                        })
+                        .left(px(0.0))
+                        .right(px(0.0))
                         .flex()
                         .justify_center()
                         .child(crate::theme::ui_surface::toast_pill(

@@ -55,7 +55,6 @@ toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
-vte = "0.15"
 zeroize = { version = "1", features = ["derive"] }
 
 # 异步运行时
@@ -91,9 +90,7 @@ chacha20poly1305 = "=0.11.0"
 dirs = "7"
 ed25519-dalek = "3.0.0"
 keyring = "=4.2.0"
-portable-pty = "0.9"
 rusqlite = { version = "=0.43.0", features = ["backup", "bundled"] }
-semver = "1.0"
 sha2 = "0.10"
 tempfile = "3"
 tray-icon = { version = "0.27", default-features = false, features = ["ksni"] }

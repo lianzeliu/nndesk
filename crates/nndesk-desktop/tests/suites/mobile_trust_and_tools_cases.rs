@@ -214,26 +214,12 @@ fn mobile_controller_pinless_trust_hygiene_prehandshake_and_revocation() {
     server_task.abort();
 }
 
-/// 捕获单次远程快速启动请求的结构化观测记录。
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct LaunchedAppRecord {
-    name: String,
-    executable_path: String,
-    args: Vec<String>,
-}
+/// 零副作用桩控制器：轻量工具会话的系统控制端口，绝不在宿主机真实弹窗。
+struct MockSystemControlPort;
 
-/// 零副作用桩控制器：专门验证免视频轻量会话下的 `ListInstalledApps` 与 `LaunchRemoteApp` 闭环，绝不在宿主机真实弹窗。
-struct MockQuickLaunchPort {
-    apps: Vec<InstalledAppDescriptor>,
-    launched: Arc<Mutex<Vec<LaunchedAppRecord>>>,
-}
-
-impl HostPowerControlPort for MockQuickLaunchPort {
+impl HostPowerControlPort for MockSystemControlPort {
     fn capabilities(&self) -> HostPlatformCapabilities {
-        HostPlatformCapabilities {
-            supports_quick_launch: true,
-            ..HostPlatformCapabilities::default()
-        }
+        HostPlatformCapabilities::default()
     }
 
     fn execute_power_action(
@@ -258,31 +244,10 @@ impl HostPowerControlPort for MockQuickLaunchPort {
     fn set_privacy_mode(&self, _mode: PrivacyScreenMode) -> Result<(), AppError> {
         Ok(())
     }
-
-    fn list_installed_apps(&self) -> Result<Vec<InstalledAppDescriptor>, AppError> {
-        Ok(self.apps.clone())
-    }
-
-    fn launch_remote_app(
-        &self,
-        name: &str,
-        executable_path: &str,
-        args: &[String],
-    ) -> Result<(), AppError> {
-        self.launched
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(LaunchedAppRecord {
-                name: name.to_owned(),
-                executable_path: executable_path.to_owned(),
-                args: args.to_vec(),
-            });
-        Ok(())
-    }
 }
 
 #[tokio::test]
-async fn lightweight_mobile_quick_launch_and_http_half_close_port_forward() {
+async fn lightweight_mobile_http_half_close_port_forward() {
     let temp = TempDir::new().expect("temp");
     let host_ep = Arc::new(
         IrohTransportEndpoint::bind(EndpointConfig::loopback())
@@ -310,7 +275,7 @@ async fn lightweight_mobile_quick_launch_and_http_half_close_port_forward() {
         HostSessionOrchestrator::new(
             policy,
             HostSessionConfig {
-                host_name: "QuickLaunch-Host".to_owned(),
+                host_name: "Lightweight-Host".to_owned(),
                 host_os: current_device_os(),
                 capabilities: test_h264_caps(),
                 displays: vec![DisplayDescriptor {
@@ -335,15 +300,7 @@ async fn lightweight_mobile_quick_launch_and_http_half_close_port_forward() {
         .expect("host_orch"),
     );
 
-    let launched = Arc::new(Mutex::new(Vec::new()));
-    let mock_port = Arc::new(MockQuickLaunchPort {
-        apps: vec![InstalledAppDescriptor {
-            name: "VS Code".to_owned(),
-            executable_path: r"C:\Apps\Code.exe".to_owned(),
-            icon_key: Some("editor".to_owned()),
-        }],
-        launched: Arc::clone(&launched),
-    });
+    let mock_port = Arc::new(MockSystemControlPort);
     let dl_dir = temp.path().join("dl");
     let dl_cl = dl_dir.clone();
     let host_service = HostRuntimeService::start(
@@ -355,7 +312,6 @@ async fn lightweight_mobile_quick_launch_and_http_half_close_port_forward() {
             clipboard: None,
             system_control: mock_port,
             audio_endpoint: None,
-            terminal_port: None,
             sleep_inhibitor: None,
             displays: vec![test_display_info()],
             download_dir: dl_dir,
@@ -377,56 +333,7 @@ async fn lightweight_mobile_quick_launch_and_http_half_close_port_forward() {
         .await
         .expect("connect lightweight");
 
-    // 1. 验证免视频轻量连接上 ListInstalledApps 与 LaunchRemoteApp 完整往返
-    transport
-        .send_control(&ControlMessage::ListInstalledApps)
-        .await
-        .expect("send ListInstalledApps");
-    let apps_msg = tokio::time::timeout(Duration::from_secs(3), transport.recv_control())
-        .await
-        .expect("apps timeout")
-        .expect("recv apps")
-        .expect("some msg");
-    match apps_msg {
-        ControlMessage::InstalledAppsList { apps } => {
-            assert_eq!(apps.len(), 1);
-            assert_eq!(apps[0].name, "VS Code");
-        }
-        other => panic!("预期收到 InstalledAppsList，实际为 {other:?}"),
-    }
-
-    transport
-        .send_control(&ControlMessage::LaunchRemoteApp {
-            name: "VS Code".to_owned(),
-            executable_path: r"C:\Apps\Code.exe".to_owned(),
-            args: vec!["--reuse-window".to_owned()],
-        })
-        .await
-        .expect("send LaunchRemoteApp");
-    let ack_msg = tokio::time::timeout(Duration::from_secs(3), transport.recv_control())
-        .await
-        .expect("launch ack timeout")
-        .expect("recv launch ack")
-        .expect("some ack");
-    match ack_msg {
-        ControlMessage::SystemControlAck {
-            action: SystemControlKind::LaunchApp,
-            accepted: true,
-            ..
-        } => {}
-        other => panic!("预期收到 LaunchApp accepted=true 回执，实际为 {other:?}"),
-    }
-    assert_eq!(
-        *launched.lock().unwrap_or_else(|p| p.into_inner()),
-        vec![LaunchedAppRecord {
-            name: "VS Code".to_owned(),
-            executable_path: r"C:\Apps\Code.exe".to_owned(),
-            args: vec!["--reuse-window".to_owned()],
-        }],
-        "被控端必须精准执行一次远端应用拉起并保留完整参数"
-    );
-
-    // 2. 在同一免视频轻量连接上验证 HTTP 半关闭（先 shutdown 写端再读完整响应）端口映射零截断
+    // 在免视频轻量连接上验证 HTTP 半关闭（先 shutdown 写端再读完整响应）端口映射零截断
     let http_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
     let http_port = http_listener.local_addr().expect("http addr").port();
     let expected_http_resp =

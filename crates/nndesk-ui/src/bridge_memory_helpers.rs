@@ -12,16 +12,14 @@ use nndesk_application::ports::{
     system::{PermissionStatus, PlatformPermissionState},
     transport::RelayPolicy,
 };
-use nndesk_domain::{
-    Device, DeviceId, EndpointIdentity, QuickLaunchApp, TransferId, TransferState,
-};
+use nndesk_domain::{Device, DeviceId, EndpointIdentity, TransferId, TransferState};
 
 use uuid::Uuid;
 
 use super::{
-    AccountSessionSnapshot, InMemoryUiBridge, IncomingControllerSession, InstalledAppDescriptor,
-    LocalNodeStatus, PeripheralDriverSnapshot, PortForwardRuleView, SessionLaunchRequest,
-    TransferProgressItem, UiExtraPreferences, ext,
+    AccountSessionSnapshot, InMemoryUiBridge, IncomingControllerSession, LocalNodeStatus,
+    PeripheralDriverSnapshot, PortForwardRuleView, SessionLaunchRequest, TransferProgressItem,
+    UiExtraPreferences, ext,
 };
 use crate::bridge::RemoteFsEntry;
 
@@ -46,16 +44,11 @@ pub(crate) struct InMemoryBridgeState {
     pub(crate) fail_next_settings_save: Option<String>,
     pub(crate) permission_state: PlatformPermissionState,
     pub(crate) opened_permission_settings: Vec<String>,
-    pub(crate) remote_installed_apps: Vec<InstalledAppDescriptor>,
-    pub(crate) launched_quick_apps: Vec<(DeviceId, QuickLaunchApp)>,
     pub(crate) local_hostname: String,
     pub(crate) local_fs: HashMap<String, Vec<RemoteFsEntry>>,
     pub(crate) remote_fs: HashMap<String, Vec<RemoteFsEntry>>,
     pub(crate) peripheral_drivers: PeripheralDriverSnapshot,
     pub(crate) opened_driver_urls: Vec<String>,
-    pub(crate) update_status: crate::bridge::UpdateStatusSnapshot,
-    pub(crate) opened_releases_count: usize,
-    pub(crate) install_restart_count: usize,
 }
 
 impl InMemoryUiBridge {
@@ -94,16 +87,11 @@ impl InMemoryUiBridge {
                     guidance: None,
                 },
                 opened_permission_settings: Vec::new(),
-                remote_installed_apps: ext::default_remote_installed_apps(),
-                launched_quick_apps: Vec::new(),
                 local_hostname: "NNDesk-Local-PC".to_owned(),
                 local_fs: ext::fs::default_local_fs(),
                 remote_fs: ext::fs::default_remote_fs(),
                 peripheral_drivers: PeripheralDriverSnapshot::default(),
                 opened_driver_urls: Vec::new(),
-                update_status: crate::bridge::UpdateStatusSnapshot::default(),
-                opened_releases_count: 0,
-                install_restart_count: 0,
             }),
         }
     }
@@ -235,26 +223,11 @@ impl InMemoryUiBridge {
         }
     }
 
-    /// 覆盖内存桥接返回的远端已安装应用列表，供测试验证快速启动应用挑选与空态提示。
-    pub fn set_remote_installed_apps(&self, apps: Vec<InstalledAppDescriptor>) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.remote_installed_apps = apps;
-        }
-    }
-
     /// 注入模拟的当前入站被控会话列表，供测试验证「本机被控中」展开/折叠与踢出闭环。
     pub fn set_incoming_controllers(&self, controllers: Vec<IncomingControllerSession>) {
         if let Ok(mut guard) = self.state.lock() {
             guard.incoming_controllers = controllers;
         }
-    }
-
-    /// 读取测试期间经 `launch_quick_app` 触发的全部快速启动调用记录。
-    pub fn launched_quick_apps(&self) -> Vec<(DeviceId, QuickLaunchApp)> {
-        self.state
-            .lock()
-            .map(|g| g.launched_quick_apps.clone())
-            .unwrap_or_default()
     }
 
     /// 注入本机虚拟外设驱动快照，供测试验证设置页「虚拟外设与驱动」状态展示与动作触发闭环。
@@ -270,23 +243,6 @@ impl InMemoryUiBridge {
             .lock()
             .map(|g| g.opened_driver_urls.clone())
             .unwrap_or_default()
-    }
-
-    /// 注入应用内签名自更新状态快照，供测试验证顶栏按需更新图标、非阻塞浮层与「关于」页交互闭环。
-    pub fn set_update_status(&self, status: crate::bridge::UpdateStatusSnapshot) {
-        if let Ok(mut guard) = self.state.lock() {
-            guard.update_status = status;
-        }
-    }
-
-    /// 返回测试期间请求打开官方 GitHub Releases 页面的累计次数。
-    pub fn opened_releases_count(&self) -> usize {
-        self.read_or_default(|g| g.opened_releases_count)
-    }
-
-    /// 返回测试期间触发“重启并安装更新”的累计次数。
-    pub fn install_restart_count(&self) -> usize {
-        self.read_or_default(|g| g.install_restart_count)
     }
 
     /// 将指定内存传输任务推进到 `InProgress` 并写入已传字节与吞吐率。

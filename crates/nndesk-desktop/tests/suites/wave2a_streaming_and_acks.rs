@@ -65,7 +65,6 @@ async fn streaming_large_file_transfer_and_system_control_ack_roundtrip() {
         system_control: Arc::clone(&mock_power) as Arc<dyn HostPowerControlPort>,
         audio_endpoint: None,
         sleep_inhibitor: None,
-        terminal_port: None,
         displays: vec![DisplayInfo {
             id: 0,
             name: "DP-1".to_owned(),

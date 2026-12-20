@@ -8,13 +8,13 @@ use std::sync::{Arc, atomic::Ordering};
 
 use nndesk_application::{
     CursorPresentationUpdate, CursorShapeUpdate, CursorStreamScope, DisplayModeDescriptor,
-    InstalledAppDescriptor, ViewerCursorCoordinator,
+    ViewerCursorCoordinator,
     ports::media::{DecodedFrame, PixelFormat},
 };
 use nndesk_media::AtomicLatestFrameSlot;
 pub use nndesk_ui::bridge::ViewerCursorSnapshot;
 use nndesk_ui::{AckOutcome, SystemControlAck, TrackedSystemControlAck};
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::Notify;
 
 use super::{LiveViewerSession, MAX_PENDING_CONTROL_ACKS};
 
@@ -95,10 +95,11 @@ impl LiveViewerSession {
         &self,
         update: CursorPresentationUpdate,
     ) -> Option<nndesk_application::CommittedCursorPresentation> {
-        let display_id = match &update.stream {
-            CursorStreamScope::Display { display_id, .. } => *display_id,
-            CursorStreamScope::AppWindow { stream_slot, .. } => *stream_slot,
+        // 独立应用已删除：AppWindow 光标流直接忽略。
+        let CursorStreamScope::Display { display_id, .. } = &update.stream else {
+            return None;
         };
+        let display_id = *display_id;
         // P1-01：使用 .._committed API，仅当本次调用真实提交迁移时返回 Some(committed)。
         let (accepted, committed) = self
             .cursor_coordinator
@@ -658,53 +659,6 @@ impl LiveViewerSession {
             .get(&display_id)
             .cloned()
             .unwrap_or_default()
-    }
-
-    /// 旧端响应也更新统一缓存，兼容既有一次性等待接口。
-    pub fn update_installed_apps(&self, apps: Vec<InstalledAppDescriptor>) {
-        self.catalog.publish(apps);
-        self.notify_app_waiters();
-    }
-
-    /// 保留英文名、运行态和窗口标题，旧调用者只看到投影。
-    pub fn update_apps_catalog_v2(&self, apps: Vec<nndesk_application::AppCatalogEntryV2>) {
-        self.catalog.publish(apps);
-        self.notify_app_waiters();
-    }
-
-    /// 直接读取完整目录，避免从旧视图反推运行状态。
-    pub fn cached_apps_catalog_v2(
-        &self,
-    ) -> Vec<nndesk_application::ports::system::RemoteAppCatalogEntry> {
-        self.catalog.cached()
-    }
-
-    /// 两种响应都能唤醒旧接口，已取消的订阅不影响其他消费者。
-    fn notify_app_waiters(&self) {
-        let waiters: Vec<_> = self
-            .installed_apps_waiters
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .drain(..)
-            .collect();
-        for tx in waiters {
-            let _ = tx.send(self.cached_installed_apps());
-        }
-    }
-
-    /// 在旧接口边界降维，避免同时维护两份可能失配的缓存。
-    pub fn cached_installed_apps(&self) -> Vec<InstalledAppDescriptor> {
-        self.catalog.cached().into_iter().map(Into::into).collect()
-    }
-
-    /// 注册一次等待下一条 `ControlMessage::InstalledAppsList` 到达的单次通知接收端。
-    pub fn register_installed_apps_waiter(&self) -> oneshot::Receiver<Vec<InstalledAppDescriptor>> {
-        let (tx, rx) = oneshot::channel();
-        self.installed_apps_waiters
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(tx);
-        rx
     }
 
     /// 登记一次远端静音/取消静音在途请求并乐观更新本地展示态。

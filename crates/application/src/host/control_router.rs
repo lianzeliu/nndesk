@@ -40,21 +40,18 @@ fn committed_media_snapshot(entry: &ActiveHostSession) -> CommittedHostMediaProf
 /// 在调用方持有的同一把 state lock 内原子安装候选，并返回该次安装的精确事务。
 ///
 /// 订阅只会因 profile 非法而失败，因此先完成校验和订阅；成功返回的事务绝不会出现
-/// “候选已安装但调用方拿不到 revision”的半状态。单应用会话保持原有不重算主流的行为。
+/// “候选已安装但调用方拿不到 revision”的半状态。
 fn apply_media_profile_update(
     entry: &mut ActiveHostSession,
     profile: &StreamProfile,
     host_caps: &CodecCapabilities,
     displays: &[DisplayDescriptor],
-    standalone_app: bool,
 ) -> Result<HostMediaProfileTransaction, AppError> {
     profile.validate()?;
-    if !standalone_app {
-        let active_display_id = entry.record.active_display_id;
-        entry
-            .display_slots
-            .subscribe_display(active_display_id, profile.clone())?;
-    }
+    let active_display_id = entry.record.active_display_id;
+    entry
+        .display_slots
+        .subscribe_display(active_display_id, profile.clone())?;
 
     let previous = entry.record.current_profile.clone();
     let snapshot = committed_media_snapshot(entry);
@@ -62,21 +59,18 @@ fn apply_media_profile_update(
     entry.rollback_snapshot = Some(snapshot.clone());
     entry.media_revision = candidate_revision;
     entry.record.current_profile = profile.clone();
-    if !standalone_app
-        && (previous.preferred_codec != profile.preferred_codec
-            || previous.chroma != profile.chroma
-            || previous.color_depth != profile.color_depth)
+    if previous.preferred_codec != profile.preferred_codec
+        || previous.chroma != profile.chroma
+        || previous.color_depth != profile.color_depth
     {
         entry.effective_fallback = None;
     }
 
-    // 候选协商在同一把锁内从候选 profile 计算并快照，单应用仅返回事务而不写回原有主流状态。
+    // 候选协商在同一把锁内从候选 profile 计算并快照。
     let candidate_negotiation =
         negotiate_session_stream(entry, profile, Some(&previous), host_caps, displays, None);
-    if !standalone_app {
-        entry.record.negotiated = candidate_negotiation.clone();
-        entry.record.subscribed_displays = entry.display_slots.subscribed_displays().clone();
-    }
+    entry.record.negotiated = candidate_negotiation.clone();
+    entry.record.subscribed_displays = entry.display_slots.subscribed_displays().clone();
     Ok(HostMediaProfileTransaction {
         snapshot,
         candidate_revision,
@@ -244,7 +238,6 @@ impl HostSessionOrchestrator {
         session_id: SessionId,
         profile: &StreamProfile,
     ) -> Result<HostMediaProfileTransaction, AppError> {
-        let message = ControlMessage::UpdateProfile(profile.clone());
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         let state = &mut *guard;
         let host_caps = state.config.capabilities.clone();
@@ -253,22 +246,15 @@ impl HostSessionOrchestrator {
             .sessions
             .get_mut(&session_id)
             .ok_or_else(|| AppError::NotFound(format!("未找到会话 {session_id}")))?;
-        let purpose = entry.record.connection_purpose;
-        if !purpose.allows_host_control(&message) {
-            return Err(AppError::PermissionDenied(
-                "该连接用途不允许此控制消息".into(),
-            ));
-        }
-        let standalone_app = purpose == crate::ports::transport::ConnectionPurpose::StandaloneApp;
-        if !standalone_app && !entry.record.is_desktop_video_session() {
+        if !entry.record.is_desktop_video_session() {
             return Err(AppError::PermissionDenied("此操作需要桌面视频会话".into()));
         }
-        apply_media_profile_update(entry, profile, &host_caps, &displays, standalone_app)
+        apply_media_profile_update(entry, profile, &host_caps, &displays)
     }
 
     /// 处理已建链会话的可靠控制消息：严格拦截 `ViewOnly` 修改指令，支持受归属表保护的多槽位虚拟屏挂载/单独拔除与多屏订阅。
     /// 批量还原按句柄来源分别回滚，仅本会话已卸载的屏幕可清理尚未出现在拓扑里的临时订阅。
-    /// 单应用按用途白名单分流，免视频工具不占交互槽位，不能借完全控制权限注入输入或改变桌面拓扑。
+    /// 已退役的独立应用/目录消息按白名单忽略，免视频工具不占交互槽位，不能借完全控制权限注入输入或改变桌面拓扑。
     pub fn handle_control_message(
         &self,
         session_id: SessionId,
@@ -324,18 +310,7 @@ impl HostSessionOrchestrator {
             .sessions
             .get_mut(&session_id)
             .ok_or_else(|| AppError::NotFound(format!("未找到会话 {session_id}")))?;
-        let purpose = entry.record.connection_purpose;
-        if !purpose.allows_host_control(message) {
-            return Err(AppError::PermissionDenied(
-                "该连接用途不允许此控制消息".into(),
-            ));
-        }
-        if purpose == crate::ports::transport::ConnectionPurpose::StandaloneApp {
-            if let ControlMessage::UpdateProfile(profile) = message {
-                let host_caps = state.config.capabilities.clone();
-                let displays = state.config.displays.clone();
-                apply_media_profile_update(entry, profile, &host_caps, &displays, true)?;
-            }
+        if !crate::ports::transport::host_control_allowed(message) {
             return Ok(());
         }
         if !entry.record.is_desktop_video_session()
@@ -387,7 +362,7 @@ impl HostSessionOrchestrator {
                 Ok(())
             }
             ControlMessage::UpdateProfile(profile) => {
-                apply_media_profile_update(entry, profile, &host_caps, &displays_snapshot, false)?;
+                apply_media_profile_update(entry, profile, &host_caps, &displays_snapshot)?;
                 Ok(())
             }
             ControlMessage::SetHardwareCodec { enabled } => {
@@ -697,9 +672,6 @@ impl HostSessionOrchestrator {
             ControlMessage::SetDisplayScale { .. } | ControlMessage::SetDisplayDpiScale { .. } => {
                 require_full_control(entry.record.granted_mode, "调整被控端显示器缩放比例")
             }
-            ControlMessage::LaunchRemoteApp { .. } => {
-                require_full_control(entry.record.granted_mode, "启动被控端快速启动应用")
-            }
             ControlMessage::PowerAction(_) => {
                 require_full_control(entry.record.granted_mode, "执行远端电源或安全组合键动作")
             }
@@ -730,8 +702,6 @@ impl HostSessionOrchestrator {
             ControlMessage::DiagProbeRequest { .. }
             | ControlMessage::DiagProbeResponse { .. }
             | ControlMessage::MobileViewportFitAck { .. }
-            | ControlMessage::ListAppsCatalogV2
-            | ControlMessage::AppsCatalogV2 { .. }
             | ControlMessage::WebRtcSignal { .. } => Ok(()),
             _ => Ok(()),
         }

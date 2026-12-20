@@ -327,7 +327,6 @@ async fn fifo_reliable_input_pump_preserves_strict_order() {
         system_control: Arc::new(MockCrossPlatformPowerPort::default()),
         audio_endpoint: None,
         sleep_inhibitor: None,
-        terminal_port: None,
         displays: vec![DisplayInfo {
             id: 0,
             name: "Primary".to_owned(),

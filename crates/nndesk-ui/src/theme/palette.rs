@@ -291,29 +291,3 @@ pub fn contrasting_foreground(
         light_foreground
     }
 }
-
-/// 将终端 24-bit TrueColor 数据字节转换为 GPUI `Hsla`（终端输出本身为数据色，集中于色板模块转换避免视图层出现 `rgb`）。
-pub fn resolve_terminal_rgb(r: u8, g: u8, b: u8) -> Hsla {
-    let hex = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-    rgb(hex).into()
-}
-
-/// 将 xterm-256 色索引解析为当前浅/深主题下的 `Hsla`：
-/// - `0..=15` 取主题语义调校的 ANSI 16 色，兼顾浅色与深色背景可读对比度；
-/// - `16..=231` 按标准 6×6×6 立方体计算；
-/// - `232..=255` 按 24 级线性灰度阶梯计算。
-pub fn resolve_terminal_indexed_color(index: u8, ansi_palette: &[Hsla; 16]) -> Hsla {
-    if index < 16 {
-        return ansi_palette[usize::from(index)];
-    }
-    if index < 232 {
-        let offset = index - 16;
-        let r_idx = offset / 36;
-        let g_idx = (offset % 36) / 6;
-        let b_idx = offset % 6;
-        let level = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
-        return resolve_terminal_rgb(level(r_idx), level(g_idx), level(b_idx));
-    }
-    let gray = 8u8.saturating_add((index - 232).saturating_mul(10));
-    resolve_terminal_rgb(gray, gray, gray)
-}

@@ -19,7 +19,7 @@ use nndesk_application::{
             CaptureOutcome, CapturedFrame, DisplayInfo, InputInjector, PixelFormat, ScreenCapturer,
             VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec,
         },
-        system::{DisplayModeDescriptor, HostPowerControlPort, InstalledAppDescriptor},
+        system::{DisplayModeDescriptor, HostPowerControlPort},
         transport::{PeerTransport, TransportEndpoint},
     },
 };
@@ -170,12 +170,6 @@ impl HostPowerControlPort for PhysicalPanelPowerControl {
         Ok(())
     }
     fn restore_display_settings(&self) -> Result<(), AppError> {
-        Ok(())
-    }
-    fn list_installed_apps(&self) -> Result<Vec<InstalledAppDescriptor>, AppError> {
-        Ok(Vec::new())
-    }
-    fn launch_remote_app(&self, _: &str, _: &str, _: &[String]) -> Result<(), AppError> {
         Ok(())
     }
 }

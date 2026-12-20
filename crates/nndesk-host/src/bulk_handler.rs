@@ -1,6 +1,7 @@
 //! 无头被控端 Plane 3 批量通道处理器：
 //! - 强制执行 `AccessMode::FullControl` 与 `allow_file_transfer` 门控及 Windows 安全文件名校验；
-//! - 分流 `FileBrowser`、`FileTransfer`（双向 64 KiB 流式断点续传 + 延迟增量 BLAKE3）、`PortForward` 与安全 `RemoteTerminal`！
+//! - 分流 `FileBrowser`、`FileTransfer`（双向 64 KiB 流式断点续传 + 延迟增量 BLAKE3）与 `PortForward`；
+//!   `RemoteTerminal` 子通道仅保留 wire 兼容，收到即回不支持（功能已删除）。
 //!
 //! @author kongweiguang
 
@@ -21,7 +22,7 @@ use nndesk_application::{
 };
 use nndesk_domain::AccessMode;
 use nndesk_infrastructure::HostFileAccessGuard;
-use nndesk_protocol::{BulkFrame, FileTransferFrame, PortForwardFrame};
+use nndesk_protocol::{BulkFrame, FileTransferFrame, PortForwardFrame, RemoteTerminalFrame};
 use nndesk_transport::IrohPeerTransport;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -30,9 +31,6 @@ use tracing::warn;
 use crate::{
     file_transfer_io::{dispatch_file_transfer_stream, dispatch_file_transfer_stream_with_shelf},
     fs_browser::{handle_file_browser_stream_with_guard, reject_file_browser_request},
-    terminal_ipc::{
-        RemoteTerminalBackend, handle_remote_terminal_bulk_stream, reject_remote_terminal_stream,
-    },
 };
 
 const MAX_SAFE_FILENAME_LEN: usize = 255;
@@ -52,7 +50,6 @@ pub struct BulkRxDeps {
     pub download_dir: PathBuf,
     pub file_guard: Option<Arc<HostFileAccessGuard>>,
     pub virtual_clip_shelf: Option<Arc<VirtualClipboardShelf>>,
-    pub terminal_backend: RemoteTerminalBackend,
     pub granted_mode: AccessMode,
     pub allow_file_transfer: bool,
     pub cancel: CancellationToken,
@@ -177,7 +174,9 @@ pub(crate) async fn handle_bulk_stream(
             handle_host_port_forward_stream(stream, deps.cancel).await;
         }
         BulkChannelKind::RemoteTerminal => {
-            handle_remote_terminal_bulk_stream(stream, deps.terminal_backend, deps.cancel).await;
+            // 远程终端功能已删除：旧版对端打开该子通道时回不支持并关闭，不挂起。
+            reject_remote_terminal_stream(&*stream, "被控端已不支持远程终端").await;
+            let _ = stream.close().await;
         }
     }
 }
@@ -250,5 +249,29 @@ async fn reject_unauthorized_bulk_stream(
         BulkChannelKind::RemoteTerminal => {
             reject_remote_terminal_stream(stream, reason).await;
         }
+    }
+}
+
+/// 读取旧版远程终端首帧并回发 `RemoteTerminalFrame::Exit` 不支持帧（wire 兼容）。
+async fn reject_remote_terminal_stream(stream: &dyn BulkStream, reason: &str) {
+    if let Ok(Ok(Some(BulkFrame::RemoteTerminal(first)))) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), stream.recv_frame()).await
+    {
+        let sid = match first {
+            RemoteTerminalFrame::Open { session_id, .. }
+            | RemoteTerminalFrame::Attach { session_id, .. }
+            | RemoteTerminalFrame::Stdin { session_id, .. }
+            | RemoteTerminalFrame::Resize { session_id, .. }
+            | RemoteTerminalFrame::Rename { session_id, .. }
+            | RemoteTerminalFrame::Kill { session_id } => session_id,
+            _ => "list".to_owned(),
+        };
+        let _ = stream
+            .send_frame(&BulkFrame::RemoteTerminal(RemoteTerminalFrame::Exit {
+                session_id: sid,
+                exit_code: -1,
+                reason: Some(reason.to_owned()),
+            }))
+            .await;
     }
 }

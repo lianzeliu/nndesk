@@ -41,20 +41,12 @@ pub(crate) fn render_tools_tab(
         .into_any_element()
 }
 
-/// 渲染 2×2 常用工具快捷磁贴网格（文件传输 / 远程终端 / 端口映射 / 截取画面）。
+/// 渲染常用工具快捷磁贴网格（文件传输 / 端口映射 / 截取画面）。
 fn render_quick_tools_grid(
     view: &RemoteSessionView,
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
-    let term_cap = view.feature_capability(SessionFeature::RemoteTerminal);
-    let term_reason = term_cap
-        .disabled_reason
-        .clone()
-        .unwrap_or_else(|| "被控端暂不支持远程终端".to_owned());
-    let term_tip = SharedString::from(term_reason.clone());
-    let term_sc = format_local_shortcut(LocalShortcutAction::OpenRemoteTerminal);
-
     apple_group_card(theme)
         .child(apple_section_header(theme, "常用工具", None))
         .child(
@@ -86,25 +78,6 @@ fn render_quick_tools_grid(
                             }
                         },
                     ),
-                ))
-                .child(apple_tool_tile(
-                    AppleToolTileSpec {
-                        id: "cc-tool-terminal",
-                        icon: IconName::SquareTerminal,
-                        label: "远程终端",
-                        shortcut: Some(term_sc),
-                        active: false,
-                        disabled: !term_cap.enabled,
-                        disabled_tip: Some(term_tip),
-                    },
-                    theme,
-                    cx.listener(move |view, _, window, cx| {
-                        if term_cap.enabled {
-                            view.open_remote_terminal_window(Some(window), cx);
-                        } else {
-                            view.show_banner_with_tone(BannerTone::Info, term_reason.clone(), cx);
-                        }
-                    }),
                 )),
         )
         .child(

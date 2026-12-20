@@ -1,5 +1,4 @@
-//! 设置页「关于」分页视图：产品身份信息卡（品牌图标、版本标签、一键复制版本信息、开源协议与安全校验）
-//! 与独立的应用内签名自更新卡片（`settings_update::render_update_card`）。
+//! 设置页「关于」分页视图：产品身份信息卡（品牌图标、版本标签、一键复制版本信息、开源协议与安全校验）。
 //!
 //! 严格遵循 `gpui-kit-design-guides` 与 `design.md`：只读信息克制排布，零硬编码色值，所有操作均经 `UiAppBridge`。
 //!
@@ -19,7 +18,7 @@ use gpui_kit::{
 use nndesk_domain::DeviceOs;
 
 use crate::{
-    console::{MainConsoleView, NoticeKind, settings_update},
+    console::{MainConsoleView, NoticeKind},
     session::input_bridge::current_local_os,
     theme::{
         ThemeTokens,
@@ -27,13 +26,13 @@ use crate::{
     },
 };
 
-/// 渲染「关于」分页：上方展示产品品牌与可核验元信息卡片，下方展示应用内签名自更新卡片。
+/// 渲染「关于」分页：展示产品品牌与可核验元信息卡片。
 pub(crate) fn render_about_tab(
-    view: &MainConsoleView,
+    _view: &MainConsoleView,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let version_tag = settings_update::format_version_tag(&view.update_status.current_version);
+    let version_tag = format!("v{}", env!("CARGO_PKG_VERSION"));
     let platform_label = match current_local_os() {
         DeviceOs::Windows => "Windows",
         DeviceOs::MacOs => "macOS",
@@ -129,7 +128,6 @@ pub(crate) fn render_about_tab(
         .flex_col()
         .gap(px(14.0))
         .child(about_card)
-        .child(settings_update::render_update_card(view, theme, cx))
         .into_any_element()
 }
 

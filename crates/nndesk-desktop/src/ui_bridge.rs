@@ -1,12 +1,12 @@
 //! 主控制台 UI 桥接根实现（`DesktopUiBridge`）：
 //! - **彻底清零 `runtime_handle.block_on(...)`**：GPUI 主线程调用一律 0ms 读内存缓存或投递异步任务 + `WindowCommand` 增量刷新；
 //! - 后台工作线程（`cx.background_executor()`）或无头单测线程采用 Tokio 安全的有界 `sync_channel` 等待；
-//! - 打通免视频流轻量 Plane 0+3 独立文件传输、按 `device_id` 隔离的端口映射与持久化远程终端入口。
+//! - 打通免视频流轻量 Plane 0+3 独立文件传输与按 `device_id` 隔离的端口映射入口。
 //!
 //! @author kongweiguang
 
-#[path = "ui_bridge_account_apps.rs"]
-mod account_apps;
+#[path = "ui_bridge_account.rs"]
+mod account;
 #[path = "ui_bridge_devices.rs"]
 mod devices;
 #[path = "ui_bridge_drivers.rs"]
@@ -33,18 +33,15 @@ pub use drivers::{
     sync_host_capabilities_from_driver_report, validate_external_driver_url,
 };
 use nndesk_application::{
-    InstalledAppDescriptor, RemotePowerAction,
+    RemotePowerAction,
     ports::{storage::AppSettings, system::PlatformPermissionState},
 };
-use nndesk_domain::{
-    Device, DeviceId, LinkDiagReport, PeerNetEnvSnapshot, QuickAppLaunchMode, QuickLaunchApp,
-    QuickLaunchPreset, SessionId, TransferId,
-};
+use nndesk_domain::{Device, DeviceId, LinkDiagReport, PeerNetEnvSnapshot, SessionId, TransferId};
 use nndesk_ui::{
     AccountSessionSnapshot, ConsoleLinkDiagOutcome, FsDirectoryListing, HostServiceStatusSnapshot,
     IncomingControllerSession, LocalNetProbeSnapshot, LocalNodeStatus, PeripheralDriverSnapshot,
     PortForwardRuleView, ServerProbeResult, SessionLaunchRequest, TransferProgressItem,
-    UiAppBridge, UiExtraPreferences, UpdateStatusSnapshot,
+    UiAppBridge, UiExtraPreferences,
 };
 pub use ports::build_service_config_patch_for_ui_preferences;
 pub(crate) use service::{await_off_gui, is_isolated_runtime, schedule_self_relaunch_and_quit};
@@ -214,24 +211,12 @@ impl UiAppBridge for DesktopUiBridge {
         self.remove_device_impl(device_id)
     }
 
-    fn upsert_preset(
-        &self,
-        device_id: DeviceId,
-        preset: QuickLaunchPreset,
-    ) -> Result<Device, String> {
-        self.upsert_preset_impl(device_id, preset)
-    }
-
     fn send_power_action(
         &self,
         device_id: DeviceId,
         action: RemotePowerAction,
     ) -> Result<(), String> {
         self.send_power_action_impl(device_id, action)
-    }
-
-    fn open_terminal(&self, device_id: DeviceId) -> Result<(), String> {
-        self.open_terminal_impl(device_id)
     }
 
     fn open_port_forward(&self, device_id: DeviceId) -> Result<(), String> {
@@ -432,88 +417,6 @@ impl UiAppBridge for DesktopUiBridge {
             .map_err(|err| err.to_string())
     }
 
-    /// 直接转交完整目录，避免旧描述符丢失检索字段。
-    fn list_remote_apps_v2(
-        &self,
-        device_id: DeviceId,
-    ) -> Result<Vec<nndesk_application::ports::system::RemoteAppCatalogEntry>, String> {
-        DesktopUiBridge::list_remote_apps_v2(self, device_id)
-    }
-
-    /// 独立模式使用专用目录，保持与宿主可附着目标一致。
-    fn list_remote_standalone_apps(
-        &self,
-        device_id: DeviceId,
-    ) -> Result<Vec<nndesk_application::ports::system::RemoteAppCatalogEntry>, String> {
-        DesktopUiBridge::list_remote_standalone_apps(self, device_id)
-    }
-
-    /// 图标与目录独立，图标失败不阻塞勾选。
-    fn fetch_remote_app_icons(
-        &self,
-        device_id: DeviceId,
-        paths: Vec<String>,
-    ) -> Result<std::collections::HashMap<String, Vec<u8>>, String> {
-        DesktopUiBridge::fetch_remote_app_icons(self, device_id, paths)
-    }
-
-    /// 委托单笔事务，失败时选择器仍持有原始选择。
-    fn batch_add_quick_apps(
-        &self,
-        device_id: DeviceId,
-        mode: QuickAppLaunchMode,
-        apps: Vec<QuickLaunchApp>,
-    ) -> Result<Device, String> {
-        DesktopUiBridge::batch_add_quick_apps(self, device_id, mode, apps)
-    }
-
-    /// 仅改动目标模式，禁止回写整份设备快照。
-    fn reorder_quick_apps(
-        &self,
-        device_id: DeviceId,
-        mode: QuickAppLaunchMode,
-        ordered_ids: Vec<Uuid>,
-    ) -> Result<Device, String> {
-        DesktopUiBridge::reorder_quick_apps(self, device_id, mode, ordered_ids)
-    }
-
-    /// 以持久化成功作为页签切换的确认。
-    fn set_device_last_app_tab(
-        &self,
-        device_id: DeviceId,
-        mode: QuickAppLaunchMode,
-    ) -> Result<(), String> {
-        DesktopUiBridge::set_device_last_app_tab(self, device_id, mode)
-    }
-
-    /// 独立会话拥有独立入口，不隐式复用桌面启动。
-    fn launch_standalone_app(
-        &self,
-        device_id: DeviceId,
-        app: QuickLaunchApp,
-    ) -> Result<(), String> {
-        DesktopUiBridge::launch_standalone_app(self, device_id, app)
-    }
-
-    fn upsert_quick_app(&self, device_id: DeviceId, app: QuickLaunchApp) -> Result<Device, String> {
-        self.upsert_quick_app_impl(device_id, app)
-    }
-
-    fn remove_quick_app(&self, device_id: DeviceId, app_id: Uuid) -> Result<Device, String> {
-        self.remove_quick_app_impl(device_id, app_id)
-    }
-
-    fn list_remote_installed_apps(
-        &self,
-        device_id: DeviceId,
-    ) -> Result<Vec<InstalledAppDescriptor>, String> {
-        self.list_remote_installed_apps_impl(device_id)
-    }
-
-    fn launch_quick_app(&self, device_id: DeviceId, app: QuickLaunchApp) -> Result<(), String> {
-        self.launch_quick_app_impl(device_id, app)
-    }
-
     fn open_file_transfer_window(&self, device_id: DeviceId) -> Result<(), String> {
         self.open_file_transfer_window_impl(device_id)
     }
@@ -584,24 +487,6 @@ impl UiAppBridge for DesktopUiBridge {
     }
     fn clear_finished_transfers(&self) -> Result<(), String> {
         self.runtime.transfer_manager.clear_finished()
-    }
-    fn update_status(&self) -> UpdateStatusSnapshot {
-        self.runtime.update_manager.status_snapshot()
-    }
-    fn check_for_updates(&self) -> Result<(), String> {
-        self.runtime.update_manager.check_for_updates()
-    }
-    fn download_update(&self) -> Result<(), String> {
-        self.runtime.update_manager.download_update()
-    }
-    fn cancel_update_download(&self) -> Result<(), String> {
-        self.runtime.update_manager.cancel_download()
-    }
-    fn install_update_and_restart(&self) -> Result<(), String> {
-        self.runtime.update_manager.install_and_restart()
-    }
-    fn open_releases_page(&self) -> Result<(), String> {
-        self.runtime.update_manager.open_releases_page()
     }
     fn peripheral_driver_snapshot(&self) -> PeripheralDriverSnapshot {
         self.peripheral_driver_snapshot_impl()

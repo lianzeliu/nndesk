@@ -194,7 +194,6 @@ async fn blocking_viewer_clipboard_does_not_stall_plane0_and_inputs_deliver_end_
         system_control: Arc::new(SystemControlAdapter::with_backend(Arc::new(recorder))),
         audio_endpoint: None,
         sleep_inhibitor: None,
-        terminal_port: None,
         displays: vec![DisplayInfo {
             id: 0,
             name: "Regression Display".to_owned(),

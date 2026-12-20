@@ -16,7 +16,7 @@ use iroh::{
     tls::CaTlsConfig,
 };
 use nndesk_application::AppError;
-use nndesk_protocol::{APP_PROTOCOL_ALPN, PROTOCOL_ALPN};
+use nndesk_protocol::PROTOCOL_ALPN;
 use tracing::warn;
 
 pub use crate::relay_policy_utils::{
@@ -284,11 +284,7 @@ fn build_endpoint_builder(
         .transport_config(build_quic_transport_config());
 
     if config.accept_incoming {
-        let mut alpns = vec![PROTOCOL_ALPN.to_vec()];
-        if config.accept_standalone_app {
-            alpns.push(APP_PROTOCOL_ALPN.to_vec());
-        }
-        builder = builder.alpns(alpns);
+        builder = builder.alpns(vec![PROTOCOL_ALPN.to_vec()]);
     }
 
     if config.bind_loopback_only

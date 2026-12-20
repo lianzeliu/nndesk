@@ -1,11 +1,9 @@
-//! Plane 3 低优先级批量流协议：文件分块续传与 BLAKE3 校验、端口映射隧道与最多 5 个命名持久化终端会话帧。
+//! Plane 3 低优先级批量流协议：文件分块续传与 BLAKE3 校验、端口映射隧道。
+//! `RemoteTerminal` 子通道与帧仅保留 wire 兼容（旧版对端），本端不再提供远程终端功能，收到即回不支持。
 //!
 //! @author kongweiguang
 
-use nndesk_domain::{
-    MAX_PERSISTENT_TERMINAL_SESSIONS, PortProtocol, TerminalSessionInfo, TransferId,
-    validate_terminal_dimensions,
-};
+use nndesk_domain::{PortProtocol, TransferId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -161,6 +159,49 @@ pub enum PortForwardFrame {
     },
 }
 
+/// 旧版远程终端会话上限（仅 wire 校验保留，功能已删除）。
+pub const MAX_PERSISTENT_TERMINAL_SESSIONS: usize = 5;
+const MIN_TERMINAL_COLS: u16 = 2;
+const MIN_TERMINAL_ROWS: u16 = 1;
+const MAX_TERMINAL_COLS: u16 = 1_000;
+const MAX_TERMINAL_ROWS: u16 = 500;
+
+/// 旧版命名持久化远程终端会话摘要（仅 wire 兼容保留，功能已删除）。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TerminalSessionInfo {
+    pub session_id: String,
+    pub name: String,
+    pub shell: String,
+    pub rows: u16,
+    pub cols: u16,
+    pub created_at_unix_secs: i64,
+    pub alive: bool,
+}
+
+impl TerminalSessionInfo {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        if self.session_id.trim().is_empty() || self.name.trim().is_empty() {
+            return Err(ProtocolError::InvalidPayload {
+                reason: "终端会话标识与名称均不能为空".to_owned(),
+            });
+        }
+        validate_terminal_dimensions(self.rows, self.cols)
+    }
+}
+
+fn validate_terminal_dimensions(rows: u16, cols: u16) -> Result<(), ProtocolError> {
+    if !(MIN_TERMINAL_ROWS..=MAX_TERMINAL_ROWS).contains(&rows)
+        || !(MIN_TERMINAL_COLS..=MAX_TERMINAL_COLS).contains(&cols)
+    {
+        return Err(ProtocolError::InvalidPayload {
+            reason: format!(
+                "终端行列数超出合法区间 rows {MIN_TERMINAL_ROWS}..={MAX_TERMINAL_ROWS} cols {MIN_TERMINAL_COLS}..={MAX_TERMINAL_COLS}"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// v3 命名持久化远端终端交互帧（支持最多 5 个命名持久 PTY 会话、历史回放与热附着）。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum RemoteTerminalFrame {
@@ -229,10 +270,7 @@ impl RemoteTerminalFrame {
                     });
                 }
                 for item in sessions {
-                    item.validate()
-                        .map_err(|err| ProtocolError::InvalidPayload {
-                            reason: err.to_string(),
-                        })?;
+                    item.validate()?;
                 }
             }
             Self::Open {
@@ -247,11 +285,7 @@ impl RemoteTerminalFrame {
                         reason: "终端 Open 会话 ID 与名称均不能为空".to_owned(),
                     });
                 }
-                validate_terminal_dimensions(*rows, *cols).map_err(|err| {
-                    ProtocolError::InvalidPayload {
-                        reason: err.to_string(),
-                    }
-                })?;
+                validate_terminal_dimensions(*rows, *cols)?;
             }
             Self::Attach {
                 session_id,
@@ -268,11 +302,7 @@ impl RemoteTerminalFrame {
                         reason: "终端会话 ID 不能为空".to_owned(),
                     });
                 }
-                validate_terminal_dimensions(*rows, *cols).map_err(|err| {
-                    ProtocolError::InvalidPayload {
-                        reason: err.to_string(),
-                    }
-                })?;
+                validate_terminal_dimensions(*rows, *cols)?;
             }
             Self::Rename {
                 session_id,

@@ -25,7 +25,7 @@ use nndesk_application::{
             CaptureOutcome, CapturedFrame, DisplayInfo, InputInjector, PixelFormat, ScreenCapturer,
             VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec,
         },
-        system::{DisplayModeDescriptor, HostPowerControlPort, InstalledAppDescriptor},
+        system::{DisplayModeDescriptor, HostPowerControlPort},
         transport::{PeerTransport, TransportEndpoint},
     },
 };
@@ -243,7 +243,7 @@ impl HostPowerControlPort for SlowMockPowerControl {
             supports_voice_intercom: false,
             supports_display_mode_switch: true,
             supports_display_scale_switch: true,
-            supports_quick_launch: true,
+            supports_quick_launch: false,
             supports_remote_terminal: false,
             missing_permissions: Vec::new(),
         }
@@ -345,27 +345,6 @@ impl HostPowerControlPort for SlowMockPowerControl {
         self.log("restore_display_settings");
         self.display_restore_called.store(true, Ordering::SeqCst);
         self.display_restore_count.fetch_add(1, Ordering::SeqCst);
-        Ok(())
-    }
-
-    fn list_installed_apps(&self) -> Result<Vec<InstalledAppDescriptor>, AppError> {
-        Ok(vec![InstalledAppDescriptor {
-            name: "Notepad".to_owned(),
-            executable_path: "C:\\Windows\\notepad.exe".to_owned(),
-            icon_key: None,
-        }])
-    }
-
-    fn launch_remote_app(
-        &self,
-        name: &str,
-        executable_path: &str,
-        args: &[String],
-    ) -> Result<(), AppError> {
-        self.log(format!(
-            "launch:{name}:{executable_path}:{}",
-            args.join(",")
-        ));
         Ok(())
     }
 }

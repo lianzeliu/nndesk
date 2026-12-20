@@ -1,14 +1,10 @@
-//! Windows Session 0 交互式 Worker 与持久化 `--terminal-helper` 双轨进程监管器：
+//! Windows Session 0 交互式 Worker 进程监管器：
 //! - 监控控制台会话切换、UAC/锁屏安全桌面（`DesktopKind::SecureWinlogon`）与崩溃看门狗；
-//! - Worker 异常退出或会话切换时自动执行**虚拟显示器拓扑还原 + 系统默认麦克风兜底还原**；
-//! - **防 UAC 杀终端 + 严防 `SYSTEM` 提权**：仅当 `TerminalHelperSpawner` 验证真实非 `SYSTEM` 交互用户已登录时，
-//!   独立拉起常驻于该用户会话的 `--terminal-helper`；弹 UAC/锁屏导致 `--worker` 重建时**绝不杀死 `--terminal-helper`**，
-//!   仅在用户注销（`WTS_SESSION_LOGOFF` / 会话切换）或服务停止时回收！
+//! - Worker 异常退出或会话切换时自动执行**虚拟显示器拓扑还原 + 系统默认麦克风兜底还原**。
 //!
 //! @author kongweiguang
 
 use std::{
-    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -25,11 +21,6 @@ use nndesk_infrastructure::{
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
-
-use crate::terminal_security::{
-    TerminalHelperSpawner, TerminalPipeManifest, build_terminal_pipe_name, generate_pipe_nonce_hex,
-    is_non_system_interactive_user_sid,
-};
 
 /// Session 0 监管器调优参数。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,8 +53,6 @@ pub struct SupervisorMetricsSnapshot {
     pub secure_desktop_transitions: u64,
     pub virtual_display_restores: u64,
     pub audio_endpoint_restores: u64,
-    pub terminal_helper_spawns: u64,
-    pub terminal_helper_reaps: u64,
 }
 
 #[derive(Default)]
@@ -74,8 +63,6 @@ struct SupervisorMetrics {
     secure_desktop_transitions: AtomicU64,
     virtual_display_restores: AtomicU64,
     audio_endpoint_restores: AtomicU64,
-    terminal_helper_spawns: AtomicU64,
-    terminal_helper_reaps: AtomicU64,
 }
 
 impl SupervisorMetrics {
@@ -87,31 +74,22 @@ impl SupervisorMetrics {
             secure_desktop_transitions: self.secure_desktop_transitions.load(Ordering::Relaxed),
             virtual_display_restores: self.virtual_display_restores.load(Ordering::Relaxed),
             audio_endpoint_restores: self.audio_endpoint_restores.load(Ordering::Relaxed),
-            terminal_helper_spawns: self.terminal_helper_spawns.load(Ordering::Relaxed),
-            terminal_helper_reaps: self.terminal_helper_reaps.load(Ordering::Relaxed),
         }
     }
 }
 
-struct ManagedTerminalHelper {
-    session_id: u32,
-    user_sid: String,
-    process: Box<dyn ManagedWorkerProcess>,
-}
-
-/// Session 0 守护监管器，跨用户会话托管交互式 `--worker`、持久化 `--terminal-helper` 与虚拟屏/默认麦看门狗回滚。
+/// Session 0 守护监管器，跨用户会话托管交互式 `--worker` 与虚拟屏/默认麦看门狗回滚。
 pub struct Session0Supervisor {
     backend: Arc<dyn SessionSupervisorBackend>,
     virtual_display: Arc<dyn VirtualDisplayPort>,
     audio_endpoint: Option<Arc<dyn AudioEndpointPort>>,
-    terminal_helper: Option<(Arc<dyn TerminalHelperSpawner>, PathBuf)>,
     config: SupervisorConfig,
     wake_notify: Arc<Notify>,
     metrics: Arc<SupervisorMetrics>,
 }
 
 impl Session0Supervisor {
-    /// 构造 Session 0 监管器（保持向后兼容签名，可通过链式方法挂载默认麦还原与持久化终端守护）。
+    /// 构造 Session 0 监管器（可通过链式方法挂载默认麦还原）。
     pub fn new(
         backend: Arc<dyn SessionSupervisorBackend>,
         virtual_display: Arc<dyn VirtualDisplayPort>,
@@ -121,7 +99,6 @@ impl Session0Supervisor {
             backend,
             virtual_display,
             audio_endpoint: None,
-            terminal_helper: None,
             config,
             wake_notify: Arc::new(Notify::new()),
             metrics: Arc::new(SupervisorMetrics::default()),
@@ -131,16 +108,6 @@ impl Session0Supervisor {
     /// 挂载系统默认麦克风端点还原端口（Worker 异常退出或停机时自动兜底还原用户原物理默认麦）。
     pub fn with_audio_endpoint(mut self, audio_endpoint: Arc<dyn AudioEndpointPort>) -> Self {
         self.audio_endpoint = Some(audio_endpoint);
-        self
-    }
-
-    /// 挂载真实登录用户会话 `--terminal-helper` 守护派生器与共享配置目录。
-    pub fn with_terminal_helper(
-        mut self,
-        spawner: Arc<dyn TerminalHelperSpawner>,
-        config_root: PathBuf,
-    ) -> Self {
-        self.terminal_helper = Some((spawner, config_root));
         self
     }
 
@@ -157,7 +124,6 @@ impl Session0Supervisor {
     /// 运行监管主循环直到 `cancel` 触发；退出前严格在 `ShutdownDeadline` 内终止子进程并还原虚拟屏与默认麦克风。
     pub async fn run(&self, cancel: CancellationToken) -> Result<(), AppError> {
         let mut active_worker: Option<Box<dyn ManagedWorkerProcess>> = None;
-        let mut active_helper: Option<ManagedTerminalHelper> = None;
         let mut last_snapshot: Option<SessionSnapshot> = None;
         let mut current_backoff = self.config.initial_restart_backoff;
 
@@ -172,7 +138,6 @@ impl Session0Supervisor {
                     &snapshot,
                     &mut last_snapshot,
                     &mut active_worker,
-                    &mut active_helper,
                     &mut current_backoff,
                 )
                 .await;
@@ -195,7 +160,6 @@ impl Session0Supervisor {
                 warn!(pid = worker.pid(), "停止交互式 Worker 进程失败：{err}");
             }
         }
-        self.reap_terminal_helper(&mut active_helper, "服务停止");
         self.restore_host_safety_guards("服务停止");
         Ok(())
     }
@@ -205,7 +169,6 @@ impl Session0Supervisor {
         snapshot: &SessionSnapshot,
         last_snapshot: &mut Option<SessionSnapshot>,
         active_worker: &mut Option<Box<dyn ManagedWorkerProcess>>,
-        active_helper: &mut Option<ManagedTerminalHelper>,
         current_backoff: &mut Duration,
     ) -> Duration {
         let prev_secure = last_snapshot
@@ -220,7 +183,7 @@ impl Session0Supervisor {
                 session_id = ?snapshot.active_console_session_id,
                 desktop = ?snapshot.desktop,
                 locked = snapshot.session_locked,
-                "检测到 Windows 安全桌面（UAC/锁屏）状态变化（保持持久化 --terminal-helper 常驻不中断）"
+                "检测到 Windows 安全桌面（UAC/锁屏）状态变化"
             );
         }
 
@@ -230,16 +193,12 @@ impl Session0Supervisor {
         *last_snapshot = Some(snapshot.clone());
 
         let Some(target_session_id) = snapshot.active_console_session_id else {
-            self.reap_terminal_helper(active_helper, "控制台会话全部断开");
             if let Some(mut worker) = active_worker.take() {
                 let _ = worker.terminate(self.config.worker_stop_timeout);
                 self.restore_host_safety_guards("控制台会话断开");
             }
             return self.config.poll_interval;
         };
-
-        // 对账持久化 `--terminal-helper`：仅在会话注销/切换用户时回收，UAC/锁屏期间绝不杀死！
-        self.reconcile_terminal_helper(target_session_id, active_helper);
 
         if let Some(worker) = active_worker.as_ref()
             && worker.session_id() != target_session_id
@@ -300,102 +259,6 @@ impl Session0Supervisor {
                 wait
             }
         }
-    }
-
-    fn reconcile_terminal_helper(
-        &self,
-        target_session_id: u32,
-        active_helper: &mut Option<ManagedTerminalHelper>,
-    ) {
-        let Some((spawner, config_root)) = &self.terminal_helper else {
-            return;
-        };
-
-        let logged_in_sid = spawner
-            .query_logged_in_user_sid(target_session_id)
-            .filter(|sid| is_non_system_interactive_user_sid(sid));
-
-        let Some(user_sid) = logged_in_sid else {
-            // 当前控制台会话无已登录交互用户（例如开机锁屏或用户刚执行 WTS_SESSION_LOGOFF）：立即回收终端守护并清除管道清单！
-            TerminalPipeManifest::remove_for_session(config_root, target_session_id);
-            self.reap_terminal_helper(active_helper, "用户已注销或处于无登录用户锁屏态");
-            return;
-        };
-
-        if let Some(existing) = active_helper.as_ref() {
-            if existing.session_id == target_session_id
-                && existing.user_sid.eq_ignore_ascii_case(&user_sid)
-                && existing.process.is_alive()
-            {
-                // UAC 弹窗或锁屏未注销期间直接保留现有 `--terminal-helper` 常驻！
-                return;
-            }
-            self.reap_terminal_helper(active_helper, "会话切换或旧终端守护已退出");
-        }
-
-        let Ok(nonce) = generate_pipe_nonce_hex() else {
-            return;
-        };
-        let Ok(pipe_name) = build_terminal_pipe_name(target_session_id, &nonce) else {
-            return;
-        };
-        let manifest = TerminalPipeManifest {
-            session_id: target_session_id,
-            user_sid: user_sid.clone(),
-            pipe_name: pipe_name.clone(),
-        };
-        if let Err(err) = manifest.write_atomic(config_root) {
-            warn!("写入持久化终端管道清单失败：{err}");
-            return;
-        }
-
-        match spawner.spawn_terminal_helper(target_session_id, &user_sid, &pipe_name) {
-            Ok(proc_handle) => {
-                self.metrics
-                    .terminal_helper_spawns
-                    .fetch_add(1, Ordering::Relaxed);
-                info!(
-                    pid = proc_handle.pid(),
-                    session_id = target_session_id,
-                    "已在真实登录用户会话启动持久化 --terminal-helper 守护进程"
-                );
-                *active_helper = Some(ManagedTerminalHelper {
-                    session_id: target_session_id,
-                    user_sid,
-                    process: proc_handle,
-                });
-            }
-            Err(err) => {
-                TerminalPipeManifest::remove_for_session(config_root, target_session_id);
-                warn!(
-                    session_id = target_session_id,
-                    "启动 --terminal-helper 被拒绝或失败：{err}"
-                );
-            }
-        }
-    }
-
-    fn reap_terminal_helper(
-        &self,
-        active_helper: &mut Option<ManagedTerminalHelper>,
-        reason: &'static str,
-    ) {
-        let Some(mut helper) = active_helper.take() else {
-            return;
-        };
-        if let Some((_, config_root)) = &self.terminal_helper {
-            TerminalPipeManifest::remove_for_session(config_root, helper.session_id);
-        }
-        let _ = helper.process.terminate(self.config.worker_stop_timeout);
-        self.metrics
-            .terminal_helper_reaps
-            .fetch_add(1, Ordering::Relaxed);
-        info!(
-            pid = helper.process.pid(),
-            session_id = helper.session_id,
-            reason,
-            "已回收登录用户会话的 --terminal-helper 守护进程"
-        );
     }
 
     /// 幂等还原虚拟显示器物理拓扑与系统默认麦克风端点。

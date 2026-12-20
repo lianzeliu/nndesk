@@ -1,11 +1,9 @@
-//! 被控端 Plane 3 批量通道处理器（远端文件浏览器、双向 64 KiB 流式文件传输、真实 TCP 端口映射与本地持久化 PTY 终端）：
+//! 被控端 Plane 3 批量通道处理器（远端文件浏览器、双向 64 KiB 流式文件传输与真实 TCP 端口映射；
+//! `RemoteTerminal` 子通道仅保留 wire 兼容，收到即回不支持）：
 //! 强制执行 `AccessMode::FullControl` 与协助文件传输开关门控、Windows 安全文件名校验
 //! （阻断盘符相对路径与 ADS 冒号）以及协议级拒绝回执。
 //!
 //! @author kongweiguang
-
-#[path = "host_terminal_stream.rs"]
-pub(crate) mod terminal_stream;
 
 use std::{
     path::{Component, Path, PathBuf},
@@ -16,19 +14,17 @@ use std::{
 };
 
 use nndesk_application::{
-    AppError, BulkChannelKind, FileTransferService, PersistentTerminalPort,
+    AppError, BulkChannelKind, FileTransferService,
     ports::transport::{BulkStream, PeerTransport},
     tools::VirtualClipboardShelf,
 };
 use nndesk_domain::AccessMode;
 use nndesk_infrastructure::HostFileAccessGuard;
-use nndesk_protocol::{BulkFrame, FileTransferFrame, PortForwardFrame};
+use nndesk_protocol::{BulkFrame, FileTransferFrame, PortForwardFrame, RemoteTerminalFrame};
 use nndesk_transport::IrohPeerTransport;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
-
-use terminal_stream::{handle_persistent_terminal_stream, reject_remote_terminal_stream};
 
 use crate::{
     host_file_transfer_io::{
@@ -62,7 +58,6 @@ pub struct BulkRxConfig {
     pub allow_file_transfer: Arc<AtomicBool>,
     pub file_guard: Option<Arc<HostFileAccessGuard>>,
     pub local_clip_shelf: Option<Arc<VirtualClipboardShelf>>,
-    pub terminal_port: Option<Arc<dyn PersistentTerminalPort>>,
     pub granted_mode: AccessMode,
     pub cancel: CancellationToken,
 }
@@ -135,7 +130,6 @@ pub fn spawn_bulk_rx_task(cfg: BulkRxConfig) -> JoinHandle<()> {
                 allow_file_transfer: cfg.allow_file_transfer.load(Ordering::Relaxed),
                 file_guard: cfg.file_guard.clone(),
                 local_clip_shelf: cfg.local_clip_shelf.clone(),
-                terminal_port: cfg.terminal_port.clone(),
                 granted_mode: cfg.granted_mode,
                 cancel: cfg.cancel.child_token(),
             };
@@ -153,7 +147,6 @@ pub(crate) struct BulkStreamTaskCtx {
     pub(crate) allow_file_transfer: bool,
     pub(crate) file_guard: Option<Arc<HostFileAccessGuard>>,
     pub(crate) local_clip_shelf: Option<Arc<VirtualClipboardShelf>>,
-    pub(crate) terminal_port: Option<Arc<dyn PersistentTerminalPort>>,
     pub(crate) granted_mode: AccessMode,
     pub(crate) cancel: CancellationToken,
 }
@@ -214,15 +207,11 @@ pub(crate) async fn handle_bulk_stream(
         BulkChannelKind::PortForward => {
             handle_host_port_forward_stream(stream, ctx.cancel).await;
         }
-        BulkChannelKind::RemoteTerminal => match ctx.terminal_port {
-            Some(port) => {
-                handle_persistent_terminal_stream(stream, port, ctx.cancel).await;
-            }
-            None => {
-                reject_remote_terminal_stream(&*stream, "当前被控端未启用持久化远程终端能力").await;
-                let _ = stream.close().await;
-            }
-        },
+        BulkChannelKind::RemoteTerminal => {
+            // 远程终端功能已删除：旧版对端打开该子通道时回不支持并关闭，不挂起。
+            reject_remote_terminal_stream(&*stream, "被控端已不支持远程终端").await;
+            let _ = stream.close().await;
+        }
     }
 }
 
@@ -270,5 +259,29 @@ async fn reject_unauthorized_bulk_stream(
         BulkChannelKind::RemoteTerminal => {
             reject_remote_terminal_stream(stream, reason).await;
         }
+    }
+}
+
+/// 读取旧版远程终端首帧并回发 `RemoteTerminalFrame::Exit` 不支持帧（wire 兼容）。
+async fn reject_remote_terminal_stream(stream: &dyn BulkStream, reason: &str) {
+    if let Ok(Ok(Some(BulkFrame::RemoteTerminal(first)))) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), stream.recv_frame()).await
+    {
+        let sid = match first {
+            RemoteTerminalFrame::Open { session_id, .. }
+            | RemoteTerminalFrame::Attach { session_id, .. }
+            | RemoteTerminalFrame::Stdin { session_id, .. }
+            | RemoteTerminalFrame::Resize { session_id, .. }
+            | RemoteTerminalFrame::Rename { session_id, .. }
+            | RemoteTerminalFrame::Kill { session_id } => session_id,
+            _ => "list".to_owned(),
+        };
+        let _ = stream
+            .send_frame(&BulkFrame::RemoteTerminal(RemoteTerminalFrame::Exit {
+                session_id: sid,
+                exit_code: -1,
+                reason: Some(reason.to_owned()),
+            }))
+            .await;
     }
 }

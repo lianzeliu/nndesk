@@ -71,7 +71,6 @@ async fn real_iroh_and_codec_e2e_loopback_full_pipeline() {
         ))),
         audio_endpoint: None,
         sleep_inhibitor: None,
-        terminal_port: None,
         displays: vec![DisplayInfo {
             id: 0,
             name: "E2E Display 1".to_owned(),

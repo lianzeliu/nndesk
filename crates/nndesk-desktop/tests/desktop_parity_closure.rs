@@ -352,7 +352,7 @@ impl SleepInhibitPort for FlagSleepInhibitor {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn lightweight_app_scan_isolates_incoming_banner_and_auto_reclaims_idle_transport() {
+async fn lightweight_file_browse_isolates_incoming_banner_and_auto_reclaims_idle_transport() {
     let handle = tokio::runtime::Handle::current();
 
     let viewer_tmp = tempfile::tempdir().expect("viewer tempdir");
@@ -394,7 +394,7 @@ async fn lightweight_app_scan_isolates_incoming_banner_and_auto_reclaims_idle_tr
         .expect("create host orchestrator"),
     );
     host_orch.set_platform_capabilities(HostPlatformCapabilities {
-        supports_quick_launch: true,
+        supports_quick_launch: false,
         ..HostPlatformCapabilities::default()
     });
     let changed_events = Arc::new(AtomicUsize::new(0));
@@ -433,13 +433,13 @@ async fn lightweight_app_scan_isolates_incoming_banner_and_auto_reclaims_idle_tr
     viewer_rt.set_cached_devices(vec![saved_dev]);
 
     let ui_bridge = viewer_rt.ui_bridge();
-    let _apps = tokio::task::spawn_blocking({
+    let _roots = tokio::task::spawn_blocking({
         let b = Arc::clone(&ui_bridge);
-        move || b.list_remote_installed_apps(saved_dev_id)
+        move || b.list_remote_roots(saved_dev_id)
     })
     .await
-    .expect("join app scan")
-    .expect("lightweight app scan succeeds");
+    .expect("join file browse")
+    .expect("lightweight file browse succeeds");
 
     assert!(host_service.incoming_controller_snapshots().is_empty());
     assert_eq!(changed_events.load(Ordering::SeqCst), 0);

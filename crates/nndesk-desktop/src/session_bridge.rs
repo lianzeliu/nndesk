@@ -526,9 +526,6 @@ impl DesktopSessionBridge {
                 };
                 let action = match action {
                     HookLocalAction::LocalShortcut(action) => action,
-                    HookLocalAction::ToggleAppMenu
-                    | HookLocalAction::DetachWindow
-                    | HookLocalAction::ToggleAppFullscreen => return,
                 };
                 let _ = tx.send(WindowCommand::SessionLocalShortcut {
                     session_id: hook_session_id,

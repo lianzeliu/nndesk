@@ -8,8 +8,7 @@ use nndesk_host::{
     host_file_security::build_headless_file_access_guard,
     host_net_diag::{
         HOST_EXT_FEATURE_BITS, build_host_peer_capabilities_ext,
-        default_platform_capture_backend_label, interactive_app_desktop,
-        peer_supports_live_preview, read_local_net_env_fast,
+        default_platform_capture_backend_label, read_local_net_env_fast,
     },
 };
 use nndesk_infrastructure::FileAccessOperation;
@@ -19,7 +18,7 @@ use nndesk_protocol::{
     FEAT_STANDALONE_LIVE_PREVIEW, FEAT_WEBRTC_SIGNAL, FileBrowserFrame, PeerCapabilitiesExtInfo,
 };
 
-/// 仅 Windows 交互桌面可宣告独立应用与目录能力，其余位必须完整，切换编码器也不能改变协议能力。
+/// 退役的独立应用与目录能力永不宣告，其余位必须完整，切换编码器也不能改变协议能力。
 #[test]
 fn headless_host_capabilities_ext_and_fast_net_env_are_consistent() {
     let backend = default_platform_capture_backend_label();
@@ -27,30 +26,22 @@ fn headless_host_capabilities_ext_and_fast_net_env_are_consistent() {
 
     let hw_msg = build_host_peer_capabilities_ext(true, backend);
     let hw_info = PeerCapabilitiesExtInfo::from_message(&hw_msg).expect("PeerCapabilitiesExt");
-    let interactive = cfg!(windows) && interactive_app_desktop();
-    assert_eq!(hw_info.supports(FEAT_STANDALONE_APP), interactive);
-    assert_eq!(hw_info.supports(FEAT_STANDALONE_APP_CATALOG), interactive);
-    assert_eq!(hw_info.supports(FEAT_STANDALONE_LIVE_PREVIEW), interactive);
-    assert_eq!(hw_info.supports(FEAT_STANDALONE_INPUT_EPOCH), interactive);
-    assert_eq!(
-        hw_info.feature_bits
-            | FEAT_STANDALONE_APP
-            | FEAT_STANDALONE_APP_CATALOG
-            | FEAT_STANDALONE_LIVE_PREVIEW
-            | FEAT_STANDALONE_INPUT_EPOCH,
-        HOST_EXT_FEATURE_BITS
-    );
-    assert!(hw_info.supports(nndesk_protocol::FEAT_APP_ICONS));
+    assert!(!hw_info.supports(FEAT_STANDALONE_APP));
+    assert!(!hw_info.supports(FEAT_STANDALONE_APP_CATALOG));
+    assert!(!hw_info.supports(FEAT_STANDALONE_LIVE_PREVIEW));
+    assert!(!hw_info.supports(FEAT_STANDALONE_INPUT_EPOCH));
+    assert_eq!(hw_info.feature_bits, HOST_EXT_FEATURE_BITS);
+    assert!(!hw_info.supports(nndesk_protocol::FEAT_APP_ICONS));
     assert!(hw_info.hw_encode);
     assert_eq!(hw_info.capture_backend, backend);
     for bit in [
         FEAT_DIAG_PROBE,
         FEAT_REMOTE_FILE_OFFER,
         FEAT_MOBILE_VIEWPORT_FIT,
-        FEAT_APPS_CATALOG_V2,
     ] {
         assert!(hw_info.supports(bit));
     }
+    assert!(!hw_info.supports(FEAT_APPS_CATALOG_V2));
 
     assert!(!hw_info.supports(FEAT_WEBRTC_SIGNAL));
     let sw_msg = build_host_peer_capabilities_ext(false, backend);
@@ -60,24 +51,6 @@ fn headless_host_capabilities_ext_and_fast_net_env_are_consistent() {
 
     let env = read_local_net_env_fast();
     assert!(env.missing_permissions.is_empty());
-}
-
-/// 只有握手期确实宣告实时预览位的主控端才免于旧版降级重建，旧端或缺失能力按旧版处理。
-#[test]
-fn handshake_capabilities_select_legacy_recovery_without_misclassifying_new_viewers() {
-    let live = PeerCapabilitiesExtInfo {
-        feature_bits: FEAT_STANDALONE_APP | FEAT_STANDALONE_LIVE_PREVIEW,
-        hw_encode: true,
-        capture_backend: "DXGI".into(),
-    };
-    let legacy = PeerCapabilitiesExtInfo {
-        feature_bits: FEAT_STANDALONE_APP,
-        hw_encode: true,
-        capture_backend: "DXGI".into(),
-    };
-    assert!(peer_supports_live_preview(Some(&live)));
-    assert!(!peer_supports_live_preview(Some(&legacy)));
-    assert!(!peer_supports_live_preview(None));
 }
 
 #[test]
@@ -136,14 +109,4 @@ fn headless_file_access_guard_protects_config_secrets_and_filters_fs_browser_lis
         }
         other => panic!("expected DirListing, got {other:?}"),
     }
-}
-/// 模拟锁屏仍可宣告协议，但实时权限检查必须拒绝握手。
-#[test]
-fn supported_protocol_does_not_authorize_locked_desktop() {
-    use nndesk_host::host_net_diag::standalone_app_authorized_with;
-    assert!(!standalone_app_authorized_with(true, || false));
-    assert!(standalone_app_authorized_with(true, || true));
-    assert!(!standalone_app_authorized_with(false, || panic!(
-        "无协议能力时不能检查桌面"
-    )));
 }

@@ -5,17 +5,15 @@
 use chrono::{DateTime, Utc};
 use nndesk_application::AppError;
 use nndesk_domain::{
-    AccessMode, Device, DeviceDiscoverySource, DeviceId, DeviceOs, DeviceStatus, EndpointIdentity,
-    MacAddress, QuickAppLaunchMode, QuickLaunchApp, QuickLaunchPreset, StreamProfile,
-    WakeOnLanConfig,
-    device::{MAX_QUICK_LAUNCH_APPS, MAX_QUICK_LAUNCH_PRESETS},
+    Device, DeviceDiscoverySource, DeviceId, DeviceOs, DeviceStatus, EndpointIdentity, MacAddress,
+    StreamProfile, WakeOnLanConfig,
 };
 use rusqlite::{Connection, ErrorCode, params};
 use uuid::Uuid;
 
 use crate::error::InfraError;
 
-/// 原始设备表行结构，便于与关联的 `quick_launch_presets` 两段无 N+1 拼装。
+/// 原始设备表行结构（旧库的预设/快捷应用子表与 `last_app_tab` 列保留不读，兼容降级打开）。
 pub(crate) struct RawDeviceRow {
     pub id: String,
     pub name: String,
@@ -33,44 +31,17 @@ pub(crate) struct RawDeviceRow {
     pub wol_port: Option<i64>,
     pub default_profile_json: String,
     pub notes: Option<String>,
-    pub last_app_tab: String,
     pub custom_alias: Option<String>,
 }
 
-/// 持久化前再次校验设备名称、WoL、默认画质与每个预设，防止绕过领域构造函数写入脏数据。
+/// 持久化前再次校验设备名称、WoL 与默认画质，防止绕过领域构造函数写入脏数据。
 pub(crate) fn validate_device_for_persistence(device: &Device) -> Result<(), AppError> {
     if device.name.trim().is_empty() || device.name.chars().count() > 64 {
         return Err(InfraError::invalid_input("device.name", "设备名称长度非法").into());
     }
-    if device.presets.len() > MAX_QUICK_LAUNCH_PRESETS {
-        return Err(InfraError::invalid_input(
-            "presets",
-            format!("单台设备最多允许保存 {MAX_QUICK_LAUNCH_PRESETS} 个快速启动预设"),
-        )
-        .into());
-    }
     device.default_profile.validate()?;
     if let Some(wol) = &device.wol {
         wol.validate()?;
-    }
-    for preset in &device.presets {
-        preset.validate()?;
-    }
-    if [
-        QuickAppLaunchMode::DesktopQuick,
-        QuickAppLaunchMode::StandaloneApp,
-    ]
-    .into_iter()
-    .any(|mode| device.quick_apps_for_mode(mode).count() > MAX_QUICK_LAUNCH_APPS)
-    {
-        return Err(InfraError::invalid_input(
-            "quick_apps",
-            format!("每个模式最多允许保存 {MAX_QUICK_LAUNCH_APPS} 个快速启动应用"),
-        )
-        .into());
-    }
-    for app in &device.quick_apps {
-        app.validate()?;
     }
     Ok(())
 }
@@ -116,7 +87,7 @@ pub(crate) fn load_device_rows_with_filter(
     let sql = format!(
         "SELECT id, name, endpoint_id, os, status, discovery_source, favorite,
                 lan_addresses_json, last_seen_at, created_at, updated_at,
-                wol_mac, wol_broadcast_addr, wol_port, default_profile_json, notes, last_app_tab, custom_alias
+                wol_mac, wol_broadcast_addr, wol_port, default_profile_json, notes, custom_alias
          FROM devices
          {where_clause}
          ORDER BY favorite DESC, name COLLATE NOCASE ASC, id ASC"
@@ -143,8 +114,7 @@ pub(crate) fn load_device_rows_with_filter(
             wol_port: row.get(13)?,
             default_profile_json: row.get(14)?,
             notes: row.get(15)?,
-            last_app_tab: row.get(16)?,
-            custom_alias: row.get(17)?,
+            custom_alias: row.get(16)?,
         })
     };
 
@@ -161,128 +131,13 @@ pub(crate) fn load_device_rows_with_filter(
         .map_err(|err| InfraError::database("读取设备行失败", err.to_string()))
 }
 
-/// 将原始设备行与关联的 `quick_launch_presets`、`device_quick_apps` 水合为完整领域 `Device` 聚合列表。
-pub(crate) fn hydrate_devices(
-    conn: &Connection,
-    rows: Vec<RawDeviceRow>,
-) -> Result<Vec<Device>, InfraError> {
-    let mut preset_stmt = conn
-        .prepare(
-            "SELECT id, name, description, profile_json, preferred_display_id, access_mode
-             FROM quick_launch_presets
-             WHERE device_id = ?1
-             ORDER BY sort_order ASC, id ASC",
-        )
-        .map_err(|err| InfraError::database("预编译预设查询语句", err.to_string()))?;
-    let mut app_stmt = conn
-        .prepare(
-            "SELECT id, name, executable_path, args_json, icon_key, launch_mode, app_id
-             FROM device_quick_apps
-             WHERE device_id = ?1
-             ORDER BY launch_mode, sort_order ASC, id ASC",
-        )
-        .map_err(|err| InfraError::database("预编译快速启动应用查询语句", err.to_string()))?;
-
-    let mut devices = Vec::with_capacity(rows.len());
-    for row in rows {
-        let presets = load_presets_for_device(&mut preset_stmt, &row.id)?;
-        let quick_apps = load_quick_apps_for_device(&mut app_stmt, &row.id)?;
-        devices.push(decode_device_row(row, presets, quick_apps)?);
-    }
-    Ok(devices)
-}
-
-/// 读取指定设备对应的有序快速启动预设列表。
-fn load_presets_for_device(
-    stmt: &mut rusqlite::Statement<'_>,
-    device_id: &str,
-) -> Result<Vec<QuickLaunchPreset>, InfraError> {
-    let raw_rows = stmt
-        .query_map(params![device_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Option<i64>>(4)?,
-                row.get::<_, String>(5)?,
-            ))
-        })
-        .map_err(|err| InfraError::database("执行预设查询", err.to_string()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| InfraError::database("读取预设行失败", err.to_string()))?;
-
-    let mut presets = Vec::with_capacity(raw_rows.len());
-    for (id, name, description, profile_json, preferred_display_id, access_mode) in raw_rows {
-        let id = Uuid::parse_str(&id)
-            .map_err(|err| InfraError::database("解析预设 UUID", err.to_string()))?;
-        let profile: StreamProfile = serde_json::from_str(&profile_json)
-            .map_err(|err| InfraError::database("反序列化预设画质配置", err.to_string()))?;
-        let preferred_display_id = match preferred_display_id {
-            Some(value) => Some(u16::try_from(value).map_err(|_| {
-                InfraError::database("解析预设显示器编号", format!("超出 u16 范围：{value}"))
-            })?),
-            None => None,
-        };
-        let access_mode = decode_access_mode(&access_mode)?;
-        presets.push(QuickLaunchPreset {
-            id,
-            name,
-            description,
-            profile,
-            preferred_display_id,
-            access_mode,
-        });
-    }
-    Ok(presets)
-}
-
-/// 读取指定设备对应的有序快速启动远端应用列表。
-fn load_quick_apps_for_device(
-    stmt: &mut rusqlite::Statement<'_>,
-    device_id: &str,
-) -> Result<Vec<QuickLaunchApp>, InfraError> {
-    let raw_rows = stmt
-        .query_map(params![device_id], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, String>(5)?,
-                row.get::<_, Option<String>>(6)?,
-            ))
-        })
-        .map_err(|err| InfraError::database("执行快速启动应用查询", err.to_string()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| InfraError::database("读取快速启动应用行失败", err.to_string()))?;
-
-    let mut apps = Vec::with_capacity(raw_rows.len());
-    for (id, name, executable_path, args_json, icon_key, mode, app_id) in raw_rows {
-        let id = Uuid::parse_str(&id)
-            .map_err(|err| InfraError::database("解析快速启动应用 UUID", err.to_string()))?;
-        let args: Vec<String> = serde_json::from_str(&args_json)
-            .map_err(|err| InfraError::database("反序列化快速启动应用参数", err.to_string()))?;
-        apps.push(QuickLaunchApp {
-            launch_mode: decode_app_mode(&mode)?,
-            app_id,
-            id,
-            name,
-            executable_path,
-            args,
-            icon_key,
-        });
-    }
-    Ok(apps)
+/// 将原始设备行水合为完整领域 `Device` 聚合列表。
+pub(crate) fn hydrate_devices(rows: Vec<RawDeviceRow>) -> Result<Vec<Device>, InfraError> {
+    rows.into_iter().map(decode_device_row).collect()
 }
 
 /// 将单条数据库行反序列化为领域 `Device`，严格校验 UUID、时间戳、MAC 与枚举值。
-fn decode_device_row(
-    row: RawDeviceRow,
-    presets: Vec<QuickLaunchPreset>,
-    quick_apps: Vec<QuickLaunchApp>,
-) -> Result<Device, InfraError> {
+fn decode_device_row(row: RawDeviceRow) -> Result<Device, InfraError> {
     let id = DeviceId(
         Uuid::parse_str(&row.id)
             .map_err(|err| InfraError::database("解析设备 UUID", err.to_string()))?,
@@ -303,7 +158,6 @@ fn decode_device_row(
     let wol = decode_wol(row.wol_mac, row.wol_broadcast_addr, row.wol_port)?;
 
     Ok(Device {
-        last_app_tab: decode_app_mode(&row.last_app_tab)?,
         id,
         name: row.name,
         endpoint_id,
@@ -317,20 +171,9 @@ fn decode_device_row(
         updated_at,
         wol,
         default_profile,
-        presets,
-        quick_apps,
         notes: row.notes,
         custom_alias: row.custom_alias,
     })
-}
-
-/// 未知模式不能归入桌面列表，否则再次保存可能污染另一页签。
-fn decode_app_mode(raw: &str) -> Result<QuickAppLaunchMode, InfraError> {
-    match raw {
-        "desktop_quick" => Ok(QuickAppLaunchMode::DesktopQuick),
-        "standalone_app" => Ok(QuickAppLaunchMode::StandaloneApp),
-        _ => Err(InfraError::database("解析应用模式", raw)),
-    }
 }
 
 /// 解码三元组 WoL 字段；要求全为空或全非空，避免半损坏 WoL 记录静默混入领域模型。
@@ -434,26 +277,6 @@ fn decode_discovery_source(raw: &str) -> Result<DeviceDiscoverySource, InfraErro
         "quick_assist" => Ok(DeviceDiscoverySource::QuickAssist),
         other => Err(InfraError::database(
             "解析设备发现来源",
-            format!("未知取值：{other}"),
-        )),
-    }
-}
-
-/// 将 `AccessMode` 映射为稳定数据库文本编码。
-pub(crate) fn encode_access_mode(mode: AccessMode) -> &'static str {
-    match mode {
-        AccessMode::FullControl => "full_control",
-        AccessMode::ViewOnly => "view_only",
-    }
-}
-
-/// 从稳定数据库文本编码恢复 `AccessMode`。
-fn decode_access_mode(raw: &str) -> Result<AccessMode, InfraError> {
-    match raw {
-        "full_control" => Ok(AccessMode::FullControl),
-        "view_only" => Ok(AccessMode::ViewOnly),
-        other => Err(InfraError::database(
-            "解析访问权限模式",
             format!("未知取值：{other}"),
         )),
     }

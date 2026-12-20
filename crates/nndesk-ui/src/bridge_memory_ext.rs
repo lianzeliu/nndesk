@@ -1,4 +1,4 @@
-//! `InMemoryUiBridge` 的账号同步、端口映射、快速启动应用与单文件传输状态流转辅助模块。
+//! `InMemoryUiBridge` 的账号同步、端口映射与单文件传输状态流转辅助模块。
 //!
 //! @author kongweiguang
 
@@ -6,14 +6,14 @@ use chrono::Utc;
 use nndesk_application::ports::{storage::AppSettings, transport::RelayPolicy};
 use nndesk_domain::{
     DEFAULT_TRANSFER_CHUNK_SIZE, Device, DeviceId, PortForwardDirection, PortMappingRule,
-    PortProtocol, QuickLaunchApp, QuickLaunchPreset, TransferDirection, TransferId, TransferState,
-    TransferTask, TransferTaskSpec, TransportPathKind,
+    PortProtocol, TransferDirection, TransferId, TransferState, TransferTask, TransferTaskSpec,
+    TransportPathKind,
 };
 use uuid::Uuid;
 
 use super::{
-    AccountSessionSnapshot, InMemoryBridgeState, InstalledAppDescriptor, PortForwardRuleView,
-    ServerProbeResult, TransferProgressItem, UiExtraPreferences,
+    AccountSessionSnapshot, InMemoryBridgeState, PortForwardRuleView, ServerProbeResult,
+    TransferProgressItem, UiExtraPreferences,
 };
 
 #[path = "bridge_memory_fs.rs"]
@@ -259,88 +259,6 @@ pub(super) fn remove_port_forward_rule(
     Ok(())
 }
 
-/// 构造内存态默认远端已安装应用示例，供快速启动应用管理弹窗测试挑选添加。
-pub(super) fn default_remote_installed_apps() -> Vec<InstalledAppDescriptor> {
-    vec![
-        InstalledAppDescriptor {
-            name: "Microsoft Edge".to_owned(),
-            executable_path: r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
-                .to_owned(),
-            icon_key: Some("edge".to_owned()),
-        },
-        InstalledAppDescriptor {
-            name: "Visual Studio Code".to_owned(),
-            executable_path: r"C:\Users\Remote\AppData\Local\Programs\Microsoft VS Code\Code.exe"
-                .to_owned(),
-            icon_key: Some("code".to_owned()),
-        },
-        InstalledAppDescriptor {
-            name: "Windows Terminal".to_owned(),
-            executable_path: "wt.exe".to_owned(),
-            icon_key: Some("terminal".to_owned()),
-        },
-    ]
-}
-
-/// 校验并写入指定设备的快速启动应用，复用领域聚合 `Device::upsert_quick_app` 不变量。
-pub(super) fn upsert_quick_app(
-    state: &mut InMemoryBridgeState,
-    device_id: DeviceId,
-    app: QuickLaunchApp,
-) -> Result<Device, String> {
-    let device = state
-        .devices
-        .iter_mut()
-        .find(|item| item.id == device_id)
-        .ok_or_else(|| "未找到目标设备".to_owned())?;
-    device
-        .upsert_quick_app(app, Utc::now())
-        .map_err(|err| err.to_string())?;
-    Ok(device.clone())
-}
-
-/// 从指定设备移除快速启动应用；目标设备或应用不存在时返回可读中文错误。
-pub(super) fn remove_quick_app(
-    state: &mut InMemoryBridgeState,
-    device_id: DeviceId,
-    app_id: Uuid,
-) -> Result<Device, String> {
-    let device = state
-        .devices
-        .iter_mut()
-        .find(|item| item.id == device_id)
-        .ok_or_else(|| "未找到目标设备".to_owned())?;
-    if !device.remove_quick_app(app_id, Utc::now()) {
-        return Err("未找到目标快速启动应用".to_owned());
-    }
-    Ok(device.clone())
-}
-
-/// 返回内存态模拟的远端已安装应用列表，先校验目标设备存在。
-pub(super) fn list_remote_installed_apps(
-    state: &InMemoryBridgeState,
-    device_id: DeviceId,
-) -> Result<Vec<InstalledAppDescriptor>, String> {
-    if !state.devices.iter().any(|item| item.id == device_id) {
-        return Err("未找到目标设备".to_owned());
-    }
-    Ok(state.remote_installed_apps.clone())
-}
-
-/// 校验设备存在与应用字段合法后记录快速启动调用，供测试断言一键拉起闭环。
-pub(super) fn launch_quick_app(
-    state: &mut InMemoryBridgeState,
-    device_id: DeviceId,
-    app: QuickLaunchApp,
-) -> Result<(), String> {
-    if !state.devices.iter().any(|item| item.id == device_id) {
-        return Err("未找到目标设备".to_owned());
-    }
-    app.validate().map_err(|err| err.to_string())?;
-    state.launched_quick_apps.push((device_id, app));
-    Ok(())
-}
-
 /// 将传入路径构造为排队中的 `TransferTask`，空列表返回提示让组合根打开选择器。
 pub(super) fn start_file_upload(
     state: &mut InMemoryBridgeState,
@@ -473,22 +391,5 @@ pub(super) fn toggle_favorite(
         .ok_or_else(|| "未找到目标设备".to_owned())?;
     device.favorite = !device.favorite;
     device.updated_at = Utc::now();
-    Ok(device.clone())
-}
-
-/// 新增或更新设备快速启动预设。
-pub(super) fn upsert_preset(
-    state: &mut InMemoryBridgeState,
-    device_id: DeviceId,
-    preset: QuickLaunchPreset,
-) -> Result<Device, String> {
-    let device = state
-        .devices
-        .iter_mut()
-        .find(|item| item.id == device_id)
-        .ok_or_else(|| "未找到目标设备".to_owned())?;
-    device
-        .upsert_preset(preset, Utc::now())
-        .map_err(|e| e.to_string())?;
     Ok(device.clone())
 }

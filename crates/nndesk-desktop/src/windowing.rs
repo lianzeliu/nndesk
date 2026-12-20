@@ -1,5 +1,5 @@
 //! GPUI 原生窗口编排根模块：负责主控制台无框窗口（1120×720）、单连接多屏会话窗口注册表、
-//! 持久化远程终端窗口、独立文件传输窗口、跨窗聚焦前置与托盘生命周期协调。
+//! 独立文件传输窗口、跨窗聚焦前置与托盘生命周期协调。
 //!
 //! @author kongweiguang
 
@@ -11,14 +11,12 @@ mod controlled;
 mod macos_menu;
 #[path = "windowing_sessions.rs"]
 mod sessions;
-#[path = "windowing_standalone.rs"]
-mod standalone;
-#[path = "windowing_terminals.rs"]
-mod terminals;
+#[path = "windowing_themes.rs"]
+mod themes;
 
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -32,7 +30,7 @@ use nndesk_domain::{AccessMode, DeviceId, SessionId, StreamProfile};
 use nndesk_ui::LocalShortcutAction;
 use nndesk_ui::{
     FileTransferView, HostControlledBannerView, MainConsoleView, RemoteSessionView,
-    SessionLaunchRequest, TerminalView, application_title,
+    SessionLaunchRequest, application_title,
 };
 use tracing::warn;
 
@@ -43,8 +41,7 @@ use controlled::sync_incoming_host_banner;
 use sessions::{
     open_or_focus_file_transfer_window, open_remote_session_window, refresh_all_transfer_windows,
 };
-pub use standalone::StandaloneCommand;
-use terminals::{open_or_focus_terminal_window, refresh_all_window_themes};
+use themes::refresh_all_window_themes;
 
 use crate::{
     runtime::{DesktopRuntime, WindowCommand},
@@ -65,12 +62,8 @@ pub(crate) const FILE_TRANSFER_WIDTH: f32 = 1040.0;
 pub(crate) const FILE_TRANSFER_HEIGHT: f32 = 680.0;
 pub(crate) const FILE_TRANSFER_MIN_WIDTH: f32 = 860.0;
 pub(crate) const FILE_TRANSFER_MIN_HEIGHT: f32 = 540.0;
-pub(crate) const TERMINAL_WIDTH: f32 = 980.0;
-pub(crate) const TERMINAL_HEIGHT: f32 = 620.0;
-pub(crate) const TERMINAL_MIN_WIDTH: f32 = 680.0;
-pub(crate) const TERMINAL_MIN_HEIGHT: f32 = 420.0;
 
-/// GPUI 主线程窗口句柄注册表（支持主会话窗、单连接拆出的副屏窗、文件传输窗与持久化远程终端窗）。
+/// GPUI 主线程窗口句柄注册表（支持主会话窗、单连接拆出的副屏窗与文件传输窗）。
 #[derive(Default)]
 pub(crate) struct WindowRegistry {
     pub(crate) console: Option<(AnyWindowHandle, WeakEntity<MainConsoleView>)>,
@@ -80,9 +73,6 @@ pub(crate) struct WindowRegistry {
         HashMap<(SessionId, u16), (AnyWindowHandle, WeakEntity<RemoteSessionView>)>,
     pub(crate) file_transfer_windows:
         HashMap<DeviceId, (AnyWindowHandle, WeakEntity<FileTransferView>)>,
-    pub(crate) terminal_windows: HashMap<DeviceId, (AnyWindowHandle, WeakEntity<TerminalView>)>,
-    pub(crate) opening_terminals: HashSet<DeviceId>,
-    pub(crate) standalone_windows: HashMap<SessionId, standalone::StandaloneWindow>,
 }
 
 /// 启动原生 GPUI 事件循环，打开主控制台窗口并持续响应多窗口命令与托盘事件。
@@ -342,9 +332,6 @@ fn handle_window_command(
     cx: &mut App,
 ) {
     match cmd {
-        WindowCommand::Standalone(command) => {
-            standalone::handle(*command, registry, cx);
-        }
         WindowCommand::OpenSessionWindow { session } => {
             open_remote_session_window(desktop_runtime, session, None, registry, cx);
         }
@@ -454,21 +441,6 @@ fn handle_window_command(
                 },
             );
         }
-        WindowCommand::AppEditFailed(detail) => {
-            if let Some((handle, _)) = registry.borrow().console.clone()
-                && let Err(err) = handle.update(cx, |_, window, cx| {
-                    drop(window.prompt(
-                        gpui_kit::PromptLevel::Critical,
-                        "保存应用失败",
-                        Some(&detail),
-                        &["确定"],
-                        cx,
-                    ));
-                })
-            {
-                warn!("显示应用保存错误失败：{err}");
-            }
-        }
         WindowCommand::ConfigSyncResult { revision, result } => {
             let entry = registry.borrow().console.clone();
             if let Some((handle, weak_console)) = entry {
@@ -530,10 +502,6 @@ fn handle_window_command(
             cx.activate(true);
             open_or_focus_file_transfer_window(desktop_runtime, device_id, registry, cx);
         }
-        WindowCommand::OpenTerminalWindow { device_id } => {
-            cx.activate(true);
-            open_or_focus_terminal_window(desktop_runtime, device_id, registry, cx);
-        }
         WindowCommand::OpenConsoleFileDrawer { device_id } => {
             activate_console_and_run(
                 desktop_runtime,
@@ -559,7 +527,6 @@ fn handle_window_command(
             reduce_motion,
         } => {
             refresh_all_window_themes(registry, preference, reduce_motion, cx);
-            standalone::refresh_themes(registry, preference, reduce_motion, cx);
         }
         WindowCommand::SyncSystemCursorVisibility => {
             // P2-01：执行同步并回报真实结果；`sync_system_cursor_visibility` 内部

@@ -11,16 +11,15 @@ use nndesk_application::{
     ports::{storage::AppSettings, system::PlatformPermissionState},
 };
 use nndesk_domain::{
-    Device, DeviceId, EndpointIdentity, QuickAppLaunchMode, QuickLaunchApp, QuickLaunchPreset,
-    SessionId, TransferDirection, TransferId, TransferState,
+    Device, DeviceId, EndpointIdentity, SessionId, TransferDirection, TransferId, TransferState,
 };
 use uuid::Uuid;
 
 use super::{
     AccountSessionSnapshot, AssistAuthMode, DriverChoiceOption, DriverReadiness,
-    FsDirectoryListing, IncomingControllerSession, InstalledAppDescriptor, LocalNodeStatus,
-    PeripheralDriverSnapshot, PortForwardRuleView, ServerProbeResult, SessionLaunchRequest,
-    TransferProgressItem, UiAppBridge, UiExtraPreferences,
+    FsDirectoryListing, IncomingControllerSession, LocalNodeStatus, PeripheralDriverSnapshot,
+    PortForwardRuleView, ServerProbeResult, SessionLaunchRequest, TransferProgressItem,
+    UiAppBridge, UiExtraPreferences,
 };
 
 #[path = "bridge_memory_ext.rs"]
@@ -146,23 +145,11 @@ impl UiAppBridge for InMemoryUiBridge {
         })
     }
 
-    fn upsert_preset(
-        &self,
-        device_id: DeviceId,
-        preset: QuickLaunchPreset,
-    ) -> Result<Device, String> {
-        self.with_mut(|guard| ext::upsert_preset(guard, device_id, preset))
-    }
-
     fn send_power_action(
         &self,
         device_id: DeviceId,
         _action: RemotePowerAction,
     ) -> Result<(), String> {
-        self.ensure_device_exists(device_id)
-    }
-
-    fn open_terminal(&self, device_id: DeviceId) -> Result<(), String> {
         self.ensure_device_exists(device_id)
     }
 
@@ -382,92 +369,6 @@ impl UiAppBridge for InMemoryUiBridge {
         })
     }
 
-    /// 在草稿上执行全部领域校验，模拟数据库事务的失败回滚。
-    fn batch_add_quick_apps(
-        &self,
-        device_id: DeviceId,
-        mode: QuickAppLaunchMode,
-        apps: Vec<QuickLaunchApp>,
-    ) -> Result<Device, String> {
-        self.with_mut(|guard| {
-            let device = guard
-                .devices
-                .iter_mut()
-                .find(|device| device.id == device_id)
-                .ok_or("未找到目标设备")?;
-            let mut draft = device.clone();
-            for app in apps {
-                if app.launch_mode != mode
-                    || (mode == QuickAppLaunchMode::StandaloneApp
-                        && app.app_id.as_deref().is_none_or(|id| id.trim().is_empty()))
-                {
-                    return Err("应用模式不匹配或缺少远端目录标识".into());
-                }
-                draft
-                    .upsert_quick_app(app, chrono::Utc::now())
-                    .map_err(|err| err.to_string())?;
-            }
-            device.clone_from(&draft);
-            Ok(draft)
-        })
-    }
-
-    /// 使用领域排列校验拒绝过期快照或跨页行号。
-    fn reorder_quick_apps(
-        &self,
-        device_id: DeviceId,
-        mode: QuickAppLaunchMode,
-        ordered_ids: Vec<Uuid>,
-    ) -> Result<Device, String> {
-        self.with_mut(|guard| {
-            let device = guard
-                .devices
-                .iter_mut()
-                .find(|device| device.id == device_id)
-                .ok_or("未找到目标设备")?;
-            device
-                .reorder_quick_apps_for_mode(mode, &ordered_ids, chrono::Utc::now())
-                .map_err(|err| err.to_string())?;
-            Ok(device.clone())
-        })
-    }
-
-    /// 页签随设备保存，切换设备不共享临时偏好。
-    fn set_device_last_app_tab(
-        &self,
-        device_id: DeviceId,
-        mode: QuickAppLaunchMode,
-    ) -> Result<(), String> {
-        self.with_mut(|guard| {
-            let device = guard
-                .devices
-                .iter_mut()
-                .find(|device| device.id == device_id)
-                .ok_or("未找到目标设备")?;
-            device.last_app_tab = mode;
-            Ok(())
-        })
-    }
-
-    fn upsert_quick_app(&self, device_id: DeviceId, app: QuickLaunchApp) -> Result<Device, String> {
-        self.with_mut(|guard| ext::upsert_quick_app(guard, device_id, app))
-    }
-
-    fn remove_quick_app(&self, device_id: DeviceId, app_id: Uuid) -> Result<Device, String> {
-        self.with_mut(|guard| ext::remove_quick_app(guard, device_id, app_id))
-    }
-
-    fn list_remote_installed_apps(
-        &self,
-        device_id: DeviceId,
-    ) -> Result<Vec<InstalledAppDescriptor>, String> {
-        self.with_ref(|guard| ext::list_remote_installed_apps(guard, device_id))
-    }
-
-    fn launch_quick_app(&self, device_id: DeviceId, app: QuickLaunchApp) -> Result<(), String> {
-        self.with_mut(|guard| ext::launch_quick_app(guard, device_id, app))
-    }
-
     fn local_hostname(&self) -> String {
         self.state
             .lock()
@@ -676,107 +577,6 @@ impl UiAppBridge for InMemoryUiBridge {
         }
         self.with_mut(|guard| {
             guard.opened_driver_urls.push(trimmed.to_owned());
-            Ok(())
-        })
-    }
-
-    fn update_status(&self) -> crate::bridge::UpdateStatusSnapshot {
-        self.read_or_default(|g| g.update_status.clone())
-    }
-
-    fn check_for_updates(&self) -> Result<(), String> {
-        self.with_mut(|guard| {
-            if !guard.update_status.configured {
-                return Err(guard
-                    .update_status
-                    .unavailable_reason
-                    .clone()
-                    .unwrap_or_else(|| "当前构建未配置更新信任根".to_owned()));
-            }
-            match guard.update_status.phase {
-                crate::bridge::UpdatePhase::Checking => Ok(()),
-                crate::bridge::UpdatePhase::Downloading { .. } => {
-                    Err("正在下载更新包，请等待下载完成或先取消下载".to_owned())
-                }
-                crate::bridge::UpdatePhase::Installing { .. } => {
-                    Err("正在安装更新并准备重启，请稍候".to_owned())
-                }
-                _ => {
-                    guard.update_status.phase = crate::bridge::UpdatePhase::Checking;
-                    Ok(())
-                }
-            }
-        })
-    }
-
-    fn download_update(&self) -> Result<(), String> {
-        self.with_mut(|guard| {
-            if !guard.update_status.can_self_install {
-                return Err(guard
-                    .update_status
-                    .manual_update_reason
-                    .clone()
-                    .unwrap_or_else(|| "当前安装形态需前往发布页手动更新".to_owned()));
-            }
-            match &guard.update_status.phase {
-                crate::bridge::UpdatePhase::Available {
-                    version,
-                    size_bytes,
-                    ..
-                } => {
-                    guard.update_status.phase = crate::bridge::UpdatePhase::Downloading {
-                        version: version.clone(),
-                        received_bytes: 0,
-                        total_bytes: *size_bytes,
-                    };
-                    Ok(())
-                }
-                crate::bridge::UpdatePhase::Downloading { .. }
-                | crate::bridge::UpdatePhase::ReadyToInstall { .. } => Ok(()),
-                _ => Err("当前无待下载的更新版本".to_owned()),
-            }
-        })
-    }
-
-    fn cancel_update_download(&self) -> Result<(), String> {
-        self.with_mut(|guard| {
-            if let crate::bridge::UpdatePhase::Downloading {
-                version,
-                total_bytes,
-                ..
-            } = &guard.update_status.phase
-            {
-                let ver = version.clone();
-                let tag = nndesk_application::normalize_version_tag(&ver);
-                let size = *total_bytes;
-                guard.update_status.phase = crate::bridge::UpdatePhase::Available {
-                    version: ver,
-                    release_tag: tag,
-                    notes: String::new(),
-                    published_at: String::new(),
-                    size_bytes: size,
-                };
-            }
-            Ok(())
-        })
-    }
-
-    fn install_update_and_restart(&self) -> Result<(), String> {
-        self.with_mut(|guard| match &guard.update_status.phase {
-            crate::bridge::UpdatePhase::ReadyToInstall { version, .. } => {
-                let ver = version.clone();
-                guard.install_restart_count = guard.install_restart_count.saturating_add(1);
-                guard.update_status.phase = crate::bridge::UpdatePhase::Installing { version: ver };
-                Ok(())
-            }
-            crate::bridge::UpdatePhase::Installing { .. } => Ok(()),
-            _ => Err("当前无已就绪的更新包可供安装".to_owned()),
-        })
-    }
-
-    fn open_releases_page(&self) -> Result<(), String> {
-        self.with_mut(|guard| {
-            guard.opened_releases_count = guard.opened_releases_count.saturating_add(1);
             Ok(())
         })
     }

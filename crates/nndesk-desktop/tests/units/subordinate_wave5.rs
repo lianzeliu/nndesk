@@ -959,7 +959,6 @@ fn desktop_deps(
         clipboard: None,
         system_control: Arc::new(NoopPowerControl),
         audio_endpoint: None,
-        terminal_port: None,
         sleep_inhibitor: None,
         displays: vec![DisplayInfo::default()],
         download_dir,

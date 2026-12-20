@@ -27,7 +27,7 @@ use std::{
 use chrono::Utc;
 use nndesk_application::{
     AppError, AudioEndpointPort, ControlMessage, FileTransferService, HostSessionOrchestrator,
-    PersistentTerminalPort, ShutdownDeadline,
+    ShutdownDeadline,
     ports::{
         media::{DisplayInfo, InputInjector, ScreenCapturer},
         system::{ClipboardPort, HostPowerControlPort, SleepInhibitPort},
@@ -75,7 +75,6 @@ pub struct HostRuntimeDeps {
     pub clipboard: Option<Arc<dyn ClipboardPort>>,
     pub system_control: Arc<dyn HostPowerControlPort>,
     pub audio_endpoint: Option<Arc<dyn AudioEndpointPort>>,
-    pub terminal_port: Option<Arc<dyn PersistentTerminalPort>>,
     pub sleep_inhibitor: Option<Arc<dyn SleepInhibitPort>>,
     pub displays: Vec<DisplayInfo>,
     pub download_dir: PathBuf,
@@ -133,7 +132,6 @@ impl HostRuntimeDeps {
             clipboard,
             system_control,
             audio_endpoint: None,
-            terminal_port: None,
             sleep_inhibitor: None,
             displays,
             download_dir,

@@ -3,20 +3,15 @@
 
 use bytes::Bytes;
 use iroh::endpoint as iroh_quic;
-use nndesk_application::ports::transport::ConnectionPurpose;
-use nndesk_protocol::{APP_PROTOCOL_ALPN, PROTOCOL_ALPN};
+use nndesk_protocol::PROTOCOL_ALPN;
 use noq::{
     ClosedStream, ConnectionError, ReadExactError, ReadToEndError, SendDatagramError, VarInt,
     WriteError,
 };
 
-/// 只从主连接的 ALPN 恢复用途，旁路媒体连接不得改变认证边界。
-pub(crate) fn negotiated_purpose(conn: &iroh_quic::Connection) -> Option<ConnectionPurpose> {
-    match conn.alpn() {
-        PROTOCOL_ALPN => Some(ConnectionPurpose::Desktop),
-        APP_PROTOCOL_ALPN => Some(ConnectionPurpose::StandaloneApp),
-        _ => None,
-    }
+/// 入站连接只接受整桌面远控 ALPN，已退役的独立应用 ALPN 在此拒绝。
+pub(crate) fn is_desktop_alpn(conn: &iroh_quic::Connection) -> bool {
+    conn.alpn() == PROTOCOL_ALPN
 }
 
 #[derive(Clone, Debug)]

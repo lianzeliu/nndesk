@@ -265,47 +265,6 @@ impl MainConsoleView {
         .detach();
     }
 
-    /// 在后台线程拉起指定设备的独立原生远程终端窗口（未建链时自动按需建立轻量 Plane 0+3 会话，绝不阻塞 UI）。
-    pub(crate) fn open_terminal_for(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
-        if self.terminal_opening_for.is_some() {
-            return;
-        }
-        self.device_menu_open = false;
-        self.more_actions_open = false;
-        self.terminal_opening_for = Some(device_id);
-        let target_name = self
-            .devices
-            .iter()
-            .find(|d| d.id == device_id)
-            .map(|d| d.name.clone())
-            .unwrap_or_else(|| "远端设备".to_owned());
-        self.show_notice(
-            NoticeKind::Info,
-            format!("正在连接 {target_name} 的远程持久化终端…"),
-            cx,
-        );
-
-        let bridge = Arc::clone(&self.bridge);
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { bridge.open_terminal(device_id) })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.terminal_opening_for = None;
-                match result {
-                    Ok(()) => view.show_notice(
-                        NoticeKind::Success,
-                        format!("已打开 {target_name} 的远程终端窗口"),
-                        cx,
-                    ),
-                    Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-                }
-            });
-        })
-        .detach();
-    }
-
     /// 优先异步拉起独立双栏文件传输窗口（防重入）；仅当桥接层尚未接入独立窗口时回退到右侧文件传输抽屉。
     pub(crate) fn open_file_transfer_for(&mut self, device_id: DeviceId, cx: &mut Context<Self>) {
         if self.file_transfer_opening_for.is_some() {

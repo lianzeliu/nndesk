@@ -1,5 +1,5 @@
 //! 统一 Windows 物理键盘捕获路由回归测试：`Ctrl+1` 等快捷键精确有序转发、本地保留动作释放、
-//! RemoteApp/Desktop 模式策略、精确 HWND 隔离、焦点切换 KeyUp 归属、队列满溢屏障与 `Ctrl+V` 粘贴前同步判定。
+//! Desktop 模式策略、精确 HWND 隔离、焦点切换 KeyUp 归属、队列满溢屏障与 `Ctrl+V` 粘贴前同步判定。
 //!
 //! @author kongweiguang
 
@@ -31,12 +31,12 @@ fn desktop_target() -> KeyboardCaptureTarget {
     }
 }
 
-fn remote_app_target() -> KeyboardCaptureTarget {
+fn second_desktop_target() -> KeyboardCaptureTarget {
     KeyboardCaptureTarget {
         registration_id: 22,
         foreground_hwnd: 0x200,
         generation: 2,
-        mode: KeyboardCaptureMode::RemoteApp,
+        mode: KeyboardCaptureMode::Desktop,
         enabled: true,
         capture_system_combos: false,
     }
@@ -337,93 +337,6 @@ fn local_reserved_shortcuts_release_remote_modifiers_and_dispatch_once() {
     );
 }
 
-/// 验证 RemoteApp 独立策略：Ctrl+Alt+M/F/F11 与 Alt+F4 本地处理，Win/Alt+Tab 交还本地系统，
-/// 桌面专属保留键 `Ctrl+Alt+T` 不再被静默吞掉而是完整转发到远端应用。
-#[test]
-fn remote_app_policy_keeps_local_controls_and_forwards_desktop_only_shortcuts() {
-    let target = remote_app_target();
-    let phys = phys_ctrl_alt();
-
-    assert_eq!(
-        classify_captured_key(&target, 0x54, 0x17, &phys),
-        HookCaptureDecision::Remote,
-        "RemoteApp 的 Ctrl+Alt+T 必须转发给远端应用"
-    );
-    assert_eq!(
-        classify_captured_key(&target, 0x4D, 0x10, &phys),
-        HookCaptureDecision::LocalAction(HookLocalAction::ToggleAppMenu)
-    );
-    assert_eq!(
-        classify_captured_key(&target, 0x46, 0x09, &phys),
-        HookCaptureDecision::LocalAction(HookLocalAction::ToggleAppFullscreen)
-    );
-    assert_eq!(
-        classify_captured_key(&target, 0x7A, 0x44, &phys),
-        HookCaptureDecision::LocalAction(HookLocalAction::ToggleAppFullscreen)
-    );
-    let alt_only = HookPhysicalModifiers {
-        alt: true,
-        lalt: true,
-        ..Default::default()
-    };
-    assert_eq!(
-        classify_captured_key(&target, 0x73, 0x3D, &alt_only),
-        HookCaptureDecision::LocalAction(HookLocalAction::DetachWindow),
-        "RemoteApp Alt+F4 必须本地解绑窗口而不是转发关闭远端应用"
-    );
-    let win_phys = HookPhysicalModifiers {
-        lwin: true,
-        ..Default::default()
-    };
-    assert_eq!(
-        classify_captured_key(&target, 0x5B, usage::META_LEFT, &win_phys),
-        HookCaptureDecision::PassThrough,
-        "RemoteApp 下 Win 键交还本地窗口切换"
-    );
-    assert_eq!(
-        classify_captured_key(&target, 0x09, usage::TAB, &alt_only),
-        HookCaptureDecision::PassThrough,
-        "RemoteApp 下 Alt+Tab 交还本地窗口切换"
-    );
-
-    // 实际路由 Ctrl+Alt+T：三次按键全部发往 remote app 目标。
-    let mut state = HookCaptureState::default();
-    let mut all = Vec::new();
-    for (vk, scan, extended, is_down) in [
-        (0xA2u32, 0x1Du32, false, true),
-        (0xA4, 0x38, false, true),
-        (0x54, 0x14, false, true),
-        (0x54, 0x14, false, false),
-        (0xA4, 0x38, false, false),
-        (0xA2, 0x1D, false, false),
-    ] {
-        let phys_now = match (vk, is_down) {
-            (0xA2, true) => phys_ctrl(),
-            (0xA2, false) => HookPhysicalModifiers::default(),
-            (0xA4, true) => phys,
-            (0xA4, false) => phys_ctrl(),
-            _ => phys,
-        };
-        let route = state.route(Some(&target), vk, scan, extended, is_down, phys_now);
-        assert!(route.suppress_local);
-        assert!(route.local_action.is_none());
-        for delivery in route.deliveries {
-            assert_eq!(delivery.owner, target.registration_id);
-            all.push(delivery.event);
-        }
-    }
-    assert!(all.iter().any(|event| matches!(
-        event,
-        ReliableInputEvent::Key {
-            hid_usage: Some(0x17),
-            state: KeyState::Pressed,
-            modifiers,
-            ..
-        } if modifiers.contains(ModifierFlags::CTRL) && modifiers.contains(ModifierFlags::ALT)
-    )));
-}
-
-/// 验证捕获目标精确绑定前台 HWND：其他窗口或未启用目标 produce 透传，不产生任何远端事件。
 #[test]
 fn exact_hwnd_mismatch_ignores_non_viewer_foreground_window() {
     let target = desktop_target();
@@ -466,7 +379,7 @@ fn exact_hwnd_mismatch_ignores_non_viewer_foreground_window() {
 #[test]
 fn focus_change_key_up_never_leaks_to_new_viewer() {
     let target_a = desktop_target();
-    let target_b = remote_app_target();
+    let target_b = second_desktop_target();
     let mut state = HookCaptureState::default();
     let _ = state.route(Some(&target_a), 0xA2, 0x1D, false, true, phys_ctrl());
     let _ = state.route(Some(&target_a), 0x31, 0x02, false, true, phys_ctrl());

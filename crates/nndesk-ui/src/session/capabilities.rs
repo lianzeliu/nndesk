@@ -37,8 +37,6 @@ pub enum SessionFeature {
     VoiceIntercom,
     DisplayModeSwitch,
     DisplayScaleSwitch,
-    QuickLaunch,
-    RemoteTerminal,
 }
 
 /// 单项远控功能的启用决策、右侧短状态标签与可读中文灰显原因。
@@ -176,16 +174,6 @@ pub fn evaluate_feature_capability(
         SessionFeature::DisplayScaleSwitch if !caps.supports_display_scale_switch => {
             ControlCapabilityDecision::disabled(format!(
                 "{os_name} 被控端暂不支持动态调整系统缩放比例{missing_hint}"
-            ))
-        }
-        SessionFeature::QuickLaunch if !caps.supports_quick_launch => {
-            ControlCapabilityDecision::disabled(format!(
-                "{os_name} 被控端暂不支持远程快速启动应用{missing_hint}"
-            ))
-        }
-        SessionFeature::RemoteTerminal if !caps.supports_remote_terminal => {
-            ControlCapabilityDecision::disabled(format!(
-                "{os_name} 被控端暂未启用远程持久化终端{missing_hint}"
             ))
         }
         _ => ControlCapabilityDecision::allowed(),

@@ -1,26 +1,22 @@
-//! 隐私防窥模式切换、会前静音精准还原、物理分辨率/DPI 缩放纯逻辑与已安装应用扫描集成测试。
+//! 隐私防窥模式切换、会前静音精准还原与物理分辨率/DPI 缩放纯逻辑集成测试。
 //!
 //! @author kongweiguang
 
 use std::{
     error::Error,
-    fs,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
 };
 
-use nndesk_application::ports::system::{
-    DisplayModeDescriptor, HostPowerControlPort, InstalledAppDescriptor,
-};
+use nndesk_application::ports::system::{DisplayModeDescriptor, HostPowerControlPort};
 use nndesk_domain::PrivacyScreenMode;
 use nndesk_infrastructure::{
-    DisplayModeCandidate, DisplayRestoreTracker, InfraError, MAX_DISCOVERED_APPS,
-    SystemControlAdapter, SystemControlBackend, compute_relative_dpi_scale,
-    discover_apps_from_dirs, filter_and_sort_display_modes, infer_app_icon_key,
+    DisplayModeCandidate, DisplayRestoreTracker, InfraError, SystemControlAdapter,
+    SystemControlBackend, compute_relative_dpi_scale, filter_and_sort_display_modes,
     linux_host_capabilities, mac_host_capabilities, select_closest_physical_mode,
-    validate_launch_path, windows_host_capabilities,
+    windows_host_capabilities,
 };
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -203,19 +199,19 @@ fn platform_capabilities_expose_accurate_new_feature_flags() {
     assert!(win_caps.supports_mic_passthrough);
     assert!(win_caps.supports_display_mode_switch);
     assert!(win_caps.supports_display_scale_switch);
-    assert!(win_caps.supports_quick_launch);
+    assert!(!win_caps.supports_quick_launch);
 
     let mac_caps = mac_host_capabilities(Vec::new());
     assert!(!mac_caps.supports_mic_passthrough);
     assert!(!mac_caps.supports_display_mode_switch);
     assert!(!mac_caps.supports_display_scale_switch);
-    assert!(mac_caps.supports_quick_launch);
+    assert!(!mac_caps.supports_quick_launch);
 
     let linux_caps = linux_host_capabilities(Vec::new());
     assert!(!linux_caps.supports_mic_passthrough);
     assert!(!linux_caps.supports_display_mode_switch);
     assert!(!linux_caps.supports_display_scale_switch);
-    assert!(linux_caps.supports_quick_launch);
+    assert!(!linux_caps.supports_quick_launch);
 }
 
 /// 验证物理显示器模式过滤排序（剔除 <800x600、按面积与刷新率降序）、近似匹配（保宽高比）与 DPI 相对索引换算。
@@ -301,60 +297,6 @@ fn display_mode_filtering_closest_match_and_dpi_scale_mapping() -> TestResult {
     assert_eq!(compute_relative_dpi_scale(200, -2, 2)?, 2);
     assert!(compute_relative_dpi_scale(250, -2, 2).is_err());
     assert!(compute_relative_dpi_scale(133, -2, 2).is_err());
-    Ok(())
-}
-
-/// 验证扩大容量后仍过滤噪声、去重并限制扫描结果规模。
-#[test]
-fn installed_app_discovery_filters_noise_dedupes_and_caps_at_500() -> TestResult {
-    let temp = tempfile::tempdir()?;
-    let menu_dir = temp.path().join("Programs");
-    let sub_dir = menu_dir.join("DevTools");
-    fs::create_dir_all(&sub_dir)?;
-
-    // 噪声快捷方式必须被自动过滤
-    fs::write(menu_dir.join("Uninstall MyTool.lnk"), b"")?;
-    fs::write(menu_dir.join("卸载助手.lnk"), b"")?;
-    fs::write(menu_dir.join("Readme.lnk"), b"")?;
-    fs::write(menu_dir.join("not_a_shortcut.txt"), b"")?;
-
-    // 正常快捷方式与重复大小写条目
-    fs::write(menu_dir.join("Google Chrome.lnk"), b"")?;
-    fs::write(sub_dir.join("google chrome.lnk"), b"")?;
-    fs::write(sub_dir.join("Visual Studio Code.lnk"), b"")?;
-
-    assert_eq!(MAX_DISCOVERED_APPS, 500);
-    for idx in 0..MAX_DISCOVERED_APPS + 15 {
-        fs::write(sub_dir.join(format!("SampleApp-{idx:03}.lnk")), b"")?;
-    }
-
-    let builtins = vec![InstalledAppDescriptor {
-        name: "记事本".to_owned(),
-        executable_path: r"C:\Windows\System32\notepad.exe".to_owned(),
-        icon_key: infer_app_icon_key("记事本", r"C:\Windows\System32\notepad.exe"),
-    }];
-    let discovered = discover_apps_from_dirs(&[menu_dir], builtins);
-    assert_eq!(discovered.len(), MAX_DISCOVERED_APPS);
-    assert!(discovered.iter().any(|app| app.name == "记事本"));
-    assert!(
-        discovered
-            .iter()
-            .all(|app| !app.name.to_ascii_lowercase().contains("uninstall")
-                && !app.name.contains("卸载")
-                && !app.name.to_ascii_lowercase().contains("readme"))
-    );
-    let chrome_count = discovered
-        .iter()
-        .filter(|app| app.name.eq_ignore_ascii_case("google chrome"))
-        .count();
-    assert_eq!(chrome_count, 1);
-
-    assert!(validate_launch_path("   ").is_err());
-    assert!(validate_launch_path("bad\0path.exe").is_err());
-    assert_eq!(
-        validate_launch_path("  C:\\Windows\\notepad.exe  ")?,
-        "C:\\Windows\\notepad.exe"
-    );
     Ok(())
 }
 

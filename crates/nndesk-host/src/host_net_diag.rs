@@ -27,30 +27,9 @@ use nndesk_transport::{
 
 use crate::host_ext_handlers::WebRtcSessionSlot;
 
-/// 无头端点不监听独立应用协议，不能让客户端把已知协议误认为可用能力。
+/// 无头被控端扩展能力位（退役的独立应用/目录位已不在 `KNOWN_FEATURE_BITS` 内）。
 pub const HOST_EXT_FEATURE_BITS: u64 =
     nndesk_protocol::KNOWN_FEATURE_BITS | nndesk_protocol::FEAT_CURSOR_PRESENTATION;
-
-/// 能力与 ALPN 监听保持一致，锁屏只影响实时授权而不改变协议支持。
-pub fn interactive_app_desktop() -> bool {
-    cfg!(windows) && crate::session_vclip_bridge::is_windows_interactive_desktop_session()
-}
-
-/// 每次握手重新检查交互桌面，防止稳定能力位放开锁屏或安全桌面。
-pub fn standalone_app_authorized() -> bool {
-    standalone_app_authorized_with(
-        interactive_app_desktop(),
-        crate::session_pumps::app::interactive,
-    )
-}
-
-/// 把协议支持与实时检查分开注入，确保锁屏时保留能力而拒绝授权。
-pub fn standalone_app_authorized_with(
-    supported: bool,
-    desktop_ready: impl FnOnce() -> bool,
-) -> bool {
-    supported && desktop_ready()
-}
 
 const STATIC_NIC_REFRESH_TTL: Duration = Duration::from_secs(15);
 const STUN_ENV_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -107,23 +86,10 @@ pub fn default_platform_capture_backend_label() -> &'static str {
     }
 }
 
-/// 主控端握手期能力决定软暂停是否走原地预览恢复，避免支持新版的主控端被误判为旧版而重建流。
-pub fn peer_supports_live_preview(caps: Option<&nndesk_protocol::PeerCapabilitiesExtInfo>) -> bool {
-    caps.is_some_and(|info| info.supports(nndesk_protocol::FEAT_STANDALONE_LIVE_PREVIEW))
-}
-
 /// 构造无头被控端向主控端发送的权威 `ControlMessage::PeerCapabilitiesExt`。
 pub fn build_host_peer_capabilities_ext(hw_encode: bool, capture_backend: &str) -> ControlMessage {
     ControlMessage::PeerCapabilitiesExt {
-        feature_bits: if interactive_app_desktop() {
-            HOST_EXT_FEATURE_BITS
-        } else {
-            HOST_EXT_FEATURE_BITS
-                & !(nndesk_protocol::FEAT_STANDALONE_APP
-                    | nndesk_protocol::FEAT_STANDALONE_APP_CATALOG
-                    | nndesk_protocol::FEAT_STANDALONE_LIVE_PREVIEW
-                    | nndesk_protocol::FEAT_STANDALONE_INPUT_EPOCH)
-        },
+        feature_bits: HOST_EXT_FEATURE_BITS,
         hw_encode,
         capture_backend: capture_backend.to_owned(),
     }

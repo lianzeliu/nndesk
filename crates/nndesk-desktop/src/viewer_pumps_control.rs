@@ -358,10 +358,6 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                     hw_encode,
                     capture_backend,
                 } => {
-                    args.session
-                        .catalog
-                        .capabilities
-                        .send_replace(Some(feature_bits));
                     let supports_cursor_presentation =
                         feature_bits & FEAT_CURSOR_PRESENTATION == FEAT_CURSOR_PRESENTATION;
                     // 喂入光标协调器：能力变化时立即清空旧状态，旧端按后端标签推断采集形态
@@ -421,21 +417,6 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                         args.session.notify_all_session_windows();
                     }
                 }
-                ControlMessage::AppIconsResponse { icons } => {
-                    args.session.catalog.publish_icons(icons)
-                }
-                ControlMessage::AppsCatalogV2 { apps } => {
-                    args.session.update_apps_catalog_v2(apps);
-                }
-                ControlMessage::StandaloneApps {
-                    request_id,
-                    apps,
-                    error,
-                } => {
-                    args.session
-                        .catalog
-                        .publish_standalone(request_id, apps, error);
-                }
                 ControlMessage::ClipboardUpdate(payload) => {
                     crate::viewer_virtual_files::clear_offered_remote_files(&args.session);
                     args.session.notify_all_session_windows();
@@ -494,10 +475,11 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                 }
                 ControlMessage::CursorState(update) => {
                     // 现代按流光标状态：位置、可见性与形状增量喂入协调器。
-                    let display_id = match &update.stream {
-                        CursorStreamScope::Display { display_id, .. } => *display_id,
-                        CursorStreamScope::AppWindow { stream_slot, .. } => *stream_slot,
+                    // 独立应用已删除：AppWindow 光标流直接忽略。
+                    let CursorStreamScope::Display { display_id, .. } = &update.stream else {
+                        continue;
                     };
+                    let display_id = *display_id;
                     let accepted = args.session.cursor_coordinator().on_cursor_state(update);
                     if accepted {
                         args.session.bump_cursor_revision(display_id);
@@ -507,9 +489,6 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                 ControlMessage::DisplayModesList { display_id, modes } => {
                     args.session.update_display_modes(display_id, modes);
                     args.session.notify_all_session_windows();
-                }
-                ControlMessage::InstalledAppsList { apps } => {
-                    args.session.update_installed_apps(apps);
                 }
                 ControlMessage::AudioDevicesUpdated { .. } => {
                     args.session.notify_all_session_windows();

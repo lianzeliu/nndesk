@@ -1,7 +1,7 @@
 //! 被控端跨会话虚拟显示器槽位归属表、物理拓扑快照自愈与同对端断线重连顶替回收。
 //!
 //! 根因设计说明：
-//! 1. 仅在同端点、同用途、同逻辑会话的新代次完成协商后原子换主；失败时原有虚拟屏与传输保持不变。
+//! 1. 仅在同端点、同逻辑会话的新代次完成协商后原子换主；失败时原有虚拟屏与传输保持不变。
 //! 2. **全局槽位归属保护（`VirtualDisplaySlotRegistry`）**：记录每个扩展槽位 `0..3` 与 `SuperScreenExclusive`
 //!    当前归属的权威 `SessionId`，任何滞后到达的旧会话清理或跨会话并发请求均无法误拆其他活跃会话已接管的虚拟屏；
 //! 3. **严格单向锁序**：凡同时涉及硬件拓扑操作与内存状态更新时，统一遵循 `virtual_display_op_lock -> state` 单向锁序，
@@ -476,28 +476,14 @@ impl HostSessionOrchestrator {
         }
     }
 
-    /// 同一已验证对端可同时持有桌面远控与单应用连接（任一先后顺序），其他对端仍按既有桌面并存/交互独占规则拦截。
-    /// 同用途重连只能凭同一逻辑编号的更高代次原子顶替，不能借跨用途共存绕过撤权或代次校验。
+    /// 同一已验证对端的桌面重连只能凭同一逻辑编号的更高代次原子顶替；
+    /// 其他对端的桌面视频会话可并存，但不得借用他人逻辑编号冒领重连。
     pub(crate) fn check_slot_owner(
         &self,
         peer_id: &EndpointIdentity,
-        purpose: crate::ports::transport::ConnectionPurpose,
         claim: Option<(uuid::Uuid, u64)>,
     ) -> Result<Option<SessionId>, AppError> {
-        use crate::ports::transport::ConnectionPurpose;
-
         let guard = self.state.lock().expect("host state mutex poisoned");
-        if purpose == ConnectionPurpose::StandaloneApp
-            && let Some((id, _)) = claim
-            && guard
-                .revoked_app_claims
-                .iter()
-                .any(|(peer, revoked)| peer == peer_id && *revoked == id)
-        {
-            return Err(AppError::PermissionDenied(
-                "单应用会话已由被控端撤权".into(),
-            ));
-        }
         let mut replaced = None;
         for owner in guard
             .sessions
@@ -506,37 +492,29 @@ impl HostSessionOrchestrator {
             .filter(|record| record.owns_interactive_slot())
         {
             if owner.peer_endpoint == *peer_id {
-                if owner.connection_purpose != purpose {
-                    // 桌面远控与单应用属于可并存用途；身份由传输层已验证的对端标识确定。
-                    continue;
-                }
                 if claim.is_some_and(|(id, generation)| {
                     id == owner.logical_session_id && generation > owner.session_generation
                 }) {
                     replaced = Some(owner.session_id);
                     continue;
                 }
-                return Err(AppError::Conflict(format!(
-                    "SessionConflict {{ active_kind: {:?} }}",
-                    owner.connection_purpose
-                )));
+                return Err(AppError::Conflict(
+                    "SessionConflict { active_kind: Desktop }".to_owned(),
+                ));
             }
             if owner.is_desktop_video_session()
-                && owner.connection_purpose == ConnectionPurpose::Desktop
-                && purpose == ConnectionPurpose::Desktop
                 && claim.is_none_or(|(id, _)| id != owner.logical_session_id)
             {
                 continue;
             }
-            return Err(AppError::Conflict(format!(
-                "SessionConflict {{ active_kind: {:?} }}",
-                owner.connection_purpose
-            )));
+            return Err(AppError::Conflict(
+                "SessionConflict { active_kind: Desktop }".to_owned(),
+            ));
         }
         Ok(replaced)
     }
 
-    /// 桌面协商成功后才交接常驻屏或还原旧屏。驱动失败保留旧连接，单应用与轻量工具不参与屏幕交接。
+    /// 桌面协商成功后才交接常驻屏或还原旧屏。驱动失败保留旧连接，轻量工具不参与屏幕交接。
     pub(crate) fn commit_admission(
         &self,
         replaced: Option<SessionId>,

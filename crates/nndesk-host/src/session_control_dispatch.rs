@@ -14,11 +14,11 @@ use nndesk_protocol::SystemControlKind;
 
 use super::{ControlContext, enqueue_system_control_ack, guard_ops::HostLatestClipboardWriter};
 use crate::{
-    host_ext_handlers::{spawn_list_apps_catalog_v2_op, spawn_mobile_viewport_fit_op},
+    host_ext_handlers::spawn_mobile_viewport_fit_op,
     session_control_os::{
-        spawn_bounded_system_ack_op, spawn_list_display_modes_op, spawn_list_installed_apps_op,
-        spawn_lock_remote_input_op, spawn_privacy_mode_op, spawn_privacy_screen_op,
-        spawn_set_display_mode_op, spawn_set_display_scale_op, spawn_tracked_lock_remote_input_op,
+        spawn_bounded_system_ack_op, spawn_list_display_modes_op, spawn_lock_remote_input_op,
+        spawn_privacy_mode_op, spawn_privacy_screen_op, spawn_set_display_mode_op,
+        spawn_set_display_scale_op, spawn_tracked_lock_remote_input_op,
         spawn_tracked_privacy_mode_op,
     },
     session_media_reconfig::{
@@ -30,7 +30,6 @@ use crate::{
 };
 
 /// 执行经 `HostSessionOrchestrator` 鉴权通过后的宿主机媒体、剪贴板、系统控制与拓扑副作用。
-/// 应用质量和窗口命令不得复用桌面媒体管线，仅共享剪贴板处理。
 pub(super) fn dispatch_authorized_control_side_effects(
     ctx: &Arc<ControlContext>,
     clip_writer: Option<&HostLatestClipboardWriter>,
@@ -40,41 +39,6 @@ pub(super) fn dispatch_authorized_control_side_effects(
     if let ControlMessage::PeerCapabilitiesExt { feature_bits, .. } = &msg {
         ctx.subordinate_runners
             .handle_peer_capabilities(*feature_bits);
-    }
-    if let ControlMessage::GetAppIcons { paths } = msg {
-        crate::session_pumps::app::icons(
-            ctx.peer.clone(),
-            ctx.system_control.clone(),
-            paths,
-            ctx.cancel.clone(),
-            ctx.webrtc_slot.clone(),
-        );
-        return;
-    }
-    if ctx.peer.connection_purpose()
-        == nndesk_application::ports::transport::ConnectionPurpose::StandaloneApp
-        && !matches!(
-            msg,
-            ControlMessage::ClipboardUpdate(_) | ControlMessage::ClipboardVirtualFilesOffer { .. }
-        )
-    {
-        if let ControlMessage::UpdateProfile(profile) = &msg
-            && profile.validate().is_ok()
-        {
-            ctx.clipboard_sync_enabled
-                .store(profile.clipboard_sync, Ordering::SeqCst);
-            ctx.clip_gate.set_enabled(profile.clipboard_sync);
-            if !profile.clipboard_sync {
-                ctx.virtual_clip_shelf.clear_and_withdraw();
-                ctx.file_guard.clear_clipboard_offered_files();
-                ctx.vclip_mount.withdraw();
-                ctx.orchestrator.release_clipboard_owner_if(ctx.session_id);
-            }
-        }
-        if let Some(app) = &ctx.app {
-            app.submit(msg);
-        }
-        return;
     }
     if ctx.peer.route_p2p_control(&msg) {
         return;
@@ -186,13 +150,12 @@ pub(super) fn dispatch_authorized_control_side_effects(
         } if ctx.granted_mode == AccessMode::FullControl
             && ctx.clipboard_sync_enabled.load(Ordering::SeqCst)
             && ctx.orchestrator.owns_clipboard_sync(ctx.session_id)
-            && (ctx.app.is_none()
-                || ctx
-                    .orchestrator
-                    .peer_capabilities_ext(ctx.session_id)
-                    .is_some_and(|caps| {
-                        caps.supports(nndesk_protocol::FEAT_BIDIR_VIRTUAL_FILE_TREE)
-                    })) =>
+            && ctx
+                .orchestrator
+                .peer_capabilities_ext(ctx.session_id)
+                .is_some_and(|caps| {
+                    caps.supports(nndesk_protocol::FEAT_BIDIR_VIRTUAL_FILE_TREE)
+                }) =>
         {
             if withdrawn || entries.is_empty() {
                 ctx.vclip_mount.withdraw();
@@ -276,27 +239,6 @@ pub(super) fn dispatch_authorized_control_side_effects(
         } if ctx.granted_mode == AccessMode::FullControl => {
             spawn_set_display_scale_op(Arc::clone(ctx), display_id, scale_percent);
         }
-        ControlMessage::ListInstalledApps => {
-            spawn_list_installed_apps_op(Arc::clone(ctx));
-        }
-        ControlMessage::ListAppsCatalogV2 => {
-            spawn_list_apps_catalog_v2_op(
-                Arc::clone(&ctx.peer),
-                ctx.webrtc_slot.clone(),
-                Arc::clone(&ctx.system_control),
-                ctx.cancel.clone(),
-            );
-        }
-        ControlMessage::ListStandaloneApps { request_id } => {
-            crate::host_ext_handlers::spawn_list_standalone_apps_op(
-                Arc::clone(&ctx.peer),
-                ctx.webrtc_slot.clone(),
-                Arc::clone(&ctx.system_control),
-                ctx.cancel.clone(),
-                request_id,
-                ctx.granted_mode == AccessMode::FullControl,
-            );
-        }
         ControlMessage::PeerCapabilitiesExt { .. }
             if ctx.video_free && !ctx.ext_replied.swap(true, Ordering::AcqRel) =>
         {
@@ -327,20 +269,6 @@ pub(super) fn dispatch_authorized_control_side_effects(
         ControlMessage::WebRtcSignal { kind, payload, .. } => {
             ctx.webrtc_slot
                 .handle_signal(kind, payload, Arc::clone(&ctx.peer));
-        }
-        ControlMessage::LaunchRemoteApp {
-            name,
-            executable_path,
-            args,
-        } if ctx.granted_mode == AccessMode::FullControl => {
-            let control = Arc::clone(&ctx.system_control);
-            spawn_bounded_system_ack_op(
-                Arc::clone(ctx),
-                SystemControlKind::LaunchApp,
-                "远程启动桌面应用",
-                |_| {},
-                move || control.launch_remote_app(&name, &executable_path, &args),
-            );
         }
         ControlMessage::RequestInputElevation => {
             if ctx.granted_mode == AccessMode::FullControl {

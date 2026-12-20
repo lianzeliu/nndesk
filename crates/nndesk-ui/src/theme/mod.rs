@@ -22,10 +22,7 @@ pub mod ui_surface;
 pub mod window_controls;
 
 pub use metrics::UiMetrics;
-pub use palette::{
-    ThemePalette, contrast_ratio, contrasting_foreground, resolve_palette,
-    resolve_terminal_indexed_color, resolve_terminal_rgb,
-};
+pub use palette::{ThemePalette, contrast_ratio, contrasting_foreground, resolve_palette};
 pub use ui_motion::{OpacityTransition, UI_TRANSITION_DURATION, motion_allowed};
 
 /// 记录用户当前选择的主题偏好与减动效开关，作为窗口渲染时的只读全局投影源。

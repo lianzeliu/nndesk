@@ -333,17 +333,6 @@ impl SessionCommandBridge for DesktopSessionBridge {
         Ok(())
     }
 
-    fn open_remote_terminal(&self) -> Result<(), String> {
-        let tx = self
-            .window_cmd_tx
-            .as_ref()
-            .ok_or("当前会话未挂载主控制台窗口")?;
-        let _ = tx.send(WindowCommand::OpenTerminalWindow {
-            device_id: self.session.effective_device_id(),
-        });
-        Ok(())
-    }
-
     fn open_shortcut_settings(&self) -> Result<(), String> {
         if let Some(tx) = &self.window_cmd_tx {
             let _ = tx.send(WindowCommand::OpenConsoleShortcutSettings);
