@@ -1013,6 +1013,13 @@ fn build_playback_session(
     let stream_config: StreamConfig = supported.into();
     let dst_rate = stream_config.sample_rate;
     let dst_channels = usize::from(stream_config.channels).max(1);
+    // 诊断：默认格式非 48k/2ch 时走无抗混叠重采样，是电流声嫌疑之一，建流即打格式。
+    info!(
+        dst_rate,
+        dst_channels,
+        sample_format = ?sample_format,
+        "音频播放输出流格式"
+    );
 
     let playback = Arc::new(PlaybackSharedState::new(
         dst_rate,

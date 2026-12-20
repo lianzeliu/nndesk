@@ -46,9 +46,9 @@ const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa0
 const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 /// COM `VT_BLOB` 变体类型编码（`65`）。
 const VT_BLOB_TAG: u16 = 65;
-/// WASAPI 共享模式环形缓冲时长（100ms = 1,000,000 × 100ns）：
-/// 40ms 缓冲在视频负载抢占采集线程时极易溢出丢包，100ms 给调度抖动留足余量；
-/// 事件驱动下实际延迟由包周期决定，缓冲变大不等于延迟变大。
+/// WASAPI 共享模式环形缓冲时长（100ms = 1,000,000 × 100ns），仅轮询保活流使用。
+/// 事件驱动（EVENTCALLBACK）采集按微软规范 hnsBufferDuration 必须为 0，
+/// 传非零是 OBS 进程环回长期爆音 issue 怀疑的违例点，采集三处已改 0。
 pub(crate) const HNS_BUFFER_DURATION_100MS: i64 = 1_000_000;
 /// Process Loopback 异步激活有界等待上限。
 const ACTIVATE_ASYNC_TIMEOUT: Duration = Duration::from_millis(800);
@@ -81,6 +81,8 @@ pub(crate) enum WasapiSampleEncoding {
     Float32,
     Pcm16,
     Pcm24Packed,
+    /// 24-bit 有效位装在 32-bit 容器（左对齐），按 i32 解码即正确。
+    Pcm24In32,
     Pcm32,
 }
 
@@ -318,7 +320,7 @@ pub(crate) fn init_process_exclude_loopback(
         audio_client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             flags,
-            HNS_BUFFER_DURATION_100MS,
+            0,
             0,
             &raw const target_fmt,
             None,
@@ -347,7 +349,7 @@ pub(crate) fn init_endpoint_loopback(
     endpoint: &IMMDevice,
     capture_event: HANDLE,
 ) -> Result<ActivatedLoopbackCapture, AppError> {
-    let audio_client = activate_audio_client_on_device(endpoint)?;
+    let mut audio_client = activate_audio_client_on_device(endpoint)?;
     let target_fmt = build_float32_48k_stereo_waveformat();
     let auto_flags = AUDCLNT_STREAMFLAGS_LOOPBACK
         | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
@@ -358,7 +360,7 @@ pub(crate) fn init_endpoint_loopback(
         audio_client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             auto_flags,
-            HNS_BUFFER_DURATION_100MS,
+            0,
             0,
             &raw const target_fmt,
             None,
@@ -372,6 +374,9 @@ pub(crate) fn init_endpoint_loopback(
             WasapiSampleEncoding::Float32,
         )
     } else {
+        // 首次 Initialize 失败后同一 IAudioClient 再 Initialize 会报
+        // AUDCLNT_E_ALREADY_INITIALIZED，必须释放并重新 Activate 才能走 fallback。
+        audio_client = activate_audio_client_on_device(endpoint)?;
         let mix_ptr = unsafe { audio_client.GetMixFormat() }
             .map_err(|err| AppError::Media(format!("GetMixFormat 失败：{err}")))?;
         let parsed = unsafe { parse_waveformat(mix_ptr) };
@@ -379,7 +384,7 @@ pub(crate) fn init_endpoint_loopback(
             audio_client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                HNS_BUFFER_DURATION_100MS,
+                0,
                 0,
                 mix_ptr,
                 None,
@@ -426,18 +431,36 @@ unsafe fn parse_waveformat(
     }
     let wf = unsafe { ptr::read_unaligned(fmt_ptr) };
     let (tag, bits) = (wf.wFormatTag, wf.wBitsPerSample);
+    // 容器字节数以 nBlockAlign 为准：24-bit 有效位装 4 字节容器（虚拟声卡常见）
+    // 若按 3 字节紧凑解码会全面错位成满幅电流声。
+    let container_bytes = if wf.nChannels > 0 {
+        usize::from(wf.nBlockAlign) / usize::from(wf.nChannels)
+    } else {
+        0
+    };
     let encoding = match (tag, bits) {
         (WAVE_FORMAT_IEEE_FLOAT_TAG, 32) => WasapiSampleEncoding::Float32,
         (t, 16) if u32::from(t) == WAVE_FORMAT_PCM => WasapiSampleEncoding::Pcm16,
+        (t, 24) if u32::from(t) == WAVE_FORMAT_PCM && container_bytes == 4 => {
+            WasapiSampleEncoding::Pcm24In32
+        }
         (t, 24) if u32::from(t) == WAVE_FORMAT_PCM => WasapiSampleEncoding::Pcm24Packed,
         (t, 32) if u32::from(t) == WAVE_FORMAT_PCM => WasapiSampleEncoding::Pcm32,
         (WAVE_FORMAT_EXTENSIBLE_TAG, 32 | 24 | 16) => {
+            if wf.cbSize < 22 {
+                return Err(AppError::Media(format!(
+                    "WASAPI Extensible 格式 cbSize={} 过小，拒绝越界读 SubFormat",
+                    wf.cbSize
+                )));
+            }
             let sub =
                 unsafe { ptr::read_unaligned(fmt_ptr.cast::<WAVEFORMATEXTENSIBLE>()) }.SubFormat;
             if sub == SUBTYPE_IEEE_FLOAT && bits == 32 {
                 WasapiSampleEncoding::Float32
             } else if sub == SUBTYPE_PCM && bits == 16 {
                 WasapiSampleEncoding::Pcm16
+            } else if sub == SUBTYPE_PCM && bits == 24 && container_bytes == 4 {
+                WasapiSampleEncoding::Pcm24In32
             } else if sub == SUBTYPE_PCM && bits == 24 {
                 WasapiSampleEncoding::Pcm24Packed
             } else if sub == SUBTYPE_PCM && bits == 32 {

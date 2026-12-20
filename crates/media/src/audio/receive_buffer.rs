@@ -82,6 +82,7 @@ pub struct ReceiveBuffer {
     generation: Option<u64>,
     last_arrival_us: u64,
     decode_scratch: Vec<f32>,
+    diag_decoded: crate::audio::diag_dump::DiagWavWriter,
     stats: ReceiveStats,
 }
 
@@ -101,6 +102,7 @@ impl ReceiveBuffer {
             generation: None,
             last_arrival_us: 0,
             decode_scratch: Vec::new(),
+            diag_decoded: crate::audio::diag_dump::DiagWavWriter::from_env("decoded"),
             stats: ReceiveStats::default(),
         }
     }
@@ -325,6 +327,8 @@ impl ReceiveBuffer {
             }
             self.stats.plc_concealed_frames += 1;
         }
+        // 诊断落盘：解码后（含 PLC）PCM（默认关闭，见 diag_dump）。
+        self.diag_decoded.write_frame(&self.decode_scratch);
         self.pcm.extend(self.decode_scratch.iter().copied());
     }
 
@@ -354,6 +358,8 @@ impl ReceiveBuffer {
                 }
                 self.stats.plc_concealed_frames += 1;
             }
+            // 诊断落盘：解码后（含 PLC）PCM（默认关闭，见 diag_dump）。
+            self.diag_decoded.write_frame(&self.decode_scratch);
             self.pcm.extend(self.decode_scratch.iter().copied());
             self.expected = Some(expected + 1);
         }

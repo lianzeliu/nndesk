@@ -139,6 +139,7 @@ pub struct CpalAudioCapturer {
     rebind: AudioHotRebindTracker,
     selected_device: Option<String>,
     fade_in_remaining: usize,
+    diag_capture: crate::audio::diag_dump::DiagWavWriter,
     last_discontinuity_fade: Option<Instant>,
     #[cfg(windows)]
     _wasapi_watcher: Option<crate::audio::win_wasapi_notify::WasapiDefaultDeviceWatcher>,
@@ -186,6 +187,7 @@ impl CpalAudioCapturer {
             rebind,
             selected_device: normalized,
             fade_in_remaining: HOTSWAP_FADE_IN_FRAMES_48K,
+            diag_capture: crate::audio::diag_dump::DiagWavWriter::from_env("capture"),
             last_discontinuity_fade: None,
             #[cfg(windows)]
             _wasapi_watcher: wasapi_watcher,
@@ -351,6 +353,8 @@ impl AudioCapturer for CpalAudioCapturer {
                     usize::from(STREAM_AUDIO_CHANNELS),
                     &mut self.fade_in_remaining,
                 );
+                // 诊断落盘：编码前原始 PCM（默认关闭，见 diag_dump）。
+                self.diag_capture.write_frame(&chunk.samples);
                 if let Err(err) = self
                     .encoder
                     .encode_10ms_frame(&chunk.samples, &mut self.opus_payload_scratch)
@@ -416,11 +420,14 @@ fn open_loopback_backend(
             ));
         };
 
-        if let Ok(wasapi_stream) = crate::audio::win_wasapi_loopback::WasapiLoopbackStream::start(
+        match crate::audio::win_wasapi_loopback::WasapiLoopbackStream::start(
             resolved_endpoint_id.as_deref(),
             Arc::clone(&invalidated),
         ) {
-            return Ok(LoopbackBackend::Wasapi(wasapi_stream));
+            Ok(wasapi_stream) => return Ok(LoopbackBackend::Wasapi(wasapi_stream)),
+            Err(err) => {
+                warn!("WASAPI 环回启动失败，回退 CPAL 环回：{err}");
+            }
         }
     }
 

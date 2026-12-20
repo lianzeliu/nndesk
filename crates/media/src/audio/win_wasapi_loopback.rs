@@ -330,7 +330,11 @@ fn run_wasapi_loopback_worker(
         }
     };
 
-    let initialized = if target_endpoint_id.is_none() {
+    // A/B 诊断：NNDESK_AUDIO_FORCE_ENDPOINT_LOOPBACK=1 强制端点环回，
+    // 与进程排除环回同机同内容对比，定案是否为微软进程环回路径变质。
+    let force_endpoint = std::env::var_os("NNDESK_AUDIO_FORCE_ENDPOINT_LOOPBACK")
+        .is_some_and(|v| v != "0" && !v.is_empty());
+    let initialized = if target_endpoint_id.is_none() && !force_endpoint {
         match init_process_exclude_loopback(capture_event.0) {
             Ok(cap) => Ok((WasapiLoopbackMode::ProcessExcludeSelf, cap)),
             Err(proc_err) => {
@@ -589,7 +593,7 @@ fn decode_wasapi_buffer_to_f32(
                 out.push(((raw as f64) / 8_388_607.0).clamp(-1.0, 1.0) as f32);
             }
         }
-        WasapiSampleEncoding::Pcm32 => {
+        WasapiSampleEncoding::Pcm32 | WasapiSampleEncoding::Pcm24In32 => {
             let i_ptr = data_ptr.cast::<i32>();
             for i in 0..total_samples {
                 let s = unsafe { ptr::read_unaligned(i_ptr.add(i)) };

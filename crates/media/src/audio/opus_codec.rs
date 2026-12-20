@@ -1,7 +1,7 @@
 //! 基于纯 Rust `opus1`（RFC 6716 / libopus 1.6.1 等价移植）的超低延迟真 Opus 编解码引擎：
 //! - 采样率固定 `48_000 Hz`，标准帧长 `10 ms`（每声道 `480` 样本）；
 //! - 系统立体声采用 `Application::Audio`（音乐/系统音质优先）且关闭带内 FEC、预期丢包 0、
-//!   complexity 6：256kbps CELT-only 帧根本不携带 LBRR，FEC 开 + 丢包预期只会白白
+//!   complexity 7：256kbps CELT-only 帧根本不携带 LBRR，FEC 开 + 丢包预期只会白白
 //!   扰动编码决策（曾实测失真），complexity 默认 9 纯吃 CPU 抢占采集/编码线程；
 //! - 麦克风语音采用 `Application::Voip`（SILK/Hybrid 带内 LBRR FEC 实际生效，保持开启）；
 //!   关闭 DTX 防止系统音乐/环境音/语音尾音被门控切碎产生颤音；
@@ -39,9 +39,10 @@ pub const OPUS_MONO_DEFAULT_BITRATE_BPS: u32 = 56_000;
 pub const OPUS_MONO_MAX_BITRATE_BPS: u32 = 64_000;
 /// 单条 10ms Opus 压缩帧最大编码缓冲上限（远小于 1200B QUIC Datagram MTU）。
 pub const MAX_OPUS_PACKET_BYTES: usize = 640;
-/// 系统立体声编码 complexity（默认 9 在 256kbps CELT 下音质收益可忽略，
-/// 却持续吃 CPU 与视频编码/采集线程抢占，降到 6 换调度余量）。
-pub const OPUS_SYSTEM_STEREO_COMPLEXITY: u8 = 6;
+/// 系统立体声编码 complexity：libopus tonality analysis 只在 complexity>=7 运行，
+/// 6 会关掉 analysis 导致 tonal 内容周期性误差尖峰与长时劣化（仿真实测）；
+/// 7 与默认 9 音质几乎一致而 CPU 明显更低。
+pub const OPUS_SYSTEM_STEREO_COMPLEXITY: u8 = 7;
 /// 解码器支持的最大单帧每声道样本容量（兼容 2.5ms ~ 20ms 帧长，20ms @ 48kHz = 960）。
 const MAX_DECODE_SAMPLES_PER_CH: usize = 960;
 
@@ -57,7 +58,7 @@ pub struct OpusAudioEncoder {
 
 impl OpusAudioEncoder {
     /// 创建被控端系统音频立体声编码器（`Application::Audio`, 48kHz, 2ch, 256kbps,
-    /// In-band FEC 关闭、预期丢包 0、complexity 6、DTX 关闭）。
+    /// In-band FEC 关闭、预期丢包 0、complexity 7、DTX 关闭）。
     ///
     /// 设计取舍：系统音频包含音乐/视频/提示音与语音尾音，使用 `Application::Audio` 保留完整音质，
     /// 并禁用 DTX 避免静音检测把弱音/尾音切碎成断续帧造成远端颤音。256kbps 下编码为

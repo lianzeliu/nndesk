@@ -5,6 +5,7 @@
 //! @author kongweiguang
 
 use nndesk_application::AppError;
+use tracing::info;
 use windows::Win32::{
     Media::Audio::{
         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, IAudioClient, IAudioRenderClient,
@@ -31,6 +32,18 @@ impl SilentRenderKeepAlive {
         // SAFETY: `GetMixFormat` 分配的内存由 `CoTaskMemFree` 立即配对释放。
         let mix_ptr = unsafe { audio_client.GetMixFormat() }
             .map_err(|err| AppError::Media(format!("保活流 GetMixFormat 失败：{err}")))?;
+        // 诊断：端点真实 mix 格式（进程环回请求 48k 时引擎 SRC 是否 engaged 靠它判断）。
+        if !mix_ptr.is_null() {
+            let wf = unsafe { std::ptr::read_unaligned(mix_ptr) };
+            info!(
+                mix_rate = wf.nSamplesPerSec,
+                mix_channels = wf.nChannels,
+                mix_bits = wf.wBitsPerSample,
+                mix_block_align = wf.nBlockAlign,
+                mix_format_tag = wf.wFormatTag,
+                "WASAPI 渲染端点 mix 格式"
+            );
+        }
         let init_res = unsafe {
             audio_client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,

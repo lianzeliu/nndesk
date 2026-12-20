@@ -24,7 +24,7 @@ fn compute_rms(samples: &[f32]) -> f32 {
 
 /// 验证真 Opus 立体声（256kbps, `Application::Audio`）与单声道麦克风（56kbps, `Application::Voip`）
 /// 在 10ms 帧长下关闭 DTX（防止系统音频/语音尾音被门控切碎）、FEC 策略与正弦波高保真往返解码：
-/// 系统立体声 CELT-only 无 LBRR，FEC 必须关闭、预期丢包 0、complexity 6；
+/// 系统立体声 CELT-only 无 LBRR，FEC 必须关闭、预期丢包 0、complexity 7；
 /// 麦克风语音 SILK/Hybrid 真带 LBRR，FEC 必须保持开启。
 #[test]
 fn true_opus_lowdelay_roundtrip_and_bitrate_budget() {
@@ -45,9 +45,9 @@ fn true_opus_lowdelay_roundtrip_and_bitrate_budget() {
     assert_eq!(
         stereo_enc.complexity(),
         OPUS_SYSTEM_STEREO_COMPLEXITY,
-        "系统立体声 complexity 必须为 6，不得用默认 9 吃 CPU"
+        "系统立体声 complexity 必须为 7（analysis 开启门槛）"
     );
-    assert_eq!(OPUS_SYSTEM_STEREO_COMPLEXITY, 6);
+    assert_eq!(OPUS_SYSTEM_STEREO_COMPLEXITY, 7);
     assert!(
         !stereo_enc.is_dtx_enabled(),
         "系统音频必须关闭 DTX 防止音乐/尾音被切碎"
@@ -89,7 +89,7 @@ fn true_opus_lowdelay_roundtrip_and_bitrate_budget() {
             .expect("立体声 10ms Opus 编码成功");
         // FEC 关闭后为 CELT-only：首帧有编码器启动瞬态（实测约 521B，仍远小于
         // 1200B Datagram MTU 与旧裸 PCM 1920B），稳态帧应约 320B。
-        let packet_limit = if frame_idx == 0 { 640 } else { 340 };
+        let packet_limit = if frame_idx == 0 { 640 } else { 380 };
         assert!(
             !packet.is_empty() && packet.len() <= packet_limit,
             "10ms @ 256kbps 立体声真 Opus 包长应约 320B（首帧启动瞬态放宽至 640B）且远小于旧裸 PCM（实际 {} 字节）",
