@@ -1,6 +1,11 @@
 //! Windows 原生 WASAPI Loopback 实时采集工作线程：
-//! 协调 `win_wasapi_activate` 完成进程排除环回或端点环回初始化，运行 10ms 事件驱动循环，
-//! 执行 `AUDCLNT_BUFFERFLAGS_SILENT` 脏样本强制清零、静默保活泵送与 10ms 超时主动补零帧。
+//! 协调 `win_wasapi_activate` 完成进程排除环回或端点环回初始化，运行事件驱动采集循环，
+//! 执行 `AUDCLNT_BUFFERFLAGS_SILENT` 脏样本强制清零，并按 `GetBuffer` 返回的 device
+//! position 与期望下一帧位置精确对齐时间轴（缺口插等量静音、重叠裁剪、不连续重置）。
+//! 旧版“无包且时钟推进就补零”会把迟到数据拼在假静音之后重复计入时间轴，是持续
+//! 爆音的根源，已删除：无包时什么都不发，缺口只在真实数据包到达时按位置判定。
+//! 采集线程注册 MMCSS `Pro Audio`；静默保活只在端点环回模式启动（进程排除模式下
+//! 保活流本身被排除、无贡献纯扰动）。
 //!
 //! @author kongweiguang
 
@@ -22,14 +27,18 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, S_FALSE, S_OK, WAIT_OBJECT_0},
         Media::Audio::{
-            AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_E_DEVICE_INVALIDATED, IAudioClock,
-            IMMDeviceEnumerator, MMDeviceEnumerator,
+            AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY, AUDCLNT_BUFFERFLAGS_SILENT,
+            AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR, AUDCLNT_E_DEVICE_INVALIDATED, IMMDeviceEnumerator,
+            MMDeviceEnumerator,
         },
         System::{
             Com::{
                 CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
             },
-            Threading::{CreateEventW, SetEvent, WaitForSingleObject},
+            Threading::{
+                AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW,
+                SetEvent, WaitForSingleObject,
+            },
         },
     },
     core::PCWSTR,
@@ -37,6 +46,7 @@ use windows::{
 
 use crate::audio::{
     OPUS_AUDIO_FRAME_MS, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE,
+    capture_timeline::{TimelineAlignment, WasapiTimelineAligner},
     resampler::StatefulResampler,
     samples_per_frame,
     win_wasapi_activate::{
@@ -47,13 +57,28 @@ use crate::audio::{
 
 /// 采集工作线程有界停机等待上限。
 const WORKER_STOP_TIMEOUT: Duration = Duration::from_millis(500);
-/// 采集侧已分帧 PCM 块队列上限（6 × 10ms = 60ms）。
-const MAX_QUEUED_PCM_CHUNKS: usize = 6;
+/// 采集侧已分帧 PCM 块队列上限（30 × 10ms = 300ms）：吸收编码线程被视频负载
+/// 短暂抢占的抖动，而不是丢块硬拼接；真丢块时序号缺口透传给接收端做 PLC。
+const MAX_QUEUED_PCM_CHUNKS: usize = 30;
+/// 采集事件等待超时（50ms）：无包时只醒来检查停止/保活，绝不按超时猜测补零。
+const CAPTURE_WAIT_TIMEOUT_MS: u32 = 50;
 
 /// 采集线程向编码器交付的 10ms 48kHz 双声道浮点块。
+/// `seq` 分帧时分配，丢块留缺口；`discontinuity` 表示本块前时间轴断裂，编码侧触发淡入。
 pub(crate) struct CapturedPcmChunk {
     pub samples: Vec<f32>,
     pub timestamp_us: u64,
+    pub seq: u64,
+    pub discontinuity: bool,
+}
+
+/// 分帧暂存状态：48kHz 双声道暂存样本、待标记的不连续、下一块序号与时间戳帧计数。
+struct ChunkFramer {
+    pending: Vec<f32>,
+    discontinuity_pending: bool,
+    next_seq: u64,
+    emitted_frames_48k: u64,
+    stream_epoch_us: u64,
 }
 
 /// 采集工作线程独占的 PCM 块队列及其丢弃计数，避免工作线程函数参数膨胀。
@@ -92,6 +117,51 @@ impl Drop for MtaGuard {
     fn drop(&mut self) {
         if self.0 {
             unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// MMCSS `Pro Audio` 任务注册守卫：采集线程存活期持有，退出时 revert。
+/// 注册失败只降级为普通优先级继续采集，不阻断音频链路。
+struct MmcssGuard(Option<HANDLE>);
+
+impl MmcssGuard {
+    /// 把当前线程注册为 MMCSS `Pro Audio` 任务，避免被视频线程持续抢占丢包。
+    fn register_pro_audio() -> Self {
+        // "Pro Audio\0" 的 UTF-16 字面量，避免运行时分配。
+        const PRO_AUDIO_WIDE: [u16; 10] = [
+            b'P' as u16,
+            b'r' as u16,
+            b'o' as u16,
+            b' ' as u16,
+            b'A' as u16,
+            b'u' as u16,
+            b'd' as u16,
+            b'i' as u16,
+            b'o' as u16,
+            0,
+        ];
+        let mut task_index = 0u32;
+        // SAFETY: 任务名指向静态 UTF-16 字面量，task_index 为有效栈上输出参数。
+        match unsafe {
+            AvSetMmThreadCharacteristicsW(PCWSTR(PRO_AUDIO_WIDE.as_ptr()), &mut task_index)
+        } {
+            Ok(handle) => Self(Some(handle)),
+            Err(err) => {
+                debug!("WASAPI 采集线程注册 MMCSS Pro Audio 失败，降级普通优先级：{err}");
+                Self(None)
+            }
+        }
+    }
+}
+
+impl Drop for MmcssGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            // SAFETY: handle 来自本线程成功的 AvSetMmThreadCharacteristicsW 注册。
+            unsafe {
+                let _ = AvRevertMmThreadCharacteristics(handle);
+            }
         }
     }
 }
@@ -208,7 +278,7 @@ impl Drop for WasapiLoopbackStream {
     }
 }
 
-/// 独立 MTA 线程执行 WASAPI Loopback 初始化、静默保活与 10ms 连续采集循环。
+/// 独立 MTA 线程执行 WASAPI Loopback 初始化与事件驱动采集循环（MMCSS Pro Audio 优先级）。
 fn run_wasapi_loopback_worker(
     target_endpoint_id: Option<String>,
     stop_event: OwnedHandle,
@@ -217,6 +287,8 @@ fn run_wasapi_loopback_worker(
     queue: WasapiChunkQueue,
     init_tx: Sender<Result<WasapiLoopbackMode, AppError>>,
 ) {
+    // 先注册 MMCSS 再做 COM 初始化与采集循环，整个线程存活期保持 Pro Audio 优先级。
+    let _mmcss = MmcssGuard::register_pro_audio();
     let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
     let _mta = MtaGuard(hr == S_OK || hr == S_FALSE);
     if hr != S_OK && hr != S_FALSE {
@@ -245,14 +317,6 @@ fn run_wasapi_loopback_worker(
                 return;
             }
         };
-
-    let keep_alive = match SilentRenderKeepAlive::start(&render_endpoint) {
-        Ok(ka) => Some(ka),
-        Err(err) => {
-            debug!("未能建立 WASAPI 静默保活渲染流，依赖 10ms 超时补零兜底：{err}");
-            None
-        }
-    };
 
     let capture_event = match unsafe { CreateEventW(None, false, false, PCWSTR::null()) } {
         Ok(ev) => OwnedHandle(ev),
@@ -286,6 +350,22 @@ fn run_wasapi_loopback_worker(
         }
     };
 
+    // 静默保活只在端点环回模式启动：进程排除环回下保活渲染流属于本进程树、被
+    // 排除在采集之外，对时钟推进零贡献，只会扰动端点；端点环回则需要它阻止
+    // 声卡休眠导致时钟停走。保活失败不阻断采集，静音段无包到达时靠位置对齐
+    // 与接收端 PLC 隐藏，绝不按墙钟猜测补零。
+    let keep_alive = if mode == WasapiLoopbackMode::EndpointLoopback {
+        match SilentRenderKeepAlive::start(&render_endpoint) {
+            Ok(ka) => Some(ka),
+            Err(err) => {
+                debug!("未能建立 WASAPI 静默保活渲染流，端点环回静音段可能无包到达：{err}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     if let Err(err) = unsafe { cap.audio_client.Start() } {
         let _ = init_tx.send(Err(AppError::Media(format!(
             "启动 WASAPI Loopback 流失败：{err}"
@@ -315,22 +395,20 @@ fn run_wasapi_loopback_worker(
     );
     let mut raw_f32 = Vec::with_capacity(frame_samples * 2);
     let mut resampled = Vec::with_capacity(frame_samples * 2);
-    let mut pending = Vec::with_capacity(frame_samples * 4);
-    let frame_interval = Duration::from_millis(u64::from(OPUS_AUDIO_FRAME_MS));
-    let frames_per_chunk = frame_samples / usize::from(STREAM_AUDIO_CHANNELS);
-    let frame_interval_src_frames =
-        ((cap.src_rate as usize) * usize::from(OPUS_AUDIO_FRAME_MS) / 1000).max(1);
-    let mut last_audio_activity = Instant::now();
-    // IAudioClock::GetPosition 返回的是设备时钟 tick，并非固定等于采样帧；
-    // 必须用同一流的 GetFrequency 换算，否则会把每次 10ms 时钟推进误判成数百帧缺口。
-    let clock_frequency = query_audio_clock_frequency(cap.audio_clock.as_ref()).unwrap_or(0);
-    let mut last_clock_position = query_audio_clock_position(cap.audio_clock.as_ref());
-    let stream_epoch_us = now_unix_micros();
-    let mut emitted_frames_48k: u64 = 0;
+    let mut framer = ChunkFramer {
+        pending: Vec::with_capacity(frame_samples * 4),
+        discontinuity_pending: false,
+        next_seq: 0,
+        emitted_frames_48k: 0,
+        stream_epoch_us: now_unix_micros(),
+    };
+    // 时间轴对齐只认 GetBuffer 返回的 device position，不再用时钟/墙钟猜测缺口。
+    let mut aligner = WasapiTimelineAligner::new(cap.src_rate);
 
     while !stop.load(Ordering::Acquire) {
-        let _wait_rc =
-            unsafe { WaitForSingleObject(capture_event.0, u32::from(OPUS_AUDIO_FRAME_MS)) };
+        // 无包时最多等 50ms 醒来检查停止/保活；超时绝不补零——迟到包拼在
+        // 假静音之后会重复计入时间轴，正是旧版持续爆音的根源。
+        let _wait_rc = unsafe { WaitForSingleObject(capture_event.0, CAPTURE_WAIT_TIMEOUT_MS) };
         if stop.load(Ordering::Acquire)
             || unsafe { WaitForSingleObject(stop_event.0, 0) } == WAIT_OBJECT_0
         {
@@ -345,7 +423,6 @@ fn run_wasapi_loopback_worker(
             break;
         }
 
-        let mut captured_any = false;
         loop {
             let packet_frames = match unsafe { cap.capture_client.GetNextPacketSize() } {
                 Ok(n) => n,
@@ -365,9 +442,15 @@ fn run_wasapi_loopback_worker(
             let mut data_ptr: *mut u8 = ptr::null_mut();
             let mut num_frames: u32 = 0;
             let mut flags: u32 = 0;
+            let mut device_position: u64 = 0;
             if let Err(err) = unsafe {
-                cap.capture_client
-                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                cap.capture_client.GetBuffer(
+                    &mut data_ptr,
+                    &mut num_frames,
+                    &mut flags,
+                    Some(&mut device_position),
+                    None,
+                )
             } {
                 if err.code() == AUDCLNT_E_DEVICE_INVALIDATED {
                     invalidated.store(true, Ordering::Release);
@@ -376,8 +459,45 @@ fn run_wasapi_loopback_worker(
                 break;
             }
 
+            let discontinuity_flag = (flags
+                & ((AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY.0 as u32)
+                    | (AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR.0 as u32)))
+                != 0;
+            let alignment =
+                aligner.on_packet(device_position, u64::from(num_frames), discontinuity_flag);
+            match alignment {
+                TimelineAlignment::DropFullyOverlapped => {
+                    // 整包落在已发出的时间轴内（重复/迟到包），丢弃且期望不回退。
+                    let _ = unsafe { cap.capture_client.ReleaseBuffer(num_frames) };
+                    continue;
+                }
+                TimelineAlignment::ResetDiscontinuity => {
+                    framer.discontinuity_pending = true;
+                    let count = aligner.discontinuity_count();
+                    if count == 1 || count.is_multiple_of(100) {
+                        warn!(
+                            discontinuity_count = count,
+                            "WASAPI 时间轴不连续（驱动标志或超限缺口），已重置期望并标记淡入"
+                        );
+                    }
+                }
+                TimelineAlignment::InsertSilence { src_frames } => {
+                    // 包前存在真实缺口：在本包样本之前插入等量静音（换算到 48kHz 双声道），
+                    // 时间轴精确对齐，不多不少。
+                    let silence_frames_48k = (src_frames
+                        .saturating_mul(u64::from(STREAM_AUDIO_SAMPLE_RATE))
+                        + u64::from(cap.src_rate) / 2)
+                        / u64::from(cap.src_rate.max(1));
+                    let silence_samples =
+                        (silence_frames_48k as usize) * usize::from(STREAM_AUDIO_CHANNELS);
+                    framer
+                        .pending
+                        .resize(framer.pending.len() + silence_samples, 0.0);
+                }
+                TimelineAlignment::Aligned | TimelineAlignment::TrimOverlap { .. } => {}
+            }
+
             if num_frames > 0 {
-                captured_any = true;
                 let total_src_samples = (num_frames as usize) * cap.src_channels;
                 raw_f32.clear();
                 let is_silent =
@@ -395,91 +515,41 @@ fn run_wasapi_loopback_worker(
                 }
                 let _ = unsafe { cap.capture_client.ReleaseBuffer(num_frames) };
 
+                if let TimelineAlignment::TrimOverlap { src_frames } = alignment {
+                    // 包头与已发出时间轴重叠：裁掉重叠源帧后再进重采样，避免重复播放。
+                    let trim_samples =
+                        ((src_frames as usize) * cap.src_channels).min(raw_f32.len());
+                    raw_f32.drain(..trim_samples);
+                }
+                if raw_f32.is_empty() {
+                    continue;
+                }
                 resampler.process(&raw_f32, &mut resampled);
-                pending.extend_from_slice(&resampled);
-                if !drain_pending_chunks(
-                    &mut pending,
-                    frame_samples,
-                    &queue.tx,
-                    &queue.rx_for_drop,
-                    &queue.dropped_chunks,
-                    stream_epoch_us,
-                    &mut emitted_frames_48k,
-                ) {
+                framer.pending.extend_from_slice(&resampled);
+                if !drain_pending_chunks(&mut framer, frame_samples, &queue) {
                     stop.store(true, Ordering::Release);
                     break;
                 }
             } else {
                 let _ = unsafe { cap.capture_client.ReleaseBuffer(0) };
-            }
-        }
-
-        if captured_any {
-            last_audio_activity = Instant::now();
-            if let Some(pos) = query_audio_clock_position(cap.audio_clock.as_ref()) {
-                last_clock_position = Some(pos);
-            }
-        } else {
-            // 仅在确认设备时间轴真实推进（或持续多拍无时钟超时）时才补静音，
-            // 避免把瞬时调度超时误判为静音而插入假零洞造成爆音。
-            let now = Instant::now();
-            let clock_pos = query_audio_clock_position(cap.audio_clock.as_ref());
-            let confirmed_gap_src_frames = match (clock_pos, last_clock_position) {
-                (Some(pos), Some(prev)) if clock_frequency > 0 => {
-                    let advanced_ticks = pos.wrapping_sub(prev) as u128;
-                    let advanced = (advanced_ticks.saturating_mul(cap.src_rate as u128)
-                        / u128::from(clock_frequency))
-                    .min(usize::MAX as u128) as usize;
-                    if advanced >= frame_interval_src_frames {
-                        last_clock_position = Some(pos);
-                        Some(advanced.min(frame_interval_src_frames * 4))
-                    } else {
-                        None
-                    }
+                // 0 帧包也可能刚插入了缺口静音，顺手分帧发出。
+                if !drain_pending_chunks(&mut framer, frame_samples, &queue) {
+                    stop.store(true, Ordering::Release);
+                    break;
                 }
-                (Some(pos), None) => {
-                    last_clock_position = Some(pos);
-                    None
-                }
-                _ => None,
-            };
-            let sustained_no_clock_gap = clock_frequency == 0
-                && now.saturating_duration_since(last_audio_activity) >= frame_interval * 3;
-            if let Some(advanced_src_frames) = confirmed_gap_src_frames {
-                let missing_48k_frames = (advanced_src_frames * STREAM_AUDIO_SAMPLE_RATE as usize
-                    / (cap.src_rate as usize).max(1))
-                .max(1)
-                .min(frames_per_chunk * 4);
-                pending.resize(
-                    pending.len() + missing_48k_frames * usize::from(STREAM_AUDIO_CHANNELS),
-                    0.0,
-                );
-                last_audio_activity = now;
-            } else if sustained_no_clock_gap {
-                let elapsed_us = now
-                    .saturating_duration_since(last_audio_activity)
-                    .as_micros();
-                let missed_frames =
-                    (elapsed_us / frame_interval.as_micros().max(1)).clamp(1, 4) as usize;
-                pending.resize(pending.len() + frame_samples * missed_frames, 0.0);
-                last_audio_activity = now;
-            } else {
-                continue;
-            }
-            if !drain_pending_chunks(
-                &mut pending,
-                frame_samples,
-                &queue.tx,
-                &queue.rx_for_drop,
-                &queue.dropped_chunks,
-                stream_epoch_us,
-                &mut emitted_frames_48k,
-            ) {
-                break;
             }
         }
     }
 
+    let dropped = queue.dropped_chunks.load(Ordering::Relaxed);
+    let discontinuities = aligner.discontinuity_count();
+    if dropped > 0 || discontinuities > 0 {
+        info!(
+            dropped_chunks = dropped,
+            discontinuity_count = discontinuities,
+            "WASAPI Loopback 采集结束统计（队列满丢块 / 时间轴不连续）"
+        );
+    }
     unsafe {
         let _ = cap.audio_client.Stop();
     }
@@ -533,67 +603,71 @@ fn decode_wasapi_buffer_to_f32(
     }
 }
 
+/// 丢块计数并限频告警：每累计丢 100 块 warn 一次，避免刷屏又不让丢块隐形。
+fn note_dropped_chunk(dropped_chunks: &AtomicU64) {
+    let total = dropped_chunks.fetch_add(1, Ordering::Relaxed) + 1;
+    if total.is_multiple_of(100) {
+        warn!(
+            dropped_chunks = total,
+            "WASAPI 采集队列满丢块累计（序号缺口已透传，接收端 PLC 隐藏）"
+        );
+    }
+}
+
 /// 从暂存缓冲按 `10ms` 定长切片发送到有界通道；时间戳由单调采样帧计数线性推进，
 /// 消除调度唤醒抖动导致的突发墙钟时间戳；消费端断开时返回 `false`。
+/// 块序号在分帧时分配，丢弃的最旧块与投递失败的新块都留下序号缺口。
 fn drain_pending_chunks(
-    pending: &mut Vec<f32>,
+    framer: &mut ChunkFramer,
     frame_samples: usize,
-    tx: &Sender<CapturedPcmChunk>,
-    rx_for_drop: &Receiver<CapturedPcmChunk>,
-    dropped_chunks: &AtomicU64,
-    stream_epoch_us: u64,
-    emitted_frames_48k: &mut u64,
+    queue: &WasapiChunkQueue,
 ) -> bool {
     let frames_per_chunk = frame_samples / usize::from(STREAM_AUDIO_CHANNELS);
-    while pending.len() >= frame_samples {
-        let samples: Vec<f32> = pending.drain(..frame_samples).collect();
-        let delta_us =
-            emitted_frames_48k.saturating_mul(1_000_000) / u64::from(STREAM_AUDIO_SAMPLE_RATE);
-        let timestamp_us = stream_epoch_us.saturating_add(delta_us);
-        *emitted_frames_48k = emitted_frames_48k.saturating_add(frames_per_chunk as u64);
+    while framer.pending.len() >= frame_samples {
+        let samples: Vec<f32> = framer.pending.drain(..frame_samples).collect();
+        let delta_us = framer.emitted_frames_48k.saturating_mul(1_000_000)
+            / u64::from(STREAM_AUDIO_SAMPLE_RATE);
+        let timestamp_us = framer.stream_epoch_us.saturating_add(delta_us);
+        framer.emitted_frames_48k = framer
+            .emitted_frames_48k
+            .saturating_add(frames_per_chunk as u64);
+        let seq = framer.next_seq;
+        framer.next_seq = framer.next_seq.wrapping_add(1);
+        let discontinuity = framer.discontinuity_pending;
+        framer.discontinuity_pending = false;
         let mut chunk = CapturedPcmChunk {
             samples,
             timestamp_us,
+            seq,
+            discontinuity,
         };
         let mut delivered = false;
         // 队列满时丢弃最旧块并重试当前新鲜块；极端并发仍无法投递时显式计数，
-        // 绝不静默丢新块或把队列积压转嫁给编码器。
+        // 绝不静默丢新块或把队列积压转嫁给编码器。被丢块的序号缺口透传到接收端。
         for _ in 0..(MAX_QUEUED_PCM_CHUNKS + 2) {
-            match tx.try_send(chunk) {
+            match queue.tx.try_send(chunk) {
                 Ok(()) => {
                     delivered = true;
                     break;
                 }
                 Err(TrySendError::Full(returned)) => {
                     chunk = returned;
-                    if rx_for_drop.try_recv().is_ok() {
-                        dropped_chunks.fetch_add(1, Ordering::Relaxed);
+                    if queue.rx_for_drop.try_recv().is_ok() {
+                        note_dropped_chunk(&queue.dropped_chunks);
                     }
                 }
                 Err(TrySendError::Disconnected(_)) => return false,
             }
         }
         if !delivered {
-            dropped_chunks.fetch_add(1, Ordering::Relaxed);
+            note_dropped_chunk(&queue.dropped_chunks);
+            if discontinuity {
+                // 不连续标记随块被丢弃时保留到下一块，淡入不丢失。
+                framer.discontinuity_pending = true;
+            }
         }
     }
     true
-}
-
-/// 查询 WASAPI 设备时钟当前原始 tick 位置（失败时返回 `None`，由调用方回退到持续超时确认）。
-fn query_audio_clock_position(clock: Option<&IAudioClock>) -> Option<u64> {
-    let clock = clock?;
-    let mut position = 0u64;
-    // SAFETY: `position` 为有效栈上 u64 输出参数，`clock` 在捕获会话存活期间有效。
-    unsafe { clock.GetPosition(&mut position, None) }.ok()?;
-    Some(position)
-}
-
-/// 查询 WASAPI 设备时钟 tick 频率（Hz）；返回 0/失败时调用方使用有界墙钟超时兜底。
-fn query_audio_clock_frequency(clock: Option<&IAudioClock>) -> Option<u64> {
-    let clock = clock?;
-    // SAFETY: `clock` 在捕获会话存活期间有效，GetFrequency 无额外输出缓冲。
-    unsafe { clock.GetFrequency() }.ok().filter(|&hz| hz > 0)
 }
 
 /// 返回当前 UNIX 微秒时间戳。

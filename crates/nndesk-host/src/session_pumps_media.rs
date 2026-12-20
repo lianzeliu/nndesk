@@ -592,8 +592,9 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
     })
 }
 
-/// 可丢弃音频帧队列上限（8 × 10ms = 80ms，满时丢弃最旧帧保留最新音频）。
-const MAX_QUEUED_HEADLESS_AUDIO_FRAMES: usize = 8;
+/// 可丢弃音频帧队列上限（30 × 10ms = 300ms，满时丢弃最旧帧保留最新音频）：
+/// 发送任务被视频负载短暂抢占时靠队列吸收抖动，真丢帧时序号缺口透传接收端 PLC。
+const MAX_QUEUED_HEADLESS_AUDIO_FRAMES: usize = 30;
 /// 连续发送失败退避阈值与退避时长（仅短暂退避，绝不永久退出音频发送泵）。
 const HEADLESS_SEND_ERROR_BACKOFF_THRESHOLD: u32 = 10;
 const HEADLESS_SEND_ERROR_BACKOFF: Duration = Duration::from_millis(100);

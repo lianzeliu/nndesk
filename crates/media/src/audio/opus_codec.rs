@@ -1,7 +1,10 @@
 //! 基于纯 Rust `opus1`（RFC 6716 / libopus 1.6.1 等价移植）的超低延迟真 Opus 编解码引擎：
 //! - 采样率固定 `48_000 Hz`，标准帧长 `10 ms`（每声道 `480` 样本）；
-//! - 系统立体声采用 `Application::Audio`（音乐/系统音质优先），麦克风语音采用 `Application::Voip`
-//!   （SILK/Hybrid 带内 LBRR FEC 实际生效）；关闭 DTX 防止系统音乐/环境音/语音尾音被门控切碎产生颤音；
+//! - 系统立体声采用 `Application::Audio`（音乐/系统音质优先）且关闭带内 FEC、预期丢包 0、
+//!   complexity 6：256kbps CELT-only 帧根本不携带 LBRR，FEC 开 + 丢包预期只会白白
+//!   扰动编码决策（曾实测失真），complexity 默认 9 纯吃 CPU 抢占采集/编码线程；
+//! - 麦克风语音采用 `Application::Voip`（SILK/Hybrid 带内 LBRR FEC 实际生效，保持开启）；
+//!   关闭 DTX 防止系统音乐/环境音/语音尾音被门控切碎产生颤音；
 //! - 系统立体声固定 `256 kbps`（音质优先）、麦克风单声道默认 `56 kbps`（`48~64 kbps`）；
 //! - 解码端诚实区分真带内 LBRR FEC（先校验 TOC 与 LBRR 标志）与原生 PLC，绝不把 CELT-only 的
 //!   `decode_fec` 回退静默误计为 FEC 恢复。
@@ -36,6 +39,9 @@ pub const OPUS_MONO_DEFAULT_BITRATE_BPS: u32 = 56_000;
 pub const OPUS_MONO_MAX_BITRATE_BPS: u32 = 64_000;
 /// 单条 10ms Opus 压缩帧最大编码缓冲上限（远小于 1200B QUIC Datagram MTU）。
 pub const MAX_OPUS_PACKET_BYTES: usize = 640;
+/// 系统立体声编码 complexity（默认 9 在 256kbps CELT 下音质收益可忽略，
+/// 却持续吃 CPU 与视频编码/采集线程抢占，降到 6 换调度余量）。
+pub const OPUS_SYSTEM_STEREO_COMPLEXITY: u8 = 6;
 /// 解码器支持的最大单帧每声道样本容量（兼容 2.5ms ~ 20ms 帧长，20ms @ 48kHz = 960）。
 const MAX_DECODE_SAMPLES_PER_CH: usize = 960;
 
@@ -50,17 +56,22 @@ pub struct OpusAudioEncoder {
 }
 
 impl OpusAudioEncoder {
-    /// 创建被控端系统音频立体声编码器（`Application::Audio`, 48kHz, 2ch, 256kbps, In-band FEC, DTX 关闭）。
+    /// 创建被控端系统音频立体声编码器（`Application::Audio`, 48kHz, 2ch, 256kbps,
+    /// In-band FEC 关闭、预期丢包 0、complexity 6、DTX 关闭）。
     ///
     /// 设计取舍：系统音频包含音乐/视频/提示音与语音尾音，使用 `Application::Audio` 保留完整音质，
-    /// 并禁用 DTX 避免静音检测把弱音/尾音切碎成断续帧造成远端颤音。
+    /// 并禁用 DTX 避免静音检测把弱音/尾音切碎成断续帧造成远端颤音。256kbps 下编码为
+    /// CELT-only，帧内不携带 LBRR 冗余，FEC 开 + 丢包预期对丢包恢复零贡献，
+    /// 只会扰动编码模式决策（曾实测失真），故明确关闭；丢包隐藏交给接收端 PLC。
     pub fn new_system_stereo() -> Result<Self, AppError> {
-        Self::new_with_options(
+        Self::new_with_encoder_policy(
             2,
             OPUS_STEREO_DEFAULT_BITRATE_BPS,
             Application::Audio,
-            10,
+            0,
             false,
+            false,
+            Some(OPUS_SYSTEM_STEREO_COMPLEXITY),
         )
     }
 
@@ -94,13 +105,36 @@ impl OpusAudioEncoder {
         )
     }
 
-    /// 创建指定声道、比特率、应用模式、预期丢包率与 DTX 开关的 48kHz Opus 编码器。
+    /// 创建指定声道、比特率、应用模式、预期丢包率与 DTX 开关的 48kHz Opus 编码器
+    /// （带内 FEC 开启、complexity 保持 libopus 默认，供语音类调用方使用）。
     pub fn new_with_options(
         channels: u8,
         bitrate_bps: u32,
         application: Application,
         expected_loss_perc: u8,
         dtx: bool,
+    ) -> Result<Self, AppError> {
+        Self::new_with_encoder_policy(
+            channels,
+            bitrate_bps,
+            application,
+            expected_loss_perc,
+            dtx,
+            true,
+            None,
+        )
+    }
+
+    /// 按完整编码策略创建 48kHz Opus 编码器：FEC 开关与 complexity 显式给出，
+    /// 避免系统立体声（CELT-only 无 LBRR）误开 FEC、麦克风语音误关 FEC。
+    fn new_with_encoder_policy(
+        channels: u8,
+        bitrate_bps: u32,
+        application: Application,
+        expected_loss_perc: u8,
+        dtx: bool,
+        inband_fec: bool,
+        complexity: Option<u8>,
     ) -> Result<Self, AppError> {
         let opus_ch = parse_opus_channels(channels)?;
         let clamped_bps = clamp_bitrate_for_channels(channels, bitrate_bps);
@@ -111,8 +145,17 @@ impl OpusAudioEncoder {
         );
         let nz_bps = NonZeroU32::new(clamped_bps).unwrap_or(NonZeroU32::MIN);
         inner.set_bitrate(Bitrate::BitsPerSecond(nz_bps));
-        inner.set_inband_fec(InbandFec::On);
+        inner.set_inband_fec(if inband_fec {
+            InbandFec::On
+        } else {
+            InbandFec::Off
+        });
         inner.set_dtx(dtx);
+        if let Some(complexity) = complexity {
+            inner
+                .set_complexity(complexity.min(10))
+                .map_err(|err| AppError::Media(format!("设置 Opus complexity 失败：{err}")))?;
+        }
         inner
             .set_packet_loss_perc(expected_loss_perc.min(100))
             .map_err(|err| AppError::Media(format!("设置 Opus 丢包率预期失败：{err}")))?;
@@ -147,6 +190,16 @@ impl OpusAudioEncoder {
     /// 返回带内 FEC 是否已开启。
     pub fn is_inband_fec_enabled(&self) -> bool {
         self.inner.inband_fec() != InbandFec::Off
+    }
+
+    /// 返回当前生效的编码 complexity（0~10，libopus 默认 9）。
+    pub fn complexity(&self) -> u8 {
+        self.inner.complexity()
+    }
+
+    /// 返回当前生效的预期丢包率百分比（0~100）。
+    pub fn packet_loss_perc(&self) -> u8 {
+        self.inner.packet_loss_perc()
     }
 
     /// 返回 Opus DTX（不连续传输）是否已开启。

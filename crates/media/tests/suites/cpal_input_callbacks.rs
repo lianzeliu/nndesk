@@ -273,7 +273,8 @@ fn callback_backpressure_and_pool_exhaustion_never_allocate() {
     assert_capacities_unchanged(&full_queue_acc, pending_capacity, resampled_capacity);
     assert_eq!(rx.len(), 1);
 
-    let (tx, rx) = bounded(16);
+    // 队列容量须大于帧池（30 块队列 + 1），才能单独验证池耗尽而非队列满。
+    let (tx, rx) = bounded(64);
     let mut empty_pool_acc =
         StatefulCaptureAccumulator::new(tx, 48_000, 2, 2, 4, "empty-pool-test")
             .expect("valid empty-pool test format");
@@ -289,4 +290,36 @@ fn callback_backpressure_and_pool_exhaustion_never_allocate() {
         MAX_QUEUED_RAW_PCM_CHUNKS + 1,
         "only the preallocated pool may be queued"
     );
+}
+
+/// 分帧即分配序号：队列满与池耗尽丢弃的整帧都消耗序号，
+/// 下一块的 seq 必须跳过被丢帧数，缺口对接收端可见而非硬拼接。
+#[test]
+fn dropped_frames_consume_chunk_seq_leaving_visible_gap() {
+    // 队列容量 1：32 帧里只有 seq=0 入队，其余 31 帧分别因队列满（30 帧，
+    // 池中 31 个缓冲借出后被丢弃归还）与池耗尽被丢弃，全部消耗序号。
+    let (tx, rx) = bounded(1);
+    let mut acc = StatefulCaptureAccumulator::new(tx, 48_000, 2, 2, 4, "seq-gap-test")
+        .expect("valid seq-gap test format");
+    acc.push_f32(&vec![0.0_f32; 4 * 32]);
+    let first = receive_chunk(&rx);
+    assert_eq!(first.seq, 0);
+    assert!(!first.discontinuity);
+    drop(first);
+
+    acc.push_f32(&[0.0_f32; 4]);
+    let next = receive_chunk(&rx);
+    assert_eq!(next.seq, 32, "31 dropped frames must leave a seq gap of 31");
+}
+
+/// 正常连续分帧的块序号严格递增、无缺口。
+#[test]
+fn consecutive_frames_get_consecutive_chunk_seq() {
+    let (mut acc, rx) = accumulator(48_000, 2, 2, 4);
+    acc.push_f32(&[0.0_f32; 12]);
+    for expected_seq in 0..3u64 {
+        let chunk = receive_chunk(&rx);
+        assert_eq!(chunk.seq, expected_seq);
+        assert!(!chunk.discontinuity);
+    }
 }

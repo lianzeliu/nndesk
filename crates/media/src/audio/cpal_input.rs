@@ -8,8 +8,10 @@ use std::{mem, sync::Arc};
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 
-/// 有界原始 10ms PCM 采集块队列上限（6 帧 × 10ms = 60ms）。
-pub(super) const MAX_QUEUED_RAW_PCM_CHUNKS: usize = 6;
+/// 有界原始 10ms PCM 采集块队列上限（30 帧 × 10ms = 300ms）：
+/// 编码线程被视频负载短暂抢占时靠队列吸收抖动，而不是丢块硬拼接爆音；
+/// 真丢块时块序号缺口透传给接收端做 PLC。
+pub(super) const MAX_QUEUED_RAW_PCM_CHUNKS: usize = 30;
 
 /// 固定的可回收 PCM 帧缓冲池。所有 Vec 在流建立期分配，RT 回调只借出/归还，绝不增长堆内存。
 pub(super) struct CaptureFramePool {
@@ -34,19 +36,28 @@ impl CaptureFramePool {
 }
 
 /// 回调线程向编码侧交付的定长 10ms 浮点 PCM 块。
+///
+/// `seq` 在分帧时分配：池耗尽/队列满丢弃的块同样消耗序号，缺口经
+/// `CaptureSeqMapper` 等量透传到输出帧序号，接收端据此做 PLC 而非硬拼接。
+/// `discontinuity` 表示本块之前时间轴发生断裂（WASAPI 不连续标志/超限缺口），
+/// 编码侧据此触发淡入消除咔哒声。
 pub(crate) struct RawPcmCaptureChunk {
     pub samples: Vec<f32>,
     pub timestamp_us: u64,
+    pub seq: u64,
+    pub discontinuity: bool,
     pool: Option<Arc<CaptureFramePool>>,
 }
 
 impl RawPcmCaptureChunk {
-    /// 为非池化来源（如原生 WASAPI）保留原有构造方式。
+    /// 为非池化来源（如原生 WASAPI）保留原有构造方式，序号与不连续标志由采集线程分帧时给出。
     #[cfg(target_os = "windows")]
-    pub(crate) fn new(samples: Vec<f32>, timestamp_us: u64) -> Self {
+    pub(crate) fn new(samples: Vec<f32>, timestamp_us: u64, seq: u64, discontinuity: bool) -> Self {
         Self {
             samples,
             timestamp_us,
+            seq,
+            discontinuity,
             pool: None,
         }
     }
@@ -55,11 +66,15 @@ impl RawPcmCaptureChunk {
     pub(super) fn with_pool(
         samples: Vec<f32>,
         timestamp_us: u64,
+        seq: u64,
+        discontinuity: bool,
         pool: Arc<CaptureFramePool>,
     ) -> Self {
         Self {
             samples,
             timestamp_us,
+            seq,
+            discontinuity,
             pool: Some(pool),
         }
     }

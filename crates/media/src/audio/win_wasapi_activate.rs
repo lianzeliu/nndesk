@@ -24,8 +24,8 @@ use windows::{
             AUDCLNT_STREAMFLAGS_EVENTCALLBACK, AUDCLNT_STREAMFLAGS_LOOPBACK,
             AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, AUDIOCLIENT_ACTIVATION_PARAMS,
             AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-            AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, IAudioCaptureClient, IAudioClient, IAudioClock,
-            IMMDevice, IMMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, IAudioCaptureClient, IAudioClient, IMMDevice,
+            IMMDeviceEnumerator, PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVE_FORMAT_PCM, WAVEFORMATEX,
             WAVEFORMATEXTENSIBLE, eConsole, eRender,
         },
@@ -46,8 +46,10 @@ const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa0
 const SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00aa00389b71);
 /// COM `VT_BLOB` 变体类型编码（`65`）。
 const VT_BLOB_TAG: u16 = 65;
-/// WASAPI 共享模式环形缓冲时长（40ms = 400,000 × 100ns）。
-pub(crate) const HNS_BUFFER_DURATION_40MS: i64 = 400_000;
+/// WASAPI 共享模式环形缓冲时长（100ms = 1,000,000 × 100ns）：
+/// 40ms 缓冲在视频负载抢占采集线程时极易溢出丢包，100ms 给调度抖动留足余量；
+/// 事件驱动下实际延迟由包周期决定，缓冲变大不等于延迟变大。
+pub(crate) const HNS_BUFFER_DURATION_100MS: i64 = 1_000_000;
 /// Process Loopback 异步激活有界等待上限。
 const ACTIVATE_ASYNC_TIMEOUT: Duration = Duration::from_millis(800);
 
@@ -86,8 +88,6 @@ pub(crate) enum WasapiSampleEncoding {
 pub(crate) struct ActivatedLoopbackCapture {
     pub audio_client: IAudioClient,
     pub capture_client: IAudioCaptureClient,
-    /// 可选设备时钟：用于区分瞬时调度超时与真实设备时间轴推进造成的采样缺口。
-    pub audio_clock: Option<IAudioClock>,
     pub src_rate: u32,
     pub src_channels: usize,
     pub encoding: WasapiSampleEncoding,
@@ -318,7 +318,7 @@ pub(crate) fn init_process_exclude_loopback(
         audio_client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             flags,
-            HNS_BUFFER_DURATION_40MS,
+            HNS_BUFFER_DURATION_100MS,
             0,
             &raw const target_fmt,
             None,
@@ -333,11 +333,9 @@ pub(crate) fn init_process_exclude_loopback(
                 "ProcessLoopback GetService(IAudioCaptureClient) 失败：{err}"
             ))
         })?;
-    let audio_clock: Option<IAudioClock> = unsafe { audio_client.GetService() }.ok();
     Ok(ActivatedLoopbackCapture {
         audio_client,
         capture_client,
-        audio_clock,
         src_rate: STREAM_AUDIO_SAMPLE_RATE,
         src_channels: usize::from(STREAM_AUDIO_CHANNELS),
         encoding: WasapiSampleEncoding::Float32,
@@ -360,7 +358,7 @@ pub(crate) fn init_endpoint_loopback(
         audio_client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
             auto_flags,
-            HNS_BUFFER_DURATION_40MS,
+            HNS_BUFFER_DURATION_100MS,
             0,
             &raw const target_fmt,
             None,
@@ -381,7 +379,7 @@ pub(crate) fn init_endpoint_loopback(
             audio_client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                HNS_BUFFER_DURATION_40MS,
+                HNS_BUFFER_DURATION_100MS,
                 0,
                 mix_ptr,
                 None,
@@ -397,11 +395,9 @@ pub(crate) fn init_endpoint_loopback(
         .map_err(|err| AppError::Media(format!("端点 Loopback SetEventHandle 失败：{err}")))?;
     let capture_client: IAudioCaptureClient = unsafe { audio_client.GetService() }
         .map_err(|err| AppError::Media(format!("获取 IAudioCaptureClient 失败：{err}")))?;
-    let audio_clock: Option<IAudioClock> = unsafe { audio_client.GetService() }.ok();
     Ok(ActivatedLoopbackCapture {
         audio_client,
         capture_client,
-        audio_clock,
         src_rate,
         src_channels,
         encoding,

@@ -14,7 +14,7 @@ use windows::Win32::{
 };
 
 use crate::audio::win_wasapi_activate::{
-    HNS_BUFFER_DURATION_40MS, activate_audio_client_on_device,
+    HNS_BUFFER_DURATION_100MS, activate_audio_client_on_device,
 };
 
 /// 静默渲染保活流句柄。
@@ -35,7 +35,7 @@ impl SilentRenderKeepAlive {
             audio_client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 0,
-                HNS_BUFFER_DURATION_40MS,
+                HNS_BUFFER_DURATION_100MS,
                 0,
                 mix_ptr,
                 None,

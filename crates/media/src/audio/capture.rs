@@ -1,6 +1,9 @@
 //! 跨平台系统环回音频采集器与工厂：
-//! - Windows 优先走原生 `WasapiLoopbackStream`（支持 Win10 20348+ 进程树排除环回、静默渲染保活、
-//!   `AUDCLNT_BUFFERFLAGS_SILENT` 清零与 10ms 超时主动补零静音帧）；
+//! - Windows 优先走原生 `WasapiLoopbackStream`（支持 Win10 20348+ 进程树排除环回、
+//!   `AUDCLNT_BUFFERFLAGS_SILENT` 清零与按 device position 精确对齐时间轴，
+//!   不再按墙钟/时钟推进猜测补零——迟到包拼在假静音后重复计入时间轴正是持续爆音根源）；
+//! - 采集块序号在分帧时分配、丢块留缺口，经 `CaptureSeqMapper` 等量透传到输出帧序号，
+//!   接收端据此做 PLC 而非硬拼接；不连续块触发淡入；单帧编码错误只丢该帧不杀泵；
 //! - 彻底铲除无默认输出设备时回退打开 `default_input_device` 偷采物理麦克风的高危隐私缺陷，
 //!   无输出设备时仅尝试绑定已安装虚拟扬声器，否则明确返回无播放设备状态；
 //! - 输出统一经 `OpusAudioEncoder::new_system_stereo()` 编码为 48kHz 双声道 10ms 超低延迟真 Opus 帧，
@@ -11,7 +14,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64},
     },
     time::{Duration, Instant},
 };
@@ -36,6 +39,7 @@ pub use crate::audio::mic::CpalMicrophoneCapturer;
 use crate::audio::{
     AudioDeviceBrief, AudioHotRebindTracker, AudioRenderReferenceTap, DEFAULT_AUDIO_REBIND_BACKOFF,
     OPUS_AUDIO_FRAME_MS, OpusAudioEncoder, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE,
+    capture_timeline::CaptureSeqMapper,
     devices::{
         enumerate_audio_output_devices, normalize_device_selector, resolve_output_device,
         try_open_with_default_fallback,
@@ -128,7 +132,8 @@ pub struct CpalAudioCapturer {
     backend: Option<LoopbackBackend>,
     encoder: OpusAudioEncoder,
     opus_payload_scratch: Vec<u8>,
-    seq: Arc<AtomicU32>,
+    /// 块序号→输出帧序号单调映射：丢块缺口透传，后端重绑序号重置时输出不回退。
+    seq_mapper: CaptureSeqMapper,
     rebind: AudioHotRebindTracker,
     selected_device: Option<String>,
     fade_in_remaining: usize,
@@ -174,7 +179,7 @@ impl CpalAudioCapturer {
             backend: Some(backend),
             encoder,
             opus_payload_scratch: Vec::with_capacity(256),
-            seq: Arc::new(AtomicU32::new(1)),
+            seq_mapper: CaptureSeqMapper::new(),
             rebind,
             selected_device: normalized,
             fade_in_remaining: HOTSWAP_FADE_IN_FRAMES_48K,
@@ -200,6 +205,8 @@ impl CpalAudioCapturer {
         self.backend = Some(new_backend);
         self.selected_device = normalized;
         self.fade_in_remaining = HOTSWAP_FADE_IN_FRAMES_48K;
+        // 新后端块序号从头计数：清除旧基准，输出序号继续前进不回退。
+        self.seq_mapper.note_backend_reset();
         self.rebind.record_rebind_success(Instant::now());
         Ok(())
     }
@@ -268,6 +275,8 @@ impl CpalAudioCapturer {
                 }
                 self.backend = Some(new_backend);
                 self.fade_in_remaining = HOTSWAP_FADE_IN_FRAMES_48K;
+                // 热重绑后新后端块序号从头计数：清除旧基准，输出序号不回退。
+                self.seq_mapper.note_backend_reset();
                 self.rebind.record_rebind_success(now);
                 debug!(
                     rebind_count = self.rebind.rebind_count(),
@@ -293,6 +302,9 @@ impl AudioCapturer for CpalAudioCapturer {
     }
 
     fn capture_next(&mut self, timeout_ms: u32) -> Result<Option<AudioFrame>, AppError> {
+        // 首次调用时把当前（编码泵）线程提升到与视频线程同级并注册 MMCSS，
+        // 避免普通优先级下被视频 ABOVE_NORMAL 线程持续抢占导致队列积压丢块。
+        elevate_capture_thread_once();
         self.maybe_rebind_stream();
         let Some(backend) = &self.backend else {
             let sleep_ms = u64::from(timeout_ms).min(50);
@@ -310,24 +322,36 @@ impl AudioCapturer for CpalAudioCapturer {
         }
         let recv_result = match backend {
             #[cfg(windows)]
-            LoopbackBackend::Wasapi(s) => s
-                .receiver()
-                .recv_timeout(timeout)
-                .map(|c| RawPcmCaptureChunk::new(c.samples, c.timestamp_us)),
+            LoopbackBackend::Wasapi(s) => s.receiver().recv_timeout(timeout).map(|c| {
+                RawPcmCaptureChunk::new(c.samples, c.timestamp_us, c.seq, c.discontinuity)
+            }),
             LoopbackBackend::Cpal { rx, .. } => rx.recv_timeout(timeout),
         };
 
         match recv_result {
             Ok(mut chunk) => {
+                // 先映射序号再编码：编码失败丢弃该帧时序号已被消耗，
+                // 缺口对接收端可见（PLC 隐藏），而不是前后帧硬拼接。
+                let seq = self.seq_mapper.map_chunk_seq(chunk.seq);
+                if chunk.discontinuity {
+                    // 时间轴断裂后的首块重新淡入，消除波形跳变咔哒声。
+                    self.fade_in_remaining = HOTSWAP_FADE_IN_FRAMES_48K;
+                }
                 apply_hotswap_fade_in(
                     &mut chunk.samples,
                     usize::from(STREAM_AUDIO_CHANNELS),
                     &mut self.fade_in_remaining,
                 );
-                self.encoder
-                    .encode_10ms_frame(&chunk.samples, &mut self.opus_payload_scratch)?;
+                if let Err(err) = self
+                    .encoder
+                    .encode_10ms_frame(&chunk.samples, &mut self.opus_payload_scratch)
+                {
+                    // 单帧编码错误只丢该帧，绝不向上抛错杀死整个音频泵。
+                    warn!(seq, "系统音频单帧 Opus 编码失败，丢弃该帧继续采集：{err}");
+                    return Ok(None);
+                }
                 Ok(Some(AudioFrame {
-                    seq: self.seq.fetch_add(1, Ordering::Relaxed),
+                    seq,
                     timestamp_us: chunk.timestamp_us,
                     sample_rate: STREAM_AUDIO_SAMPLE_RATE,
                     channels: STREAM_AUDIO_CHANNELS,
@@ -339,6 +363,7 @@ impl AudioCapturer for CpalAudioCapturer {
             Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 warn!("音频环回采集通道已断开，标记设备失效并准备热重绑");
                 self.backend = None;
+                self.seq_mapper.note_backend_reset();
                 self.rebind.mark_invalidated();
                 Ok(None)
             }
@@ -413,4 +438,59 @@ fn open_loopback_backend(
         rx,
         errors,
     })
+}
+
+/// 首次 `capture_next` 时提升当前编码泵线程：Windows 上设为 `ABOVE_NORMAL`
+/// （与视频线程同级）并注册 MMCSS `Pro Audio` 任务，后续调用直接跳过。
+///
+/// 取舍：编码泵跑在调用方线程（通常是 spawn_blocking 池线程），没有线程退出钩子可
+/// revert MMCSS，注册句柄随线程存活期保留；池线程被复用时保持音频优先级是可接受的
+/// 代价，换来编码不被视频负载持续抢占、队列不积压丢块。非 Windows 平台为空操作。
+fn elevate_capture_thread_once() {
+    #[cfg(windows)]
+    {
+        use std::cell::Cell;
+
+        use windows::{
+            Win32::System::Threading::{
+                AvSetMmThreadCharacteristicsW, GetCurrentThread, SetThreadPriority,
+                THREAD_PRIORITY_ABOVE_NORMAL,
+            },
+            core::PCWSTR,
+        };
+
+        thread_local! {
+            static ELEVATED: Cell<bool> = const { Cell::new(false) };
+        }
+        ELEVATED.with(|elevated| {
+            if elevated.get() {
+                return;
+            }
+            elevated.set(true);
+            // SAFETY: 仅调整当前线程调度优先级与 MMCSS 任务注册，无内存/句柄生命周期风险；
+            // MMCSS 句柄按上文取舍随线程存活期保留，不主动 revert。
+            unsafe {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                // "Pro Audio\0" 的 UTF-16 字面量，避免运行时分配。
+                const PRO_AUDIO_WIDE: [u16; 10] = [
+                    b'P' as u16,
+                    b'r' as u16,
+                    b'o' as u16,
+                    b' ' as u16,
+                    b'A' as u16,
+                    b'u' as u16,
+                    b'd' as u16,
+                    b'i' as u16,
+                    b'o' as u16,
+                    0,
+                ];
+                let mut task_index = 0u32;
+                if let Err(err) =
+                    AvSetMmThreadCharacteristicsW(PCWSTR(PRO_AUDIO_WIDE.as_ptr()), &mut task_index)
+                {
+                    debug!("编码泵线程注册 MMCSS Pro Audio 失败，仅保留线程优先级提升：{err}");
+                }
+            }
+        });
+    }
 }

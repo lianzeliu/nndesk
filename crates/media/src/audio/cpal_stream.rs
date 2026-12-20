@@ -291,6 +291,9 @@ struct StatefulCaptureAccumulator {
     frame_samples: usize,
     resampled_scratch: Vec<f32>,
     pending: Vec<f32>,
+    /// 下一个待分配的块序号：分帧即分配，池耗尽/队列满/暂存溢出丢弃的整帧同样消耗序号，
+    /// 缺口透传给接收端做 PLC，绝不让丢块变成隐形硬拼接。
+    next_seq: u64,
 }
 
 impl StatefulCaptureAccumulator {
@@ -361,6 +364,7 @@ impl StatefulCaptureAccumulator {
             frame_samples,
             resampled_scratch: Vec::with_capacity(resampled_capacity),
             pending: Vec::with_capacity(pending_capacity),
+            next_seq: 0,
         })
     }
 
@@ -375,6 +379,10 @@ impl StatefulCaptureAccumulator {
                 .process(&chunk[..complete_samples], &mut self.resampled_scratch);
             let produced = self.resampled_scratch.len();
             if !self.make_pending_room(produced) {
+                // 整块输入被丢弃：按其包含的整帧数消耗序号，让缺口对接收端可见。
+                self.next_seq = self
+                    .next_seq
+                    .wrapping_add((produced / self.frame_samples) as u64);
                 continue;
             }
             // 容量已在上一步证明，extend_from_slice 不会分配。
@@ -401,9 +409,14 @@ impl StatefulCaptureAccumulator {
         let drop_frames = excess.div_ceil(self.frame_samples).min(complete_frames);
         if drop_frames > 0 {
             self.pending.drain(..drop_frames * self.frame_samples);
+            // 被丢弃的整帧消耗序号，缺口透传而非隐形拼接。
+            self.next_seq = self.next_seq.wrapping_add(drop_frames as u64);
         }
         if self.pending.len().saturating_add(incoming) > capacity {
-            // 保留不变量的最后防线：清空旧暂存并跳过当前块，绝不调用可能分配的 extend。
+            // 保留不变量的最后防线：清空旧暂存并跳过当前块，绝不调用可能分配的 extend；
+            // 清空掉的整帧同样消耗序号。
+            let cleared_frames = self.pending.len() / self.frame_samples;
+            self.next_seq = self.next_seq.wrapping_add(cleared_frames as u64);
             self.pending.clear();
             return false;
         }
@@ -411,8 +424,11 @@ impl StatefulCaptureAccumulator {
     }
 
     /// 只从固定池借出 Vec 并复制整帧；池耗尽或下游满载时丢弃音频，不分配新 Vec。
+    /// 序号在分帧时先行分配，任何丢弃路径都消耗序号、留下可见缺口。
     fn emit_frames(&mut self) {
         while self.pending.len() >= self.frame_samples {
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
             let Some(mut samples) = self.pool.checkout() else {
                 self.pending.drain(..self.frame_samples);
                 continue;
@@ -425,8 +441,14 @@ impl StatefulCaptureAccumulator {
             samples.clear();
             samples.extend_from_slice(&self.pending[..self.frame_samples]);
             self.pending.drain(..self.frame_samples);
-            let chunk =
-                RawPcmCaptureChunk::with_pool(samples, now_unix_micros(), Arc::clone(&self.pool));
+            // CPAL 回调没有时间轴不连续信号，discontinuity 恒为 false。
+            let chunk = RawPcmCaptureChunk::with_pool(
+                samples,
+                now_unix_micros(),
+                seq,
+                false,
+                Arc::clone(&self.pool),
+            );
             match self.tx.try_send(chunk) {
                 Ok(()) => {}
                 Err(TrySendError::Full(returned)) => drop(returned),

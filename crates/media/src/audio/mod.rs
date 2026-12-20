@@ -11,6 +11,8 @@ pub mod aec;
 #[cfg(feature = "desktop")]
 pub mod capture;
 #[cfg(feature = "desktop")]
+pub(crate) mod capture_timeline;
+#[cfg(feature = "desktop")]
 pub(crate) mod cpal_input;
 #[cfg(feature = "desktop")]
 pub(crate) mod cpal_stream;
@@ -61,7 +63,7 @@ pub use opus_codec::{
     MAX_OPUS_PACKET_BYTES, OPUS_AUDIO_FRAME_MS, OPUS_FRAME_SAMPLES_PER_CHANNEL,
     OPUS_MONO_DEFAULT_BITRATE_BPS, OPUS_MONO_MAX_BITRATE_BPS, OPUS_MONO_MIN_BITRATE_BPS,
     OPUS_STEREO_DEFAULT_BITRATE_BPS, OPUS_STEREO_MAX_BITRATE_BPS, OPUS_STEREO_MIN_BITRATE_BPS,
-    OpusAudioDecoder, OpusAudioEncoder,
+    OPUS_SYSTEM_STEREO_COMPLEXITY, OpusAudioDecoder, OpusAudioEncoder,
 };
 pub use resampler::{
     MAX_CATCHUP_DRIFT_PPM, MAX_STEADY_DRIFT_PPM, StatefulResampler, resample_and_remix_f32,

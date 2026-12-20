@@ -10,7 +10,7 @@ use nndesk_application::AppError;
 use nndesk_media::audio::{
     AdaptiveJitterBuffer, DECLICK_CROSSFADE_MS, JitterPacketDecoder, OPUS_AUDIO_FRAME_MS,
     OPUS_FRAME_SAMPLES_PER_CHANNEL, OPUS_MONO_DEFAULT_BITRATE_BPS, OPUS_STEREO_DEFAULT_BITRATE_BPS,
-    OpusAudioDecoder, OpusAudioEncoder, STREAM_AUDIO_SAMPLE_RATE,
+    OPUS_SYSTEM_STEREO_COMPLEXITY, OpusAudioDecoder, OpusAudioEncoder, STREAM_AUDIO_SAMPLE_RATE,
 };
 use opus1::Application;
 
@@ -24,7 +24,9 @@ fn compute_rms(samples: &[f32]) -> f32 {
 }
 
 /// 验证真 Opus 立体声（256kbps, `Application::Audio`）与单声道麦克风（56kbps, `Application::Voip`）
-/// 在 10ms 帧长下关闭 DTX（防止系统音频/语音尾音被门控切碎）、In-band FEC 配置与正弦波高保真往返解码。
+/// 在 10ms 帧长下关闭 DTX（防止系统音频/语音尾音被门控切碎）、FEC 策略与正弦波高保真往返解码：
+/// 系统立体声 CELT-only 无 LBRR，FEC 必须关闭、预期丢包 0、complexity 6；
+/// 麦克风语音 SILK/Hybrid 真带 LBRR，FEC 必须保持开启。
 #[test]
 fn true_opus_lowdelay_roundtrip_and_bitrate_budget() {
     let mut stereo_enc =
@@ -32,7 +34,21 @@ fn true_opus_lowdelay_roundtrip_and_bitrate_budget() {
     let mut stereo_dec = OpusAudioDecoder::new(2).expect("初始化立体声 Opus 解码器成功");
     assert_eq!(stereo_enc.application(), Application::Audio);
     assert_eq!(stereo_enc.bitrate_bps(), OPUS_STEREO_DEFAULT_BITRATE_BPS);
-    assert!(stereo_enc.is_inband_fec_enabled());
+    assert!(
+        !stereo_enc.is_inband_fec_enabled(),
+        "系统立体声 256kbps CELT-only 无 LBRR，FEC 必须关闭"
+    );
+    assert_eq!(
+        stereo_enc.packet_loss_perc(),
+        0,
+        "系统立体声预期丢包必须为 0，不得扰动编码决策"
+    );
+    assert_eq!(
+        stereo_enc.complexity(),
+        OPUS_SYSTEM_STEREO_COMPLEXITY,
+        "系统立体声 complexity 必须为 6，不得用默认 9 吃 CPU"
+    );
+    assert_eq!(OPUS_SYSTEM_STEREO_COMPLEXITY, 6);
     assert!(
         !stereo_enc.is_dtx_enabled(),
         "系统音频必须关闭 DTX 防止音乐/尾音被切碎"
@@ -72,9 +88,12 @@ fn true_opus_lowdelay_roundtrip_and_bitrate_budget() {
         stereo_enc
             .encode_10ms_frame(&pcm_stereo, &mut packet)
             .expect("立体声 10ms Opus 编码成功");
+        // FEC 关闭后为 CELT-only：首帧有编码器启动瞬态（实测约 521B，仍远小于
+        // 1200B Datagram MTU 与旧裸 PCM 1920B），稳态帧应约 320B。
+        let packet_limit = if frame_idx == 0 { 640 } else { 340 };
         assert!(
-            !packet.is_empty() && packet.len() <= 340,
-            "10ms @ 256kbps 立体声真 Opus 包长应约 320B 且远小于旧裸 PCM（实际 {} 字节）",
+            !packet.is_empty() && packet.len() <= packet_limit,
+            "10ms @ 256kbps 立体声真 Opus 包长应约 320B（首帧启动瞬态放宽至 640B）且远小于旧裸 PCM（实际 {} 字节）",
             packet.len()
         );
         total_stereo_bytes += packet.len();

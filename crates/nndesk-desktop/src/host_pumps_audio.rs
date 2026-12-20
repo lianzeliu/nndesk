@@ -26,8 +26,9 @@ use tracing::debug;
 
 use crate::host_ext_handlers::WebRtcSessionSlot;
 
-/// 采集线程到发送任务的可丢弃音频帧队列容量（8 × 10ms = 80ms，满时丢弃最旧帧）。
-const MAX_QUEUED_AUDIO_FRAMES: usize = 8;
+/// 采集线程到发送任务的可丢弃音频帧队列容量（30 × 10ms = 300ms，满时丢弃最旧帧）：
+/// 发送任务被视频负载短暂抢占时靠队列吸收抖动，真丢帧时序号缺口透传接收端 PLC。
+const MAX_QUEUED_AUDIO_FRAMES: usize = 30;
 /// 连续发送失败达到该阈值时短暂退避，避免传输已关闭时空转占满 CPU（但仍不永久退出泵）。
 const SEND_ERROR_BACKOFF_THRESHOLD: u32 = 10;
 /// 连续发送失败退避间隔。
