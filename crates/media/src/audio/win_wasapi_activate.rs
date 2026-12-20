@@ -344,56 +344,61 @@ pub(crate) fn init_process_exclude_loopback(
     })
 }
 
-/// 在常规 `IMMDevice` 渲染端点上初始化 Loopback 流（优先请求 48kHz F32 自动转换，失败回退原生 MixFormat）。
+/// 在常规 `IMMDevice` 渲染端点上初始化 Loopback 流：优先端点原生 MixFormat
+/// （不带 AUTOCONVERT/SRC 标志，引擎零转换，采样率/声道转换由自有
+/// `StatefulResampler` 完成），原生初始化失败才回退 48kHz F32 自动转换。
+/// 进程排除环回 + AUTOCONVERT 强制 48k 时，虚拟时钟域与端点时钟域漂移靠
+/// 引擎再同步，实测采集 PCM 本身数秒变质成电流声（OBS 同 API 长期 issue），
+/// 故默认端点环回原生格式；代价是本进程自身播放（远端麦克风对讲）也会被
+/// 采入，对讲时主控端可能听到自己声音回声，靠对讲开关控制。
 pub(crate) fn init_endpoint_loopback(
     endpoint: &IMMDevice,
     capture_event: HANDLE,
 ) -> Result<ActivatedLoopbackCapture, AppError> {
     let mut audio_client = activate_audio_client_on_device(endpoint)?;
-    let target_fmt = build_float32_48k_stereo_waveformat();
-    let auto_flags = AUDCLNT_STREAMFLAGS_LOOPBACK
-        | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-
-    let (src_rate, src_channels, encoding) = if unsafe {
+    let mix_ptr = unsafe { audio_client.GetMixFormat() }
+        .map_err(|err| AppError::Media(format!("GetMixFormat 失败：{err}")))?;
+    let parsed = unsafe { parse_waveformat(mix_ptr) };
+    let native_res = unsafe {
         audio_client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
-            auto_flags,
+            AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
             0,
             0,
-            &raw const target_fmt,
+            mix_ptr,
             None,
         )
-    }
-    .is_ok()
-    {
-        (
-            STREAM_AUDIO_SAMPLE_RATE,
-            usize::from(STREAM_AUDIO_CHANNELS),
-            WasapiSampleEncoding::Float32,
-        )
-    } else {
-        // 首次 Initialize 失败后同一 IAudioClient 再 Initialize 会报
-        // AUDCLNT_E_ALREADY_INITIALIZED，必须释放并重新 Activate 才能走 fallback。
-        audio_client = activate_audio_client_on_device(endpoint)?;
-        let mix_ptr = unsafe { audio_client.GetMixFormat() }
-            .map_err(|err| AppError::Media(format!("GetMixFormat 失败：{err}")))?;
-        let parsed = unsafe { parse_waveformat(mix_ptr) };
-        let init_res = unsafe {
-            audio_client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
-                0,
-                0,
-                mix_ptr,
-                None,
+    };
+    unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
+
+    let (src_rate, src_channels, encoding) = match (parsed, native_res) {
+        (Ok(fmt), Ok(())) => fmt,
+        _ => {
+            // 原生格式不可用：重新 Activate（同一 IAudioClient 二次 Initialize
+            // 会报 AUDCLNT_E_ALREADY_INITIALIZED），回退自动转换 48kHz F32。
+            audio_client = activate_audio_client_on_device(endpoint)?;
+            let target_fmt = build_float32_48k_stereo_waveformat();
+            let auto_flags = AUDCLNT_STREAMFLAGS_LOOPBACK
+                | AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+            unsafe {
+                audio_client.Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    auto_flags,
+                    0,
+                    0,
+                    &raw const target_fmt,
+                    None,
+                )
+            }
+            .map_err(|err| AppError::Media(format!("端点 Loopback Initialize 失败：{err}")))?;
+            (
+                STREAM_AUDIO_SAMPLE_RATE,
+                usize::from(STREAM_AUDIO_CHANNELS),
+                WasapiSampleEncoding::Float32,
             )
-        };
-        unsafe { CoTaskMemFree(Some(mix_ptr.cast())) };
-        let (r, ch, enc) = parsed?;
-        init_res.map_err(|err| AppError::Media(format!("端点 Loopback Initialize 失败：{err}")))?;
-        (r, ch, enc)
+        }
     };
 
     unsafe { audio_client.SetEventHandle(capture_event) }

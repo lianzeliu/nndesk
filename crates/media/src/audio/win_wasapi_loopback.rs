@@ -330,11 +330,13 @@ fn run_wasapi_loopback_worker(
         }
     };
 
-    // A/B 诊断：NNDESK_AUDIO_FORCE_ENDPOINT_LOOPBACK=1 强制端点环回，
-    // 与进程排除环回同机同内容对比，定案是否为微软进程环回路径变质。
-    let force_endpoint = std::env::var_os("NNDESK_AUDIO_FORCE_ENDPOINT_LOOPBACK")
+    // 默认端点环回原生格式：进程排除环回实测采集 PCM 本身变质（capture wav
+    // 结尾杂音），其虚拟时钟域/AUTOCONVERT SRC 再同步是头号嫌疑。
+    // NNDESK_AUDIO_PROCESS_LOOPBACK=1 可切回进程排除环回做 A/B 对比；
+    // 旧 NNDESK_AUDIO_FORCE_ENDPOINT_LOOPBACK 保留兼容（现为默认行为）。
+    let use_process_loopback = std::env::var_os("NNDESK_AUDIO_PROCESS_LOOPBACK")
         .is_some_and(|v| v != "0" && !v.is_empty());
-    let initialized = if target_endpoint_id.is_none() && !force_endpoint {
+    let initialized = if target_endpoint_id.is_none() && use_process_loopback {
         match init_process_exclude_loopback(capture_event.0) {
             Ok(cap) => Ok((WasapiLoopbackMode::ProcessExcludeSelf, cap)),
             Err(proc_err) => {
