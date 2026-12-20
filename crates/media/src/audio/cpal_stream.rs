@@ -441,12 +441,10 @@ impl StatefulCaptureAccumulator {
             samples.clear();
             samples.extend_from_slice(&self.pending[..self.frame_samples]);
             self.pending.drain(..self.frame_samples);
-            // CPAL 回调没有时间轴不连续信号，discontinuity 恒为 false。
             let chunk = RawPcmCaptureChunk::with_pool(
                 samples,
                 now_unix_micros(),
                 seq,
-                false,
                 Arc::clone(&self.pool),
             );
             match self.tx.try_send(chunk) {

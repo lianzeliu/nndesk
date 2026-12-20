@@ -1,7 +1,7 @@
 //! 超低延迟音频子系统：
 //! - 真 Opus 10ms（系统 `Application::Audio` / 语音 `Application::Voip` + 真 In-band FEC + 原生 PLC，DTX 关闭）编解码；
 //! - 跨回调有状态相位连续重采样器（`StatefulResampler`，支持 ±500/1000 ppm 时钟漂移补偿）与无锁 SPSC 环形缓冲；
-//! - RustDesk 式极简接收缓冲（小乱序窗口 + PLC）+ 大环形缓冲预缓冲门控，强制 `5ms` 交叉淡化防爆音；
+//! - 截止时间驱动的自适应抗抖动缓冲（初始 40ms / 下限 20ms+回调余量 / 上限 150ms）与强制 `5ms` 线性交叉淡化防爆音；
 //! - 桌面特性（`desktop`）下进一步启用无锁实时播放回调/独立解码工作线程、Windows WASAPI Process Loopback、纯 Rust WebRTC AEC3。
 //!
 //! @author kongweiguang
@@ -18,6 +18,7 @@ pub(crate) mod cpal_input;
 pub(crate) mod cpal_stream;
 #[cfg(feature = "desktop")]
 pub mod devices;
+pub mod jitter_buffer;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 pub mod linux_audio;
 #[cfg(feature = "desktop")]
@@ -27,7 +28,6 @@ pub mod mic;
 pub mod opus_codec;
 #[cfg(feature = "desktop")]
 pub mod player;
-pub mod receive_buffer;
 pub mod resampler;
 pub mod ring_buffer;
 #[cfg(all(feature = "desktop", windows))]
@@ -51,18 +51,18 @@ pub use devices::{
     probe_virtual_mic_render_device, probe_virtual_speaker_output_device,
     resolve_paired_virtual_mic_devices, try_open_with_default_fallback,
 };
-pub use receive_buffer::{
-    MAX_PLC_FRAMES, PacketDecoder, PacketMeta, REORDER_WAIT_US, ReceiveBuffer, ReceiveStats,
+pub use jitter_buffer::{
+    AdaptiveJitterBuffer, DECLICK_CROSSFADE_MS, DEFAULT_INITIAL_TARGET_MS, DEFAULT_MAX_BUFFER_MS,
+    DEFAULT_MAX_TARGET_MS, DEFAULT_MIN_TARGET_MS, DEFAULT_PREBUFFER_MS, DEFAULT_TRIM_TARGET_MS,
+    JitterBufferStats, JitterPacketDecoder, MAX_CONSECUTIVE_PLC,
 };
-/// 5ms 线性交叉淡化窗口（播放回调欠载/恢复防爆音）。
-pub const DECLICK_CROSSFADE_MS: usize = 5;
 #[cfg(feature = "desktop")]
 pub use mic::CpalMicrophoneCapturer;
 pub use opus_codec::{
     MAX_OPUS_PACKET_BYTES, OPUS_AUDIO_FRAME_MS, OPUS_FRAME_SAMPLES_PER_CHANNEL,
     OPUS_MONO_DEFAULT_BITRATE_BPS, OPUS_MONO_MAX_BITRATE_BPS, OPUS_MONO_MIN_BITRATE_BPS,
     OPUS_STEREO_DEFAULT_BITRATE_BPS, OPUS_STEREO_MAX_BITRATE_BPS, OPUS_STEREO_MIN_BITRATE_BPS,
-    OPUS_SYSTEM_STEREO_COMPLEXITY, OpusAudioDecoder, OpusAudioEncoder,
+    OpusAudioDecoder, OpusAudioEncoder,
 };
 pub use resampler::{
     MAX_CATCHUP_DRIFT_PPM, MAX_STEADY_DRIFT_PPM, StatefulResampler, resample_and_remix_f32,
@@ -321,7 +321,6 @@ pub fn build_pcm_audio_frame(
         sample_rate: STREAM_AUDIO_SAMPLE_RATE,
         channels,
         frame_ms,
-        discontinuity: false,
         payload,
     }
 }

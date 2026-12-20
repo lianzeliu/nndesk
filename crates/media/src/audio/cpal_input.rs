@@ -39,25 +39,21 @@ impl CaptureFramePool {
 ///
 /// `seq` 在分帧时分配：池耗尽/队列满丢弃的块同样消耗序号，缺口经
 /// `CaptureSeqMapper` 等量透传到输出帧序号，接收端据此做 PLC 而非硬拼接。
-/// `discontinuity` 表示本块之前时间轴发生断裂（WASAPI 不连续标志/超限缺口），
-/// 编码侧据此触发淡入消除咔哒声。
 pub(crate) struct RawPcmCaptureChunk {
     pub samples: Vec<f32>,
     pub timestamp_us: u64,
     pub seq: u64,
-    pub discontinuity: bool,
     pool: Option<Arc<CaptureFramePool>>,
 }
 
 impl RawPcmCaptureChunk {
-    /// 为非池化来源（如原生 WASAPI）保留原有构造方式，序号与不连续标志由采集线程分帧时给出。
+    /// 为非池化来源（如原生 WASAPI）保留原有构造方式，序号由采集线程分帧时给出。
     #[cfg(target_os = "windows")]
-    pub(crate) fn new(samples: Vec<f32>, timestamp_us: u64, seq: u64, discontinuity: bool) -> Self {
+    pub(crate) fn new(samples: Vec<f32>, timestamp_us: u64, seq: u64) -> Self {
         Self {
             samples,
             timestamp_us,
             seq,
-            discontinuity,
             pool: None,
         }
     }
@@ -67,14 +63,12 @@ impl RawPcmCaptureChunk {
         samples: Vec<f32>,
         timestamp_us: u64,
         seq: u64,
-        discontinuity: bool,
         pool: Arc<CaptureFramePool>,
     ) -> Self {
         Self {
             samples,
             timestamp_us,
             seq,
-            discontinuity,
             pool: Some(pool),
         }
     }

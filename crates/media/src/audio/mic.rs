@@ -250,7 +250,6 @@ impl AudioCapturer for CpalMicrophoneCapturer {
                     sample_rate: STREAM_AUDIO_SAMPLE_RATE,
                     channels: MIC_AUDIO_CHANNELS,
                     frame_ms: OPUS_AUDIO_FRAME_MS,
-                    discontinuity: false,
                     payload: self.opus_payload_scratch.clone(),
                 }))
             }

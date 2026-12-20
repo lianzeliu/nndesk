@@ -175,7 +175,6 @@ pub(crate) fn spawn_audio_tx_task(
                     timestamp_us: frame.timestamp_us,
                     channels: frame.channels,
                     frame_ms: frame.frame_ms,
-                    discontinuity: frame.discontinuity,
                     payload: frame.payload,
                 };
                 let send_result = webrtc_slot

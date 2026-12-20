@@ -103,7 +103,6 @@ fn datagram_packets_v3_roundtrip_telemetry_encode_us_and_reject_malformed_inputs
             timestamp_us: 999_000,
             channels: 2,
             frame_ms: 10,
-            discontinuity: false,
             payload: vec![0xAA; 160],
         },
         DatagramPacket::MicAudio {
@@ -111,7 +110,6 @@ fn datagram_packets_v3_roundtrip_telemetry_encode_us_and_reject_malformed_inputs
             timestamp_us: 1_009_000,
             channels: 1,
             frame_ms: 10,
-            discontinuity: false,
             payload: vec![0x55; 80],
         },
         DatagramPacket::TelemetryPing {
@@ -154,7 +152,6 @@ fn datagram_packets_v3_roundtrip_telemetry_encode_us_and_reject_malformed_inputs
         timestamp_us: 1,
         channels: 2,
         frame_ms: 20,
-        discontinuity: false,
         payload: vec![0u8; 1_300],
     };
     assert!(matches!(

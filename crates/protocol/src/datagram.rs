@@ -30,9 +30,6 @@ pub enum DatagramPacket {
         timestamp_us: u64,
         channels: u8,
         frame_ms: u8,
-        /// 采集时间轴断裂（本帧前不连续）：接收端淡入且不 PLC 硬补。
-        discontinuity: bool,
-        /// 音频流重开后的首帧：接收端重置解码器与缓冲，不把序号断层当大缺口 PLC。
         payload: Vec<u8>,
     },
     TelemetryPing {
@@ -52,7 +49,6 @@ pub enum DatagramPacket {
         timestamp_us: u64,
         channels: u8,
         frame_ms: u8,
-        discontinuity: bool,
         payload: Vec<u8>,
     },
 }
@@ -87,19 +83,15 @@ impl DatagramPacket {
                 timestamp_us,
                 channels,
                 frame_ms,
-                discontinuity,
                 payload,
             } => {
                 encode_audio_datagram(
                     out,
                     TAG_OPUS_AUDIO,
-                    &AudioDatagramFields {
-                        seq: *seq,
-                        timestamp_us: *timestamp_us,
-                        channels: *channels,
-                        frame_ms: *frame_ms,
-                        discontinuity: *discontinuity,
-                    },
+                    *seq,
+                    *timestamp_us,
+                    *channels,
+                    *frame_ms,
                     payload,
                 )?;
             }
@@ -127,19 +119,15 @@ impl DatagramPacket {
                 timestamp_us,
                 channels,
                 frame_ms,
-                discontinuity,
                 payload,
             } => {
                 encode_audio_datagram(
                     out,
                     TAG_MIC_AUDIO,
-                    &AudioDatagramFields {
-                        seq: *seq,
-                        timestamp_us: *timestamp_us,
-                        channels: *channels,
-                        frame_ms: *frame_ms,
-                        discontinuity: *discontinuity,
-                    },
+                    *seq,
+                    *timestamp_us,
+                    *channels,
+                    *frame_ms,
                     payload,
                 )?;
             }
@@ -187,13 +175,13 @@ impl DatagramPacket {
                 })
             }
             TAG_OPUS_AUDIO => {
-                let (f, payload) = decode_audio_datagram(bytes)?;
+                let (seq, timestamp_us, channels, frame_ms, payload) =
+                    decode_audio_datagram(bytes)?;
                 Ok(Self::OpusAudio {
-                    seq: f.seq,
-                    timestamp_us: f.timestamp_us,
-                    channels: f.channels,
-                    frame_ms: f.frame_ms,
-                    discontinuity: f.discontinuity,
+                    seq,
+                    timestamp_us,
+                    channels,
+                    frame_ms,
                     payload,
                 })
             }
@@ -214,13 +202,13 @@ impl DatagramPacket {
                 })
             }
             TAG_MIC_AUDIO => {
-                let (f, payload) = decode_audio_datagram(bytes)?;
+                let (seq, timestamp_us, channels, frame_ms, payload) =
+                    decode_audio_datagram(bytes)?;
                 Ok(Self::MicAudio {
-                    seq: f.seq,
-                    timestamp_us: f.timestamp_us,
-                    channels: f.channels,
-                    frame_ms: f.frame_ms,
-                    discontinuity: f.discontinuity,
+                    seq,
+                    timestamp_us,
+                    channels,
+                    frame_ms,
                     payload,
                 })
             }
@@ -232,24 +220,16 @@ impl DatagramPacket {
     }
 }
 
-/// 音频 Datagram 头字段（系统音频与麦克风共用）。
-struct AudioDatagramFields {
-    seq: u32,
-    timestamp_us: u64,
-    channels: u8,
-    frame_ms: u8,
-    discontinuity: bool,
-}
-
 /// 将系统音频或麦克风音频 Datagram 编码至复用缓冲，共享声道与帧长上限校验（支持 2.5ms 整数倍及标准 5/10/20/40/60ms）。
 fn encode_audio_datagram(
     out: &mut Vec<u8>,
     tag: u8,
-    f: &AudioDatagramFields,
+    seq: u32,
+    timestamp_us: u64,
+    channels: u8,
+    frame_ms: u8,
     payload: &[u8],
 ) -> Result<(), ProtocolError> {
-    let (seq, timestamp_us, channels, frame_ms) = (f.seq, f.timestamp_us, f.channels, f.frame_ms);
-    let flags = u8::from(f.discontinuity);
     if channels == 0 || channels > 8 {
         return Err(ProtocolError::InvalidPayload {
             reason: "音频声道数必须在 1 到 8 之间".to_owned(),
@@ -260,7 +240,7 @@ fn encode_audio_datagram(
             reason: "音频帧长仅支持 5/10/20/40/60ms".to_owned(),
         });
     }
-    let total_len = 18 + payload.len();
+    let total_len = 17 + payload.len();
     if total_len > MAX_DATAGRAM_BYTES {
         return Err(ProtocolError::PayloadTooLarge {
             max: MAX_DATAGRAM_BYTES,
@@ -277,18 +257,16 @@ fn encode_audio_datagram(
     out.extend_from_slice(&timestamp_us.to_be_bytes());
     out.push(channels);
     out.push(frame_ms);
-    // 标志字节：bit0=采集不连续，bit1=流重开首帧；其余位保留必须为 0。
-    out.push(flags);
     out.extend_from_slice(&payload_len.to_be_bytes());
     out.extend_from_slice(payload);
     Ok(())
 }
 
 /// 解码系统音频或麦克风音频 Datagram，严格校验头长、声道、帧长与载荷精确边界。
-fn decode_audio_datagram(bytes: &[u8]) -> Result<(AudioDatagramFields, Vec<u8>), ProtocolError> {
-    if bytes.len() < 18 {
+fn decode_audio_datagram(bytes: &[u8]) -> Result<(u32, u64, u8, u8, Vec<u8>), ProtocolError> {
+    if bytes.len() < 17 {
         return Err(ProtocolError::BufferTooShort {
-            expected: 18,
+            expected: 17,
             actual: bytes.len(),
         });
     }
@@ -296,13 +274,7 @@ fn decode_audio_datagram(bytes: &[u8]) -> Result<(AudioDatagramFields, Vec<u8>),
     let timestamp_us = u64::from_be_bytes(bytes[5..13].try_into().expect("8 bytes"));
     let channels = bytes[13];
     let frame_ms = bytes[14];
-    let flags = bytes[15];
-    if flags & !0b11 != 0 {
-        return Err(ProtocolError::InvalidPayload {
-            reason: "音频标志字节包含未知位".to_owned(),
-        });
-    }
-    let payload_len = u16::from_be_bytes(bytes[16..18].try_into().expect("2 bytes")) as usize;
+    let payload_len = u16::from_be_bytes(bytes[15..17].try_into().expect("2 bytes")) as usize;
     if channels == 0 || channels > 8 {
         return Err(ProtocolError::InvalidPayload {
             reason: "音频声道数必须在 1 到 8 之间".to_owned(),
@@ -313,17 +285,8 @@ fn decode_audio_datagram(bytes: &[u8]) -> Result<(AudioDatagramFields, Vec<u8>),
             reason: "音频帧长仅支持 5/10/20/40/60ms".to_owned(),
         });
     }
-    require_exact_len(bytes, 18 + payload_len)?;
-    Ok((
-        AudioDatagramFields {
-            seq,
-            timestamp_us,
-            channels,
-            frame_ms,
-            discontinuity: flags & 1 != 0,
-        },
-        bytes[18..].to_vec(),
-    ))
+    require_exact_len(bytes, 17 + payload_len)?;
+    Ok((seq, timestamp_us, channels, frame_ms, bytes[17..].to_vec()))
 }
 
 /// 强制校验定长 Datagram 精确长度，防止尾随垃圾字节隐藏协议错误。

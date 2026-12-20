@@ -191,7 +191,6 @@ async fn plane1_datagrams_roundtrip_without_blocking_control()
             timestamp_us: 98_765,
             channels: 2,
             frame_ms: 10,
-            discontinuity: false,
             payload: vec![0x5A; 160],
         },
         DatagramPacket::TelemetryPing {

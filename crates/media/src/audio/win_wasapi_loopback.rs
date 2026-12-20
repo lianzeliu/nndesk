@@ -65,18 +65,16 @@ const MAX_QUEUED_PCM_CHUNKS: usize = 30;
 const CAPTURE_WAIT_TIMEOUT_MS: u32 = OPUS_AUDIO_FRAME_MS as u32;
 
 /// 采集线程向编码器交付的 10ms 48kHz 双声道浮点块。
-/// `seq` 分帧时分配，丢块留缺口；`discontinuity` 表示本块前时间轴断裂，编码侧触发淡入。
+/// `seq` 分帧时分配，丢块留缺口。
 pub(crate) struct CapturedPcmChunk {
     pub samples: Vec<f32>,
     pub timestamp_us: u64,
     pub seq: u64,
-    pub discontinuity: bool,
 }
 
-/// 分帧暂存状态：48kHz 双声道暂存样本、待标记的不连续、下一块序号与时间戳帧计数。
+/// 分帧暂存状态：48kHz 双声道暂存样本、下一块序号与时间戳帧计数。
 struct ChunkFramer {
     pending: Vec<f32>,
-    discontinuity_pending: bool,
     next_seq: u64,
     emitted_frames_48k: u64,
     stream_epoch_us: u64,
@@ -400,7 +398,6 @@ fn run_wasapi_loopback_worker(
     let mut resampled = Vec::with_capacity(frame_samples * 2);
     let mut framer = ChunkFramer {
         pending: Vec::with_capacity(frame_samples * 4),
-        discontinuity_pending: false,
         next_seq: 0,
         emitted_frames_48k: 0,
         stream_epoch_us: now_unix_micros(),
@@ -479,12 +476,11 @@ fn run_wasapi_loopback_worker(
             }
             match alignment {
                 TimelineAlignment::ResetDiscontinuity => {
-                    framer.discontinuity_pending = true;
                     let count = aligner.discontinuity_count();
                     if count == 1 || count.is_multiple_of(100) {
                         warn!(
                             discontinuity_count = count,
-                            "WASAPI 时间轴不连续（驱动标志或超限缺口），已重置期望并标记淡入"
+                            "WASAPI 时间轴不连续（驱动标志或超限缺口），已重置期望"
                         );
                     }
                 }
@@ -634,13 +630,10 @@ fn drain_pending_chunks(
             .saturating_add(frames_per_chunk as u64);
         let seq = framer.next_seq;
         framer.next_seq = framer.next_seq.wrapping_add(1);
-        let discontinuity = framer.discontinuity_pending;
-        framer.discontinuity_pending = false;
         let mut chunk = CapturedPcmChunk {
             samples,
             timestamp_us,
             seq,
-            discontinuity,
         };
         let mut delivered = false;
         // 队列满时丢弃最旧块并重试当前新鲜块；极端并发仍无法投递时显式计数，
@@ -662,10 +655,6 @@ fn drain_pending_chunks(
         }
         if !delivered {
             note_dropped_chunk(&queue.dropped_chunks);
-            if discontinuity {
-                // 不连续标记随块被丢弃时保留到下一块，淡入不丢失。
-                framer.discontinuity_pending = true;
-            }
         }
     }
     true

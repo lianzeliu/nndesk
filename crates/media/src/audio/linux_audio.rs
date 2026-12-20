@@ -797,7 +797,6 @@ impl LinuxMonitorAudioCapturer {
                             sample_rate: STREAM_AUDIO_SAMPLE_RATE,
                             channels: STREAM_AUDIO_CHANNELS,
                             frame_ms: OPUS_AUDIO_FRAME_MS,
-                            discontinuity: false,
                             payload: opus_bytes.clone(),
                         };
                         seq = seq.wrapping_add(1);

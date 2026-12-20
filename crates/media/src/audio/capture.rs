@@ -139,7 +139,6 @@ pub struct CpalAudioCapturer {
     rebind: AudioHotRebindTracker,
     selected_device: Option<String>,
     fade_in_remaining: usize,
-    last_discontinuity_fade: Option<Instant>,
     #[cfg(windows)]
     _wasapi_watcher: Option<crate::audio::win_wasapi_notify::WasapiDefaultDeviceWatcher>,
     sample_rate: u32,
@@ -186,7 +185,6 @@ impl CpalAudioCapturer {
             rebind,
             selected_device: normalized,
             fade_in_remaining: HOTSWAP_FADE_IN_FRAMES_48K,
-            last_discontinuity_fade: None,
             #[cfg(windows)]
             _wasapi_watcher: wasapi_watcher,
             sample_rate: STREAM_AUDIO_SAMPLE_RATE,
@@ -326,9 +324,10 @@ impl AudioCapturer for CpalAudioCapturer {
         }
         let recv_result = match backend {
             #[cfg(windows)]
-            LoopbackBackend::Wasapi(s) => s.receiver().recv_timeout(timeout).map(|c| {
-                RawPcmCaptureChunk::new(c.samples, c.timestamp_us, c.seq, c.discontinuity)
-            }),
+            LoopbackBackend::Wasapi(s) => s
+                .receiver()
+                .recv_timeout(timeout)
+                .map(|c| RawPcmCaptureChunk::new(c.samples, c.timestamp_us, c.seq)),
             LoopbackBackend::Cpal { rx, .. } => rx.recv_timeout(timeout),
         };
 
@@ -337,15 +336,6 @@ impl AudioCapturer for CpalAudioCapturer {
                 // 先映射序号再编码：编码失败丢弃该帧时序号已被消耗，
                 // 缺口对接收端可见（PLC 隐藏），而不是前后帧硬拼接。
                 let seq = self.seq_mapper.map_chunk_seq(chunk.seq);
-                if chunk.discontinuity
-                    && self
-                        .last_discontinuity_fade
-                        .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(200))
-                {
-                    // 时间轴断裂后的首块重新淡入；限频防驱动隔包置位时每块淡入形成幅度调制颤音。
-                    self.last_discontinuity_fade = Some(Instant::now());
-                    self.fade_in_remaining = HOTSWAP_FADE_IN_FRAMES_48K;
-                }
                 apply_hotswap_fade_in(
                     &mut chunk.samples,
                     usize::from(STREAM_AUDIO_CHANNELS),
@@ -365,7 +355,6 @@ impl AudioCapturer for CpalAudioCapturer {
                     sample_rate: STREAM_AUDIO_SAMPLE_RATE,
                     channels: STREAM_AUDIO_CHANNELS,
                     frame_ms: OPUS_AUDIO_FRAME_MS,
-                    discontinuity: chunk.discontinuity,
                     payload: self.opus_payload_scratch.clone(),
                 }))
             }

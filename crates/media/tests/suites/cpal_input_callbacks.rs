@@ -304,7 +304,6 @@ fn dropped_frames_consume_chunk_seq_leaving_visible_gap() {
     acc.push_f32(&vec![0.0_f32; 4 * 32]);
     let first = receive_chunk(&rx);
     assert_eq!(first.seq, 0);
-    assert!(!first.discontinuity);
     drop(first);
 
     acc.push_f32(&[0.0_f32; 4]);
@@ -320,6 +319,5 @@ fn consecutive_frames_get_consecutive_chunk_seq() {
     for expected_seq in 0..3u64 {
         let chunk = receive_chunk(&rx);
         assert_eq!(chunk.seq, expected_seq);
-        assert!(!chunk.discontinuity);
     }
 }

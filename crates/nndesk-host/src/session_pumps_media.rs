@@ -636,10 +636,6 @@ impl HeadlessAudioFrameQueue {
         if state.frames.len() >= self.capacity {
             state.frames.pop_front();
             self.dropped_frames.fetch_add(1, Ordering::Relaxed);
-            // 丢旧已制造序号缺口：标记新的队首帧不连续，接收端跳过 PLC 硬补直接淡入。
-            if let Some(front) = state.frames.front_mut() {
-                front.discontinuity = true;
-            }
         }
         state.frames.push_back(frame);
         drop(state);
@@ -791,7 +787,6 @@ pub(super) fn spawn_audio_tx_task(
                     timestamp_us: frame.timestamp_us,
                     channels: frame.channels,
                     frame_ms: frame.frame_ms,
-                    discontinuity: frame.discontinuity,
                     payload: frame.payload,
                 };
                 let send_result = webrtc_slot

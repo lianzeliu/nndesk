@@ -1,15 +1,16 @@
 //! 真 Opus 编解码（系统 `Application::Audio` / 语音 `Application::Voip`，DTX 关闭，真带内 FEC + 原生 PLC）
-//! 回归测试。
+//! 与截止时间驱动 `AdaptiveJitterBuffer`（自适应 40ms 起播 / 5ms 线性交叉淡化防爆音）回归测试。
 //!
 //! @author kongweiguang
 #![cfg(feature = "desktop")]
 
 use std::f32::consts::TAU;
 
+use nndesk_application::AppError;
 use nndesk_media::audio::{
-    OPUS_AUDIO_FRAME_MS, OPUS_FRAME_SAMPLES_PER_CHANNEL, OPUS_MONO_DEFAULT_BITRATE_BPS,
-    OPUS_STEREO_DEFAULT_BITRATE_BPS, OPUS_SYSTEM_STEREO_COMPLEXITY, OpusAudioDecoder,
-    OpusAudioEncoder, STREAM_AUDIO_SAMPLE_RATE,
+    AdaptiveJitterBuffer, DECLICK_CROSSFADE_MS, JitterPacketDecoder, OPUS_AUDIO_FRAME_MS,
+    OPUS_FRAME_SAMPLES_PER_CHANNEL, OPUS_MONO_DEFAULT_BITRATE_BPS, OPUS_STEREO_DEFAULT_BITRATE_BPS,
+    OpusAudioDecoder, OpusAudioEncoder, STREAM_AUDIO_SAMPLE_RATE,
 };
 use opus1::Application;
 
@@ -23,9 +24,7 @@ fn compute_rms(samples: &[f32]) -> f32 {
 }
 
 /// 验证真 Opus 立体声（256kbps, `Application::Audio`）与单声道麦克风（56kbps, `Application::Voip`）
-/// 在 10ms 帧长下关闭 DTX（防止系统音频/语音尾音被门控切碎）、FEC 策略与正弦波高保真往返解码：
-/// 系统立体声 CELT-only 无 LBRR，FEC 必须关闭、预期丢包 0、complexity 7；
-/// 麦克风语音 SILK/Hybrid 真带 LBRR，FEC 必须保持开启。
+/// 在 10ms 帧长下关闭 DTX（防止系统音频/语音尾音被门控切碎）、In-band FEC 配置与正弦波高保真往返解码。
 #[test]
 fn true_opus_lowdelay_roundtrip_and_bitrate_budget() {
     let mut stereo_enc =
@@ -33,21 +32,7 @@ fn true_opus_lowdelay_roundtrip_and_bitrate_budget() {
     let mut stereo_dec = OpusAudioDecoder::new(2).expect("初始化立体声 Opus 解码器成功");
     assert_eq!(stereo_enc.application(), Application::Audio);
     assert_eq!(stereo_enc.bitrate_bps(), OPUS_STEREO_DEFAULT_BITRATE_BPS);
-    assert!(
-        !stereo_enc.is_inband_fec_enabled(),
-        "系统立体声 256kbps CELT-only 无 LBRR，FEC 必须关闭"
-    );
-    assert_eq!(
-        stereo_enc.packet_loss_perc(),
-        0,
-        "系统立体声预期丢包必须为 0，不得扰动编码决策"
-    );
-    assert_eq!(
-        stereo_enc.complexity(),
-        OPUS_SYSTEM_STEREO_COMPLEXITY,
-        "系统立体声 complexity 必须为 7（analysis 开启门槛）"
-    );
-    assert_eq!(OPUS_SYSTEM_STEREO_COMPLEXITY, 7);
+    assert!(stereo_enc.is_inband_fec_enabled());
     assert!(
         !stereo_enc.is_dtx_enabled(),
         "系统音频必须关闭 DTX 防止音乐/尾音被切碎"
@@ -87,12 +72,9 @@ fn true_opus_lowdelay_roundtrip_and_bitrate_budget() {
         stereo_enc
             .encode_10ms_frame(&pcm_stereo, &mut packet)
             .expect("立体声 10ms Opus 编码成功");
-        // FEC 关闭后为 CELT-only：首帧有编码器启动瞬态（实测约 521B，仍远小于
-        // 1200B Datagram MTU 与旧裸 PCM 1920B），稳态帧应约 320B。
-        let packet_limit = if frame_idx == 0 { 640 } else { 380 };
         assert!(
-            !packet.is_empty() && packet.len() <= packet_limit,
-            "10ms @ 256kbps 立体声真 Opus 包长应约 320B（首帧启动瞬态放宽至 640B）且远小于旧裸 PCM（实际 {} 字节）",
+            !packet.is_empty() && packet.len() <= 340,
+            "10ms @ 256kbps 立体声真 Opus 包长应远小于旧裸 PCM（实际 {} 字节）",
             packet.len()
         );
         total_stereo_bytes += packet.len();
@@ -125,8 +107,8 @@ fn true_opus_lowdelay_roundtrip_and_bitrate_budget() {
         "Opus 往返解码正弦波 RMS 能量应忠实还原（理论 0.6/sqrt(2)≈0.424，实际 {last_decoded_rms}）"
     );
     assert!(
-        total_stereo_bytes < 6_800,
-        "200ms 立体声真 Opus 总字节数（{total_stereo_bytes} B）相比裸 PCM（38,400 B）256kbps 下仍应降低 82% 以上"
+        total_stereo_bytes < 7_000,
+        "200ms 立体声真 Opus 总字节数（{total_stereo_bytes} B）相比裸 PCM（38,400 B）必须降低 80% 以上"
     );
 }
 
@@ -203,4 +185,199 @@ fn opus_plc_and_inband_fec_conceal_packet_loss_smoothly() {
         assert_eq!(recovered, 0);
         assert!(fec_out.is_empty());
     }
+}
+
+/// 确定性测试用直通浮点载荷解码器（将 `f32` 小端字节无损还原，用于精确检验 JitterBuffer 重排与 5ms Declick 波形斜率）。
+struct ExactFloatTestDecoder {
+    channels: usize,
+    last_sample: f32,
+}
+
+impl JitterPacketDecoder for ExactFloatTestDecoder {
+    fn decode_packet(&mut self, payload: &[u8], out: &mut Vec<f32>) -> Result<(), AppError> {
+        out.clear();
+        for chunk in payload.as_chunks::<4>().0 {
+            let v = f32::from_le_bytes(*chunk);
+            self.last_sample = v;
+            out.push(v);
+        }
+        Ok(())
+    }
+
+    fn decode_inband_fec(
+        &mut self,
+        _next_payload: &[u8],
+        _frame_samples_per_ch: usize,
+        _out: &mut Vec<f32>,
+    ) -> Result<bool, AppError> {
+        Ok(false)
+    }
+
+    fn decode_plc(
+        &mut self,
+        frame_samples_per_ch: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), AppError> {
+        out.clear();
+        out.resize(frame_samples_per_ch * self.channels, self.last_sample);
+        Ok(())
+    }
+}
+
+fn pack_f32_payload(samples: &[f32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(samples.len() * 4);
+    for &s in samples {
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    bytes
+}
+
+/// 验证截止时间驱动 `AdaptiveJitterBuffer`：
+/// 1. 40ms 自适应起播预缓冲与 `seq` 乱序包重排；
+/// 2. 截止时间前不提前 PLC、不推进期望序号；真实丢包时先有界 PLC，持续断流后 5ms 平滑淡出归零且全程无阶跃；
+/// 3. 超过自适应上限 `max(target+60ms,120ms)` 触发平滑交叉淡化裁剪且极性反转无爆音。
+#[test]
+fn adaptive_jitter_buffer_reorders_and_enforces_5ms_declick_on_underrun_and_overrun() {
+    // 使用固定 40ms 上限水位以隔离自适应扩张，确定性验证截止时间/PLC/淡出时序。
+    let mut jb = AdaptiveJitterBuffer::with_watermarks(48_000, 1, 20, 40, 35);
+    assert_eq!(
+        jb.declick_fade_frames(),
+        240,
+        "48kHz 下 5ms Declick 窗口必须严格等于 240 样本"
+    );
+    assert_eq!(DECLICK_CROSSFADE_MS, 5);
+    assert_eq!(jb.target_delay_frames(), 1920, "初始目标延迟应为 40ms");
+    let mut dec = ExactFloatTestDecoder {
+        channels: 1,
+        last_sample: 0.0,
+    };
+
+    // 构造恒定高电平 `0.80` 测试帧（最容易暴露起播、欠载归零或硬裁剪瞬间的垂直阶跃！）。
+    let dc_high = pack_f32_payload(&vec![0.80_f32; 480]);
+
+    // 1. 仅推入 1 帧（10ms < 40ms 目标预缓冲水位），此时 pop 应保持静音，不提前抢播。
+    jb.push_packet_at(101, 10, &dc_high, 0, &mut dec)
+        .expect("推入乱序包 101");
+    let mut out_10ms = vec![0.0_f32; 480];
+    let produced = jb
+        .pop_available_at(&mut out_10ms, 0, &mut dec)
+        .expect("预缓冲读取");
+    assert_eq!(produced, 0);
+    assert!(out_10ms.iter().all(|&x| x == 0.0));
+
+    // 补齐乱序早包 100 及后续 102、103：在 t=30ms 攒满 40ms 预缓冲，但尚未到 anchor_playout=40ms。
+    jb.push_packet_at(100, 10, &dc_high, 10_000, &mut dec)
+        .expect("补齐包 100");
+    jb.push_packet_at(102, 10, &dc_high, 20_000, &mut dec)
+        .expect("推入包 102");
+    jb.push_packet_at(103, 10, &dc_high, 30_000, &mut dec)
+        .expect("推入包 103");
+    assert!(jb.stats().reordered_packets >= 1);
+    assert_eq!(jb.buffered_pcm_frames(), 1920);
+    let before_deadline = jb
+        .pop_available_at(&mut out_10ms, 39_999, &mut dec)
+        .expect("截止时间前读取");
+    assert_eq!(before_deadline, 0, "到达播放窗口前必须保持等待而非提前消费");
+
+    // 2. 从 t=40ms 起按 10ms 节拍读取：4 帧有效音频（40ms）后断流，再读 3 帧有界 PLC + 持续欠载淡出静音。
+    let mut stream_out = Vec::new();
+    let mut next_produced = Vec::new();
+    for step in 0..9u64 {
+        let mut buf = vec![0.0_f32; 480];
+        let n = jb
+            .pop_available_at(&mut buf, 40_000 + step * 10_000, &mut dec)
+            .expect("逐帧读取");
+        let expected = match step {
+            0..=6 => 480, // 4 帧有效音频 + 3 帧有界 PLC
+            7 => 240,     // 持续欠载进入后仅产出 5ms 淡出帧，其余由调用方补零
+            _ => 0,       // 淡出完成后不再产出数据
+        };
+        assert_eq!(n, expected, "第 {step} 拍产出帧数不符合截止时间/淡出语义");
+        next_produced.push(n);
+        stream_out.extend_from_slice(&buf);
+    }
+    let _ = next_produced;
+
+    // 校验起播首帧绝非瞬间跳到 0.80，而是在 240 样本（5ms）内按 0.80/240 步长线性上升。
+    assert!(
+        stream_out[0] > 0.0 && stream_out[0] < 0.01,
+        "起播第 0 样本必须从 0 线性斜坡起步，实际 {}",
+        stream_out[0]
+    );
+    assert!(
+        (stream_out[239] - 0.80).abs() < 1e-4,
+        "起播满 240 样本（5ms）后精确到达 0.80，实际 {}",
+        stream_out[239]
+    );
+    assert!(
+        jb.stats().underrun_events >= 1,
+        "断流排空后应记录欠载事件并触发 5ms 线性衰减"
+    );
+    assert_eq!(
+        *stream_out.last().unwrap(),
+        0.0,
+        "欠载 5ms 衰减结束后应收敛为精确 0.0"
+    );
+
+    // 核心防爆音不变量断言：起播 0.0 -> 0.80 -> PLC 保持 -> 5ms 欠载淡出 0.0 全程任意相邻样本阶跃 < 0.01。
+    let max_underrun_step = stream_out
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_underrun_step < 0.01,
+        "起播与欠载边界最大相邻样本阶跃必须 < 0.01（实测 {max_underrun_step}），彻底杜绝爆音"
+    );
+
+    // 3. 验证超过自适应上限（120ms）裁剪的 5ms 线性交叉淡化：先推 4 帧 +0.75（40ms），
+    // 再连续推 9 帧 -0.75（累计 130ms > 120ms 触发裁剪）。
+    let mut jb_trim = AdaptiveJitterBuffer::with_watermarks(48_000, 1, 20, 40, 35);
+    let mut dec_trim = ExactFloatTestDecoder {
+        channels: 1,
+        last_sample: 0.0,
+    };
+    let pos_payload = pack_f32_payload(&vec![0.75_f32; 480]);
+    let neg_payload = pack_f32_payload(&vec![-0.75_f32; 480]);
+    for seq in 200..204u32 {
+        jb_trim
+            .push_packet_at(
+                seq,
+                10,
+                &pos_payload,
+                u64::from(seq - 200) * 10_000,
+                &mut dec_trim,
+            )
+            .unwrap();
+    }
+    for seq in 204..213u32 {
+        jb_trim
+            .push_packet_at(
+                seq,
+                10,
+                &neg_payload,
+                u64::from(seq - 200) * 10_000,
+                &mut dec_trim,
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        jb_trim.stats().overrun_trim_events,
+        1,
+        "积压 130ms 超过自适应 120ms 上限时必须触发平滑裁剪"
+    );
+    assert_eq!(jb_trim.buffered_pcm_frames(), 1920);
+
+    let mut trimmed_out = vec![0.0_f32; 480];
+    let n = jb_trim
+        .pop_available_at(&mut trimmed_out, 40_000, &mut dec_trim)
+        .expect("读取裁剪后音频");
+    assert_eq!(n, 480);
+    let max_trim_step = trimmed_out
+        .windows(2)
+        .map(|w| (w[1] - w[0]).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_trim_step < 0.02,
+        "120ms 水位裁剪边界必须经 5ms (240 samples) 线性交叉融合，严禁出现 1.50 硬切阶跃（实测最大步进 {max_trim_step}）"
+    );
 }

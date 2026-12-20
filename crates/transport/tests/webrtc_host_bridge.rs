@@ -423,7 +423,6 @@ async fn webrtc_host_bridge_end_to_end_ctrl_pr_sctp_chunked_video_and_bulk_round
                 timestamp_us: 20_000,
                 channels: 2,
                 frame_ms: 20,
-                discontinuity: false,
                 payload: vec![1, 2, 3, 4],
             })
             .expect("send audio")

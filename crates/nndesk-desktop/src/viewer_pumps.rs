@@ -421,7 +421,6 @@ pub(crate) async fn start_viewer_pipelines(
                     timestamp_us,
                     channels,
                     frame_ms,
-                    discontinuity,
                     payload,
                 } => {
                     let volume = session_dgram.audio_volume();
@@ -439,7 +438,6 @@ pub(crate) async fn start_viewer_pipelines(
                                 sample_rate: nndesk_media::STREAM_AUDIO_SAMPLE_RATE,
                                 channels,
                                 frame_ms,
-                                discontinuity,
                                 payload,
                             },
                             volume,
