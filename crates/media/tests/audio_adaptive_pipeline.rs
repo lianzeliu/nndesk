@@ -1025,3 +1025,93 @@ fn deep_buffer_absorbs_200ms_gap_without_plc_and_histogram_detects_high_waterlin
     assert!(drift.typical_occupancy_frames() > 49_440.0);
     assert!(ppm > 0.0, "长期高水位应加速排空 ppm={ppm}");
 }
+
+/// 回归：深缓冲总库存目标不得把 ring 30ms 与 jitter 400ms 双计。
+/// 双计时实际库存约 400ms、目标 430ms，漂移 PI 开局饱和 -1000ppm，
+/// 约 20 秒后脱离饱和振荡爆音；修复后稳态 ppm 应接近真实时钟差（约 0）。
+#[test]
+fn deep_buffer_drift_ppm_does_not_saturate_from_double_counted_target() {
+    let shared = Arc::new(PlaybackSharedState::new(48_000, 2, false, 1.0, None));
+    let mut renderer = RealtimeAudioRenderer::new(Arc::clone(&shared));
+    let mut producer = shared.take_ring_producer().expect("测试独占解码生产者");
+    let mut pipeline = PlaybackPipeline::new_deep_buffer(48_000, 2).expect("深缓冲流水线");
+    let mut encoder = OpusAudioEncoder::new_system_stereo().expect("系统 Opus 编码器");
+    let mut drift = PlaybackDriftController::new(0.0);
+    let mut packet = Vec::new();
+    let mut max_abs_ppm = 0.0_f64;
+    // 30 秒实时模拟：每 10ms 一包，泵 5 次，声卡回调消费 480 帧。
+    for step in 0..3_000u32 {
+        let step_time_us = u64::from(step) * 10_000;
+        let mut pcm = Vec::with_capacity(480 * 2);
+        for sample in 0..480u32 {
+            let t = (f64::from(step) * 480.0 + f64::from(sample)) / 48_000.0;
+            let value = (TAU * 440.0 * t as f32).sin() * 0.5;
+            pcm.push(value);
+            pcm.push(value);
+        }
+        encoder
+            .encode_10ms_frame(&pcm, &mut packet)
+            .expect("编码 10ms Opus 帧");
+        let frame = AudioFrame {
+            seq: step + 1,
+            timestamp_us: step_time_us,
+            sample_rate: 48_000,
+            channels: 2,
+            frame_ms: 10,
+            payload: packet.clone(),
+        };
+        pipeline
+            .push_frame_at(&frame, step_time_us)
+            .expect("推入深缓冲流水线");
+        for sub in 0..5u64 {
+            pipeline
+                .pump_into_ring(&mut producer, step_time_us + sub * 2_000, 1_440, &mut drift)
+                .expect("泵入环形缓冲");
+            if step >= 100 {
+                max_abs_ppm = max_abs_ppm.max(drift.current_ppm().abs());
+            }
+        }
+        let mut callback = vec![0.0_f32; 480 * 2];
+        renderer.render_into_f32(&mut callback);
+    }
+    assert!(
+        max_abs_ppm < 300.0,
+        "深缓冲稳态漂移 ppm 不得饱和，实际峰值 {max_abs_ppm:.1}"
+    );
+    assert_eq!(pipeline.jitter_stats().plc_concealed_frames, 0);
+}
+
+/// 回归：播放中序号缺口超过 PLC 上限（>30ms）时跳到最早有效包保住深缓冲，
+/// 不得进持续欠载并在恢复时丢弃 reorder 里的未来音频导致水位塌陷。
+#[test]
+fn deep_buffer_gap_beyond_plc_skips_to_earliest_packet_without_collapse() {
+    let mut jb = AdaptiveJitterBuffer::new_deep_buffer(48_000, 1);
+    let mut decoder = ConstantDecoder::new(1, 0.25);
+    let payload = 0.25f32.to_le_bytes();
+    let mut out = vec![0.0f32; 480];
+    // 0~400ms 正常供包攒满深缓冲，400ms 起播。
+    for step in 0..40u64 {
+        jb.push_packet_at(step as u32, 10, &payload, step * 10_000, &mut decoder)
+            .expect("推入");
+    }
+    // 缺口：seq 40..50 丢失，50..90 未来包已到达。
+    for seq in 50..90u32 {
+        jb.push_packet_at(seq, 10, &payload, 400_000, &mut decoder)
+            .expect("推入未来包");
+    }
+    let mut total_written = 0usize;
+    for step in 40..90u64 {
+        total_written += jb
+            .pop_available_at(&mut out, step * 10_000, &mut decoder)
+            .expect("弹出");
+    }
+    assert_eq!(
+        jb.stats().sustained_underrun_events,
+        0,
+        "未来包在窗口内时不得进持续欠载"
+    );
+    assert!(
+        total_written >= 45 * 480,
+        "缺口后应跳到最早有效包继续输出，实际帧数 {total_written}"
+    );
+}

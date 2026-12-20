@@ -32,6 +32,10 @@ pub struct StatefulResampler {
     local_pos: f64,
     /// 上一次回调块最后一帧已按 `dst_channels` 混音的样本（对应当前块局部坐标 `-1`）。
     prev_frame: Vec<f32>,
+    /// 上一块倒数第二帧（局部坐标 `-2`），供三次插值跨块取样。
+    prev2_frame: Vec<f32>,
+    /// 上一块倒数第三帧（局部坐标 `-3`），延迟段三次插值的左邻样本。
+    prev3_frame: Vec<f32>,
     has_prev: bool,
 }
 
@@ -50,6 +54,8 @@ impl StatefulResampler {
             drift_ppm: 0.0,
             local_pos: 0.0,
             prev_frame: vec![0.0; safe_dst_ch],
+            prev2_frame: vec![0.0; safe_dst_ch],
+            prev3_frame: vec![0.0; safe_dst_ch],
             has_prev: false,
         }
     }
@@ -110,6 +116,8 @@ impl StatefulResampler {
     pub fn reset(&mut self) {
         self.local_pos = 0.0;
         self.prev_frame.fill(0.0);
+        self.prev2_frame.fill(0.0);
+        self.prev3_frame.fill(0.0);
         self.has_prev = false;
     }
 
@@ -153,6 +161,18 @@ impl StatefulResampler {
             }
             let last = src_frames - 1;
             for ch in 0..self.dst_channels {
+                self.prev3_frame[ch] = if last >= 2 {
+                    remix_channel_sample(input, last - 2, self.src_channels, self.dst_channels, ch)
+                } else if last == 1 {
+                    self.prev_frame[ch]
+                } else {
+                    self.prev2_frame[ch]
+                };
+                self.prev2_frame[ch] = if last >= 1 {
+                    remix_channel_sample(input, last - 1, self.src_channels, self.dst_channels, ch)
+                } else {
+                    self.prev_frame[ch]
+                };
                 self.prev_frame[ch] =
                     remix_channel_sample(input, last, self.src_channels, self.dst_channels, ch);
             }
@@ -168,52 +188,36 @@ impl StatefulResampler {
             self.local_pos = 0.0;
         }
 
-        let max_valid_pos = (src_frames - 1) as f64;
         let mut pos = self.local_pos;
-
-        while pos <= max_valid_pos {
-            if pos < 0.0 {
-                // 跨回调边界插值：左端点为上一块末帧 `prev_frame`（坐标 -1.0），右端点为本块第 0 帧（坐标 0.0）。
-                let frac = (pos + 1.0).clamp(0.0, 1.0) as f32;
-                for ch in 0..self.dst_channels {
-                    let s0 = self.prev_frame[ch];
-                    let s1 =
-                        remix_channel_sample(input, 0, self.src_channels, self.dst_channels, ch);
-                    out.push(s0 + (s1 - s0) * frac);
-                }
-            } else {
-                let idx0 = pos.floor() as usize;
-                if idx0 >= src_frames - 1 {
-                    for ch in 0..self.dst_channels {
-                        out.push(remix_channel_sample(
+        // 三点二次插值（sm1/s0/s1）不需要段后帧：不延迟、不丢尾帧，
+        // 分块与整段逐样本一致；精度远高于线性，消除 ppm 漂移期的插值失真。
+        while pos < (src_frames as f64) - 1.0 || (pos < -1.0 && pos < src_frames as f64) {
+            let idx0 = pos.floor() as i64;
+            let frac = (pos - idx0 as f64) as f32;
+            for ch in 0..self.dst_channels {
+                let sample_at = |idx: i64| -> f32 {
+                    match idx {
+                        -3 => self.prev3_frame[ch],
+                        -2 => self.prev2_frame[ch],
+                        -1 => self.prev_frame[ch],
+                        i if i >= 0 && (i as usize) < src_frames => remix_channel_sample(
                             input,
-                            src_frames - 1,
+                            i as usize,
                             self.src_channels,
                             self.dst_channels,
                             ch,
-                        ));
+                        ),
+                        _ => self.prev_frame[ch],
                     }
-                } else {
-                    let idx1 = idx0 + 1;
-                    let frac = (pos - (idx0 as f64)) as f32;
-                    for ch in 0..self.dst_channels {
-                        let s0 = remix_channel_sample(
-                            input,
-                            idx0,
-                            self.src_channels,
-                            self.dst_channels,
-                            ch,
-                        );
-                        let s1 = remix_channel_sample(
-                            input,
-                            idx1,
-                            self.src_channels,
-                            self.dst_channels,
-                            ch,
-                        );
-                        out.push(s0 + (s1 - s0) * frac);
-                    }
-                }
+                };
+                let sm1 = sample_at(idx0 - 1);
+                let s0 = sample_at(idx0);
+                let s1 = sample_at(idx0 + 1);
+                // 二次插值在陡峭波形处可轻微过冲，钳到满幅内防削波失真。
+                out.push(
+                    (s0 + frac * (s1 - sm1) * 0.5 + frac * frac * (sm1 - 2.0 * s0 + s1) * 0.5)
+                        .clamp(-1.0, 1.0),
+                );
             }
             pos += step;
         }
@@ -221,6 +225,30 @@ impl StatefulResampler {
         // 记录本块末帧并平移局部坐标至下一块坐标系（`pos - src_frames` 落在 `(-1.0, step)`）。
         let last_frame = src_frames - 1;
         for ch in 0..self.dst_channels {
+            self.prev3_frame[ch] = if last_frame >= 2 {
+                remix_channel_sample(
+                    input,
+                    last_frame - 2,
+                    self.src_channels,
+                    self.dst_channels,
+                    ch,
+                )
+            } else if last_frame == 1 {
+                self.prev_frame[ch]
+            } else {
+                self.prev2_frame[ch]
+            };
+            self.prev2_frame[ch] = if last_frame >= 1 {
+                remix_channel_sample(
+                    input,
+                    last_frame - 1,
+                    self.src_channels,
+                    self.dst_channels,
+                    ch,
+                )
+            } else {
+                self.prev_frame[ch]
+            };
             self.prev_frame[ch] =
                 remix_channel_sample(input, last_frame, self.src_channels, self.dst_channels, ch);
         }

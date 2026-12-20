@@ -15,6 +15,7 @@ pub(crate) use chrome::focus_session;
 pub use chrome::{
     configure_host_controlled_banner_window, controlled_banner_hwnd, hide_console_window_to_tray,
     restore_console_window_from_tray, set_controlled_banner_bounds_hwnd,
+    set_controlled_banner_region_hwnd,
 };
 
 #[cfg(windows)]

@@ -488,11 +488,14 @@ pub(crate) async fn start_viewer_pipelines(
             let mut last_files_seq: Option<u64> = None;
             // 出站去重必须绑定远端覆写代次：否则本地重新复制回原内容会被当成“已发送”永久静默。
             let mut last_sent: Option<(u64, blake3::Hash)> = None;
+            let mut clip_backoff = ClipboardFailureBackoff::default();
             loop {
                 tokio::select! {
                     _ = c_clip.cancelled() => break,
                     _ = interval.tick() => {
-                        if !sess_clip.clipboard_sync.load(Ordering::Relaxed) {
+                        if !sess_clip.clipboard_sync.load(Ordering::Relaxed)
+                            || !clip_backoff.ready()
+                        {
                             continue;
                         }
                         let seq_before = clipboard.change_sequence();
@@ -511,13 +514,11 @@ pub(crate) async fn start_viewer_pipelines(
                             let cursor = last_files_seq;
                             let offer = tokio::task::spawn_blocking(move || {
                                 let mut cursor = cursor;
-                                let paths = match sc.poll_changed_files_since(&mut cursor) {
-                                    Ok(paths) => paths,
-                                    Err(error) => {
-                                        tracing::warn!(%error, "读取主控端剪贴板文件失败，等待下一轮重试");
-                                        None
-                                    }
-                                };
+                                let (paths, read_error) =
+                                    match sc.poll_changed_files_since(&mut cursor) {
+                                        Ok(paths) => (paths, None),
+                                        Err(error) => (None, Some(error.to_string())),
+                                    };
                                 let message = paths.filter(|paths| !paths.is_empty()).and_then(|paths| {
                                     let snap = sh.offer_paths(&paths);
                                     if cancelled.is_cancelled() {
@@ -527,10 +528,14 @@ pub(crate) async fn start_viewer_pipelines(
                                         snap.to_control_message_for_peer(&ext_for_msg, false)
                                     }
                                 });
-                                (cursor, message)
+                                (cursor, message, read_error)
                             })
                             .await;
-                            if let Ok((cursor, message)) = offer {
+                            if let Ok((cursor, message, read_error)) = offer {
+                                if let Some(error) = read_error {
+                                    clip_backoff.on_failure("主控端剪贴板文件", &error);
+                                    continue;
+                                }
                                 last_files_seq = cursor;
                                 if let Some(offer_msg) = message {
                                     match send_clipboard_control(&t_clip, &c_clip, "clipboard_offer", &offer_msg).await {
@@ -549,6 +554,7 @@ pub(crate) async fn start_viewer_pipelines(
                         }
                         match clipboard.read().await {
                             Ok(Some(payload)) => {
+                                clip_backoff.on_success();
                                 local_clip_shelf.clear_and_withdraw();
                                 if !nndesk_infrastructure::clipboard_payload_fits_control_frame(&payload) {
                                     // 超限载荷必须在入队前拦截：让异步组帧失败会把整条轮询链路打死。
@@ -587,13 +593,14 @@ pub(crate) async fn start_viewer_pipelines(
                                 }
                             }
                             Ok(None) => {
+                                clip_backoff.on_success();
                                 last_polled_seq = seq_before;
                                 if let Some(seq) = seq_before {
                                     sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
                                 }
                             }
                             Err(error) => {
-                                tracing::warn!(%error, "读取主控端剪贴板失败，等待下一轮重试");
+                                clip_backoff.on_failure("主控端剪贴板", &error);
                             }
                         }
                     }
@@ -643,6 +650,56 @@ fn fast_clipboard_payload_hash(
         }
     }
     hasher.finalize()
+}
+
+/// 剪贴板轮询失败退避与日志限频：读失败时序号不推进，旧逻辑每 250ms 重读并
+/// 刷一条 warn（同步写日志文件），持续失败（如格式不支持/被占用）会整会话刷屏
+/// 并反复唤醒 spawn_blocking。失败后指数退避 250ms→8s，warn 只打首条与每
+/// 30 秒汇总一条，成功即清零。粘贴前抢同步走独立路径，不受退避影响。
+#[derive(Default)]
+pub(crate) struct ClipboardFailureBackoff {
+    consecutive_failures: u32,
+    retry_after: Option<Instant>,
+    last_warn_at: Option<Instant>,
+    suppressed_warns: u64,
+}
+
+impl ClipboardFailureBackoff {
+    /// 当前是否已过退避期、可以再次尝试读取。
+    pub(crate) fn ready(&self) -> bool {
+        self.retry_after.is_none_or(|t| Instant::now() >= t)
+    }
+
+    /// 记录一次失败：推进退避并按限频打 warn（首条立即打，之后 30 秒汇总）。
+    pub(crate) fn on_failure(&mut self, context: &'static str, error: &dyn std::fmt::Display) {
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        let shift = (self.consecutive_failures - 1).min(5);
+        let delay = Duration::from_millis(250u64 << shift).min(Duration::from_secs(8));
+        self.retry_after = Some(Instant::now() + delay);
+        let now = Instant::now();
+        let should_warn = self
+            .last_warn_at
+            .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(30));
+        if should_warn {
+            tracing::warn!(
+                %error,
+                context,
+                consecutive_failures = self.consecutive_failures,
+                suppressed_warns = self.suppressed_warns,
+                retry_delay_ms = delay.as_millis() as u64,
+                "读取剪贴板失败，已退避重试（日志限频）"
+            );
+            self.last_warn_at = Some(now);
+            self.suppressed_warns = 0;
+        } else {
+            self.suppressed_warns = self.suppressed_warns.saturating_add(1);
+        }
+    }
+
+    /// 读取成功后清零退避与限频状态。
+    pub(crate) fn on_success(&mut self) {
+        *self = Self::default();
+    }
 }
 
 /// 投递一帧剪贴板控制消息并结构化记录可恢复失败：只有会话取消才允许停止轮询任务。

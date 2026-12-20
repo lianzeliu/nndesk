@@ -85,6 +85,18 @@ impl WasapiTimelineAligner {
         discontinuity_flag: bool,
     ) -> TimelineAlignment {
         if self.position_untrusted {
+            // 位置不可信只停用位置对齐，驱动不连续标志仍须触发淡入：
+            // 此前直通分支在标志检查之前，卡顿覆盖造成的硬拼接连淡入都没有。
+            if discontinuity_flag {
+                self.consecutive_discontinuity_flags =
+                    self.consecutive_discontinuity_flags.saturating_add(1);
+                if self.consecutive_discontinuity_flags >= 2 {
+                    return TimelineAlignment::Aligned;
+                }
+                self.discontinuity_count = self.discontinuity_count.saturating_add(1);
+                return TimelineAlignment::ResetDiscontinuity;
+            }
+            self.consecutive_discontinuity_flags = 0;
             return TimelineAlignment::Aligned;
         }
         let packet_end = device_position.saturating_add(num_frames);

@@ -93,11 +93,18 @@ fn aligner_never_drops_on_overlapping_position() {
         aligner.on_packet(380, 480, false),
         TimelineAlignment::Aligned
     );
+    // 位置不可信只停用位置对齐，驱动不连续标志仍触发淡入（卡顿硬拼接遮掩）。
+    assert_eq!(
+        aligner.on_packet(999_999, 480, true),
+        TimelineAlignment::ResetDiscontinuity
+    );
+    assert_eq!(aligner.discontinuity_count(), 1);
+    // 连续标志只首包淡入，避免逐块衰减。
     assert_eq!(
         aligner.on_packet(999_999, 480, true),
         TimelineAlignment::Aligned
     );
-    assert_eq!(aligner.discontinuity_count(), 0);
+    assert_eq!(aligner.discontinuity_count(), 1);
 }
 
 /// 进程环回典型造假：device position 恒为 0。每包都必须整包直通，绝不无声。

@@ -484,11 +484,17 @@ impl PlaybackDriftController {
         let alpha = (dt_sec / 0.05).clamp(0.01, 0.5);
         self.filtered_error_frames += (error_frames - self.filtered_error_frames) * alpha;
         let filtered = self.filtered_error_frames;
-        if filtered.abs() > 2.0 {
-            self.integral_ppm = (self.integral_ppm + filtered * 0.1 * dt_sec)
+        // 比例增益 0.25ppm/帧：包粒度锯齿使占用天然摆动 ±480 帧，
+        // 旧增益 1ppm/帧会把锯齿直接放大成数百 ppm 的比率抖动。
+        let proportional_ppm = filtered * 0.25;
+        // 抗积分饱和：输出已饱和且误差同向时停止积分，避免脱离饱和后长时间振荡。
+        let unsaturated = self.integral_ppm + proportional_ppm + self.histogram_drain_ppm;
+        let saturated_same_sign =
+            unsaturated.abs() > MAX_CATCHUP_DRIFT_PPM && (unsaturated > 0.0) == (filtered > 0.0);
+        if filtered.abs() > 2.0 && !saturated_same_sign {
+            self.integral_ppm = (self.integral_ppm + filtered * 0.02 * dt_sec)
                 .clamp(-MAX_STEADY_DRIFT_PPM, MAX_STEADY_DRIFT_PPM);
         }
-        let proportional_ppm = filtered;
         let raw_ppm = self.integral_ppm + proportional_ppm + self.histogram_drain_ppm;
         let limit = if filtered.abs() > 120.0 {
             MAX_CATCHUP_DRIFT_PPM
@@ -667,9 +673,13 @@ impl PlaybackPipeline {
         let initial_jitter_frames = self.jitter.total_queued_frames();
         let initial_occupancy = initial_jitter_frames as f64 * rate_ratio
             + initial_ring_frames.saturating_add(callback_inflight_frames) as f64;
+        // 总库存目标就是 jitter 预缓冲目标本身：ring 里的 30ms 是从这 400ms 里
+        // 泵过去的一部分，不是额外库存。此前把两者相加（430ms）而实际总库存只有
+        // 约 400ms，漂移 PI 开局误差恒为 -30ms、饱和 -1000ppm，约 20 秒后才脱离
+        // 饱和并振荡，正是连接后约 20 秒爆音的周期来源。
         let combined_target =
-            base_target_frames as f64 + self.jitter.target_delay_frames() as f64 * rate_ratio;
-        // 只把“总积压超过 jitter+ring 联合目标”的部分移入 ring；正常预缓冲不动，
+            (self.jitter.target_delay_frames() as f64 * rate_ratio).max(base_target_frames as f64);
+        // 只把“总积压超过联合目标”的部分移入 ring；正常预缓冲不动，
         // relay burst 的上游积压也不会因固定 30ms ring 目标而持续被 trim。
         let excess_frames = (initial_occupancy - combined_target).max(0.0).ceil() as usize;
         let capacity_frames = (ring.stats().capacity() / dst_ch).max(1);
@@ -724,7 +734,7 @@ impl PlaybackPipeline {
         let total_occupancy = jitter_frames as f64 * rate_ratio
             + (ring_frames.saturating_add(callback_inflight_frames)) as f64;
         let total_target =
-            base_target_frames as f64 + self.jitter.target_delay_frames() as f64 * rate_ratio;
+            (self.jitter.target_delay_frames() as f64 * rate_ratio).max(base_target_frames as f64);
         drift.set_target_frames(total_target);
         let should_update_drift = !self.jitter.is_in_sustained_underrun()
             && (self.jitter.is_playing() || total_occupancy > 0.0);
@@ -826,6 +836,10 @@ fn run_playback_worker(runtime: Arc<PlayerRuntime>, mut pipeline: PlaybackPipeli
     let mut drift = PlaybackDriftController::new(0.0);
     let mut pending = Vec::with_capacity(MAX_QUEUED_PLAYER_PACKETS);
     let mut last_callback_margin = usize::MAX;
+    // 爆音事件计数限频告警：trim/持续欠载/PLC 增量出现时打一条（30 秒至多一条），
+    // 下次爆音日志能直接定界是裁剪、欠载还是丢包，而不是靠猜。
+    let mut last_event_stats = JitterBufferStats::default();
+    let mut last_event_warn_us: u64 = 0;
     while !runtime.stop.load(Ordering::Acquire) {
         if let Some(kind) = runtime.output_errors.take_pending() {
             // 实时回调只发布原子错误码；日志与格式化统一在这里的非实时工作线程完成。
@@ -890,6 +904,25 @@ fn run_playback_worker(runtime: Arc<PlayerRuntime>, mut pipeline: PlaybackPipeli
 
         {
             let stats = pipeline.jitter_stats();
+            let event_delta = stats.overrun_trim_events
+                + stats.sustained_underrun_events
+                + stats.plc_concealed_frames;
+            let last_delta = last_event_stats.overrun_trim_events
+                + last_event_stats.sustained_underrun_events
+                + last_event_stats.plc_concealed_frames;
+            if event_delta > last_delta && now_us.saturating_sub(last_event_warn_us) >= 30_000_000 {
+                last_event_warn_us = now_us;
+                warn!(
+                    overrun_trim_events = stats.overrun_trim_events,
+                    sustained_underrun_events = stats.sustained_underrun_events,
+                    plc_concealed_frames = stats.plc_concealed_frames,
+                    late_dropped_packets = stats.late_dropped_packets,
+                    target_delay_ms = pipeline.jitter().target_delay_ms(),
+                    buffered_frames = pipeline.jitter().total_queued_frames(),
+                    "音频抖动缓冲事件（裁剪/欠载/PLC 计数）"
+                );
+            }
+            last_event_stats = stats;
             let mut guard = runtime.stats.lock().unwrap_or_else(|p| p.into_inner());
             *guard = stats;
         }

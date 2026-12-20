@@ -132,7 +132,7 @@ pub fn restore_console_window_from_tray(window: &gpui_kit::Window) -> bool {
 /// 将桌面「本机被控中」悬浮胶囊窗配置为全局无激活置顶并启用防录屏采集隔离
 /// （Windows: `HWND_TOPMOST` + `WDA_EXCLUDEFROMCAPTURE`；macOS: `NSFloatingWindowLevel` + `NSWindowSharingNone`），
 /// 确保被控端屏幕采集绝不会把本地安全提示条录制回传给远控端造成镜中镜干扰。
-pub fn configure_host_controlled_banner_window(window: &gpui_kit::Window) {
+pub fn configure_host_controlled_banner_window(window: &gpui_kit::Window, expanded: bool) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -159,16 +159,17 @@ pub fn configure_host_controlled_banner_window(window: &gpui_kit::Window) {
                 tracing::warn!("为被控悬浮胶囊窗设置 WDA_EXCLUDEFROMCAPTURE 防录屏标志失败");
             }
             strip_banner_window_border(hwnd);
-            clear_banner_window_region(hwnd);
+            set_banner_window_region(hwnd, expanded);
         }
     }
     #[cfg(target_os = "macos")]
     {
+        let _ = expanded;
         crate::mac_window_ops::configure_controlled_banner(window);
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = window;
+        let _ = (window, expanded);
     }
 }
 
@@ -245,27 +246,129 @@ fn strip_banner_window_border(hwnd: windows_sys::Win32::Foundation::HWND) {
     }
 }
 
-/// 清除被控悬浮窗上可能残留的窗口区域裁剪，改走真透明渲染。
-/// 区域裁剪无抗锯齿：圆点不够圆、展开胶囊边缘锯齿，且展开/缩回时
-/// 按过渡中的客户区尺寸设区域会把缩回后的圆点裁掉大半（只剩三分之一）。
-/// 真透明已由绕开 Root 主题底 + `WindowBackgroundAppearance::Transparent`
-/// 保证（DirectComposition 预乘 alpha、清屏 alpha=0），GPUI 自绘圆角
-/// 自带抗锯齿，无需区域兜底；此处仅清掉旧版本可能留下的区域。
+/// 计算固定悬浮窗的窗口区域矩形（窗口坐标物理像素，含非客户区内缩）：
+/// 收起态为圆点椭圆包围盒，展开态为胶囊圆角矩形包围盒。区域比视觉
+/// 形状外扩 1 物理像素保住 GPUI 自绘抗锯齿边缘（区域硬裁剪恰贴合
+/// 视觉边缘会锯齿），热区仅多 1px 不可见环。纯函数供回归测试锁定。
+#[cfg(any(windows, test))]
+pub(crate) fn banner_region_rect(
+    expanded: bool,
+    scale: f32,
+    inset: (i32, i32),
+) -> (i32, i32, i32, i32) {
+    use nndesk_ui::{
+        BANNER_COLLAPSED_SIZE, BANNER_DOT_OFFSET_X, BANNER_DOT_OFFSET_Y, BANNER_EXPANDED_HEIGHT,
+        BANNER_EXPANDED_WIDTH,
+    };
+    let (x, y, w, h) = if expanded {
+        (0.0, 0.0, BANNER_EXPANDED_WIDTH, BANNER_EXPANDED_HEIGHT)
+    } else {
+        (
+            BANNER_DOT_OFFSET_X,
+            BANNER_DOT_OFFSET_Y,
+            BANNER_COLLAPSED_SIZE,
+            BANNER_COLLAPSED_SIZE,
+        )
+    };
+    (
+        inset.0 + (x * scale).round() as i32 - 1,
+        inset.1 + (y * scale).round() as i32 - 1,
+        inset.0 + ((x + w) * scale).round() as i32 + 1,
+        inset.1 + ((y + h) * scale).round() as i32 + 1,
+    )
+}
+
+/// 按展开态设置固定悬浮窗的窗口区域热区：窗口恒为胶囊尺寸、展开/缩回
+/// 只切换内容（圆点原地不动），收起态透明区域必须裁掉否则挡下方窗口
+/// 点击。区域坐标为窗口坐标（相对窗口矩形左上角），须加实测非客户区
+/// 内缩并按当前 DPI 换算；与现有区域包围盒相同则跳过，避免每秒 tick
+/// 重设区域闪烁。区域外不绘制不命中，透明渲染与抗锯齿不受影响
+/// （区域外扩 1px，见 `banner_region_rect`）。
 #[cfg(windows)]
-fn clear_banner_window_region(hwnd: windows_sys::Win32::Foundation::HWND) {
+fn set_banner_window_region(hwnd: windows_sys::Win32::Foundation::HWND, expanded: bool) {
     use windows_sys::Win32::{
-        Foundation::RECT,
-        Graphics::Gdi::{GetWindowRgnBox, SetWindowRgn},
+        Foundation::{POINT, RECT},
+        Graphics::Gdi::{
+            ClientToScreen, CreateEllipticRgn, CreateRoundRectRgn, DeleteObject, GetWindowRgnBox,
+            SetWindowRgn,
+        },
+        UI::{
+            HiDpi::GetDpiForWindow,
+            WindowsAndMessaging::{GetClientRect, GetWindowRect},
+        },
     };
 
-    let mut existing = RECT::default();
-    // SAFETY: hwnd 已由调用方核验；existing 为本地 RECT，只读区域包围盒。
-    // 无区域时 GetWindowRgnBox 返回 ERROR(0)，此时无需清除，避免每秒重绘。
-    if unsafe { GetWindowRgnBox(hwnd, &mut existing) } != 0 {
-        // SAFETY: 传空区域句柄即移除窗口区域，系统负责释放旧区域。
-        unsafe {
-            SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+    // SAFETY: hwnd 已由调用方核验存活且归属当前进程；只读查询 DPI 与
+    // 窗口/客户区矩形后设置本窗口区域，区域句柄成功移交系统、失败自删。
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+        let mut window_rect = RECT::default();
+        let mut client_rect = RECT::default();
+        let mut client_origin = POINT::default();
+        let inset = if GetWindowRect(hwnd, &mut window_rect) != 0
+            && GetClientRect(hwnd, &mut client_rect) != 0
+            && ClientToScreen(hwnd, &mut client_origin) != 0
+        {
+            (
+                client_origin.x - window_rect.left,
+                client_origin.y - window_rect.top,
+            )
+        } else {
+            (0, 0)
+        };
+        let (left, top, right, bottom) = banner_region_rect(expanded, scale, inset);
+        let mut existing = RECT::default();
+        if GetWindowRgnBox(hwnd, &mut existing) != 0
+            && existing.left == left
+            && existing.top == top
+            && existing.right == right
+            && existing.bottom == bottom
+        {
+            return;
         }
+        // 展开胶囊全圆角：圆角椭圆直径取区域高度；收起圆点为正椭圆。
+        let region = if expanded {
+            CreateRoundRectRgn(left, top, right, bottom, bottom - top, bottom - top)
+        } else {
+            CreateEllipticRgn(left, top, right, bottom)
+        };
+        if region.is_null() {
+            return;
+        }
+        if SetWindowRgn(hwnd, region, 1) == 0 {
+            DeleteObject(region.cast());
+        }
+    }
+}
+
+/// 按展开态同步设置被控悬浮窗区域热区（点击展开/缩回时由视图回调
+/// 立即调用，不等每秒 tick）；非 Windows 为空操作（固定窗口透明区
+/// 在 macOS/Linux 仍占命中，属已知平台差异）。
+pub fn set_controlled_banner_region_hwnd(hwnd: isize, expanded: bool) {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
+        if hwnd == 0 {
+            return;
+        }
+        let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
+        // SAFETY: 先复核句柄存活且归属当前进程，再设置本窗口区域。
+        unsafe {
+            if IsWindow(hwnd) == 0 {
+                return;
+            }
+            let mut pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            if pid != std::process::id() {
+                return;
+            }
+        }
+        set_banner_window_region(hwnd, expanded);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, expanded);
     }
 }
 
@@ -285,50 +388,34 @@ pub fn controlled_banner_hwnd(window: &gpui_kit::Window) -> Option<isize> {
     }
 }
 
-/// 把目标客户区逻辑原点/尺寸换算为 `SetWindowPos` 的窗口矩形物理参数：
-/// GPUI `bounds().origin` 与视图尺寸都是客户区坐标（`WM_MOVE` 的 lparam
-/// 即客户区左上角），而 `SetWindowPos` 的 x/y/cx/cy 是含非客户区边框的
-/// 窗口矩形。GPUI PopUp 样式为 0（`WS_OVERLAPPED`），其
-/// `WM_NCCALCSIZE` 处理只把客户区顶边拉回窗口顶边，左右/底边框内缩
-/// 仍在；直接把客户区坐标喂给 `SetWindowPos` 会让客户区整体右移一个
-/// 左边框内缩量，且展开/缩回都以当前（已偏移的）客户区原点为基准，
-/// 每往返一次再漂移一个内缩量——锚点数学再对也依旧偏移。
-/// 故窗口原点须减去实测内缩、窗口尺寸须加上实测边框总宽高，
-/// 使客户区精确落在目标位置/尺寸。`size` 为 `None` 时尺寸返回 0
-/// （配合 `SWP_NOSIZE` 只移动）。
+/// 把目标客户区逻辑原点换算为 `SetWindowPos` 的窗口矩形物理坐标：
+/// GPUI `bounds().origin` 是客户区坐标（`WM_MOVE` 的 lparam 即客户区
+/// 左上角），而 `SetWindowPos` 的 x/y 是含非客户区边框的窗口矩形原点，
+/// 须减去实测内缩使客户区精确落位。仅圆点拖动移窗用；展开/缩回
+/// 固定窗口不移窗不改尺寸，圆点原地不动。
 #[cfg(any(windows, test))]
 pub(crate) fn banner_window_rect_params(
     x: f32,
     y: f32,
-    size: Option<(f32, f32)>,
     scale: f32,
     inset: (i32, i32),
-    border: (i32, i32),
-) -> (i32, i32, i32, i32) {
-    let window_x = (x * scale).round() as i32 - inset.0;
-    let window_y = (y * scale).round() as i32 - inset.1;
-    let (window_cx, window_cy) = match size {
-        Some((w, h)) => (
-            (w * scale).round() as i32 + border.0,
-            (h * scale).round() as i32 + border.1,
-        ),
-        None => (0, 0),
-    };
-    (window_x, window_y, window_cx, window_cy)
+) -> (i32, i32) {
+    (
+        (x * scale).round() as i32 - inset.0,
+        (y * scale).round() as i32 - inset.1,
+    )
 }
 
 #[cfg(test)]
 #[path = "../tests/suites/banner_bounds.rs"]
 mod banner_bounds_tests;
 
-/// 按客户区逻辑坐标同步移动被控悬浮窗，`size` 为 `Some` 时同一次
-/// `SetWindowPos` 原子改位置+尺寸（展开/缩回锚定圆点中心，避免先移
-/// 后缩的中间帧跳动）；`None` 时只移动（收起态小圆点拖动，窗口紧跟
-/// 光标不脱手）。Windows 的 `start_window_move` 为空操作，原生 Drag
-/// 命中区又会吞点击，故圆点自建判定后经此同步移窗。句柄每次复核；
-/// DPI 与非客户区内缩/边框每次现查现测，不用创建时缓存值（跨屏、
-/// 缩放变更、去边框样式生效后缓存都会过期并造成偏移）。
-pub fn set_controlled_banner_bounds_hwnd(hwnd: isize, x: f32, y: f32, size: Option<(f32, f32)>) {
+/// 按客户区逻辑坐标同步移动被控悬浮窗（仅收起态圆点拖动，窗口紧跟
+/// 光标不脱手；展开/缩回固定窗口不调用）。Windows 的
+/// `start_window_move` 为空操作，原生 Drag 命中区又会吞点击，故圆点
+/// 自建判定后经此同步移窗。句柄每次复核；DPI 与非客户区内缩每次
+/// 现查现测，不用创建时缓存值（跨屏、缩放变更后缓存过期造成偏移）。
+pub fn set_controlled_banner_bounds_hwnd(hwnd: isize, x: f32, y: f32) {
     #[cfg(windows)]
     {
         use windows_sys::Win32::{
@@ -348,7 +435,7 @@ pub fn set_controlled_banner_bounds_hwnd(hwnd: isize, x: f32, y: f32, size: Opti
         }
         let hwnd = hwnd as windows_sys::Win32::Foundation::HWND;
         // SAFETY: 先复核句柄存活且归属当前进程，再只读查询当前 DPI 与
-        // 窗口/客户区矩形，最后仅移动位置（及可选尺寸）不改层级/激活态。
+        // 窗口/客户区矩形，最后仅移动位置不改尺寸/层级/激活态。
         unsafe {
             if IsWindow(hwnd) == 0 {
                 return;
@@ -358,56 +445,36 @@ pub fn set_controlled_banner_bounds_hwnd(hwnd: isize, x: f32, y: f32, size: Opti
             if pid != std::process::id() {
                 return;
             }
-            // 当前 DPI 现查：创建时缓存的 scale 跨屏/缩放变更后过期，
-            // 用旧 scale 换算会让落点按距原点距离成比例偏移。
             let dpi = GetDpiForWindow(hwnd);
             let scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
-            // 实测非客户区几何：客户区原点相对窗口原点的内缩与边框
-            // 总宽高。查询失败时按无边框处理（退回旧行为，不阻断移窗）。
             let mut window_rect = RECT::default();
             let mut client_rect = RECT::default();
             let mut client_origin = POINT::default();
-            let (inset, border) = if GetWindowRect(hwnd, &mut window_rect) != 0
+            let inset = if GetWindowRect(hwnd, &mut window_rect) != 0
                 && GetClientRect(hwnd, &mut client_rect) != 0
                 && ClientToScreen(hwnd, &mut client_origin) != 0
             {
                 (
-                    (
-                        client_origin.x - window_rect.left,
-                        client_origin.y - window_rect.top,
-                    ),
-                    (
-                        ((window_rect.right - window_rect.left)
-                            - (client_rect.right - client_rect.left))
-                            .max(0),
-                        ((window_rect.bottom - window_rect.top)
-                            - (client_rect.bottom - client_rect.top))
-                            .max(0),
-                    ),
+                    client_origin.x - window_rect.left,
+                    client_origin.y - window_rect.top,
                 )
             } else {
-                ((0, 0), (0, 0))
+                (0, 0)
             };
-            let (window_x, window_y, window_cx, window_cy) =
-                banner_window_rect_params(x, y, size, scale, inset, border);
-            let flags = if size.is_some() {
-                SWP_NOZORDER | SWP_NOACTIVATE
-            } else {
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
-            };
+            let (window_x, window_y) = banner_window_rect_params(x, y, scale, inset);
             let _ = SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
                 window_x,
                 window_y,
-                window_cx,
-                window_cy,
-                flags,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
         }
     }
     #[cfg(not(windows))]
     {
-        let _ = (hwnd, x, y, size);
+        let _ = (hwnd, x, y);
     }
 }

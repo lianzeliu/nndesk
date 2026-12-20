@@ -311,10 +311,14 @@ impl AdaptiveJitterBuffer {
         self.callback_quantum_frames
     }
 
-    /// 返回自适应超限裁剪上限（帧数）：`max(target + 60ms, 120ms)`。
+    /// 返回自适应超限裁剪上限（帧数）：`target + max(60ms, target/2)`。
+    /// 深缓冲下 worker 先整批 push 再 pump，突发批次 90ms 就会冲过旧的
+    /// target+60ms 触发一次大步长裁剪拼接；余量随目标缩放后批次先被
+    /// pump 卸到 ring，trim 只兜底真正的长期积压。
     pub fn upper_trim_frames(&self) -> usize {
         let sr = self.sample_rate as usize;
-        (self.target_frames + (sr * TRIM_HEADROOM_MS) / 1000)
+        let headroom = ((sr * TRIM_HEADROOM_MS) / 1000).max(self.target_frames / 2);
+        (self.target_frames + headroom)
             .max((sr * TRIM_FLOOR_MS) / 1000)
             .max(self.target_frames + self.fade_frames * 2)
     }
@@ -567,10 +571,13 @@ impl AdaptiveJitterBuffer {
             }
         }
 
-        // 5. 持续欠载恢复：接受新包并重置恢复淡入状态；若序号前跳则直接对齐新包。
+        // 5. 持续欠载恢复：接受新包并重置恢复淡入状态。绝不把 expected 直接
+        //    对齐到最新包并丢弃 reorder 里的未来音频——深缓冲下那是约 370ms
+        //    存量一次塌陷、之后低水位反复爆音。缺口由 pop 路径 PLC 后跳到
+        //    最早有效包；仅当序号前跳超过重排窗口（长断流）才直接对齐。
         if self.in_sustained_underrun {
             if let Some(exp) = self.expected_seq
-                && unwrapped > exp
+                && unwrapped > exp + MAX_REORDER_WINDOW_PACKETS as i64
             {
                 self.expected_seq = Some(unwrapped);
                 self.reorder_map.retain(|&k, _| k >= unwrapped);
@@ -820,6 +827,17 @@ impl AdaptiveJitterBuffer {
                 break;
             }
             if self.consecutive_plc >= MAX_CONSECUTIVE_PLC {
+                // 缺口超过 PLC 上限但未来包已在重排窗口：跳到最早有效包继续播，
+                // 保住深缓冲存量；只有窗口也空了才进持续欠载淡出。
+                if let Some((&next, _)) = self.reorder_map.first_key_value() {
+                    self.expected_seq = Some(next);
+                    self.consecutive_plc = 0;
+                    self.resume_fade_start
+                        .copy_from_slice(&self.last_output_frame);
+                    self.resume_fade_pos = 0;
+                    self.drain_in_order_packets(decoder)?;
+                    continue;
+                }
                 self.enter_sustained_underrun(now_us);
                 continue;
             }

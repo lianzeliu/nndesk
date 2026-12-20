@@ -2,7 +2,8 @@
 //! @author kongweiguang
 
 use crate::{
-    runtime::DesktopRuntime, viewer_pumps::LatestClipboardWriter,
+    runtime::DesktopRuntime,
+    viewer_pumps::{ClipboardFailureBackoff, LatestClipboardWriter},
     virtual_clip_bridge::DesktopVirtualClipboardMount,
 };
 use nndesk_application::{
@@ -262,8 +263,12 @@ fn spawn_poll(
         // 文件游标按会话独立：Desktop 与 RemoteApp 共享同一剪贴板端口时不得互相吞掉 Explorer 复制。
         let mut files_cursor: Option<u64> = None;
         let mut last_sent: Option<(u64, blake3::Hash)> = None;
+        let mut clip_backoff = ClipboardFailureBackoff::default();
         loop {
             tokio::select! { biased; _ = cancel.cancelled() => break, _ = interval.tick() => {} }
+            if !clip_backoff.ready() {
+                continue;
+            }
             if features.load(Ordering::Acquire) & FEAT_BIDIR_VIRTUAL_FILE_TREE != 0 {
                 let clipboard = runtime.clipboard.clone();
                 let shelf = shelf.clone();
@@ -274,48 +279,51 @@ fn spawn_poll(
                     let mut cursor = cursor;
                     let paths = match clipboard.poll_changed_files_since(&mut cursor) {
                         Ok(paths) => paths,
-                        Err(error) => {
-                            tracing::warn!(%error, "读取单应用剪贴板文件失败");
-                            return (cursor, None);
-                        }
+                        Err(error) => return (cursor, Err(error.to_string())),
                     };
                     if cancelled.is_cancelled() {
-                        return (cursor, None);
+                        return (cursor, Ok(None));
                     }
                     let Some(paths) = paths.filter(|paths| !paths.is_empty()) else {
-                        return (cursor, None);
+                        return (cursor, Ok(None));
                     };
                     let snapshot = shelf.offer_paths(&paths);
                     if cancelled.is_cancelled() {
                         shelf.clear_and_withdraw();
-                        return (cursor, None);
+                        return (cursor, Ok(None));
                     }
                     (
                         cursor,
-                        snapshot.to_control_message_for_peer(
+                        Ok(snapshot.to_control_message_for_peer(
                             &PeerCapabilitiesExtInfo {
                                 feature_bits: bits,
                                 ..Default::default()
                             },
                             false,
-                        ),
+                        )),
                     )
                 })
                 .await;
                 match result {
-                    Ok((cursor, Some(message))) => {
+                    Ok((cursor, Err(error))) => {
+                        files_cursor = cursor;
+                        clip_backoff.on_failure("单应用剪贴板文件", &error);
+                        continue;
+                    }
+                    Ok((cursor, Ok(Some(message)))) => {
                         files_cursor = cursor;
                         // 瞬时失败只记告警并保留轮询：单次超时不得永久断送出站同步。
                         if !send_clipboard_control(&transport, &message, &cancel).await {
                             continue;
                         }
                     }
-                    Ok((cursor, None)) => files_cursor = cursor,
+                    Ok((cursor, Ok(None))) => files_cursor = cursor,
                     Err(error) => tracing::warn!(%error, "单应用剪贴板文件读取任务异常退出"),
                 }
             }
             match runtime.clipboard.poll_changed().await {
                 Ok(Some(payload)) => {
+                    clip_backoff.on_success();
                     shelf.clear_and_withdraw();
                     if !nndesk_infrastructure::clipboard_payload_fits_control_frame(&payload) {
                         tracing::warn!(

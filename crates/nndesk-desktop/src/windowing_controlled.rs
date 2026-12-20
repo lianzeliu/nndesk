@@ -11,8 +11,9 @@ use gpui_kit::{
     WindowBounds, WindowDecorations, WindowKind, WindowOptions, px, size,
 };
 use nndesk_ui::{
-    ActiveThemePreferences, BANNER_COLLAPSED_SIZE, BANNER_EXPANDED_HEIGHT, BANNER_EXPANDED_WIDTH,
-    BannerMoveWindowCallback, HostControlledBannerView, banner_collapsed_origin,
+    ActiveThemePreferences, BANNER_COLLAPSED_SIZE, BANNER_DOT_OFFSET_X, BANNER_DOT_OFFSET_Y,
+    BANNER_EXPANDED_HEIGHT, BANNER_EXPANDED_WIDTH, BannerMoveWindowCallback,
+    HostControlledBannerView, banner_collapsed_origin, banner_window_origin,
 };
 use tracing::warn;
 
@@ -21,7 +22,7 @@ use crate::{
     runtime::{DesktopRuntime, WindowCommand},
     win_window_ops::{
         configure_host_controlled_banner_window, controlled_banner_hwnd,
-        set_controlled_banner_bounds_hwnd,
+        set_controlled_banner_bounds_hwnd, set_controlled_banner_region_hwnd,
     },
 };
 
@@ -59,7 +60,10 @@ pub(super) fn sync_incoming_host_banner(
     if let Some((handle, weak_banner)) = registry.borrow().controlled_banner.clone() {
         let alive = handle
             .update(cx, |_, window, cx| {
-                configure_host_controlled_banner_window(window);
+                let expanded = weak_banner
+                    .update(cx, |view, _| view.is_expanded())
+                    .unwrap_or(false);
+                configure_host_controlled_banner_window(window, expanded);
                 let _ = weak_banner.update(cx, |view, cx| view.refresh(cx));
             })
             .is_ok();
@@ -69,19 +73,26 @@ pub(super) fn sync_incoming_host_banner(
         registry.borrow_mut().controlled_banner = None;
     }
 
+    // 固定窗口恒为胶囊尺寸，默认收起只画小圆点（其余透明+区域裁剪热区）；
+    // 展开/缩回只切换内容不移窗，圆点原地不动。
     let mut bounds = compute_banner_bounds(cx);
-    // 默认收起为小圆点：窗口缩到圆点尺寸并居中于展开态位置，点击后由视图放大。
-    bounds.origin.x += px((BANNER_WIDTH - BANNER_COLLAPSED_SIZE) / 2.0);
-    bounds.size = size(px(BANNER_COLLAPSED_SIZE), px(BANNER_COLLAPSED_SIZE));
-    // 记住上次拖动停留位置：恢复时钳制在主显示器内，显示器变更后不落到屏外。
+    // 记住上次拖动停留位置（存的是圆点坐标）：反算窗口原点，恢复时
+    // 钳制圆点在主显示器内，显示器变更后不落到屏外。
     if let Some((x, y)) = desktop_runtime.prefs.controlled_banner_position() {
-        bounds.origin = gpui_kit::point(px(x), px(y));
+        let (wx, wy) = banner_window_origin((x, y));
+        bounds.origin = gpui_kit::point(px(wx), px(wy));
         if let Some(display) = cx.primary_display() {
             let db = display.bounds();
-            let max_x = (db.origin.x + db.size.width - px(BANNER_COLLAPSED_SIZE)).max(db.origin.x);
-            let max_y = (db.origin.y + db.size.height - px(BANNER_COLLAPSED_SIZE)).max(db.origin.y);
-            bounds.origin.x = bounds.origin.x.clamp(db.origin.x, max_x);
-            bounds.origin.y = bounds.origin.y.clamp(db.origin.y, max_y);
+            let min_x = db.origin.x - px(BANNER_DOT_OFFSET_X);
+            let min_y = db.origin.y - px(BANNER_DOT_OFFSET_Y);
+            let max_x = (db.origin.x + db.size.width
+                - px(BANNER_DOT_OFFSET_X + BANNER_COLLAPSED_SIZE))
+            .max(min_x);
+            let max_y = (db.origin.y + db.size.height
+                - px(BANNER_DOT_OFFSET_Y + BANNER_COLLAPSED_SIZE))
+            .max(min_y);
+            bounds.origin.x = bounds.origin.x.clamp(min_x, max_x);
+            bounds.origin.y = bounds.origin.y.clamp(min_y, max_y);
         }
     }
     let settings = desktop_runtime.cached_settings();
@@ -94,18 +105,23 @@ pub(super) fn sync_incoming_host_banner(
     let on_expand: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         let _ = expand_tx.send(WindowCommand::OpenBeingControlledConsole);
     });
-    let layout_tx = desktop_runtime.window_command_sender();
-    let on_layout_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-        let _ = layout_tx.send(WindowCommand::SyncIncomingHostState);
-    });
     // 圆点拖动同步移窗：窗口打开后把 HWND 填入共享槽，鼠标移动
     // 事件内直接 SetWindowPos，窗口紧跟光标不脱手（非 Windows 槽为空）。
     // 缩放不缓存：移窗时按当前 DPI 现查，跨屏/缩放变更后不偏移。
     let banner_hwnd: Arc<std::sync::Mutex<Option<isize>>> = Arc::new(std::sync::Mutex::new(None));
+    let layout_tx = desktop_runtime.window_command_sender();
+    let layout_hwnd = Arc::clone(&banner_hwnd);
+    // 展开/缩回立即切换窗口区域热区（收起=圆点、展开=胶囊），不等 tick。
+    let on_layout_changed: Arc<dyn Fn(bool) + Send + Sync> = Arc::new(move |expanded| {
+        if let Some(hwnd) = *layout_hwnd.lock().unwrap_or_else(|p| p.into_inner()) {
+            set_controlled_banner_region_hwnd(hwnd, expanded);
+        }
+        let _ = layout_tx.send(WindowCommand::SyncIncomingHostState);
+    });
     let hwnd_slot = Arc::clone(&banner_hwnd);
-    let on_move_window: BannerMoveWindowCallback = Arc::new(move |x, y, size| {
+    let on_move_window: BannerMoveWindowCallback = Arc::new(move |x, y| {
         if let Some(hwnd) = *hwnd_slot.lock().unwrap_or_else(|p| p.into_inner()) {
-            set_controlled_banner_bounds_hwnd(hwnd, x, y, size);
+            set_controlled_banner_bounds_hwnd(hwnd, x, y);
         }
     });
 
@@ -134,7 +150,7 @@ pub(super) fn sync_incoming_host_banner(
         is_movable: true,
         is_resizable: false,
         is_minimizable: false,
-        window_min_size: Some(size(px(BANNER_COLLAPSED_SIZE), px(BANNER_COLLAPSED_SIZE))),
+        window_min_size: Some(size(px(BANNER_WIDTH), px(BANNER_HEIGHT))),
         window_decorations: Some(WindowDecorations::Client),
         // 收起态只显示小绿点：窗口背景透明，避免白方块底。
         window_background: WindowBackgroundAppearance::Transparent,
@@ -153,7 +169,7 @@ pub(super) fn sync_incoming_host_banner(
     // 胶囊窗不需要对话框/通知等 Root 插件，直接以视图为根打开。
     match cx.open_window(window_options, move |window, cx| {
         let target_handle = window.window_handle();
-        configure_host_controlled_banner_window(window);
+        configure_host_controlled_banner_window(window, false);
         *banner_hwnd.lock().unwrap_or_else(|p| p.into_inner()) = controlled_banner_hwnd(window);
 
         let entity = cx.new(|cx| {
@@ -195,19 +211,19 @@ pub(super) fn sync_incoming_host_banner(
                 }
                 // 每秒刷新置顶/防录屏属性并清掉可能残留的旧窗口区域；
                 // 位置变化（收起圆点或展开胶囊拖动）落盘，下次被控恢复。
+                let expanded = weak_banner
+                    .update(app, |view, _| view.is_expanded())
+                    .unwrap_or(false);
                 let origin = target_handle
                     .update(app, |_, window, _| {
-                        configure_host_controlled_banner_window(window);
+                        configure_host_controlled_banner_window(window, expanded);
                         window.bounds().origin
                     })
                     .ok();
                 if let Some(origin) = origin {
-                    // 归一为收起圆点原点落盘：展开态直接存胶囊原点会让
-                    // 下次被控的收起圆点偏到胶囊左上角。
-                    let expanded = weak_banner
-                        .update(app, |view, _| view.is_expanded())
-                        .unwrap_or(false);
-                    let (x, y) = banner_collapsed_origin(origin, expanded);
+                    // 固定窗口原点加圆点偏移即圆点坐标落盘（与旧版
+                    // 收起小窗原点语义一致）。
+                    let (x, y) = banner_collapsed_origin(origin);
                     if last_saved_origin != Some((x, y)) {
                         last_saved_origin = Some((x, y));
                         if let Err(err) = rt_tick.prefs.save_controlled_banner_position(x, y) {

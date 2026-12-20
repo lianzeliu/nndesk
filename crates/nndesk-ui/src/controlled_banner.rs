@@ -16,7 +16,7 @@ use gpui_kit::{
     },
     div,
     prelude::*,
-    px, size,
+    px,
 };
 use nndesk_application::ports::storage::ThemePreference;
 
@@ -39,31 +39,29 @@ pub const BANNER_DRAG_THRESHOLD_PX: f32 = 4.0;
 pub const BANNER_EXPANDED_DOT_SIZE: f32 = BANNER_COLLAPSED_SIZE;
 /// 展开态胶囊水平内边距（逻辑像素）：左端圆点距窗左缘的距离。
 pub const BANNER_EXPANDED_PADDING_X: f32 = 12.0;
-/// 展开态圆点中心相对收起态圆点中心的偏移：展开只改窗尺寸会让圆点
-/// 右移 12px、下移 14px（点开换位置、缩回回原位），切换时须反向移窗抵消。
-const BANNER_DOT_CENTER_DELTA_X: f32 =
-    BANNER_EXPANDED_PADDING_X + BANNER_EXPANDED_DOT_SIZE / 2.0 - BANNER_COLLAPSED_SIZE / 2.0;
-const BANNER_DOT_CENTER_DELTA_Y: f32 = BANNER_EXPANDED_HEIGHT / 2.0 - BANNER_COLLAPSED_SIZE / 2.0;
+/// 固定窗口内圆点左上角偏移（逻辑像素）：窗口恒为展开胶囊尺寸
+/// （388×44），展开/缩回只切换内容、绝不移窗改尺寸，圆点两态同位置
+/// 原地不动。收起态透明区域由桌面层窗口区域裁剪成圆点热区
+/// （Windows `SetWindowRgn`），不挡下方窗口点击。
+pub const BANNER_DOT_OFFSET_X: f32 = BANNER_EXPANDED_PADDING_X;
+/// 固定窗口内圆点纵向偏移：胶囊高 44 居中 16px 圆点。
+pub const BANNER_DOT_OFFSET_Y: f32 = (BANNER_EXPANDED_HEIGHT - BANNER_COLLAPSED_SIZE) / 2.0;
 
-/// 计算展开/缩回切换后的目标窗原点：以圆点中心为锚点，展开胶囊左端
-/// 圆点与收起圆点同位置。`expanded` 为切换后的状态。
-pub fn banner_toggle_origin(origin: Point<Pixels>, expanded: bool) -> (f32, f32) {
-    let (x, y) = (origin.x.as_f32(), origin.y.as_f32());
-    if expanded {
-        (x - BANNER_DOT_CENTER_DELTA_X, y - BANNER_DOT_CENTER_DELTA_Y)
-    } else {
-        (x + BANNER_DOT_CENTER_DELTA_X, y + BANNER_DOT_CENTER_DELTA_Y)
-    }
+/// 由固定窗口原点算收起圆点左上角屏幕坐标（位置落盘用，与旧版
+/// 收起小窗原点语义一致，旧存档可直接恢复）。
+pub fn banner_collapsed_origin(origin: Point<Pixels>) -> (f32, f32) {
+    (
+        origin.x.as_f32() + BANNER_DOT_OFFSET_X,
+        origin.y.as_f32() + BANNER_DOT_OFFSET_Y,
+    )
 }
 
-/// 把当前窗原点归一为收起态圆点窗原点（位置落盘用）：展开态保存时
-/// 若直接存胶囊原点，下次被控收起圆点会偏到胶囊左上角。
-pub fn banner_collapsed_origin(origin: Point<Pixels>, expanded: bool) -> (f32, f32) {
-    if expanded {
-        banner_toggle_origin(origin, false)
-    } else {
-        (origin.x.as_f32(), origin.y.as_f32())
-    }
+/// 由落盘的收起圆点坐标反算固定窗口原点（恢复位置用）。
+pub fn banner_window_origin(collapsed: (f32, f32)) -> (f32, f32) {
+    (
+        collapsed.0 - BANNER_DOT_OFFSET_X,
+        collapsed.1 - BANNER_DOT_OFFSET_Y,
+    )
 }
 
 /// 收起态圆点一次按下周期：记录按下点与当时窗原点，拖动后按总位移算目标原点。
@@ -105,15 +103,15 @@ pub fn format_duration_hms(total_secs: u64) -> String {
     format!("{hours:02}:{minutes:02}:{seconds:02}")
 }
 
-/// 移窗回调：`(x, y, size)`，`size` 为 `Some` 时桌面层原子改位置+尺寸
-/// （展开/缩回锚定圆点中心），`None` 时只移动（圆点拖动）。
-pub type BannerMoveWindowCallback = Arc<dyn Fn(f32, f32, Option<(f32, f32)>) + Send + Sync>;
+/// 移窗回调：`(x, y)` 目标客户区原点，仅圆点拖动时调用；
+/// 展开/缩回不移窗、不改尺寸。
+pub type BannerMoveWindowCallback = Arc<dyn Fn(f32, f32) + Send + Sync>;
 
 /// 桌面置顶防捕获「本机被控中」悬浮胶囊窗根视图。
 pub struct HostControlledBannerView {
     bridge: Arc<dyn UiAppBridge>,
     on_expand_console: Arc<dyn Fn() + Send + Sync>,
-    on_layout_changed: Arc<dyn Fn() + Send + Sync>,
+    on_layout_changed: Arc<dyn Fn(bool) + Send + Sync>,
     on_move_window: BannerMoveWindowCallback,
     press: Option<BannerPress>,
     controllers: Vec<IncomingControllerSession>,
@@ -127,7 +125,7 @@ impl HostControlledBannerView {
     pub fn new(
         bridge: Arc<dyn UiAppBridge>,
         on_expand_console: Arc<dyn Fn() + Send + Sync>,
-        on_layout_changed: Arc<dyn Fn() + Send + Sync>,
+        on_layout_changed: Arc<dyn Fn(bool) + Send + Sync>,
         on_move_window: BannerMoveWindowCallback,
         theme_prefs: ActiveThemePreferences,
         window: &mut Window,
@@ -169,31 +167,13 @@ impl HostControlledBannerView {
         self.expanded
     }
 
-    /// 切换圆点/详情展开态：以圆点中心为锚点同步移窗+改尺寸，
-    /// 展开胶囊左端圆点与收起圆点同大小同位置，不跳动。此处坐标均为
-    /// 客户区逻辑坐标；桌面层先原子改位置+尺寸（Windows 一次
-    /// `SetWindowPos`，并按实测非客户区内缩/边框与当前 DPI 换算为
-    /// 窗口矩形，否则客户区落点偏移一个左边框内缩量且往返累积漂移），
-    /// 再 `resize` 兜底非 Windows 平台（移窗为空操作时至少尺寸生效）。
-    fn toggle_expanded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 切换圆点/详情展开态：固定窗口只切换内容，绝不移窗/改尺寸，
+    /// 圆点原地不动（此前锚点移窗方案受边框内缩/DPI/异步 resize 影响
+    /// 始终偏移）。桌面层按新状态切换窗口区域热区（收起=圆点椭圆，
+    /// 展开=胶囊圆角矩形）并刷新置顶/防录屏属性。
+    fn toggle_expanded(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.expanded = !self.expanded;
-        let (width, height) = if self.expanded {
-            (BANNER_EXPANDED_WIDTH, BANNER_EXPANDED_HEIGHT)
-        } else {
-            (BANNER_COLLAPSED_SIZE, BANNER_COLLAPSED_SIZE)
-        };
-        let (x, y) = banner_toggle_origin(window.bounds().origin, self.expanded);
-        (self.on_move_window)(x, y, Some((width, height)));
-        // Windows 同步 SetWindowPos 在点击派发栈内重入 WM_SIZE/WM_MOVE，
-        // GPUI 的 resize 回调此时更新窗口失败（App 已借用），viewport_size
-        // 停留在旧尺寸：展开后仍按 16px 视口布局，圆点被裁得只剩一点点
-        // 且位置对不齐；随后 resize 同尺寸不再触发 WM_SIZE，永远不自愈。
-        // 手动 bounds_changed 从平台层重读 content_size 同步视口并重绘
-        // （同时清理透明区域的重绘残留）。
-        window.bounds_changed(cx);
-        window.resize(size(px(width), px(height)));
-        // 通知桌面层同步悬浮窗状态（置顶/防录屏属性刷新）。
-        (self.on_layout_changed)();
+        (self.on_layout_changed)(self.expanded);
         cx.notify();
     }
 
@@ -241,74 +221,77 @@ impl Render for HostControlledBannerView {
         let expand_cb = Arc::clone(&self.on_expand_console);
 
         if !self.expanded {
-            // 收起态：窗口即 16px 圆点本身，热区与视觉一致，不超出圆点。
+            // 收起态：固定窗口内只在展开态圆点同一位置画 16px 圆点，
+            // 其余透明；桌面层窗口区域把热区裁到圆点，不挡下方点击。
             // 不走 WindowDragRegion：Windows 原生 Drag 命中区会吞掉点击，
             // 圆点无法既拖动又点击展开。改自建按下/移动/抬起状态机：
             // 位移超阈值才拖动（macOS/Linux 交系统移动，Windows 由桌面层
             // SetWindowPos 手动移窗），未超阈值抬起才展开。
             return div()
-                .id("host-controlled-banner-dot")
+                .id("host-controlled-banner-dot-wrap")
                 .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|view, event: &gpui_kit::MouseDownEvent, window, _| {
-                        view.press = Some(BannerPress {
-                            origin_local: event.position,
-                            window_origin: window.bounds().origin,
-                            dragged: false,
-                        });
-                    }),
-                )
-                .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, window, _| {
-                    if event.pressed_button != Some(MouseButton::Left) {
-                        view.press = None;
-                        return;
-                    }
-                    let Some(press) = view.press else { return };
-                    let Some((x, y)) = banner_drag_target(
-                        press.origin_local,
-                        press.window_origin,
-                        event.position,
-                        window.bounds().origin,
-                    ) else {
-                        return;
-                    };
-                    if !press.dragged {
-                        if let Some(press) = view.press.as_mut() {
-                            press.dragged = true;
-                        }
-                        // macOS/Linux 系统接管移动；Windows 为空操作，
-                        // 靠下面的桌面层回调手动移窗。
-                        window.start_window_move();
-                    }
-                    (view.on_move_window)(x, y, None);
-                }))
-                .on_mouse_up(
-                    MouseButton::Left,
-                    cx.listener(|view, _, window, cx| {
-                        let dragged = view.press.take().is_some_and(|press| press.dragged);
-                        if !dragged {
-                            view.toggle_expanded(window, cx);
-                        }
-                    }),
-                )
-                .on_mouse_up_out(
-                    MouseButton::Left,
-                    cx.listener(|view, _, _, _| {
-                        view.press = None;
-                    }),
-                )
+                .relative()
                 .child(
                     div()
+                        .id("host-controlled-banner-dot")
+                        .absolute()
+                        .left(px(BANNER_DOT_OFFSET_X))
+                        .top(px(BANNER_DOT_OFFSET_Y))
                         .w(px(BANNER_COLLAPSED_SIZE))
                         .h(px(BANNER_COLLAPSED_SIZE))
                         .flex_shrink_0()
                         .rounded_full()
-                        .bg(gpui_kit::rgb(0x22c55e)),
+                        .bg(gpui_kit::rgb(0x22c55e))
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|view, event: &gpui_kit::MouseDownEvent, window, _| {
+                                view.press = Some(BannerPress {
+                                    origin_local: event.position,
+                                    window_origin: window.bounds().origin,
+                                    dragged: false,
+                                });
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, window, _| {
+                            if event.pressed_button != Some(MouseButton::Left) {
+                                view.press = None;
+                                return;
+                            }
+                            let Some(press) = view.press else { return };
+                            let Some((x, y)) = banner_drag_target(
+                                press.origin_local,
+                                press.window_origin,
+                                event.position,
+                                window.bounds().origin,
+                            ) else {
+                                return;
+                            };
+                            if !press.dragged {
+                                if let Some(press) = view.press.as_mut() {
+                                    press.dragged = true;
+                                }
+                                // macOS/Linux 系统接管移动；Windows 为空操作，
+                                // 靠下面的桌面层回调手动移窗。
+                                window.start_window_move();
+                            }
+                            (view.on_move_window)(x, y);
+                        }))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|view, _, window, cx| {
+                                let dragged = view.press.take().is_some_and(|press| press.dragged);
+                                if !dragged {
+                                    view.toggle_expanded(window, cx);
+                                }
+                            }),
+                        )
+                        .on_mouse_up_out(
+                            MouseButton::Left,
+                            cx.listener(|view, _, _, _| {
+                                view.press = None;
+                            }),
+                        ),
                 )
                 .into_any_element();
         }
