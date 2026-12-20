@@ -1,5 +1,5 @@
 //! 主控制台 `228px` 极简左侧导航栏（Apple HIG 原生工作台美学，彻底零冗余）：
-//! - 顶部条件挂载「本机被控中」状态提示卡（本机被远控且当前未停留在被控详情页时展示）；
+//! - 本机行被控中徽标（蓝色提示卡已移至右侧本机 ID 卡片空白处）；
 //! - 顶层唯一功能导航：`快速连接`（自定义 ID/票据/口令连接与本机协助凭证）；
 //! - 主体可滚动区：`我的设备`（本账号同步）与 `其他设备`（经自定义 ID 保存的非本账号设备）分组展示，
 //!   不再设置冗余的「全部设备」中转页，亦不在底栏堆砌内部 P2P 节点状态噪音。
@@ -20,8 +20,8 @@ use nndesk_domain::{AccessMode, Device, DeviceStatus, StreamProfile};
 
 use crate::{
     console::{
-        ConsoleNav, MainConsoleView, NoticeKind, controlled_view::count_unique_controller_devices,
-        modals::ConsoleModal, quick_assist::effective_local_custom_alias,
+        ConsoleNav, MainConsoleView, NoticeKind, modals::ConsoleModal,
+        quick_assist::effective_local_custom_alias,
     },
     session::input_bridge::current_local_os,
     theme::{
@@ -77,10 +77,6 @@ pub fn render(
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let devices_expanded = view.my_devices_expanded;
-    let show_controlled_card =
-        !view.incoming_controllers.is_empty() && view.active_nav != ConsoleNav::BeingControlled;
-    let controlled_count = count_unique_controller_devices(&view.incoming_controllers);
-
     let local_endpoint = &view.node_status.endpoint_id;
     // 分组规则：「我的设备」只放本账号同步集里的设备；不在同步集的归「其他设备」。
     // 本账号设备即使曾用自定义 ID 连接被写入 custom_alias，也以账号同步为准留在「我的设备」，
@@ -265,9 +261,6 @@ pub fn render(
                 .overflow_y_scroll()
                 .px(px(10.0))
                 .py(px(12.0))
-                .when(show_controlled_card, |scroll| {
-                    scroll.child(render_controlled_message_card(controlled_count, theme, cx))
-                })
                 .child(primary_nav)
                 .child(device_section)
                 .child(other_section),
@@ -290,6 +283,7 @@ fn render_local_id_name_line(view: &MainConsoleView, theme: ThemeTokens) -> AnyE
     } else {
         local_alias
     };
+    let being_controlled = !view.incoming_controllers.is_empty();
     let device_name = if view.settings_draft.device_name.trim().is_empty() {
         "本机设备".to_owned()
     } else {
@@ -320,56 +314,20 @@ fn render_local_id_name_line(view: &MainConsoleView, theme: ThemeTokens) -> AnyE
                         .child(device_name),
                 ),
         )
-        .into_any_element()
-}
-
-/// 渲染侧栏最顶部的蓝色折叠提示卡片（本机被远控中且详情页已收起时展示，点击展开「本机被控中」主视图）。
-fn render_controlled_message_card(
-    count: usize,
-    theme: ThemeTokens,
-    cx: &mut Context<MainConsoleView>,
-) -> AnyElement {
-    div()
-        .id("sidebar-controlled-card")
-        .mb(px(12.0))
-        .px(px(12.0))
-        .py(px(10.0))
-        .rounded(theme.radius_panel)
-        .bg(theme.accent)
-        .text_color(theme.primary_foreground)
-        .cursor_pointer()
-        .hover(move |s| s.opacity(0.92))
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .on_click(cx.listener(|view, _, _, cx| {
-            view.open_being_controlled_view(cx);
-        }))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(theme.text_sm)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(Icon::new(IconName::Shield).size(px(14.0)))
-                        .child("本机被控中"),
-                )
-                .child(Icon::new(IconName::Maximize2).size(px(13.0))),
-        )
-        .child(
-            div()
-                .text_size(theme.text_xs)
-                .text_color(theme.primary_foreground.opacity(0.9))
-                .truncate()
-                .child(format!("当前有 {count} 台设备正在控制此电脑")),
-        )
+        .when(being_controlled, |row| {
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded_full()
+                    .bg(theme.accent)
+                    .text_color(theme.primary_foreground)
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("被控中"),
+            )
+        })
         .into_any_element()
 }
 

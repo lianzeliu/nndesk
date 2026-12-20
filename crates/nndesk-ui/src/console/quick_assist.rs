@@ -21,7 +21,10 @@ use nndesk_domain::{AccessMode, Device, DeviceId, EndpointIdentity};
 
 use crate::{
     bridge::SessionLaunchRequest,
-    console::{MainConsoleView, NoticeKind, quick_assist_local::render_local_device_card},
+    console::{
+        MainConsoleView, NoticeKind, controlled_view::count_unique_controller_devices,
+        quick_assist_local::render_local_device_card,
+    },
     theme::ThemeTokens,
 };
 
@@ -169,63 +172,129 @@ fn render_local_identity_card(
     } else {
         "未设置"
     };
+    let controlled_count = count_unique_controller_devices(&view.incoming_controllers);
     crate::theme::ui_surface::panel_card(theme)
-        .gap(px(10.0))
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(16.0))
         .child(
             div()
-                .text_size(theme.text_sm)
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(theme.muted)
-                .child("本机 ID"),
-        )
-        .child(
-            div()
+                .flex_1()
+                .min_w_0()
                 .flex()
-                .items_center()
-                .gap(px(16.0))
-                .child(
-                    div()
-                        .text_size(px(22.0))
-                        .line_height(gpui_kit::relative(1.2))
-                        .font_weight(FontWeight::BOLD)
-                        .font_family(ThemeTokens::mono_font_family())
-                        .text_color(theme.foreground)
-                        .child(display),
-                )
-                .child(
-                    Button::new("home-change-custom-alias")
-                        .label("更改")
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.open_change_custom_alias_modal(window, cx);
-                        })),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(12.0))
+                .flex_col()
+                .gap(px(10.0))
                 .child(
                     div()
                         .text_size(theme.text_sm)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.muted)
-                        .child("本机密码："),
+                        .child("本机 ID"),
                 )
                 .child(
                     div()
-                        .text_size(theme.text_body)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.foreground)
-                        .child(password_state),
+                        .flex()
+                        .items_center()
+                        .gap(px(16.0))
+                        .child(
+                            div()
+                                .text_size(px(22.0))
+                                .line_height(gpui_kit::relative(1.2))
+                                .font_weight(FontWeight::BOLD)
+                                .font_family(ThemeTokens::mono_font_family())
+                                .text_color(theme.foreground)
+                                .child(display),
+                        )
+                        .child(
+                            Button::new("home-change-custom-alias")
+                                .label("更改")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.open_change_custom_alias_modal(window, cx);
+                                })),
+                        ),
                 )
                 .child(
-                    Button::new("home-change-unattended-password")
-                        .small()
-                        .label("更改")
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            view.open_change_unattended_password_modal(window, cx);
-                        })),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .text_size(theme.text_sm)
+                                .text_color(theme.muted)
+                                .child("本机密码："),
+                        )
+                        .child(
+                            div()
+                                .text_size(theme.text_body)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme.foreground)
+                                .child(password_state),
+                        )
+                        .child(
+                            Button::new("home-change-unattended-password")
+                                .small()
+                                .label("更改")
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.open_change_unattended_password_modal(window, cx);
+                                })),
+                        ),
                 ),
+        )
+        .when(controlled_count > 0, |card| {
+            card.child(render_controlled_message_card(controlled_count, theme, cx))
+        })
+        .into_any_element()
+}
+
+/// 右侧主区域本机 ID 卡片空白处的蓝色「本机被控中」提示（原左上侧栏卡片移此）：
+/// 点击跳转「本机被控中」详情，保留原详情入口功能。
+fn render_controlled_message_card(
+    count: usize,
+    theme: ThemeTokens,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    div()
+        .id("home-controlled-card")
+        .flex_shrink_0()
+        .w(px(240.0))
+        .px(px(14.0))
+        .py(px(12.0))
+        .rounded(theme.radius_panel)
+        .bg(theme.accent)
+        .text_color(theme.primary_foreground)
+        .cursor_pointer()
+        .hover(move |s| s.opacity(0.92))
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .on_click(cx.listener(|view, _, _, cx| {
+            view.open_being_controlled_view(cx);
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(theme.text_sm)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(Icon::new(IconName::Shield).size(px(14.0)))
+                        .child("本机被控中"),
+                )
+                .child(Icon::new(IconName::Maximize2).size(px(13.0))),
+        )
+        .child(
+            div()
+                .text_size(theme.text_xs)
+                .text_color(theme.primary_foreground.opacity(0.9))
+                .child(format!("当前有 {count} 台设备正在控制此电脑")),
         )
         .into_any_element()
 }

@@ -1,6 +1,9 @@
 //! @author kongweiguang
 
-use super::{banner_region_rect, banner_window_rect_params};
+use super::{
+    banner_client_geometry_params, banner_region_rect, banner_window_rect_params,
+    clamp_banner_client_origin,
+};
 
 /// 拖动移窗时客户区目标坐标换算窗口矩形须扣除非客户区内缩，
 /// 否则圆点落点偏移一个左边框内缩量；无边框时退化为纯缩放换算。
@@ -18,11 +21,52 @@ fn banner_rect_move_compensates_non_client_inset() {
 /// 1px 保抗锯齿），展开为整胶囊包围盒；两态圆点位置不变。
 #[test]
 fn banner_region_rect_collapsed_dot_and_expanded_capsule() {
-    // 150% 缩放、内缩 (12,0)：圆点逻辑 (12,14,16,16) → 物理
-    // (30,21)-(54,45)，外扩 1px。
-    assert_eq!(banner_region_rect(false, 1.5, (12, 0)), (29, 20, 55, 46));
-    // 展开胶囊逻辑 (0,0,388,44) → 物理 (12,0)-(594,66)，外扩 1px。
-    assert_eq!(banner_region_rect(true, 1.5, (12, 0)), (11, -1, 595, 67));
-    // 100% 无边框：圆点 (12,14)-(28,30) 外扩 1px。
-    assert_eq!(banner_region_rect(false, 1.0, (0, 0)), (11, 13, 29, 31));
+    // 150% 缩放、内缩 (12,0)：细窄胶囊圆点逻辑 (10,10,16,16) → 物理
+    // (27,15)-(51,39)，外扩 1px。
+    assert_eq!(banner_region_rect(false, 1.5, (12, 0)), (26, 14, 52, 40));
+    // 展开胶囊逻辑 (0,0,360,36) → 物理 (12,0)-(552,54)，外扩 1px。
+    assert_eq!(banner_region_rect(true, 1.5, (12, 0)), (11, -1, 553, 55));
+    // 100% 无边框：圆点 (10,10)-(26,26) 外扩 1px，垂直居中于 36 高胶囊。
+    assert_eq!(banner_region_rect(false, 1.0, (0, 0)), (9, 9, 27, 27));
+}
+
+/// 客户区几何归一化：实际客户区比细窄胶囊高且偏上时，窗口矩形须
+/// 下移并缩高，使客户区精确落到目标原点/尺寸；已达标不重复移窗。
+#[test]
+fn banner_client_geometry_normalizes_offset_and_height() {
+    // 目标客户区 (100,18,360,36)；实际窗口 (92,14)-(468,62)、客户区
+    // 原点 (100,14) 高 44（偏上 4、高 8）：窗口下移 4、缩高 8。
+    assert_eq!(
+        banner_client_geometry_params(
+            (100, 18),
+            (360, 36),
+            (92, 14, 468, 62),
+            (360, 44),
+            (100, 14)
+        ),
+        Some((92, 18, 376, 40))
+    );
+    assert_eq!(
+        banner_client_geometry_params(
+            (100, 18),
+            (360, 36),
+            (100, 18, 460, 54),
+            (360, 36),
+            (100, 18)
+        ),
+        None
+    );
+}
+
+/// 整窗可见钳制：贴顶/贴边恢复或拖动时胶囊不被屏幕边缘裁掉。
+#[test]
+fn banner_client_origin_clamped_fully_visible() {
+    assert_eq!(
+        clamp_banner_client_origin((100, -10), (360, 36), (0, 0, 1920, 1080)),
+        (100, 0)
+    );
+    assert_eq!(
+        clamp_banner_client_origin((1800, 1060), (360, 36), (0, 0, 1920, 1080)),
+        (1560, 1044)
+    );
 }

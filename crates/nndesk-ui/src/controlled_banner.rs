@@ -28,23 +28,23 @@ use crate::{
 
 /// 收起态圆点窗边长（逻辑像素）：默认只显示小圆点，不占屏幕。
 pub const BANNER_COLLAPSED_SIZE: f32 = 16.0;
-/// 展开态胶囊窗宽度（逻辑像素）。
-pub const BANNER_EXPANDED_WIDTH: f32 = 388.0;
-/// 展开态胶囊窗高度（逻辑像素）。
-pub const BANNER_EXPANDED_HEIGHT: f32 = 44.0;
+/// 展开态胶囊窗宽度（逻辑像素）：细窄版，避免顶部占屏与裁切。
+pub const BANNER_EXPANDED_WIDTH: f32 = 360.0;
+/// 展开态胶囊窗高度（逻辑像素）：细窄版，圆点仍在其中垂直居中。
+pub const BANNER_EXPANDED_HEIGHT: f32 = 36.0;
 /// 收起态圆点区分点击展开与拖动移动的位移阈值（逻辑像素）。
 pub const BANNER_DRAG_THRESHOLD_PX: f32 = 4.0;
 /// 展开态胶囊左端圆点直径（逻辑像素）：与收起态圆点同源同尺寸，
 /// 展开/缩回时圆点大小不变，只多出右侧胶囊内容。
 pub const BANNER_EXPANDED_DOT_SIZE: f32 = BANNER_COLLAPSED_SIZE;
 /// 展开态胶囊水平内边距（逻辑像素）：左端圆点距窗左缘的距离。
-pub const BANNER_EXPANDED_PADDING_X: f32 = 12.0;
+pub const BANNER_EXPANDED_PADDING_X: f32 = 10.0;
 /// 固定窗口内圆点左上角偏移（逻辑像素）：窗口恒为展开胶囊尺寸
-/// （388×44），展开/缩回只切换内容、绝不移窗改尺寸，圆点两态同位置
+/// （360×36），展开/缩回只切换内容、绝不移窗改尺寸，圆点两态同位置
 /// 原地不动。收起态透明区域由桌面层窗口区域裁剪成圆点热区
 /// （Windows `SetWindowRgn`），不挡下方窗口点击。
 pub const BANNER_DOT_OFFSET_X: f32 = BANNER_EXPANDED_PADDING_X;
-/// 固定窗口内圆点纵向偏移：胶囊高 44 居中 16px 圆点。
+/// 固定窗口内圆点纵向偏移：胶囊高 36 居中 16px 圆点。
 pub const BANNER_DOT_OFFSET_Y: f32 = (BANNER_EXPANDED_HEIGHT - BANNER_COLLAPSED_SIZE) / 2.0;
 
 /// 由固定窗口原点算收起圆点左上角屏幕坐标（位置落盘用，与旧版

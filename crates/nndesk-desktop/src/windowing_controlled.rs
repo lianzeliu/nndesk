@@ -1,5 +1,5 @@
 //! 本机被远控桌面置顶防录屏胶囊窗生命周期编排（`windowing` 子模块）：
-//! - 当存在入站远控会话时，在主显示器顶部居中偏右按 `388 × 44` 打开无标题栏置顶胶囊窗（Windows 下挂载 `HWND_TOPMOST` + `WDA_EXCLUDEFROMCAPTURE`），并驱动 `1000ms` 读秒刷新同步悬浮窗与主控制台；
+//! - 当存在入站远控会话时，在主显示器顶部居中偏右按 `360 × 36` 打开无标题栏置顶胶囊窗（Windows 下挂载 `HWND_TOPMOST` + `WDA_EXCLUDEFROMCAPTURE`），并驱动 `1000ms` 读秒刷新同步悬浮窗与主控制台；
 //! - 当全部入站远控会话结束或被主动踢出时，立即销毁关闭悬浮胶囊窗并刷新主控制台返回原导航页。
 //!
 //! @author kongweiguang
@@ -11,9 +11,9 @@ use gpui_kit::{
     WindowBounds, WindowDecorations, WindowKind, WindowOptions, px, size,
 };
 use nndesk_ui::{
-    ActiveThemePreferences, BANNER_COLLAPSED_SIZE, BANNER_DOT_OFFSET_X, BANNER_DOT_OFFSET_Y,
-    BANNER_EXPANDED_HEIGHT, BANNER_EXPANDED_WIDTH, BannerMoveWindowCallback,
-    HostControlledBannerView, banner_collapsed_origin, banner_window_origin,
+    ActiveThemePreferences, BANNER_EXPANDED_HEIGHT, BANNER_EXPANDED_WIDTH,
+    BannerMoveWindowCallback, HostControlledBannerView, banner_collapsed_origin,
+    banner_window_origin,
 };
 use tracing::warn;
 
@@ -77,20 +77,16 @@ pub(super) fn sync_incoming_host_banner(
     // 展开/缩回只切换内容不移窗，圆点原地不动。
     let mut bounds = compute_banner_bounds(cx);
     // 记住上次拖动停留位置（存的是圆点坐标）：反算窗口原点，恢复时
-    // 钳制圆点在主显示器内，显示器变更后不落到屏外。
+    // 钳制整窗在主显示器内，展开胶囊顶部不被屏幕边缘裁掉。
     if let Some((x, y)) = desktop_runtime.prefs.controlled_banner_position() {
         let (wx, wy) = banner_window_origin((x, y));
         bounds.origin = gpui_kit::point(px(wx), px(wy));
         if let Some(display) = cx.primary_display() {
             let db = display.bounds();
-            let min_x = db.origin.x - px(BANNER_DOT_OFFSET_X);
-            let min_y = db.origin.y - px(BANNER_DOT_OFFSET_Y);
-            let max_x = (db.origin.x + db.size.width
-                - px(BANNER_DOT_OFFSET_X + BANNER_COLLAPSED_SIZE))
-            .max(min_x);
-            let max_y = (db.origin.y + db.size.height
-                - px(BANNER_DOT_OFFSET_Y + BANNER_COLLAPSED_SIZE))
-            .max(min_y);
+            let min_x = db.origin.x;
+            let min_y = db.origin.y;
+            let max_x = (db.origin.x + db.size.width - px(BANNER_EXPANDED_WIDTH)).max(min_x);
+            let max_y = (db.origin.y + db.size.height - px(BANNER_EXPANDED_HEIGHT)).max(min_y);
             bounds.origin.x = bounds.origin.x.clamp(min_x, max_x);
             bounds.origin.y = bounds.origin.y.clamp(min_y, max_y);
         }
