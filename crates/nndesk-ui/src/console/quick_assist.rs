@@ -56,7 +56,6 @@ pub fn render(
         .child(render_local_identity_card(view, theme, cx))
         .child(
             crate::theme::ui_surface::panel_card(theme)
-                .bg(theme.surface)
                 .child(render_focus_connect_section(view, theme, cx))
                 .child(div().h(px(1.0)).bg(theme.border))
                 .child(render_local_device_card(view, theme, cx)),
@@ -163,7 +162,6 @@ fn render_local_identity_card(
             .child(text)
     };
     crate::theme::ui_surface::panel_card(theme)
-        .bg(theme.surface)
         .child(
             div()
                 .flex()
