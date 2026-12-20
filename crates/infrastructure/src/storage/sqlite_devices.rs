@@ -225,7 +225,7 @@ impl DeviceRepository for SqliteDeviceRepository {
         .await
     }
 
-    /// 按 `EndpointIdentity` 唯一索引查询设备，支持局域网 mDNS 去重。
+    /// 按 `EndpointIdentity` 唯一索引查询设备，支持去重。
     async fn find_by_endpoint(
         &self,
         endpoint_id: &EndpointIdentity,

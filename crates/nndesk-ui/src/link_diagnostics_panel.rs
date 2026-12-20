@@ -233,7 +233,7 @@ pub fn synthesize_passive_link_report(
         loss_percent: t.packet_loss_pct.max(0.0),
         local_env,
         remote_env,
-        same_lan_mdns_missed: false,
+        same_lan_missed: false,
     }
 }
 

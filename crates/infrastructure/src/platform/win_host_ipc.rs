@@ -238,8 +238,6 @@ pub struct HostServiceConfigPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_policy: Option<AccessPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub enable_lan_discovery: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub assist_auth_mode: Option<HostAssistAuthModeDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_file_transfer: Option<bool>,
@@ -285,7 +283,6 @@ impl HostServiceConfigPatch {
         self.device_name.is_some()
             && self.relay_policy.is_some()
             && self.access_policy.is_some()
-            && self.enable_lan_discovery.is_some()
             && self.assist_auth_mode.is_some()
             && self.allow_file_transfer.is_some()
             && self.allow_same_account.is_some()

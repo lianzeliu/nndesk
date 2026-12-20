@@ -34,7 +34,7 @@ pub use drivers::{
 };
 use nndesk_application::{
     InstalledAppDescriptor, RemotePowerAction,
-    ports::{storage::AppSettings, system::PlatformPermissionState, transport::DiscoveredLanPeer},
+    ports::{storage::AppSettings, system::PlatformPermissionState},
 };
 use nndesk_domain::{
     Device, DeviceId, LinkDiagReport, PeerNetEnvSnapshot, QuickAppLaunchMode, QuickLaunchApp,
@@ -100,10 +100,6 @@ impl UiAppBridge for DesktopUiBridge {
 
     fn devices(&self) -> Vec<Device> {
         self.devices_impl()
-    }
-
-    fn discovered_lan_peers(&self) -> Vec<DiscoveredLanPeer> {
-        self.discovered_lan_peers_impl()
     }
 
     fn incoming_controllers(&self) -> Vec<IncomingControllerSession> {

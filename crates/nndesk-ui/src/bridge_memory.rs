@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use nndesk_application::{
     RemotePowerAction,
-    ports::{storage::AppSettings, system::PlatformPermissionState, transport::DiscoveredLanPeer},
+    ports::{storage::AppSettings, system::PlatformPermissionState},
 };
 use nndesk_domain::{
     Device, DeviceId, EndpointIdentity, QuickAppLaunchMode, QuickLaunchApp, QuickLaunchPreset,
@@ -74,10 +74,6 @@ impl UiAppBridge for InMemoryUiBridge {
 
     fn devices(&self) -> Vec<Device> {
         self.read_or_default(|g| g.devices.clone())
-    }
-
-    fn discovered_lan_peers(&self) -> Vec<DiscoveredLanPeer> {
-        self.read_or_default(|g| g.lan_peers.clone())
     }
 
     fn incoming_controllers(&self) -> Vec<IncomingControllerSession> {

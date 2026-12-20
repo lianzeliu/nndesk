@@ -22,7 +22,6 @@ pub struct EndpointConfig {
     pub proxy_url: Option<String>,
     pub accept_incoming: bool,
     pub accept_standalone_app: bool,
-    pub enable_mdns: bool,
     pub online_timeout: Duration,
     pub strict_online_check: bool,
     pub enable_domestic_stun_probe: bool,
@@ -43,7 +42,6 @@ impl Default for EndpointConfig {
             proxy_url: None,
             accept_incoming: true,
             accept_standalone_app: false,
-            enable_mdns: false,
             online_timeout: DEFAULT_ONLINE_TIMEOUT,
             strict_online_check: false,
             enable_domestic_stun_probe: true,
@@ -66,7 +64,6 @@ impl EndpointConfig {
             proxy_url: None,
             accept_incoming: true,
             accept_standalone_app: false,
-            enable_mdns: false,
             online_timeout: Duration::ZERO,
             strict_online_check: false,
             enable_domestic_stun_probe: false,
@@ -105,12 +102,6 @@ impl EndpointConfig {
     /// 指定显式 HTTP/HTTPS 代理地址。
     pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
         self.proxy_url = proxy_url;
-        self
-    }
-
-    /// 控制是否启用局域网 mDNS 地址发现。
-    pub fn with_mdns(mut self, enabled: bool) -> Self {
-        self.enable_mdns = enabled;
         self
     }
 

@@ -710,7 +710,6 @@ async fn wire_clear_cloud_session_strips_stale_custom_relay_hint_via_relay_rebin
         &host,
         HostServiceRequest::UpdateConfig(HostServiceConfigPatch {
             relay_policy: Some(RelayPolicy::Custom(vec![relay_url.to_owned()])),
-            enable_lan_discovery: Some(false),
             account_session_json: PatchValue::Set(session_json),
             ..HostServiceConfigPatch::default()
         }),

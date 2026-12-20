@@ -18,7 +18,6 @@ use nndesk_application::{
     ports::{
         storage::AppSettings,
         system::{PermissionStatus, PlatformPermissionState},
-        transport::DiscoveredLanPeer,
     },
 };
 use nndesk_domain::{
@@ -122,8 +121,6 @@ pub trait UiAppBridge: Send + Sync {
     fn copy_to_clipboard(&self, text: &str) -> Result<(), String>;
     /// 读取设备簿全部已配对远端设备快照（不包含本机）。
     fn devices(&self) -> Vec<Device>;
-    /// 读取局域网 mDNS 自动发现的同网段节点列表。
-    fn discovered_lan_peers(&self) -> Vec<DiscoveredLanPeer>;
     /// 读取当前正在远程控制或观看本机的全部入站会话快照。
     fn incoming_controllers(&self) -> Vec<IncomingControllerSession> {
         Vec::new()
@@ -146,7 +143,7 @@ pub trait UiAppBridge: Send + Sync {
         draft: AppSettings,
         expected_revision: u64,
     ) -> Result<AppSettings, String>;
-    /// 修改本机对外显示的设备名称（同步更新设置、被控编排器、云端注册与 mDNS）。
+    /// 修改本机对外显示的设备名称（同步更新设置、被控编排器与云端注册）。
     fn rename_local_device(&self, new_name: String) -> Result<AppSettings, String> {
         let trimmed = new_name.trim();
         if trimmed.is_empty() {

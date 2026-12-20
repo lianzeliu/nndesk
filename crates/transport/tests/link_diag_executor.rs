@@ -87,7 +87,6 @@ async fn non_disruptive_bidirectional_diagnostics_completes_within_budget_and_fe
             missing_permissions: Vec::new(),
         }),
         probe_local_stun: false,
-        mdns_discovered_peer: false,
         peer_direct_addrs: Vec::new(),
     };
 

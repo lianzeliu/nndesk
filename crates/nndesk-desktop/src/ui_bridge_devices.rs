@@ -3,14 +3,11 @@
 //!
 //! @author kongweiguang
 
-use std::{
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 
 use nndesk_application::{
-    ControlMessage, RemotePowerAction, ShutdownDeadline, clean_peer_display_name_for_os,
-    ports::transport::{DiscoveredLanPeer, RelayPolicy, TransportEndpoint},
+    ControlMessage, RemotePowerAction, ShutdownDeadline,
+    ports::transport::{RelayPolicy, TransportEndpoint},
 };
 use nndesk_domain::{AccessMode, Device, DeviceId, QuickLaunchPreset};
 use nndesk_ui::LocalNodeStatus;
@@ -41,24 +38,6 @@ impl DesktopUiBridge {
             return self.runtime.cached_devices();
         }
         self.runtime.cached_devices()
-    }
-
-    /// 读取局域网 mDNS 发现节点列表，过滤掉与本机（桌面 `V` 或委派系统服务 `H`）相同的网卡反射广播并清洗占位设备名。
-    pub(super) fn discovered_lan_peers_impl(&self) -> Vec<DiscoveredLanPeer> {
-        self.runtime
-            .lan_discovery
-            .as_ref()
-            .map(|mdns| {
-                mdns.discovered_peers_at(Instant::now())
-                    .into_iter()
-                    .filter(|p| !self.runtime.is_local_self_endpoint(&p.endpoint_id))
-                    .map(|mut p| {
-                        p.device_name = clean_peer_display_name_for_os(&p.device_name, p.os);
-                        p
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     /// 构建本机 P2P 节点与中继连通状态摘要（0ms 纯内存快照；委派模式下透传系统服务 `H` 状态）。

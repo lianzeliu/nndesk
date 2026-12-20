@@ -30,7 +30,6 @@ fn full_config() -> HostServiceConfigPatch {
             allow_incoming: false,
             ..AccessPolicy::default()
         }),
-        enable_lan_discovery: Some(false),
         assist_auth_mode: Some(HostAssistAuthModeDto::UnattendedOnly),
         allow_file_transfer: Some(false),
         allow_same_account: Some(false),

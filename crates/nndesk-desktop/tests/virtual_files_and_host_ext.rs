@@ -316,7 +316,7 @@ fn virtual_descriptors_filter_unsafe_names_and_host_ext_declares_all_features() 
     assert!(ext.supports(FEAT_REMOTE_FILE_OFFER));
     assert!(ext.supports(FEAT_MOBILE_VIEWPORT_FIT));
     assert!(ext.supports(FEAT_APPS_CATALOG_V2));
-    assert!(ext.supports(FEAT_WEBRTC_SIGNAL));
+    assert!(!ext.supports(FEAT_WEBRTC_SIGNAL));
     assert!(!ext.hw_encode);
     assert!(!ext.capture_backend.is_empty());
 

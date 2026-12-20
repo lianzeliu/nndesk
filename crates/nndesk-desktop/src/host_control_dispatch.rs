@@ -27,8 +27,7 @@ use crate::{
         spawn_tracked_lock_remote_input_op, spawn_tracked_privacy_mode_op,
     },
     host_ext_handlers::{
-        WebRtcOfferDeps, WebRtcSessionSlot, spawn_list_apps_catalog_v2_op,
-        spawn_mobile_viewport_fit_op,
+        WebRtcSessionSlot, spawn_list_apps_catalog_v2_op, spawn_mobile_viewport_fit_op,
     },
     viewer_pumps::LatestClipboardWriter,
 };
@@ -448,21 +447,8 @@ pub(super) fn dispatch_authorized_side_effects(
             }
         }
         ControlMessage::WebRtcSignal { kind, payload, .. } => {
-            ctx.webrtc_slot.handle_signal(
-                kind,
-                payload,
-                WebRtcOfferDeps {
-                    peer: Arc::clone(&ctx.peer_ctrl),
-                    host_deps: ctx.deps.clone(),
-                    drop_target_resolver: ctx.drop_target_resolver.clone(),
-                    file_guard: Arc::clone(&ctx.file_guard),
-                    local_clip_shelf: Arc::clone(&ctx.local_clip_shelf),
-                    primary_runner: Arc::clone(&ctx.runner_for_ctrl),
-                    subordinate_runners: ctx.subordinate_runners.clone(),
-                    granted_mode: ctx.granted_mode,
-                    cancel: ctx.cancel_ctrl.clone(),
-                },
-            );
+            ctx.webrtc_slot
+                .handle_signal(kind, payload, Arc::clone(&ctx.peer_ctrl));
         }
         ControlMessage::LaunchRemoteApp {
             name,

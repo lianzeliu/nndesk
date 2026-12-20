@@ -10,9 +10,7 @@ use nndesk_application::{
     ControlMessage, InstalledAppDescriptor,
     ports::{storage::DeviceRepository as _, system::RemoteAppCatalogEntry},
 };
-use nndesk_domain::{
-    AccessMode, Device, DeviceDiscoverySource, DeviceId, QuickAppLaunchMode, QuickLaunchApp,
-};
+use nndesk_domain::{AccessMode, Device, DeviceId, QuickAppLaunchMode, QuickLaunchApp};
 use nndesk_ui::{
     AccountSessionSnapshot, ResolvedCustomId, ServerProbeResult, SessionLaunchRequest,
 };
@@ -330,10 +328,7 @@ impl DesktopUiBridge {
         if is_real_gui_thread() {
             return Err("内部安全拦截：禁止在 GPUI 主渲染线程同步等待网络或磁盘 I/O".into());
         }
-        let discovered = self
-            .runtime
-            .resolve_device_record(device_id)
-            .filter(|dev| dev.discovery_source == DeviceDiscoverySource::LanMdns);
+        let discovered = self.runtime.resolve_device_record(device_id);
         let rt = Arc::clone(&self.runtime);
         let work = move |state: Arc<std::sync::atomic::AtomicU8>| async move {
             let _guard = rt.app_edit_lock.lock().await;

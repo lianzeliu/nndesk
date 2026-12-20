@@ -34,7 +34,7 @@ fn make_sample_port_forward_rule_view() -> PortForwardRuleView {
     let peer = EndpointIdentity::parse("nnd1peera00010").expect("valid peer endpoint");
     let dev = Device::new("办公开发机", peer, DeviceOs::Windows, now).expect("valid device");
     let dev_id = dev.id;
-    let bridge = InMemoryUiBridge::new(local, vec![dev], Vec::new(), AppSettings::default());
+    let bridge = InMemoryUiBridge::new(local, vec![dev], AppSettings::default());
     bridge
         .add_port_forward_rule(dev_id, 15432, "127.0.0.1".to_owned(), 5432)
         .expect("create port forward rule")

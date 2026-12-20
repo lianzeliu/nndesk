@@ -85,7 +85,7 @@ async fn wol_integrates_with_device_directory_wake_device() -> TestResult {
 
     let repo = Arc::new(SqliteDeviceRepository::open(dir.path().join("wol.sqlite"))?);
     let wol = Arc::new(UdpWakeOnLanPort::new());
-    let service = DeviceDirectoryService::new(repo, None, Some(wol));
+    let service = DeviceDirectoryService::new(repo, Some(wol));
 
     let mac = MacAddress::parse("12:34:56:78:9A:BC")?;
     let device = service

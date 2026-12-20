@@ -178,7 +178,7 @@ fn update_panel_manual_retry_stays_open_during_checking_and_notifies_on_up_to_da
 #[test]
 fn in_memory_bridge_drives_download_cancel_install_and_manual_release_fallback() {
     let local = EndpointIdentity::parse("nnd1localupd01").expect("valid local");
-    let bridge = InMemoryUiBridge::new(local, Vec::new(), Vec::new(), AppSettings::default());
+    let bridge = InMemoryUiBridge::new(local, Vec::new(), AppSettings::default());
 
     bridge.set_update_status(available_snapshot("0.1.9"));
     bridge.download_update().expect("start download");

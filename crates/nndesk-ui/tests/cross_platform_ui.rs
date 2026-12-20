@@ -814,7 +814,7 @@ fn capability_gating_ack_state_machine_local_display_spec_and_permission_banner_
 
     // InMemoryUiBridge 权限状态与打开设置闭环
     let ep = EndpointIdentity::parse("b87e34129900aabbccddfaae").expect("valid endpoint");
-    let bridge = InMemoryUiBridge::new(ep, Vec::new(), Vec::new(), AppSettings::default());
+    let bridge = InMemoryUiBridge::new(ep, Vec::new(), AppSettings::default());
     assert!(bridge.platform_permission_state().is_ready_for_host());
     bridge.set_permission_state(missing);
     assert!(!bridge.platform_permission_state().is_ready_for_host());

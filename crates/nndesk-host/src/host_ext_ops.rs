@@ -10,11 +10,8 @@ use std::{
     time::Duration,
 };
 
-use nndesk_application::{BulkChannelKind, ControlMessage, ports::system::HostPowerControlPort};
-use nndesk_protocol::{
-    BulkFrame, FileBrowserFrame, FileTransferFrame, MobileViewportFitParams, PortForwardFrame,
-    RemoteTerminalFrame,
-};
+use nndesk_application::{ControlMessage, ports::system::HostPowerControlPort};
+use nndesk_protocol::MobileViewportFitParams;
 use nndesk_transport::IrohPeerTransport;
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -26,41 +23,6 @@ const EXT_OS_OP_TIMEOUT: Duration = Duration::from_secs(6);
 #[path = "../../nndesk-desktop/src/host_standalone_catalog.rs"]
 mod standalone_catalog;
 pub(crate) use standalone_catalog::spawn_list_standalone_apps_op;
-
-/// 校验 WebRTC `nndesk-bulk` 新子流的首帧是否属于合法建流命令（包含双向虚拟剪贴板 `StreamRangeRequest`），
-/// 阻断对端向已关闭或非法 `stream_id` 灌入中间分块导致幽灵子流泄漏。
-pub(crate) fn is_valid_bulk_opening_frame(kind: BulkChannelKind, frame: &BulkFrame) -> bool {
-    matches!(
-        (kind, frame),
-        (
-            BulkChannelKind::FileTransfer,
-            BulkFrame::FileTransfer(
-                FileTransferFrame::Offer { .. }
-                    | FileTransferFrame::DownloadRequest { .. }
-                    | FileTransferFrame::StreamRangeRequest { .. },
-            ),
-        ) | (
-            BulkChannelKind::FileBrowser,
-            BulkFrame::FileBrowser(
-                FileBrowserFrame::ListRoots
-                    | FileBrowserFrame::ListDir { .. }
-                    | FileBrowserFrame::CreateDir { .. },
-            ),
-        ) | (
-            BulkChannelKind::PortForward,
-            BulkFrame::PortForward(PortForwardFrame::Open { .. }),
-        ) | (
-            BulkChannelKind::RemoteTerminal,
-            BulkFrame::RemoteTerminal(
-                RemoteTerminalFrame::Open { .. }
-                    | RemoteTerminalFrame::Attach { .. }
-                    | RemoteTerminalFrame::ListSessions
-                    | RemoteTerminalFrame::Rename { .. }
-                    | RemoteTerminalFrame::Kill { .. },
-            ),
-        )
-    )
-}
 
 /// 异步执行 `ListAppsCatalogV2` 并经 P2P 优先控制通道回发 `ControlMessage::AppsCatalogV2`。
 pub(crate) fn spawn_list_apps_catalog_v2_op(

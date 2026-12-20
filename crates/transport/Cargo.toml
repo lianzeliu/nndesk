@@ -10,8 +10,6 @@ repository.workspace = true
 
 [features]
 default = []
-# 仅桌面被控端（nndesk-desktop / nndesk-host）按需开启纯 Rust Sans-IO WebRTC P2P 桥，绝不编入移动端。
-webrtc-host = ["dep:str0m"]
 
 [dependencies]
 nndesk-domain.workspace = true
@@ -23,7 +21,6 @@ bytes.workspace = true
 chrono.workspace = true
 futures-core.workspace = true
 iroh.workspace = true
-iroh-mdns-address-lookup.workspace = true
 noq.workspace = true
 noq-proto.workspace = true
 rcgen.workspace = true
@@ -31,7 +28,6 @@ reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
 socket2.workspace = true
-str0m = { workspace = true, optional = true }
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

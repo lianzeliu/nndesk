@@ -37,6 +37,9 @@ pub(crate) struct SettingsDocumentDto {
     pub reduce_motion: bool,
     pub device_name: String,
     pub launch_on_startup: bool,
+    /// 旧版局域网发现开关：仅解析兼容旧 `settings.toml`，不再写出。
+    #[serde(default, skip_serializing)]
+    #[allow(dead_code)]
     pub enable_lan_discovery: bool,
     pub relay_policy: RelayPolicyDto,
     pub default_profile: StreamProfileDto,
@@ -212,7 +215,7 @@ impl SettingsDocumentDto {
             reduce_motion: settings.reduce_motion,
             device_name: settings.device_name.trim().to_owned(),
             launch_on_startup: settings.launch_on_startup,
-            enable_lan_discovery: settings.enable_lan_discovery,
+            enable_lan_discovery: false,
             relay_policy: RelayPolicyDto::from(&settings.relay_policy),
             default_profile: StreamProfileDto::from(&settings.default_profile),
             access_policy: AccessPolicyDto::from(&settings.access_policy),
@@ -234,8 +237,6 @@ impl SettingsDocumentDto {
             default_profile: self.default_profile.into_domain().map_err(&corrupt)?,
             access_policy: self.access_policy.into_domain().map_err(&corrupt)?,
             launch_on_startup: self.launch_on_startup,
-            // 局域网 mDNS 发现已移除：旧配置即使为 true 也强制关闭。
-            enable_lan_discovery: false,
         };
         validate_app_settings(&settings).map_err(|err| corrupt(err.to_string()))?;
         Ok(settings)

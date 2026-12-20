@@ -15,7 +15,6 @@ pub mod error;
 pub mod frame;
 pub mod hid;
 pub mod input;
-pub mod webrtc_chunk;
 
 pub use auth::compute_auth_proof_digest;
 pub use bulk::{
@@ -59,10 +58,4 @@ pub use nndesk_domain::{
     AudioDeviceBrief, CursorCaptureMode, CursorFallbackReason, CursorMode, CursorPresentation,
     LinkDiagReport, MAX_PERSISTENT_TERMINAL_SESSIONS, NatTopologyKind, PeerNetEnvSnapshot,
     TerminalSessionInfo, VirtualDisplayMode,
-};
-pub use webrtc_chunk::{
-    WEBRTC_BULK_MUX_PREFIX_SIZE, WEBRTC_CHUNK_HEADER_SIZE, WEBRTC_DC_BULK, WEBRTC_DC_CTRL,
-    WEBRTC_DC_MEDIA, WEBRTC_MAX_CHUNK_BYTES, WEBRTC_MAX_CHUNK_PAYLOAD,
-    WEBRTC_MAX_CHUNKS_PER_MESSAGE, WEBRTC_MAX_MESSAGE_BYTES, WebRtcChannelKind, WebRtcChunkHeader,
-    WebRtcReassembler, decode_webrtc_bulk_mux, encode_webrtc_bulk_mux, split_webrtc_message,
 };

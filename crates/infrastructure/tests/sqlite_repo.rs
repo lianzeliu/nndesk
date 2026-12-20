@@ -198,7 +198,7 @@ fn sqlite_rejects_future_schema_version() -> TestResult {
 async fn sqlite_integrates_with_device_directory_service() -> TestResult {
     let dir = tempdir()?;
     let repo = Arc::new(SqliteDeviceRepository::open(dir.path().join("dir.sqlite"))?);
-    let service = DeviceDirectoryService::new(repo, None, None);
+    let service = DeviceDirectoryService::new(repo, None);
 
     let created = service
         .add_device(

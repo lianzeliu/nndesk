@@ -66,7 +66,7 @@ pub(crate) struct ControlRxArgs {
     pub(crate) deps: SessionPumpDeps,
     pub(crate) peer: Arc<IrohPeerTransport>,
     pub(crate) webrtc_slot: WebRtcSessionSlot,
-    pub(crate) webrtc_ctrl_rx: mpsc::Receiver<ControlMessage>,
+    pub(crate) inject_ctrl_rx: mpsc::Receiver<ControlMessage>,
     pub(crate) file_guard: Arc<nndesk_infrastructure::HostFileAccessGuard>,
     pub(crate) virtual_clip_shelf: Arc<VirtualClipboardShelf>,
     pub(crate) vclip_mount: Arc<HostVirtualClipboardMount>,
@@ -271,7 +271,7 @@ fn is_keyboard_injection_message(msg: &ControlMessage) -> bool {
 /// 生成单会话 Plane 0 非阻塞可靠控制消息接收任务。
 /// 在显示操作快速路径前按握手用途过滤，避免绕过应用层权限。
 pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
-    let mut webrtc_ctrl_rx = std::mem::replace(&mut args.webrtc_ctrl_rx, mpsc::channel(1).1);
+    let mut inject_ctrl_rx = std::mem::replace(&mut args.inject_ctrl_rx, mpsc::channel(1).1);
     let primary_recovery_rx = args.primary_recovery_rx.take();
     let ctx = Arc::new(ControlContext::from(args));
     let cursor_privacy_task =
@@ -318,15 +318,15 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
             }
         });
         let mut handled_closing = false;
-        let mut webrtc_open = true;
+        let mut inject_open = true;
         loop {
             let msg = tokio::select! {
                 _ = ctx.cancel.cancelled() => break,
-                maybe_p2p = webrtc_ctrl_rx.recv(), if webrtc_open => match maybe_p2p {
+                maybe_p2p = inject_ctrl_rx.recv(), if inject_open => match maybe_p2p {
                     Some(ControlMessage::P2pUpgradeSignal(_)) => continue,
                     Some(msg) => msg,
                     None => {
-                        webrtc_open = false;
+                        inject_open = false;
                         continue;
                     }
                 },

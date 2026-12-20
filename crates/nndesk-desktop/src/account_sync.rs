@@ -814,7 +814,7 @@ impl AccountSyncManager {
         let normalized_url = ServerApiClient::normalize_base_url(server_url)?;
         let auth = self
             .api
-            .register(&normalized_url, username, password, None)
+            .register(&normalized_url, username, password)
             .await?;
         self.finish_auth_session(normalized_url, auth.user.username, auth.token)
             .await

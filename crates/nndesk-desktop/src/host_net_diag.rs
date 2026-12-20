@@ -248,7 +248,7 @@ pub(crate) struct DiagProbeReplyArgs<'a> {
     pub missing_permissions: Vec<String>,
 }
 
-/// 被控端收到 `ControlMessage::DiagProbeRequest` 时零阻塞填充 `host_env` 并优先沿活跃 WebRTC P2P 通道回传。
+/// 被控端收到 `ControlMessage::DiagProbeRequest` 时零阻塞填充 `host_env` 并经 QUIC 控制面回传。
 pub(crate) fn reply_diag_probe_request(
     peer: &Arc<IrohPeerTransport>,
     webrtc_slot: Option<&WebRtcSessionSlot>,
@@ -267,11 +267,6 @@ pub(crate) fn reply_diag_probe_request(
         args.echo_bytes,
         host_env,
     );
-    if let Some(slot) = webrtc_slot
-        && slot.try_send_control_p2p(&resp)
-    {
-        return;
-    }
     if !peer.try_enqueue_control(resp.clone()) {
         let peer_async = Arc::clone(peer);
         let slot_async = webrtc_slot.cloned();

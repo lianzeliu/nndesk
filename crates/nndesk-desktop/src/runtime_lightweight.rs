@@ -352,21 +352,7 @@ impl DesktopRuntime {
         let mut peer_addr = PeerAddress::from_endpoint(endpoint_id.clone());
         peer_addr.direct_addrs = device.lan_addresses.clone();
         let cloud_hint = self.account_sync.peer_address_hint(endpoint_id.as_str());
-        let mdns_lan_addrs = self
-            .lan_discovery
-            .as_ref()
-            .and_then(|mdns| {
-                mdns.discovered_peers_at(Instant::now())
-                    .into_iter()
-                    .find(|p| p.endpoint_id == endpoint_id)
-            })
-            .map(|p| p.addresses)
-            .unwrap_or_default();
-        crate::shared_peer::enrich_peer_address_with_hints(
-            &mut peer_addr,
-            cloud_hint.as_ref(),
-            &mdns_lan_addrs,
-        );
+        crate::shared_peer::enrich_peer_address_with_hints(&mut peer_addr, cloud_hint.as_ref());
 
         let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(12));
         let endpoint_port: Arc<dyn TransportEndpoint> = self.endpoint.clone();

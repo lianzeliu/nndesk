@@ -19,7 +19,7 @@ use nndesk_ui::{
 /// 构造用于验证无人值守密码校验与清除事务的最小内存桥接夹具。
 fn make_bridge() -> InMemoryUiBridge {
     let local = EndpointIdentity::parse("nnd1local00001").expect("valid local endpoint");
-    InMemoryUiBridge::new(local, Vec::new(), Vec::new(), AppSettings::default())
+    InMemoryUiBridge::new(local, Vec::new(), AppSettings::default())
 }
 
 #[test]

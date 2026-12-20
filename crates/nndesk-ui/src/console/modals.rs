@@ -37,7 +37,7 @@ pub(crate) enum ConsoleModal {
     RenameDevice {
         device_id: DeviceId,
     },
-    /// 本机对外显示名称修改弹层（同步更新设置、被控编排器、云端注册与 mDNS）。
+    /// 本机对外显示名称修改弹层（同步更新设置、被控编排器与云端注册）。
     RenameLocalDevice,
     /// 删除设备二次确认弹层。
     ConfirmDeleteDevice {

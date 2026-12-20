@@ -39,7 +39,7 @@ fn base_relay_report() -> LinkDiagReport {
             capture_backend: "DXGI".to_owned(),
             missing_permissions: Vec::new(),
         },
-        same_lan_mdns_missed: false,
+        same_lan_missed: false,
     }
 }
 
@@ -76,9 +76,9 @@ fn decision_tree_evaluates_all_eight_priority_branches_in_strict_order() {
     assert_eq!(diag_direct.level, DiagHealthLevel::Good);
     assert!(diag_direct.detail.contains("Mihomo"));
 
-    // ① 最高优先级：同局域网 mDNS 可见却未走内网直连（压制后续所有 TUN / IPv6 / NAT 条件）
+    // ① 最高优先级：同局域网网段却未走内网直连（压制后续所有 TUN / IPv6 / NAT 条件）
     let mut b1 = base_relay_report();
-    b1.same_lan_mdns_missed = true;
+    b1.same_lan_missed = true;
     b1.local_env.tun_interface = Some("Clash".to_owned());
     b1.local_env.has_global_ipv6 = true;
     b1.remote_env.has_global_ipv6 = true;

@@ -174,7 +174,7 @@ fn ack_tracker_voice_intercom_mutual_exclusion_timeout_and_reset() {
 #[test]
 fn settings_drivers_snapshot_presentation_and_bridge_actions_closed_loop() {
     let endpoint = EndpointIdentity::parse("nnd1drvtest01").expect("valid endpoint");
-    let bridge = InMemoryUiBridge::new(endpoint, Vec::new(), Vec::new(), AppSettings::default());
+    let bridge = InMemoryUiBridge::new(endpoint, Vec::new(), AppSettings::default());
 
     // 初始快照：随包虚拟屏可安装 + 检测到本机 Steam 声卡可启用
     let initial = PeripheralDriverSnapshot {
@@ -661,7 +661,7 @@ fn ui_preferences_keep_virtual_displays_on_disconnect_defaults_false_and_roundtr
     use nndesk_ui::UiExtraPreferences;
 
     let endpoint = nndesk_domain::EndpointIdentity::parse("b".repeat(64)).expect("endpoint");
-    let bridge = InMemoryUiBridge::new(endpoint, Vec::new(), Vec::new(), AppSettings::default());
+    let bridge = InMemoryUiBridge::new(endpoint, Vec::new(), AppSettings::default());
     let initial = bridge.ui_preferences();
     assert!(
         !initial.keep_virtual_displays_on_disconnect,

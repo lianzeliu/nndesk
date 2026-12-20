@@ -17,7 +17,7 @@ pub const FEAT_REMOTE_FILE_OFFER: u64 = 1 << 1;
 pub const FEAT_MOBILE_VIEWPORT_FIT: u64 = 1 << 2;
 /// 特性位：支持增强应用目录 `ListAppsCatalogV2` / `AppsCatalogV2`。
 pub const FEAT_APPS_CATALOG_V2: u64 = 1 << 3;
-/// 特性位：支持 WebRTC P2P 升级信令 `WebRtcSignal`。
+/// 特性位（已退役，保留位号防复用）：旧版 WebRTC P2P 升级信令 `WebRtcSignal`，不再宣告。
 pub const FEAT_WEBRTC_SIGNAL: u64 = 1 << 4;
 /// 特性位：支持双向虚拟文件/文件夹目录树剪贴板供给 `ClipboardVirtualFilesOffer` 与 8 MiB 窗口流请求 `StreamRangeRequest`。
 pub const FEAT_BIDIR_VIRTUAL_FILE_TREE: u64 = 1 << 5;
@@ -42,7 +42,6 @@ pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_REMOTE_FILE_OFFER
     | FEAT_MOBILE_VIEWPORT_FIT
     | FEAT_APPS_CATALOG_V2
-    | FEAT_WEBRTC_SIGNAL
     | FEAT_BIDIR_VIRTUAL_FILE_TREE
     | FEAT_OOB_P2P_UPGRADE
     | FEAT_STANDALONE_APP
@@ -464,7 +463,7 @@ pub struct AppCatalogEntryV2 {
     pub window_titles: Vec<String>,
 }
 
-/// WebRTC P2P 升级信令类型。
+/// 旧版 WebRTC P2P 升级信令类型（线缆兼容保留，被控端收到 Offer 回 `FallbackRelay`）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum WebRtcSignalKind {
     /// SDP Offer（浏览器/主控端 → 被控端），`payload` 为完整 SDP。

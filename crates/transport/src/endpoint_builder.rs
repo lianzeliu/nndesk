@@ -316,10 +316,6 @@ fn build_endpoint_builder(
         }
     }
 
-    // 局域网 mDNS 发现已移除：不再广播本机、也不扫描局域网设备；
-    // 所有连接经自建服务器协调，`config.enable_mdns` 仅保留作旧配置兼容字段。
-    let _ = config.enable_mdns;
-
     Ok(builder)
 }
 

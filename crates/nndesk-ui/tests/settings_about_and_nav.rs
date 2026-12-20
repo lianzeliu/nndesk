@@ -127,7 +127,7 @@ fn bare_endpoint_entry_uses_friendly_name_instead_of_short_hash() {
     let peer =
         EndpointIdentity::parse("16552bd50135aac388d605d476ceaee0b44bcd74345a18101e94c2807ad62ae7")
             .expect("peer");
-    let bridge = InMemoryUiBridge::new(local, Vec::new(), Vec::new(), AppSettings::default());
+    let bridge = InMemoryUiBridge::new(local, Vec::new(), AppSettings::default());
 
     let created = bridge
         .toggle_recent_target_favorite(peer.as_str())

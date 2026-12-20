@@ -221,16 +221,10 @@ fn sanitize_hostname(raw: &str) -> Option<String> {
     Some(stripped.chars().take(64).collect())
 }
 
-/// 将实时 mDNS 局域网地址、设备簿私网缓存与云端地址提示智能合并并排序：
-/// 1. 实时 mDNS 发现的局域网地址排最前；
-/// 2. 其余来源（票据、设备簿缓存、云端心跳）中的局域网私网/环回地址统一稳定置顶在公网地址之前
-///    （即使路由器屏蔽 mDNS 组播，仍可优先直连 LAN）；
-/// 3. 保留公网直连候选与补全缺失的 `relay_url` 置于末尾兜底，跨网时无缝打洞或中转。
-pub fn enrich_peer_address_with_hints(
-    address: &mut PeerAddress,
-    cloud_hint: Option<&PeerAddress>,
-    mdns_lan_addrs: &[String],
-) {
+/// 将设备簿私网缓存与云端地址提示智能合并并排序：
+/// 局域网私网/环回地址统一稳定置顶在公网地址之前（优先直连 LAN），
+/// 保留公网直连候选与补全缺失的 `relay_url` 置于末尾兜底，跨网时无缝打洞或中转。
+pub fn enrich_peer_address_with_hints(address: &mut PeerAddress, cloud_hint: Option<&PeerAddress>) {
     let mut lan_bucket: Vec<String> = Vec::new();
     let mut wan_bucket: Vec<String> = Vec::new();
     let push_unique = |bucket: &mut Vec<String>, other: &[String], raw: &str| {
@@ -243,11 +237,6 @@ pub fn enrich_peer_address_with_hints(
         }
     };
 
-    // 1. 实时 mDNS 发现的局域网直连地址永远具有最高优先级
-    for addr in mdns_lan_addrs {
-        push_unique(&mut lan_bucket, &wan_bucket, addr);
-    }
-    // 2. 其余候选按私网 LAN vs 公网 WAN 分桶保序去重，避免公网 IP 排在局域网 IP 之前
     let secondary_iter = address
         .direct_addrs
         .iter()

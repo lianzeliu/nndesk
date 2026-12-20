@@ -57,7 +57,7 @@ pub(crate) fn spawn_cursor_publisher(
 pub(crate) struct DatagramRxArgs {
     pub peer_dgram: Arc<IrohPeerTransport>,
     pub webrtc_slot: WebRtcSessionSlot,
-    pub webrtc_dgram_rx: mpsc::Receiver<DatagramPacket>,
+    pub inject_dgram_rx: mpsc::Receiver<DatagramPacket>,
     pub injector_dgram: Arc<Mutex<Box<dyn InputInjector>>>,
     pub runner_dgram: Arc<Mutex<Option<HostMediaRunner>>>,
     pub mic_enabled_dgram: Arc<AtomicBool>,
@@ -113,7 +113,7 @@ pub(crate) fn spawn_datagram_rx_task(mut args: DatagramRxArgs) -> JoinHandle<()>
         loop {
             let pkt = tokio::select! {
                 _ = args.cancel_dgram.cancelled() => break,
-                maybe_p2p = args.webrtc_dgram_rx.recv() => match maybe_p2p {
+                maybe_p2p = args.inject_dgram_rx.recv() => match maybe_p2p {
                     Some(pkt) => pkt,
                     None => match args.peer_dgram.recv_datagram().await {
                         Ok(Some(pkt)) => pkt,

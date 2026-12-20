@@ -1,4 +1,4 @@
-//! Relay 策略校验、热更新身份一致性、IP 路径分类与 mDNS/分享票据辅助测试。
+//! Relay 策略校验、热更新身份一致性、IP 路径分类与分享票据辅助测试。
 //!
 //! @author kongweiguang
 
@@ -8,20 +8,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::Utc;
 use nndesk_application::{
     AppError,
-    ports::transport::{DiscoveredLanPeer, LanDiscovery, PeerAddress, TransportEndpoint},
+    ports::transport::{PeerAddress, TransportEndpoint},
 };
 use nndesk_domain::{DeviceOs, EndpointIdentity, TransportPathKind};
 use nndesk_transport::{
     CustomRelayHint, DEFAULT_QUIC_INITIAL_RTT, EndpointConfig, IrohTransportEndpoint,
-    LanDiscoveryConfig, MdnsLanDiscovery, RelayConnectionSnapshot, RelayPolicy, ValidatedRelayMode,
-    build_share_ticket, build_stun_binding_request, classify_ip_address_scope,
-    classify_ip_path_kind, decode_mdns_user_data, diagnose_connect_failure, encode_mdns_user_data,
-    has_lan_direct_addr, normalize_http_proxy_url, parse_share_ticket, parse_stun_binding_response,
-    parse_windows_proxy_server, peer_address_to_endpoint_addr, select_cone_external_addr,
-    should_probe_domestic_stun, validate_relay_policy,
+    RelayConnectionSnapshot, RelayPolicy, ValidatedRelayMode, build_share_ticket,
+    build_stun_binding_request, classify_ip_address_scope, classify_ip_path_kind,
+    diagnose_connect_failure, has_lan_direct_addr, normalize_http_proxy_url, parse_share_ticket,
+    parse_stun_binding_response, parse_windows_proxy_server, peer_address_to_endpoint_addr,
+    select_cone_external_addr, should_probe_domestic_stun, validate_relay_policy,
 };
 
 /// 验证三态 `RelayPolicy` 的解析、去重与非法配置拦截规则。
@@ -162,10 +160,9 @@ fn ip_path_classification_distinguishes_lan_and_wan() -> Result<(), Box<dyn std:
     Ok(())
 }
 
-/// 验证 `nnd1:` 分享票据构建/解析、`Disabled` 下剔除中继 URL、以及 mDNS `UserData` 编解码与过期过滤。
+/// 验证 `nnd1:` 分享票据构建/解析与 `Disabled` 下剔除中继 URL。
 #[tokio::test]
-async fn share_ticket_and_mdns_expiry_filtering_work_correctly()
--> Result<(), Box<dyn std::error::Error>> {
+async fn share_ticket_roundtrip_works_correctly() -> Result<(), Box<dyn std::error::Error>> {
     let ep = IrohTransportEndpoint::bind(EndpointConfig::loopback()).await?;
     let mut local_addr = ep.local_peer_address()?;
     local_addr.relay_url = Some("https://relay.example.com".to_owned());
@@ -190,72 +187,6 @@ async fn share_ticket_and_mdns_expiry_filtering_work_correctly()
     let bare_decoded = parse_share_ticket(ep.local_endpoint_id().as_str())?;
     assert_eq!(bare_decoded.address.endpoint_id, ep.local_endpoint_id());
     assert!(parse_share_ticket("nnd1:%%%invalid-base64%%%").is_err());
-
-    // mDNS UserData 编码与超长中文设备名按 UTF-8 边界安全截断。
-    let long_chinese_name = "超长中文工作站名称".repeat(30);
-    let user_data = encode_mdns_user_data(&long_chinese_name, DeviceOs::Linux)?;
-    let (decoded_name, decoded_os) =
-        decode_mdns_user_data(user_data.as_ref()).ok_or("应成功解码 mDNS UserData")?;
-    assert_eq!(decoded_os, DeviceOs::Linux);
-    assert!(!decoded_name.is_empty());
-    assert!(long_chinese_name.starts_with(&decoded_name));
-
-    // mDNS 过期节点自动清理与防自环过滤。
-    let discovery = MdnsLanDiscovery::in_memory(
-        ep.local_endpoint_id(),
-        LanDiscoveryConfig {
-            peer_ttl: Duration::from_secs(10),
-            ..LanDiscoveryConfig::default()
-        },
-    );
-    let t0 = Instant::now();
-    // 本机自身应被自动过滤。
-    discovery.record_peer_at(
-        DiscoveredLanPeer {
-            endpoint_id: ep.local_endpoint_id(),
-            device_name: "Self".to_owned(),
-            os: DeviceOs::Windows,
-            addresses: vec!["127.0.0.1:9999".to_owned()],
-            discovered_at: Utc::now(),
-        },
-        t0,
-    );
-    assert!(discovery.discovered_peers_at(t0).is_empty());
-
-    let peer_a_id = EndpointIdentity::parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")?;
-    let peer_b_id = EndpointIdentity::parse("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")?;
-    discovery.record_peer_at(
-        DiscoveredLanPeer {
-            endpoint_id: peer_a_id.clone(),
-            device_name: "Alpha-Host".to_owned(),
-            os: DeviceOs::Windows,
-            addresses: vec!["192.168.1.10:12345".to_owned()],
-            discovered_at: Utc::now(),
-        },
-        t0,
-    );
-    discovery.record_peer_at(
-        DiscoveredLanPeer {
-            endpoint_id: peer_b_id.clone(),
-            device_name: "Beta-Host".to_owned(),
-            os: DeviceOs::MacOs,
-            addresses: vec!["192.168.1.20:12345".to_owned()],
-            discovered_at: Utc::now(),
-        },
-        t0 + Duration::from_secs(6),
-    );
-
-    // t0 + 12s 时：peer_a 已超过 10s TTL 被过滤，peer_b 仍存活。
-    let active = discovery.discovered_peers_at(t0 + Duration::from_secs(12));
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].endpoint_id, peer_b_id);
-
-    // 确认 `LanDiscovery` trait 方法在纯内存模式下亦可无错调用。
-    discovery
-        .start_advertising("My-PC", DeviceOs::Windows)
-        .await?;
-    let _ = discovery.discovered_peers().await?;
-    discovery.stop_advertising().await?;
 
     ep.shutdown(Instant::now() + Duration::from_secs(5)).await?;
     Ok(())
@@ -314,7 +245,6 @@ async fn non_fatal_online_warmup_survives_unreachable_relay_while_strict_fails()
 
     let lenient_cfg = EndpointConfig::default()
         .with_relay_policy(unreachable.clone())
-        .with_mdns(false)
         .with_online_timeout(Duration::from_millis(250));
     let ep = IrohTransportEndpoint::bind(lenient_cfg).await?;
     let snap = ep.relay_connection_snapshot();
@@ -323,7 +253,6 @@ async fn non_fatal_online_warmup_survives_unreachable_relay_while_strict_fails()
 
     let strict_cfg = EndpointConfig::default()
         .with_relay_policy(unreachable)
-        .with_mdns(false)
         .with_online_timeout(Duration::from_millis(250))
         .with_strict_online_check(true);
     let err = match IrohTransportEndpoint::bind(strict_cfg).await {
@@ -455,34 +384,6 @@ fn stun_rfc5389_request_response_and_cone_nat_selection() {
     // 4. 私有/CGNAT 地址 -> 过滤丢弃。
     let cgnat = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2)), port);
     assert_eq!(select_cone_external_addr(port, &[cgnat, cgnat]), None);
-}
-
-/// 回归测试：通过 `MdnsLanDiscovery::attach_to_transport` 挂载的 mDNS 发现服务，
-/// 在热切换 `RelayPolicy` 触发底层 `iroh::Endpoint` 重建后仍自动重挂至新端点并恢复广播，绝不与新端点失联。
-#[tokio::test]
-async fn mdns_attach_to_transport_survives_relay_policy_hot_swap()
--> Result<(), Box<dyn std::error::Error>> {
-    let ep = IrohTransportEndpoint::bind(EndpointConfig::loopback()).await?;
-    let discovery =
-        MdnsLanDiscovery::attach_to_transport(&ep, LanDiscoveryConfig::default()).await?;
-    discovery
-        .start_advertising("HotSwap-Host", DeviceOs::Windows)
-        .await?;
-
-    // 热切换至 Custom 中继再切回 Disabled（仅局域网模式），两次均会重建底层 iroh::Endpoint。
-    let custom = RelayPolicy::Custom(vec!["https://relay.private.internal".to_owned()]);
-    ep.apply_relay_policy(custom).await?;
-    ep.apply_relay_policy(RelayPolicy::Disabled).await?;
-
-    // 热切换后 discovery 必须依然保持可用且能继续广播与停播而不返回“endpoint 已关闭”错误。
-    discovery
-        .start_advertising("HotSwap-Host-After", DeviceOs::Windows)
-        .await?;
-    let _ = discovery.discovered_peers().await?;
-    discovery.stop_advertising().await?;
-
-    ep.shutdown(Instant::now() + Duration::from_secs(5)).await?;
-    Ok(())
 }
 
 /// 回归测试：QUIC 初始 RTT 保持 RFC 9002 默认 333ms，保留 QNT ~4.13s 打洞窗口，

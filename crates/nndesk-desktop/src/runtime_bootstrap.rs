@@ -34,7 +34,7 @@ use nndesk_media::{
     CaptureFactory, has_audio_capture_endpoint, has_audio_playback_endpoint,
     has_paired_virtual_mic_endpoint,
 };
-use nndesk_transport::{CustomRelayHint, EndpointConfig, IrohTransportEndpoint, MdnsLanDiscovery};
+use nndesk_transport::{CustomRelayHint, EndpointConfig, IrohTransportEndpoint};
 use nndesk_ui::{PeripheralDriverSnapshot, UiExtraPreferences};
 use tokio_util::sync::CancellationToken;
 use tracing::warn;
@@ -171,7 +171,6 @@ pub(super) async fn connect_service_host_and_select_seed(
                 device_name: Some(args.settings.device_name.clone()),
                 relay_policy: Some(args.settings.relay_policy.clone()),
                 access_policy: Some(args.settings.access_policy.clone()),
-                enable_lan_discovery: Some(args.settings.enable_lan_discovery),
                 assist_auth_mode: Some(map_ui_auth_mode_to_dto(startup_auth_mode)),
                 allow_file_transfer: Some(args.ui_prefs.allow_assist_file_transfer),
                 allow_same_account: Some(args.ui_prefs.allow_same_account_control),
@@ -372,9 +371,9 @@ pub(super) fn build_and_start_host_service(
         let allow_ft = Arc::clone(&allow_ft_for_adopt);
         Box::pin(async move {
             let ui_prefs = prefs.ui_preferences();
-            let (enable_lan_discovery, cached_access_policy) = {
+            let cached_access_policy = {
                 let guard = cached_settings.lock().unwrap_or_else(|p| p.into_inner());
-                (guard.enable_lan_discovery, guard.access_policy.clone())
+                guard.access_policy.clone()
             };
             let loaded_secrets = load_vault_service_secrets(vault.as_ref()).await;
             let startup_auth_mode = resolve_startup_assist_auth_mode(
@@ -388,7 +387,6 @@ pub(super) fn build_and_start_host_service(
                 device_name: Some(orchestrator.host_name()),
                 relay_policy: Some(endpoint.relay_policy()),
                 access_policy: Some(cached_access_policy),
-                enable_lan_discovery: Some(enable_lan_discovery),
                 assist_auth_mode: Some(map_ui_auth_mode_to_dto(startup_auth_mode)),
                 allow_file_transfer: Some(allow_ft.load(Ordering::Relaxed)),
                 allow_same_account: Some(ui_prefs.allow_same_account_control),
@@ -465,7 +463,6 @@ pub(super) fn build_startup_endpoint_config(
             .with_secret_key(endpoint_seed)
             .with_relay_policy(relay_policy)
             .with_custom_relay_hint(startup_relay_hint)
-            .with_mdns(false)
             .with_online_timeout(Duration::from_secs(4))
     };
     if is_service_delegated {
@@ -475,18 +472,6 @@ pub(super) fn build_startup_endpoint_config(
             cfg!(windows) && crate::virtual_clip_bridge::is_interactive_desktop_session();
     }
     ep_config
-}
-
-/// 局域网 mDNS 发现已移除：不再广播本机、不扫描局域网设备，恒返回 `None`。
-/// 所有连接经自建服务器协调（自定义 ID 解析/账号设备簿/票据）+ 中继打洞。
-pub(super) async fn init_lan_discovery(
-    _loopback_only: bool,
-    _enable_advertising: bool,
-    _is_service_delegated: bool,
-    _device_name: &str,
-    _endpoint: &Arc<IrohTransportEndpoint>,
-) -> Option<Arc<MdnsLanDiscovery>> {
-    None
 }
 
 /// 冷启动初始化完成的文件传输服务、节流进度追踪器及恢复后的端口映射状态集合。

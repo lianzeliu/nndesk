@@ -14,7 +14,7 @@ use nndesk_application::{
     ports::{
         media::{DisplayInfo, VirtualDisplaySpec},
         storage::{AppSettings, DeviceRepository, SettingsStore, ThemePreference},
-        transport::{LanDiscovery, TransportEndpoint},
+        transport::TransportEndpoint,
     },
 };
 use nndesk_domain::{Device, DeviceId, DeviceOs, EndpointIdentity, SessionId};
@@ -543,16 +543,8 @@ impl DesktopRuntime {
                             device_name: Some(saved.device_name.clone()),
                             relay_policy: Some(saved.relay_policy.clone()),
                             access_policy: Some(saved.access_policy.clone()),
-                            enable_lan_discovery: Some(saved.enable_lan_discovery),
                             ..nndesk_infrastructure::HostServiceConfigPatch::default()
                         });
-                    } else if let Some(mdns) = &self.lan_discovery {
-                        let _ = if saved.enable_lan_discovery {
-                            mdns.start_advertising(&saved.device_name, current_device_os())
-                                .await
-                        } else {
-                            mdns.stop_advertising().await
-                        };
                     }
                     let _ = self
                         .window_cmd_tx
@@ -781,7 +773,7 @@ impl DesktopRuntime {
             .unwrap_or_else(|p| p.into_inner()) = Instant::now();
     }
 
-    /// 异步从 SQLite + mDNS 合并刷新设备缓存并在变化时唤醒主控制台。
+    /// 异步从 SQLite 刷新设备缓存并在变化时唤醒主控制台。
     pub fn trigger_background_devices_refresh(self: &Arc<Self>) {
         let should_refresh = self
             .devices_refreshed_at

@@ -48,7 +48,7 @@ impl MainConsoleView {
         }
     }
 
-    /// 静默刷新设备、mDNS 发现、入站被控会话、权限状态、协助票据/PIN、设置修订号、账号、更新与文件/端口快照。
+    /// 静默刷新设备、入站被控会话、权限状态、协助票据/PIN、设置修订号、账号、更新与文件/端口快照。
     ///
     /// 设计约束：逐项做变更比对（diff-gate），仅当至少一项展示态数据发生实质变化时才调用 `cx.notify()`，
     /// 杜绝后台常驻主控台窗口在无变化轮询周期内反复触发 Metal/DX12 GPU 重绘。
@@ -117,11 +117,6 @@ impl MainConsoleView {
             .collect();
         if next_active_counts != self.active_session_counts {
             self.active_session_counts = next_active_counts;
-            ui_changed = true;
-        }
-        let next_lan_peers = self.bridge.discovered_lan_peers();
-        if next_lan_peers != self.lan_peers {
-            self.lan_peers = next_lan_peers;
             ui_changed = true;
         }
         let was_controllers_empty = self.incoming_controllers.is_empty();

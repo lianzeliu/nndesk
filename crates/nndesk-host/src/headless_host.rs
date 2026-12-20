@@ -44,9 +44,7 @@ use nndesk_media::{
     has_paired_virtual_mic_endpoint, probe_local_codecs, probe_local_codecs_isolated,
     set_hardware_codec_user_enabled, software_only_codec_probe_report,
 };
-use nndesk_transport::{
-    EndpointConfig, IrohTransportEndpoint, MdnsLanDiscovery, VideoDisplayBackpressureHub,
-};
+use nndesk_transport::{EndpointConfig, IrohTransportEndpoint, VideoDisplayBackpressureHub};
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -86,7 +84,6 @@ pub struct HeadlessHostRuntime {
     pub(super) sleep_inhibitor: Option<Arc<dyn SleepInhibitPort>>,
     pub(super) system_control: Arc<dyn HostPowerControlPort>,
     pub(crate) endpoint: Arc<IrohTransportEndpoint>,
-    pub(crate) lan_discovery: Option<Arc<MdnsLanDiscovery>>,
     pub(crate) orchestrator: Arc<HostSessionOrchestrator>,
     pub(crate) cloud_sync: Option<Arc<HostCloudSyncManager>>,
     pub(crate) loopback_only: bool,
@@ -346,16 +343,12 @@ impl HeadlessHostRuntime {
                 // 服务启动即带持久化访问密钥绑定中继，避免桌面未打开时 relay 鉴权被拒。
                 .with_relay_auth_token(persisted_prefs.server_access_key.clone())
                 .with_custom_relay_hint(startup_relay_hint)
-                .with_mdns(false)
                 // 系统服务控制面管道需在 ~1s 内就绪供桌面端接管，中继在后台持续异步重连，不在此长时间阻塞。
                 .with_online_timeout(Duration::from_secs(1))
         };
         ep_config.accept_standalone_app =
             cfg!(windows) && crate::session_vclip_bridge::is_windows_interactive_desktop_session();
         let endpoint = Arc::new(IrohTransportEndpoint::bind(ep_config).await?);
-
-        // 局域网 mDNS 发现已移除：服务模式同样不广播、不扫描，只走自建服务器协调。
-        let lan_discovery: Option<Arc<MdnsLanDiscovery>> = None;
 
         let host_config = HostSessionConfig {
             host_name: settings.device_name.clone(),
@@ -513,7 +506,6 @@ impl HeadlessHostRuntime {
             sleep_inhibitor: config.sleep_inhibitor,
             system_control,
             endpoint,
-            lan_discovery,
             orchestrator,
             cloud_sync: cloud_sync.clone(),
             loopback_only: config.loopback_only,

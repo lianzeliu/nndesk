@@ -11,7 +11,7 @@ use std::{
 use chrono::Utc;
 use nndesk_application::{
     AppError, ControlMessage, ShutdownDeadline,
-    ports::transport::{LanDiscovery, PeerTransport, TransportEndpoint},
+    ports::transport::{PeerTransport, TransportEndpoint},
 };
 use nndesk_domain::SessionId;
 use nndesk_media::{
@@ -393,9 +393,6 @@ impl HeadlessHostRuntime {
         let orch_res = self.orchestrator.shutdown_all(deadline).await;
         if let Some(ref mgr) = self.cloud_sync {
             mgr.shutdown().await;
-        }
-        if let Some(mdns) = &self.lan_discovery {
-            let _ = mdns.stop_advertising().await;
         }
         let ep_res = self.endpoint.shutdown(deadline.as_instant()).await;
         if let Some(ref audio_ep) = self.audio_endpoint {

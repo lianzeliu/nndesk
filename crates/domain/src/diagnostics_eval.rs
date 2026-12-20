@@ -1,7 +1,7 @@
 //! 链路诊断 8 分支优先级白话归因决策树与时延/抖动/带宽质量判定纯函数。
 //!
 //! 归因顺序参考 OpenUU `LinkDiagnosisEvaluator.DiagnoseHolePunchFailure`，并补齐对端 TUN 与单端对称 NAT：
-//! 同局域网 mDNS 可见却走中继 → 本机 TUN → 对端 TUN → 双端 IPv6 直连待排查 → UDP 封禁 →
+//! 同局域网网段却走中继 → 本机 TUN → 对端 TUN → 双端 IPv6 直连待排查 → UDP 封禁 →
 //! 双端对称 NAT4 → 单端对称 NAT4 → 缺公网 IPv6 + 运营商 CGNAT。
 //!
 //! @author kongweiguang
@@ -24,7 +24,7 @@ pub enum DiagHealthLevel {
 pub enum LinkRootCause {
     /// 链路已直连且无路径层面隐患。
     DirectHealthy,
-    /// ① 同局域网 mDNS 可见，却未走局域网直连（AP 隔离 / 多网段 / TUN 劫持局域网流量）。
+    /// ① 同局域网网段，却未走局域网直连（AP 隔离 / 多网段 / TUN 劫持局域网流量）。
     SameLanMissed,
     /// ② 本机 TUN 虚拟网卡劫持了 UDP 打洞流量。
     LocalTunHijack,
@@ -74,19 +74,19 @@ const LOW_BANDWIDTH_MBPS: f32 = 2.4;
 /// 执行 8 分支优先级白话归因决策树。
 ///
 /// 设计原因：路径层面的根因必须按「最可能 + 最可操作」排序，用户只需看第一条结论即可动手；
-/// 约束：直连且未命中 mDNS 漏连时返回 `DirectHealthy`；本机代理（非 TUN）仅作为附加说明追加，
+/// 约束：直连且未命中同网段漏连时返回 `DirectHealthy`；本机代理（非 TUN）仅作为附加说明追加，
 /// 不抢占根因，因为系统代理通常不劫持 UDP。
 pub fn diagnose_link(report: &LinkDiagReport) -> LinkDiagnosis {
     let local = &report.local_env;
     let remote = &report.remote_env;
     let v6_note = ipv6_status_note(local.has_global_ipv6, remote.has_global_ipv6);
 
-    if report.same_lan_mdns_missed {
+    if report.same_lan_missed {
         return LinkDiagnosis {
             cause: LinkRootCause::SameLanMissed,
             level: DiagHealthLevel::Critical,
             headline: "同一局域网却没走内网直连".to_owned(),
-            detail: "两台设备在局域网内能互相发现，但画面却绕道中继/公网。常见原因：路由器开启了 AP 隔离/访客网络、两台设备不在同一网段，或代理软件 TUN 模式接管了局域网流量。请关闭 AP 隔离或在代理中放行局域网网段。".to_owned(),
+            detail: "两台设备在同一局域网网段，但画面却绕道中继/公网。常见原因：路由器开启了 AP 隔离/访客网络、两台设备不在同一网段，或代理软件 TUN 模式接管了局域网流量。请关闭 AP 隔离或在代理中放行局域网网段。".to_owned(),
             suggest_guides: true,
         };
     }

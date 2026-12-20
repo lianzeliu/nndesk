@@ -101,18 +101,7 @@ pub(crate) async fn connect(
     let cloud = runtime
         .account_sync
         .peer_address_hint(device.endpoint_id.as_str());
-    let mdns = runtime
-        .lan_discovery
-        .as_ref()
-        .and_then(|discovery| {
-            discovery
-                .discovered_peers_at(Instant::now())
-                .into_iter()
-                .find(|peer| peer.endpoint_id == device.endpoint_id)
-                .map(|peer| peer.addresses)
-        })
-        .unwrap_or_default();
-    crate::shared_peer::enrich_peer_address_with_hints(&mut address, cloud.as_ref(), &mdns);
+    crate::shared_peer::enrich_peer_address_with_hints(&mut address, cloud.as_ref());
     let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(25));
     let peer = runtime
         .endpoint

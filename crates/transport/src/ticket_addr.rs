@@ -1,11 +1,10 @@
-//! `PeerAddress` 与 Iroh `EndpointAddr` 互转、mDNS `UserData` 编解码、分享票据（`nnd1:`）
+//! `PeerAddress` 与 Iroh `EndpointAddr` 互转、分享票据（`nnd1:`）
 //! 及自定义 HTTP 中继缺省路由补全辅助模块。
 //!
 //! @author kongweiguang
 
 use std::{net::SocketAddr, str::FromStr};
 
-use iroh::address_lookup::UserData;
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl, Watcher as _};
 use nndesk_application::{
     AppError,
@@ -18,51 +17,6 @@ use crate::{
     endpoint_builder::parse_relay_policy_urls,
     net_env::{is_unusable_direct_ip, sanitize_direct_socket_addrs},
 };
-
-const USER_DATA_PREFIX: &str = "nnd1|";
-
-/// 将设备名与操作系统编码为满足 `UserData::MAX_LENGTH`（245 字节）上限的紧凑 TXT 字符串。
-pub fn encode_mdns_user_data(device_name: &str, os: DeviceOs) -> Result<UserData, AppError> {
-    let trimmed = device_name.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::InvalidState(
-            "局域网广播设备名称不能为空".to_owned(),
-        ));
-    }
-    let os_tag = match os {
-        DeviceOs::Windows => "win",
-        DeviceOs::MacOs => "mac",
-        DeviceOs::Linux => "linux",
-        DeviceOs::Unknown => "unknown",
-    };
-    let prefix = format!("{USER_DATA_PREFIX}{os_tag}|");
-    let max_name_bytes = UserData::MAX_LENGTH.saturating_sub(prefix.len());
-    let sanitized: String = trimmed
-        .chars()
-        .map(|ch| if ch == '\n' || ch == '\r' { ' ' } else { ch })
-        .collect();
-    let truncated_name = truncate_utf8_str(&sanitized, max_name_bytes);
-    let encoded = format!("{prefix}{truncated_name}");
-    UserData::from_str(&encoded)
-        .map_err(|err| AppError::InvalidState(format!("构造 mDNS UserData 失败：{err}")))
-}
-
-/// 从 mDNS `UserData` 解析设备名称与操作系统类型；不匹配 NNDesk 前缀时返回 `None`。
-pub fn decode_mdns_user_data(raw: &str) -> Option<(String, DeviceOs)> {
-    let rest = raw.strip_prefix(USER_DATA_PREFIX)?;
-    let (os_tag, name) = rest.split_once('|')?;
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let os = match os_tag {
-        "win" => DeviceOs::Windows,
-        "mac" => DeviceOs::MacOs,
-        "linux" => DeviceOs::Linux,
-        _ => DeviceOs::Unknown,
-    };
-    Some((trimmed.to_owned(), os))
-}
 
 /// 从运行中的 `iroh::Endpoint` 提取当前完整直连地址与 Home Relay，构造标准 `PeerAddress`。
 ///
@@ -198,16 +152,4 @@ pub fn parse_share_ticket(raw: &str) -> Result<ShareTicket, AppError> {
         .map(|sa| sa.to_string())
         .collect();
     Ok(ticket)
-}
-
-/// 按 UTF-8 字符边界安全截断字符串，避免多字节中文设备名被从中间切断。
-fn truncate_utf8_str(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    &input[..end]
 }

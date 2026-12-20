@@ -84,7 +84,6 @@ async fn self_loopback_connects_fast_against_non_loopback_0_0_0_0_server_ticket(
     let mut server_cfg = EndpointConfig::loopback();
     server_cfg.bind_loopback_only = false;
     server_cfg.relay_policy = RelayPolicy::Disabled;
-    server_cfg.enable_mdns = false;
     server_cfg.online_timeout = Duration::ZERO;
     server_cfg.enable_domestic_stun_probe = false;
 

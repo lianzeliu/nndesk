@@ -75,8 +75,7 @@ pub(crate) struct ControlRxArgs {
     pub deps: HostRuntimeDeps,
     pub peer_ctrl: Arc<IrohPeerTransport>,
     pub webrtc_slot: WebRtcSessionSlot,
-    pub webrtc_ctrl_rx: mpsc::Receiver<ControlMessage>,
-    pub drop_target_resolver: Option<DropTargetDirResolver>,
+    pub inject_ctrl_rx: mpsc::Receiver<ControlMessage>,
     pub file_guard: Arc<nndesk_infrastructure::HostFileAccessGuard>,
     pub local_clip_shelf: Arc<VirtualClipboardShelf>,
     pub vclip_mount: Arc<crate::virtual_clip_bridge::DesktopVirtualClipboardMount>,
@@ -128,7 +127,6 @@ pub(crate) struct ControlRxContext {
     pub deps: HostRuntimeDeps,
     pub peer_ctrl: Arc<IrohPeerTransport>,
     pub webrtc_slot: WebRtcSessionSlot,
-    pub drop_target_resolver: Option<DropTargetDirResolver>,
     pub file_guard: Arc<nndesk_infrastructure::HostFileAccessGuard>,
     pub local_clip_shelf: Arc<VirtualClipboardShelf>,
     pub vclip_mount: Arc<crate::virtual_clip_bridge::DesktopVirtualClipboardMount>,
@@ -197,7 +195,6 @@ impl From<ControlRxArgs> for ControlRxContext {
             deps: args.deps,
             peer_ctrl: args.peer_ctrl,
             webrtc_slot: args.webrtc_slot,
-            drop_target_resolver: args.drop_target_resolver,
             file_guard: args.file_guard,
             local_clip_shelf: args.local_clip_shelf,
             vclip_mount: args.vclip_mount,
@@ -299,7 +296,7 @@ fn is_keyboard_injection_message(msg: &ControlMessage) -> bool {
 /// 生成单会话 Plane 0 非阻塞控制消息接收任务。
 /// 在显示操作快速路径前按握手用途过滤，避免绕过应用层权限。
 pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
-    let mut webrtc_ctrl_rx = std::mem::replace(&mut args.webrtc_ctrl_rx, mpsc::channel(1).1);
+    let mut inject_ctrl_rx = std::mem::replace(&mut args.inject_ctrl_rx, mpsc::channel(1).1);
     let primary_recovery_rx = args.primary_recovery_rx.take();
     let ctx = Arc::new(ControlRxContext::from(args));
     let cursor_privacy_task =
@@ -347,15 +344,15 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
             }
         });
         let mut handled_closing = false;
-        let mut webrtc_open = true;
+        let mut inject_open = true;
         loop {
             let msg = tokio::select! {
                 _ = ctx.cancel_ctrl.cancelled() => break,
-                maybe_p2p = webrtc_ctrl_rx.recv(), if webrtc_open => match maybe_p2p {
+                maybe_p2p = inject_ctrl_rx.recv(), if inject_open => match maybe_p2p {
                     Some(ControlMessage::P2pUpgradeSignal(_)) => continue,
                     Some(msg) => msg,
                     None => {
-                        webrtc_open = false;
+                        inject_open = false;
                         continue;
                     }
                 },

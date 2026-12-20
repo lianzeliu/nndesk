@@ -4,7 +4,7 @@
 //!
 //! @author kongweiguang
 
-use std::{sync::Arc, time::Instant};
+use std::sync::Arc;
 
 use nndesk_application::ports::transport::PeerAddress;
 use nndesk_domain::{DeviceId, EndpointIdentity};
@@ -14,10 +14,9 @@ use super::DesktopRuntime;
 use crate::viewer_session::PeerAddressRefresher;
 
 impl DesktopRuntime {
-    /// 构造重连前按最新云端心跳、mDNS 局域网发现与本地系统服务快照动态刷新直连地址与中继提示的回调。
+    /// 构造重连前按最新云端心跳与本地系统服务快照动态刷新直连地址与中继提示的回调。
     pub(super) fn build_peer_address_refresher(&self) -> PeerAddressRefresher {
         let account_sync_for_refresh = Arc::clone(&self.account_sync);
-        let lan_discovery_for_refresh = self.lan_discovery.clone();
         let service_host_for_refresh = self.service_host.clone();
         Arc::new(move |current| {
             let mut refreshed = PeerAddress {
@@ -29,29 +28,12 @@ impl DesktopRuntime {
                 && current.endpoint_id == svc.endpoint_id()
             {
                 let svc_addr = svc.peer_address();
-                crate::shared_peer::enrich_peer_address_with_hints(
-                    &mut refreshed,
-                    Some(&svc_addr),
-                    &svc_addr.direct_addrs,
-                );
+                crate::shared_peer::enrich_peer_address_with_hints(&mut refreshed, Some(&svc_addr));
             }
             let cloud_hint =
                 account_sync_for_refresh.peer_address_hint(current.endpoint_id.as_str());
-            let mdns_lan_addrs = lan_discovery_for_refresh
-                .as_ref()
-                .and_then(|mdns| {
-                    mdns.discovered_peers_at(Instant::now())
-                        .into_iter()
-                        .find(|p| p.endpoint_id == current.endpoint_id)
-                })
-                .map(|p| p.addresses)
-                .unwrap_or_default();
-            crate::shared_peer::enrich_peer_address_with_hints(
-                &mut refreshed,
-                cloud_hint.as_ref(),
-                &mdns_lan_addrs,
-            );
-            // 仅当云端与 mDNS 均未返回新地址时（如纯离线静态票据直连），才回退保留旧直连地址。
+            crate::shared_peer::enrich_peer_address_with_hints(&mut refreshed, cloud_hint.as_ref());
+            // 仅当云端未返回新地址时（如纯离线静态票据直连），才回退保留旧直连地址。
             if refreshed.direct_addrs.is_empty() {
                 refreshed.direct_addrs = current.direct_addrs.clone();
             }

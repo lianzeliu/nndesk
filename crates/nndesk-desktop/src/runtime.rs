@@ -1,5 +1,5 @@
 //! NNDesk 桌面端唯一组合根（`DesktopRuntime`）：
-//! 统一装配存储、加密身份、账号云同步、Iroh 传输、mDNS 局域网发现、硬件编解码探针、
+//! 统一装配存储、加密身份、账号云同步、Iroh 传输、硬件编解码探针、
 //! 被控端宿主服务、主控端单连接多屏会话管理器、文件传输追踪器、端口映射与持久化 PTY 池。
 //!
 //! @author kongweiguang
@@ -46,7 +46,7 @@ use nndesk_application::{
         storage::{AppSettings, DeviceRepository, SecretVault, SettingsStore},
         system::{HostPowerControlPort, PlatformPermissionPort, WakeOnLanPort},
         terminal::PersistentTerminalPort,
-        transport::{LanDiscovery, PeerTransport},
+        transport::PeerTransport,
     },
 };
 use nndesk_domain::{Device, DeviceId, EndpointIdentity};
@@ -57,7 +57,7 @@ use nndesk_infrastructure::{
     create_permission_checker, create_persistent_terminal_port, virtual_display_state_path,
 };
 use nndesk_media::{CaptureFactory, CodecProbeReport};
-use nndesk_transport::{IrohTransportEndpoint, MdnsLanDiscovery};
+use nndesk_transport::IrohTransportEndpoint;
 use nndesk_ui::{HardwareCodecStatusSnapshot, HostServiceStatusSnapshot, PeripheralDriverSnapshot};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -65,7 +65,7 @@ use uuid::Uuid;
 
 use bootstrap::{
     HostServiceStartParams, ServiceHostBootstrapArgs, build_and_start_host_service,
-    build_startup_endpoint_config, connect_service_host_and_select_seed, init_lan_discovery,
+    build_startup_endpoint_config, connect_service_host_and_select_seed,
     init_transfer_and_port_forward, probe_drivers_and_apply_host_capabilities,
     spawn_temporary_pin_watchdog,
 };
@@ -131,7 +131,6 @@ pub struct DesktopRuntime {
     pub audio_endpoint: Arc<dyn AudioEndpointPort>,
     pub terminal_port: Arc<dyn PersistentTerminalPort>,
     pub endpoint: Arc<IrohTransportEndpoint>,
-    pub lan_discovery: Option<Arc<MdnsLanDiscovery>>,
     pub directory: Arc<DeviceDirectoryService>,
     pub file_transfer: Arc<FileTransferService>,
     pub transfer_manager: Arc<TransferManager>,
@@ -173,7 +172,7 @@ pub struct DesktopRuntime {
 }
 
 impl DesktopRuntime {
-    /// 启动完整桌面组合根：加载身份、设置、音频端点崩溃自愈、虚拟屏自愈、编解码探针、Iroh、mDNS 与被控服务。
+    /// 启动完整桌面组合根：加载身份、设置、音频端点崩溃自愈、虚拟屏自愈、编解码探针、Iroh 与被控服务。
     pub async fn start(
         runtime_handle: tokio::runtime::Handle,
         layout: DataDirLayout,
@@ -350,21 +349,9 @@ impl DesktopRuntime {
         ep_config = ep_config.with_relay_auth_token(Some(ui_prefs.server_access_key.clone()));
         let endpoint = Arc::new(IrohTransportEndpoint::bind(ep_config).await?);
 
-        let lan_discovery = init_lan_discovery(
-            loopback_only || (isolated_env && !settings.enable_lan_discovery),
-            settings.enable_lan_discovery,
-            service_host.is_some(),
-            &settings.device_name,
-            &endpoint,
-        )
-        .await;
-
-        let lan_port: Option<Arc<dyn LanDiscovery>> = lan_discovery
-            .as_ref()
-            .map(|mdns| Arc::clone(mdns) as Arc<dyn LanDiscovery>);
         let repo_port: Arc<dyn DeviceRepository> = device_repo.clone();
         let wol_port: Option<Arc<dyn WakeOnLanPort>> = Some(wol.clone());
-        let directory = Arc::new(DeviceDirectoryService::new(repo_port, lan_port, wol_port));
+        let directory = Arc::new(DeviceDirectoryService::new(repo_port, wol_port));
         let raw_initial_devices = directory.list_merged_devices().await.unwrap_or_default();
 
         let bootstrap::TransferAndPortForwardServices {
@@ -564,7 +551,6 @@ impl DesktopRuntime {
             audio_endpoint,
             terminal_port,
             endpoint,
-            lan_discovery,
             directory,
             file_transfer,
             transfer_manager,

@@ -384,7 +384,6 @@ pub(crate) struct SubordinateDisplayMap {
     budget: Arc<nndesk_media::pipeline::stream_budget::StreamBudget>,
     total: Arc<Mutex<EncoderConfig>>,
     wire_seqs: Arc<Mutex<HashMap<u16, u64>>>,
-    webrtc_bridge: Arc<Mutex<Option<nndesk_transport::WebRtcHostBridge>>>,
     /// 最近一次 ABR 观测到的真实主屏；默认 0 仅用于尚未取得会话拓扑的启动过渡。
     primary_display_id: Arc<Mutex<u16>>,
     /// 会话传输弱绑定，供没有 peer 参数的退订、拔屏及恢复路径同步同一权威快照。
@@ -418,7 +417,6 @@ impl SubordinateDisplayMap {
             total,
             inner: Arc::new(Mutex::new(HashMap::new())),
             wire_seqs: Arc::new(Mutex::new(HashMap::new())),
-            webrtc_bridge: Arc::new(Mutex::new(None)),
             primary_display_id: Arc::new(Mutex::new(0)),
             peer: Arc::new(Mutex::new(None)),
             rebuild_runtime: Arc::new(Mutex::new(None)),
@@ -1718,15 +1716,7 @@ impl SubordinateDisplayMap {
         self.rebalance_inner(peer.as_deref(), None);
     }
 
-    /// 绑定同一会话的直连桥，保证多屏共享传输路径。
-    pub(crate) fn attach_webrtc_bridge_slot(
-        &mut self,
-        slot: Arc<Mutex<Option<nndesk_transport::WebRtcHostBridge>>>,
-    ) {
-        self.webrtc_bridge = slot;
-    }
-
-    /// 为主屏与各拆出副屏分别按 `display_id` 分配严格连续递增的 `frame_seq` 并零拷贝同步入队（优先走已升级的 WebRTC P2P）。
+    /// 为主屏与各拆出副屏分别按 `display_id` 分配严格连续递增的 `frame_seq` 并零拷贝同步入队（QUIC Plane 2）。
     pub(crate) fn send_sequenced_video_frame_owned(
         &self,
         peer: &IrohPeerTransport,
@@ -1742,11 +1732,6 @@ impl SubordinateDisplayMap {
         {
             return Ok(());
         }
-        let maybe_bridge = self
-            .webrtc_bridge
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
         let mut seqs = self
             .wire_seqs
             .lock()
@@ -1763,33 +1748,12 @@ impl SubordinateDisplayMap {
         {
             return Ok(());
         }
-        if let Some(ref bridge) = maybe_bridge
-            && bridge.should_hold_relay_video()
-        {
-            self.cursor
-                .cancel_wire_frame(display_id, runner_generation, runner_frame_seq);
-            return Ok(());
-        }
         let entry = seqs.entry(display_id).or_insert(1);
         header.frame_seq = *entry;
         *entry = entry.saturating_add(1);
         let wire_frame_seq = header.frame_seq;
-        let send_result = match maybe_bridge.as_ref() {
-            Some(bridge) => match bridge.try_send_video_frame(&header, &payload) {
-                Ok(true) => Ok(()),
-                Ok(false) => {
-                    let is_keepalive =
-                        (header.flags & nndesk_protocol::FrameFlags::STILL_KEEPALIVE) != 0;
-                    peer.try_enqueue_video_frame_owned(header, payload, is_keepalive)
-                }
-                Err(err) => Err(err),
-            },
-            None => {
-                let is_keepalive =
-                    (header.flags & nndesk_protocol::FrameFlags::STILL_KEEPALIVE) != 0;
-                peer.try_enqueue_video_frame_owned(header, payload, is_keepalive)
-            }
-        };
+        let is_keepalive = (header.flags & nndesk_protocol::FrameFlags::STILL_KEEPALIVE) != 0;
+        let send_result = peer.try_enqueue_video_frame_owned(header, payload, is_keepalive);
         if let Err(err) = send_result {
             *entry = wire_frame_seq;
             self.cursor

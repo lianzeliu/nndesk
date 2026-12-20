@@ -1,4 +1,4 @@
-//! 传输层端口 Trait：Iroh 1.x 四平面 QUIC 复用端点、对端连接、批量子流与局域网 mDNS 发现。
+//! 传输层端口 Trait：Iroh 1.x 四平面 QUIC 复用端点、对端连接与批量子流。
 //!
 //! @author kongweiguang
 
@@ -10,10 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::{DateTime, Utc};
-use nndesk_domain::{
-    DeviceOs, EndpointIdentity, P2pUpgradePhase, PeerNetEnvSnapshot, TransportPathKind,
-};
+use nndesk_domain::{EndpointIdentity, P2pUpgradePhase, PeerNetEnvSnapshot, TransportPathKind};
 use nndesk_protocol::{
     BulkChannelKind, BulkFrame, ControlMessage, DatagramPacket, VideoFrameHeader,
 };
@@ -341,27 +338,4 @@ impl ConnectionPurpose {
             ),
         }
     }
-}
-
-/// 通过局域网 mDNS 自动发现的同网段 NNDesk 节点。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct DiscoveredLanPeer {
-    pub endpoint_id: EndpointIdentity,
-    pub device_name: String,
-    pub os: DeviceOs,
-    pub addresses: Vec<String>,
-    pub discovered_at: DateTime<Utc>,
-}
-
-/// 局域网零配置发现端口（mDNS 广播与扫描）。
-#[async_trait::async_trait]
-pub trait LanDiscovery: Send + Sync {
-    /// 启动本机 mDNS 局域网广播，公布设备名称与操作系统类型。
-    async fn start_advertising(&self, device_name: &str, os: DeviceOs) -> Result<(), AppError>;
-
-    /// 停止局域网广播。
-    async fn stop_advertising(&self) -> Result<(), AppError>;
-
-    /// 返回当前可见的局域网 NNDesk 设备快照。
-    async fn discovered_peers(&self) -> Result<Vec<DiscoveredLanPeer>, AppError>;
 }

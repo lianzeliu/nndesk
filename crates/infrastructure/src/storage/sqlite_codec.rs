@@ -421,7 +421,6 @@ fn decode_device_status(raw: &str) -> Result<DeviceStatus, InfraError> {
 pub(crate) fn encode_discovery_source(source: DeviceDiscoverySource) -> &'static str {
     match source {
         DeviceDiscoverySource::Saved => "saved",
-        DeviceDiscoverySource::LanMdns => "lan_mdns",
         DeviceDiscoverySource::QuickAssist => "quick_assist",
     }
 }
@@ -430,7 +429,8 @@ pub(crate) fn encode_discovery_source(source: DeviceDiscoverySource) -> &'static
 fn decode_discovery_source(raw: &str) -> Result<DeviceDiscoverySource, InfraError> {
     match raw {
         "saved" => Ok(DeviceDiscoverySource::Saved),
-        "lan_mdns" => Ok(DeviceDiscoverySource::LanMdns),
+        // 旧版局域网发现条目：来源已移除，读入后按已保存设备处理。
+        "lan_mdns" => Ok(DeviceDiscoverySource::Saved),
         "quick_assist" => Ok(DeviceDiscoverySource::QuickAssist),
         other => Err(InfraError::database(
             "解析设备发现来源",

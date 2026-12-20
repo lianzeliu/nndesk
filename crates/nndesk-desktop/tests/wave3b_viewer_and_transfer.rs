@@ -314,11 +314,10 @@ fn desktop_ui_bridge_persists_quick_apps_and_opens_file_transfer_window() {
         Utc::now(),
     )
     .unwrap();
-    lan.discovery_source = nndesk_domain::DeviceDiscoverySource::LanMdns;
     desktop.set_cached_devices(vec![device.clone(), lan.clone()]);
     let saved = bridge
         .upsert_quick_app(lan.id, quick_app)
-        .expect("persist mDNS device");
+        .expect("persist temporary device");
     assert_eq!(saved.id, lan.id);
     assert_eq!(
         saved.discovery_source,

@@ -16,7 +16,7 @@ use nndesk_application::{
     ports::{
         media::VirtualDisplayPort,
         system::ClipboardPort,
-        transport::{LanDiscovery, PeerAddress, PeerTransport, RelayPolicy, TransportEndpoint},
+        transport::{PeerAddress, PeerTransport, RelayPolicy, TransportEndpoint},
     },
 };
 use nndesk_domain::{DeviceId, EndpointIdentity, QuickLaunchApp, SessionId};
@@ -261,7 +261,6 @@ impl DesktopRuntime {
             crate::shared_peer::enrich_peer_address_with_hints(
                 &mut ticket.address,
                 Some(&svc_addr),
-                &svc_addr.direct_addrs,
             );
         }
         if let Some(saved_dev) = self.cached_devices().into_iter().find(|d| {
@@ -273,20 +272,9 @@ impl DesktopRuntime {
         let cloud_hint = self
             .account_sync
             .peer_address_hint(ticket.address.endpoint_id.as_str());
-        let mdns_lan_addrs = self
-            .lan_discovery
-            .as_ref()
-            .and_then(|mdns| {
-                mdns.discovered_peers_at(Instant::now())
-                    .into_iter()
-                    .find(|p| p.endpoint_id == ticket.address.endpoint_id)
-            })
-            .map(|p| p.addresses)
-            .unwrap_or_default();
         crate::shared_peer::enrich_peer_address_with_hints(
             &mut ticket.address,
             cloud_hint.as_ref(),
-            &mdns_lan_addrs,
         );
         let device_name = self.resolve_display_name(
             req.device_id,
@@ -543,9 +531,6 @@ impl DesktopRuntime {
             let _ = session.disconnect_and_stop("app exit", deadline).await;
         }
         let _ = self.host_service.shutdown(deadline).await;
-        if let Some(mdns) = &self.lan_discovery {
-            let _ = mdns.stop_advertising().await;
-        }
         let _ = self.endpoint.shutdown(deadline.as_instant()).await;
         let _ = self.virtual_display.restore_all();
         self.executor.shutdown(deadline).await

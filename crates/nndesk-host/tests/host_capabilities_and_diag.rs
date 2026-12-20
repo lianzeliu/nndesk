@@ -48,11 +48,11 @@ fn headless_host_capabilities_ext_and_fast_net_env_are_consistent() {
         FEAT_REMOTE_FILE_OFFER,
         FEAT_MOBILE_VIEWPORT_FIT,
         FEAT_APPS_CATALOG_V2,
-        FEAT_WEBRTC_SIGNAL,
     ] {
         assert!(hw_info.supports(bit));
     }
 
+    assert!(!hw_info.supports(FEAT_WEBRTC_SIGNAL));
     let sw_msg = build_host_peer_capabilities_ext(false, backend);
     let sw_info = PeerCapabilitiesExtInfo::from_message(&sw_msg).expect("PeerCapabilitiesExt");
     assert_eq!(sw_info.feature_bits, hw_info.feature_bits);

@@ -24,7 +24,7 @@ fn make_bridge_with_device() -> (InMemoryUiBridge, DeviceId) {
     let device =
         Device::new("办公台式机", remote_ep, DeviceOs::Windows, now).expect("valid device");
     let device_id = device.id;
-    let bridge = InMemoryUiBridge::new(local_ep, vec![device], Vec::new(), AppSettings::default());
+    let bridge = InMemoryUiBridge::new(local_ep, vec![device], AppSettings::default());
     (bridge, device_id)
 }
 

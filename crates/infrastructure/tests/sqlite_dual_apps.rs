@@ -28,7 +28,7 @@ fn app(index: usize, launch_mode: QuickAppLaunchMode) -> QuickLaunchApp {
     }
 }
 
-/// 用固定节点模拟多个 mDNS 快照指向同一台机器。
+/// 用固定节点模拟多个快照指向同一台机器。
 fn device() -> Device {
     Device::new(
         "工作站",
@@ -281,15 +281,14 @@ async fn independent_caps_and_atomic_sibling_edits() -> TestResult {
     Ok(())
 }
 
-/// 首次认领保留选择主键；后续发现不覆盖原记录，批量中途失败向上返回且不留下半批。
+/// 首次认领保留选择主键；后续认领不覆盖原记录，批量中途失败向上返回且不留下半批。
 #[tokio::test]
 async fn lan_identity_and_persistence_errors_are_preserved() -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("apps.db");
     let repo = Arc::new(SqliteDeviceRepository::open(&path)?);
-    let service = DeviceDirectoryService::new(repo.clone(), None, None);
+    let service = DeviceDirectoryService::new(repo.clone(), None);
     let mut lan = device();
-    lan.discovery_source = DeviceDiscoverySource::LanMdns;
     let id = service.ensure_device_persisted(&lan).await?;
     assert_eq!(id, lan.id);
     service

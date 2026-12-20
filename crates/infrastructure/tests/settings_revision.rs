@@ -43,7 +43,6 @@ async fn settings_roundtrip_and_revision_increment() -> TestResult {
     updated.relay_policy = RelayPolicy::Custom(vec!["https://relay.example.internal".to_owned()]);
     updated.default_profile = StreamProfile::office_true_color();
     updated.launch_on_startup = true;
-    updated.enable_lan_discovery = false;
     updated.access_policy.allow_unattended = true;
     updated.access_policy.pin_rotation = PinRotationPolicy::EveryMinutes(15);
     updated.access_policy.upsert_trust(TrustRecord {

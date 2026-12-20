@@ -320,7 +320,7 @@ fn in_memory_bridge_tracks_active_sessions_recent_targets_and_account_lifecycle(
     let device = Device::new("bwy-bjb", peer_ep.clone(), DeviceOs::Windows, now).expect("device");
     let device_id = device.id;
 
-    let bridge = InMemoryUiBridge::new(local_ep, vec![device], Vec::new(), AppSettings::default());
+    let bridge = InMemoryUiBridge::new(local_ep, vec![device], AppSettings::default());
     assert_eq!(bridge.active_session_count(&device_id), 0);
     assert!(bridge.focus_device_session(&device_id).is_err());
 

@@ -1,19 +1,15 @@
-//! `nndesk-protocol` v3 末尾追加控制变体向后兼容铁律、`xorshift64` 测速填充、鉴权摘要与 WebRTC 9B 分片外置测试。
+//! `nndesk-protocol` v3 末尾追加控制变体向后兼容铁律、`xorshift64` 测速填充、鉴权摘要外置测试。
 //!
 //! @author kongweiguang
 
-use nndesk_domain::{NatTopologyKind, PeerNetEnvSnapshot, TransferId};
+use nndesk_domain::{NatTopologyKind, PeerNetEnvSnapshot};
 use nndesk_protocol::{
-    AppCatalogEntryV2, BulkChannelKind, BulkFrame, ControlMessage, FEAT_APPS_CATALOG_V2,
-    FEAT_DIAG_PROBE, FEAT_MOBILE_VIEWPORT_FIT, FEAT_REMOTE_FILE_OFFER, FEAT_WEBRTC_SIGNAL,
-    FileTransferFrame, FrameFlags, InstalledAppDescriptor, KNOWN_FEATURE_BITS,
-    MAX_DIAG_PROBE_PAYLOAD_BYTES, MobileViewportFitParams, OfferedRemoteFile,
-    PeerCapabilitiesExtInfo, ProtocolError, VIDEO_FRAME_HEADER_SIZE, WEBRTC_BULK_MUX_PREFIX_SIZE,
-    WEBRTC_CHUNK_HEADER_SIZE, WEBRTC_DC_BULK, WEBRTC_DC_CTRL, WEBRTC_DC_MEDIA,
-    WEBRTC_MAX_CHUNK_BYTES, WEBRTC_MAX_CHUNKS_PER_MESSAGE, WebRtcChannelKind, WebRtcChunkHeader,
-    WebRtcReassembler, WebRtcSignalKind, compute_auth_proof_digest, decode_control_frame,
-    decode_webrtc_bulk_mux, encode_control_frame, encode_webrtc_bulk_mux, split_webrtc_message,
-    try_decode_control_frame_tolerant, xorshift64_payload,
+    AppCatalogEntryV2, ControlMessage, FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE,
+    FEAT_MOBILE_VIEWPORT_FIT, FEAT_REMOTE_FILE_OFFER, FEAT_WEBRTC_SIGNAL, FrameFlags,
+    InstalledAppDescriptor, KNOWN_FEATURE_BITS, MAX_DIAG_PROBE_PAYLOAD_BYTES,
+    MobileViewportFitParams, OfferedRemoteFile, PeerCapabilitiesExtInfo, ProtocolError,
+    VIDEO_FRAME_HEADER_SIZE, WebRtcSignalKind, compute_auth_proof_digest, decode_control_frame,
+    encode_control_frame, try_decode_control_frame_tolerant, xorshift64_payload,
 };
 
 /// 逐个解码零值载荷并核对旧标签，防止中间交换两个变体却保持末尾编号不变。
@@ -267,144 +263,4 @@ fn auth_proof_digest_is_deterministic_and_domain_separated() {
     assert_eq!(d1.len(), 32);
     assert_eq!(d1, d2);
     assert_ne!(d1, d3);
-}
-
-#[test]
-fn webrtc_9b_chunker_and_reassembler_handle_out_of_order_loss_eviction_and_bulk_mux() {
-    assert_eq!(WEBRTC_CHUNK_HEADER_SIZE, 9);
-    assert_eq!(WEBRTC_MAX_CHUNK_BYTES, 15 * 1024);
-    assert_eq!(WEBRTC_DC_CTRL, "nndesk-ctrl");
-    assert_eq!(WEBRTC_DC_BULK, "nndesk-bulk");
-    assert_eq!(WEBRTC_DC_MEDIA, "nndesk-media");
-    assert_eq!(WEBRTC_BULK_MUX_PREFIX_SIZE, 5);
-
-    // 1. 120 KiB 视频帧乱序与重复分片重组
-    let original = xorshift64_payload(2026, 120 * 1024);
-    let mut chunks =
-        split_webrtc_message(WebRtcChannelKind::Video, 100, &original).expect("split 120 KiB");
-    assert!(chunks.len() >= 8);
-    for chunk in &chunks {
-        assert!(chunk.len() <= WEBRTC_MAX_CHUNK_BYTES);
-    }
-    let first_header = WebRtcChunkHeader::decode(&chunks[0]).expect("decode chunk header");
-    assert_eq!(first_header.kind as u8, 0x01);
-    assert_eq!(first_header.message_id, 100);
-    assert_eq!(first_header.index, 0);
-
-    let mut reassembler = WebRtcReassembler::default();
-    // 先喂入残缺的旧帧 #99（仅首片），同时喂入一条乱序的音频单包不应误淘汰视频帧
-    let partial_99 = split_webrtc_message(WebRtcChannelKind::Video, 99, &[1; 40_000]).unwrap();
-    assert_eq!(reassembler.push(&partial_99[0]).unwrap(), None);
-    let audio_chunks =
-        split_webrtc_message(WebRtcChannelKind::AudioDatagram, 500, b"opus-frame").unwrap();
-    let (audio_kind, audio_out) = reassembler.push(&audio_chunks[0]).unwrap().unwrap();
-    assert_eq!(audio_kind, WebRtcChannelKind::AudioDatagram);
-    assert_eq!(audio_out, b"opus-frame");
-    assert_eq!(reassembler.dropped_for(WebRtcChannelKind::Video), 0);
-
-    // 逆序喂入 #100，并夹带一次重复分片
-    chunks.reverse();
-    let dup = chunks[0].clone();
-    assert_eq!(reassembler.push(&chunks[0]).unwrap(), None);
-    assert_eq!(reassembler.push(&dup).unwrap(), None);
-    let mut assembled = None;
-    for chunk in &chunks[1..] {
-        if let Some(done) = reassembler.push(chunk).unwrap() {
-            assembled = Some(done);
-        }
-    }
-    let (kind, payload) = assembled.expect("120 KiB frame reassembled");
-    assert_eq!(kind, WebRtcChannelKind::Video);
-    assert_eq!(payload, original);
-    // #100 完成后必须自动淘汰缺片的旧视频帧 #99，供上层感知丢片并请求 IDR
-    assert_eq!(reassembler.take_dropped_for(WebRtcChannelKind::Video), 1);
-    assert_eq!(reassembler.take_dropped_for(WebRtcChannelKind::Video), 0);
-    assert_eq!(reassembler.pending_messages(), 0);
-
-    // 2. `nndesk-bulk` 5B 子流复用头往返验证
-    let bulk_frame = BulkFrame::FileTransfer(FileTransferFrame::Cancel {
-        transfer_id: TransferId::new(),
-        reason: "user cancelled".to_owned(),
-    });
-    let muxed =
-        encode_webrtc_bulk_mux(BulkChannelKind::FileTransfer, 3, &bulk_frame).expect("mux encode");
-    assert_eq!(muxed[0], BulkChannelKind::FileTransfer as u8);
-    let (mux_kind, stream_id, decoded_bulk) = decode_webrtc_bulk_mux(&muxed).expect("mux decode");
-    assert_eq!(mux_kind, BulkChannelKind::FileTransfer);
-    assert_eq!(stream_id, 3);
-    assert_eq!(decoded_bulk, bulk_frame);
-}
-
-#[test]
-fn webrtc_reassembler_rejects_excessive_total_slots_and_strictly_caps_pending_bytes_across_followups()
- {
-    assert_eq!(WEBRTC_MAX_CHUNKS_PER_MESSAGE, 2186);
-
-    // 1. 伪造 9B 头 `total = 65535` 必须在解码头阶段即刻拦截，零 `vec![None; 65535]` 预分配放大
-    let mut forged = [0_u8; WEBRTC_CHUNK_HEADER_SIZE + 4];
-    forged[0] = WebRtcChannelKind::Video as u8;
-    forged[1..5].copy_from_slice(&1_u32.to_be_bytes());
-    forged[5..7].copy_from_slice(&0_u16.to_be_bytes());
-    forged[7..9].copy_from_slice(&u16::MAX.to_be_bytes());
-    assert!(matches!(
-        WebRtcChunkHeader::decode(&forged),
-        Err(ProtocolError::InvalidPayload { .. })
-    ));
-    let mut r_forged = WebRtcReassembler::default();
-    assert!(matches!(
-        r_forged.push(&forged),
-        Err(ProtocolError::InvalidPayload { .. })
-    ));
-    assert_eq!(r_forged.pending_messages(), 0);
-
-    // 2. 模拟「先发多条小首片占位、再对已有 key 持续塞后续大分片且不发末片」的内存上限绕过攻击：
-    //    `pending_bytes` 必须在每一步都严守 `<= max_pending_bytes`（64 KiB），且单条超限立即丢弃报错。
-    let max_bytes = 64 * 1024;
-    let mut reassembler = WebRtcReassembler::new(16, max_bytes);
-    let make_chunk = |msg_id: u32, index: u16, total: u16, body_len: usize| {
-        let hdr = WebRtcChunkHeader {
-            kind: WebRtcChannelKind::Video,
-            message_id: msg_id,
-            index,
-            total,
-        };
-        let mut out = Vec::with_capacity(WEBRTC_CHUNK_HEADER_SIZE + body_len);
-        out.extend_from_slice(&hdr.encode());
-        out.resize(WEBRTC_CHUNK_HEADER_SIZE + body_len, 0xAB);
-        out
-    };
-
-    for id in 1..=8_u32 {
-        assert_eq!(reassembler.push(&make_chunk(id, 0, 10, 16)).unwrap(), None);
-        assert!(reassembler.pending_bytes() <= max_bytes);
-    }
-    assert_eq!(reassembler.pending_messages(), 8);
-
-    for round in 1..=2_u16 {
-        for id in 1..=8_u32 {
-            assert_eq!(
-                reassembler
-                    .push(&make_chunk(id, round, 10, 12 * 1024))
-                    .unwrap(),
-                None
-            );
-            assert!(
-                reassembler.pending_bytes() <= max_bytes,
-                "pending_bytes={} 突破了 max_pending_bytes={max_bytes}",
-                reassembler.pending_bytes()
-            );
-        }
-    }
-    assert!(reassembler.dropped_for(WebRtcChannelKind::Video) > 0);
-
-    // 单条消息自身累计超过 `max_pending_bytes`（64 KiB）时必须丢弃该 key 并返回 `PayloadTooLarge`
-    for idx in 0..5_u16 {
-        let _ = reassembler.push(&make_chunk(999, idx, 10, 12 * 1024));
-    }
-    let over_single = reassembler.push(&make_chunk(999, 5, 10, 12 * 1024));
-    assert!(matches!(
-        over_single,
-        Err(ProtocolError::PayloadTooLarge { .. })
-    ));
-    assert!(reassembler.pending_bytes() <= max_bytes);
 }

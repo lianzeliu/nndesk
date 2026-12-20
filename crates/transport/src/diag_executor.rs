@@ -51,7 +51,6 @@ pub struct LinkDiagExecConfig {
     pub downlink_chunk_bytes: u32,
     pub local_env: Option<PeerNetEnvSnapshot>,
     pub probe_local_stun: bool,
-    pub mdns_discovered_peer: bool,
     pub peer_direct_addrs: Vec<String>,
 }
 
@@ -67,7 +66,6 @@ impl Default for LinkDiagExecConfig {
             downlink_chunk_bytes: DEFAULT_DIAG_DOWNLINK_CHUNK_BYTES,
             local_env: None,
             probe_local_stun: true,
-            mdns_discovered_peer: false,
             peer_direct_addrs: Vec::new(),
         }
     }
@@ -107,8 +105,7 @@ pub async fn run_live_session_diagnostics(
     };
     let loss_percent = final_stats.packet_loss_pct.max(probe_loss_pct);
     let same_lan_subnet = shares_any_local_lan_subnet(&config.peer_direct_addrs);
-    let same_lan_mdns_missed =
-        (config.mdns_discovered_peer || same_lan_subnet) && path_mode != LinkPathMode::Lan;
+    let same_lan_missed = same_lan_subnet && path_mode != LinkPathMode::Lan;
 
     Ok(LinkDiagReport {
         path_mode,
@@ -121,7 +118,7 @@ pub async fn run_live_session_diagnostics(
         loss_percent,
         local_env,
         remote_env: stage_out.remote_env,
-        same_lan_mdns_missed,
+        same_lan_missed,
     })
 }
 

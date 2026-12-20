@@ -6,8 +6,7 @@
 //! @author kongweiguang
 
 use nndesk_domain::{
-    ChromaSubsampling, ColorDepth, Device, DeviceDiscoverySource, DeviceOs, DeviceStatus,
-    VideoCodecKind,
+    ChromaSubsampling, ColorDepth, Device, DeviceOs, DeviceStatus, VideoCodecKind,
 };
 
 /// 生成设备路径状态轻徽标文本。
@@ -18,8 +17,7 @@ pub fn device_path_badge(device: &Device) -> String {
             None => "当前离线".to_owned(),
         };
     }
-    if device.discovery_source == DeviceDiscoverySource::LanMdns || !device.lan_addresses.is_empty()
-    {
+    if !device.lan_addresses.is_empty() {
         "Iroh Direct · LAN".to_owned()
     } else {
         "Iroh P2P · 直连优先".to_owned()

@@ -129,7 +129,7 @@ pub fn local_global_ipv6s() -> Vec<Ipv6Addr> {
     rank_global_ipv6_from_samples(probe_route_ipv6(), &collect_os_interface_samples())
 }
 
-/// 判断两个私网 IPv4 地址是否位于同一 `/24` 局域网广播域（用于判定同局域网 mDNS 被 AP 隔离或 TUN 劫持）。
+/// 判断两个私网 IPv4 地址是否位于同一 `/24` 局域网广播域（用于判定同网段直连被 AP 隔离或 TUN 劫持）。
 pub fn shares_ipv4_lan_subnet(a: Ipv4Addr, b: Ipv4Addr) -> bool {
     if !a.is_private() || !b.is_private() {
         return false;

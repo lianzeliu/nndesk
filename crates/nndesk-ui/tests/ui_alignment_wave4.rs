@@ -116,7 +116,7 @@ fn make_bridge_fixture() -> (InMemoryUiBridge, nndesk_domain::DeviceId) {
     let peer = EndpointIdentity::parse("nnd1peerw40001").expect("valid peer");
     let dev = Device::new("办公主力机", peer, DeviceOs::Windows, now).expect("valid device");
     let dev_id = dev.id;
-    let bridge = InMemoryUiBridge::new(local, vec![dev], Vec::new(), AppSettings::default());
+    let bridge = InMemoryUiBridge::new(local, vec![dev], AppSettings::default());
     (bridge, dev_id)
 }
 

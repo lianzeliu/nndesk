@@ -513,7 +513,6 @@ async fn apply_config_patch_inner(
     let mut candidate_settings = prev_settings.clone();
     let mut settings_dirty = false;
     let relay_patch_present = patch.relay_policy.is_some();
-    let lan_patch_present = patch.enable_lan_discovery.is_some() || patch.device_name.is_some();
 
     if let Some(name) = patch.device_name {
         let effective = resolve_effective_device_name(&name);
@@ -549,12 +548,6 @@ async fn apply_config_patch_inner(
             candidate_settings.access_policy.allow_unattended = allow_unattended;
             settings_dirty = true;
         }
-    }
-    if let Some(enable_lan) = patch.enable_lan_discovery
-        && candidate_settings.enable_lan_discovery != enable_lan
-    {
-        candidate_settings.enable_lan_discovery = enable_lan;
-        settings_dirty = true;
     }
     candidate_settings
         .access_policy
@@ -1008,9 +1001,6 @@ async fn apply_config_patch_inner(
         && (relay_policy_changed
             || session_changed
             || (relay_patch_present && host.endpoint.relay_policy() != settings.relay_policy));
-
-    // 局域网 mDNS 发现已移除：不再广播本机，lan_patch_present 仅保留设置落盘语义。
-    let _ = lan_patch_present;
 
     // 修订已在 Step 2 与偏好原子落盘并提交内存，先完成事务修订确认再异步派发中继热切换与云端同步，
     // 绝不让 `apply_relay_policy_with_hint` 内长达数秒的旧端点 `close()` 或远端 HTTP 阻塞 2s IPC 返回。

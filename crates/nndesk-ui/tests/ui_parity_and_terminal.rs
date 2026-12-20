@@ -57,12 +57,7 @@ fn make_two_device_bridge() -> (
     let dev_b = Device::new("主机-B", ep_b, DeviceOs::Linux, now).expect("dev b");
     let id_a = dev_a.id;
     let id_b = dev_b.id;
-    let bridge = InMemoryUiBridge::new(
-        local,
-        vec![dev_a, dev_b],
-        Vec::new(),
-        AppSettings::default(),
-    );
+    let bridge = InMemoryUiBridge::new(local, vec![dev_a, dev_b], AppSettings::default());
     (bridge, id_a, id_b)
 }
 

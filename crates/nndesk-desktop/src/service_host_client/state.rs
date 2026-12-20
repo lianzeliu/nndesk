@@ -285,7 +285,6 @@ fn merge_config_patch(base: &mut HostServiceConfigPatch, patch: HostServiceConfi
         device_name,
         relay_policy,
         access_policy,
-        enable_lan_discovery,
         assist_auth_mode,
         allow_file_transfer,
         allow_same_account,
@@ -307,9 +306,6 @@ fn merge_config_patch(base: &mut HostServiceConfigPatch, patch: HostServiceConfi
     }
     if access_policy.is_some() {
         base.access_policy = access_policy;
-    }
-    if enable_lan_discovery.is_some() {
-        base.enable_lan_discovery = enable_lan_discovery;
     }
     if assist_auth_mode.is_some() {
         base.assist_auth_mode = assist_auth_mode;
@@ -359,7 +355,6 @@ pub(super) fn observable_config_matches(
 ) -> bool {
     if skip_write_check
         && (desired.relay_policy.is_some()
-            || desired.enable_lan_discovery.is_some()
             || desired.assist_auth_mode.is_some()
             || desired.allow_same_account.is_some()
             || !desired.unattended_secret_b64.is_unchanged()

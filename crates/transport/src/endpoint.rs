@@ -23,20 +23,6 @@ use nndesk_protocol::{APP_PROTOCOL_ALPN, PROTOCOL_ALPN};
 use tokio::sync::Mutex as AsyncMutex;
 use tracing::{debug, info, warn};
 
-use crate::{
-    discovery::{
-        build_peer_address_from_endpoint, peer_address_to_endpoint_addr,
-        resolve_effective_dial_target,
-    },
-    endpoint_builder::{POLICY_SWAP_CLOSE_BUDGET, bind_raw_endpoint, should_probe_domestic_stun},
-    external_addr_maintainer::ExternalAddrMaintainer,
-    force_relay::{
-        RelayOnlyGuard, build_force_relay_connect_options, build_force_relay_endpoint_addr,
-        classify_force_relay_connection,
-    },
-    multiplexer::IrohPeerTransport,
-    stun::{StunNatTopology, StunTopologyProbe},
-};
 pub use crate::{
     endpoint_builder::{
         CustomRelayHint, QadState, RelayConnectionSnapshot, ValidatedRelayMode,
@@ -45,6 +31,20 @@ pub use crate::{
     },
     endpoint_config::EndpointConfig,
     force_relay::{ForceRelayPathVerdict, PeerConnectOptions, RelayOnlyState},
+};
+use crate::{
+    endpoint_builder::{POLICY_SWAP_CLOSE_BUDGET, bind_raw_endpoint, should_probe_domestic_stun},
+    external_addr_maintainer::ExternalAddrMaintainer,
+    force_relay::{
+        RelayOnlyGuard, build_force_relay_connect_options, build_force_relay_endpoint_addr,
+        classify_force_relay_connection,
+    },
+    multiplexer::IrohPeerTransport,
+    stun::{StunNatTopology, StunTopologyProbe},
+    ticket_addr::{
+        build_peer_address_from_endpoint, peer_address_to_endpoint_addr,
+        resolve_effective_dial_target,
+    },
 };
 
 const PRE_DIAL_RELAY_WAIT_CAP: Duration = Duration::from_secs(5);
@@ -56,15 +56,12 @@ pub(crate) struct ActiveEndpointState {
     pub(crate) stun: ExternalAddrMaintainer,
 }
 
-type EndpointSwapHook = std::sync::Arc<dyn Fn(Endpoint) + Send + Sync>;
-
 /// 基于 Iroh 1.5 的生产级 P2P 传输端点，实现 `application::ports::transport::TransportEndpoint`。
 pub struct IrohTransportEndpoint {
     secret_key: SecretKey,
     pub(crate) local_id: EndpointIdentity,
     config: EndpointConfig,
     pub(crate) state: Arc<StdRwLock<ActiveEndpointState>>,
-    endpoint_swap_hook: std::sync::Mutex<Option<EndpointSwapHook>>,
     policy_swap_lock: AsyncMutex<()>,
     force_relay: AtomicBool,
     pub(crate) closed: AtomicBool,
@@ -95,7 +92,6 @@ impl IrohTransportEndpoint {
         info!(
             endpoint_id = %local_id.short_label(),
             relay_policy = ?config.relay_policy,
-            mdns = false,
             stun_topology = probe.topology.as_code(),
             "NNDesk Iroh 传输端点已启动"
         );
@@ -117,19 +113,10 @@ impl IrohTransportEndpoint {
                 relay_hint: config.custom_relay_hint,
                 stun,
             })),
-            endpoint_swap_hook: std::sync::Mutex::new(None),
             policy_swap_lock: AsyncMutex::new(()),
             force_relay: AtomicBool::new(initial_force_relay),
             closed: AtomicBool::new(false),
         })
-    }
-
-    /// 注册端点热替换回调（供 `MdnsLanDiscovery::attach_to_transport` 自动保持 mDNS 与最新端点同步）。
-    pub fn set_endpoint_swap_hook(&self, hook: EndpointSwapHook) {
-        *self
-            .endpoint_swap_hook
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(hook);
     }
 
     /// 返回当前端点私钥的 32 字节原始种子，便于基础设施层加密持久化到 Vault。
@@ -277,7 +264,6 @@ impl IrohTransportEndpoint {
         )
         .await?;
 
-        let swapped_new_endpoint = new_endpoint.clone();
         let old_endpoint = {
             let mut guard = self
                 .state
@@ -299,15 +285,6 @@ impl IrohTransportEndpoint {
             std::mem::replace(&mut guard.endpoint, new_endpoint)
         };
 
-        let swap_hook = self
-            .endpoint_swap_hook
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
-        if let Some(hook) = swap_hook {
-            hook(swapped_new_endpoint);
-        }
-
         debug!(
             endpoint_id = %self.local_id.short_label(),
             new_policy = ?policy,
@@ -322,7 +299,7 @@ impl IrohTransportEndpoint {
         self.closed.load(Ordering::Acquire)
     }
 
-    /// 克隆底层活跃 `iroh::Endpoint` 句柄，供同层 `MdnsLanDiscovery` 挂载事件源。
+    /// 克隆底层活跃 `iroh::Endpoint` 句柄。
     pub fn current_endpoint(&self) -> Result<Endpoint, AppError> {
         if self.is_closed() {
             return Err(AppError::InvalidState("本地传输端点已关闭".to_owned()));

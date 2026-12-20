@@ -14,9 +14,7 @@ use nndesk_protocol::SystemControlKind;
 
 use super::{ControlContext, enqueue_system_control_ack, guard_ops::HostLatestClipboardWriter};
 use crate::{
-    host_ext_handlers::{
-        WebRtcOfferDeps, spawn_list_apps_catalog_v2_op, spawn_mobile_viewport_fit_op,
-    },
+    host_ext_handlers::{spawn_list_apps_catalog_v2_op, spawn_mobile_viewport_fit_op},
     session_control_os::{
         spawn_bounded_system_ack_op, spawn_list_display_modes_op, spawn_list_installed_apps_op,
         spawn_lock_remote_input_op, spawn_privacy_mode_op, spawn_privacy_screen_op,
@@ -327,20 +325,8 @@ pub(super) fn dispatch_authorized_control_side_effects(
             }
         }
         ControlMessage::WebRtcSignal { kind, payload, .. } => {
-            ctx.webrtc_slot.handle_signal(
-                kind,
-                payload,
-                WebRtcOfferDeps {
-                    peer: Arc::clone(&ctx.peer),
-                    host_deps: ctx.deps.clone(),
-                    file_guard: Arc::clone(&ctx.file_guard),
-                    virtual_clip_shelf: Arc::clone(&ctx.virtual_clip_shelf),
-                    primary_runner: Arc::clone(&ctx.media_runner),
-                    subordinate_runners: ctx.subordinate_runners.clone(),
-                    granted_mode: ctx.granted_mode,
-                    cancel: ctx.cancel.clone(),
-                },
-            );
+            ctx.webrtc_slot
+                .handle_signal(kind, payload, Arc::clone(&ctx.peer));
         }
         ControlMessage::LaunchRemoteApp {
             name,

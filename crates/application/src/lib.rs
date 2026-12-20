@@ -58,12 +58,9 @@ pub use nndesk_protocol::{
     MacKeyMapping, MacKeyboardLayout, MacModifierTarget, MobileViewportFitParams, ModifierFlags,
     ModifierMappingPolicy, MouseButton, NormalizedCoord, OfferedRemoteFile, PROTOCOL_VERSION,
     PeerCapabilitiesExtInfo, ReliableInputEvent, RemoteFsEntry, RemoteFsEntryKind,
-    RemotePowerAction, RemoteTerminalFrame, StreamNegotiation, SystemControlKind,
-    WEBRTC_BULK_MUX_PREFIX_SIZE, WEBRTC_CHUNK_HEADER_SIZE, WEBRTC_DC_BULK, WEBRTC_DC_CTRL,
-    WEBRTC_DC_MEDIA, WEBRTC_MAX_CHUNK_BYTES, WEBRTC_MAX_CHUNK_PAYLOAD, WEBRTC_MAX_MESSAGE_BYTES,
-    WebRtcChannelKind, WebRtcChunkHeader, WebRtcReassembler, WebRtcSignalKind, WinScancode,
-    compute_auth_proof_digest, compute_frame_delay_ms, decode_webrtc_bulk_mux,
-    encode_webrtc_bulk_mux, fill_xorshift64_payload, hid, split_webrtc_message, xorshift64_payload,
+    RemotePowerAction, RemoteTerminalFrame, StreamNegotiation, SystemControlKind, WebRtcSignalKind,
+    WinScancode, compute_auth_proof_digest, compute_frame_delay_ms, fill_xorshift64_payload, hid,
+    xorshift64_payload,
 };
 pub use ports::{
     audio::AudioEndpointPort,

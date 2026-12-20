@@ -11,7 +11,7 @@ use nndesk_domain::{
     TransferTask, TransportPathKind,
 };
 
-/// 发起远程桌面连接时的目标描述（支持已保存设备、mDNS 局域网节点或协助票据/EndpointId）。
+/// 发起远程桌面连接时的目标描述（支持已保存设备或协助票据/EndpointId）。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionLaunchRequest {
     pub device_id: Option<DeviceId>,

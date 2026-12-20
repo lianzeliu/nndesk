@@ -140,12 +140,11 @@ pub enum DeviceStatus {
     Busy,
 }
 
-/// 设备条目来源，区分已持久保存设备、局域网 mDNS 发现设备与临时协助目标。
+/// 设备条目来源，区分已持久保存设备与临时协助目标。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum DeviceDiscoverySource {
     #[default]
     Saved,
-    LanMdns,
     QuickAssist,
 }
 

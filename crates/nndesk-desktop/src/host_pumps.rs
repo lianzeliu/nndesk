@@ -138,7 +138,7 @@ pub async fn spawn_session_pumps(
     let requested_negotiation = record.negotiated.clone();
     let active_enc_cfg = Arc::new(Mutex::new(enc_cfg.clone()));
     let media_runner = Arc::new(Mutex::new(None));
-    let mut subordinate_runners =
+    let subordinate_runners =
         SubordinateDisplayMap::new(Arc::clone(&media_runner), Arc::clone(&active_enc_cfg));
     let mut primary_recovery_rx = None;
     let mut tasks = Vec::new();
@@ -266,8 +266,7 @@ pub async fn spawn_session_pumps(
             .await;
     }
 
-    let (webrtc_slot, webrtc_ctrl_rx, webrtc_dgram_rx) = WebRtcSessionSlot::new();
-    subordinate_runners.attach_webrtc_bridge_slot(webrtc_slot.bridge_arc());
+    let (webrtc_slot, inject_ctrl_rx, inject_dgram_rx) = WebRtcSessionSlot::new();
     let (cursor_publisher, cursor_publisher_task) = spawn_cursor_publisher(
         Arc::clone(&peer),
         webrtc_slot.clone(),
@@ -382,8 +381,7 @@ pub async fn spawn_session_pumps(
         deps: deps.clone(),
         peer_ctrl: Arc::clone(&peer),
         webrtc_slot: webrtc_slot.clone(),
-        webrtc_ctrl_rx,
-        drop_target_resolver: drop_target_resolver.clone(),
+        inject_ctrl_rx,
         file_guard: Arc::clone(&file_guard),
         local_clip_shelf: Arc::clone(&local_clip_shelf),
         vclip_mount: Arc::clone(&vclip_mount),
@@ -442,7 +440,7 @@ pub async fn spawn_session_pumps(
         tasks.push(subordinate::spawn_datagram_rx_task(DatagramRxArgs {
             peer_dgram: Arc::clone(&peer),
             webrtc_slot: webrtc_slot.clone(),
-            webrtc_dgram_rx,
+            inject_dgram_rx,
             injector_dgram: Arc::clone(&injector),
             runner_dgram: Arc::clone(&media_runner),
             mic_enabled_dgram: Arc::clone(&mic_passthrough_enabled),

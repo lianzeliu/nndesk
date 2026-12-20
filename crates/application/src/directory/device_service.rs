@@ -1,25 +1,21 @@
-//! 设备簿用例服务：CRUD、局域网 mDNS 合并视图、快速启动预设管理、WoL 唤醒与 `nnd1:` 分享票据编解码。
+//! 设备簿用例服务：CRUD、快速启动预设管理、WoL 唤醒与 `nnd1:` 分享票据编解码。
 //!
 //! @author kongweiguang
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::Utc;
 use nndesk_domain::{
-    Device, DeviceDiscoverySource, DeviceId, DeviceOs, DeviceStatus, EndpointIdentity,
-    QuickAppLaunchMode, QuickLaunchApp, QuickLaunchPreset, WakeOnLanConfig,
+    Device, DeviceId, DeviceOs, DeviceStatus, EndpointIdentity, QuickAppLaunchMode, QuickLaunchApp,
+    QuickLaunchPreset, WakeOnLanConfig,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
     error::AppError,
-    ports::{
-        storage::DeviceRepository,
-        system::WakeOnLanPort,
-        transport::{LanDiscovery, PeerAddress},
-    },
+    ports::{storage::DeviceRepository, system::WakeOnLanPort, transport::PeerAddress},
 };
 
 /// NNDesk 去中心化协助分享票据文本前缀。
@@ -63,74 +59,21 @@ impl ShareTicket {
     }
 }
 
-/// 设备目录编排服务：统一协调持久化设备簿、实时 mDNS 局域网发现与 Wake-on-LAN 唤醒。
+/// 设备目录编排服务：统一协调持久化设备簿与 Wake-on-LAN 唤醒。
 pub struct DeviceDirectoryService {
     repository: Arc<dyn DeviceRepository>,
-    lan_discovery: Option<Arc<dyn LanDiscovery>>,
     wol: Option<Arc<dyn WakeOnLanPort>>,
 }
 
 impl DeviceDirectoryService {
-    /// 构造设备目录服务，支持注入可选的局域网发现与 WoL 端口。
-    pub fn new(
-        repository: Arc<dyn DeviceRepository>,
-        lan_discovery: Option<Arc<dyn LanDiscovery>>,
-        wol: Option<Arc<dyn WakeOnLanPort>>,
-    ) -> Self {
-        Self {
-            repository,
-            lan_discovery,
-            wol,
-        }
+    /// 构造设备目录服务，支持注入可选的 WoL 端口。
+    pub fn new(repository: Arc<dyn DeviceRepository>, wol: Option<Arc<dyn WakeOnLanPort>>) -> Self {
+        Self { repository, wol }
     }
 
-    /// 返回持久化设备簿与实时 mDNS 局域网设备的合并视图：
-    /// 相同 `EndpointIdentity` 自动去重，已保存设备同步更新为在线并附带局域网直连地址。
+    /// 返回持久化设备簿视图（收藏优先、在线优先、名称升序）。
     pub async fn list_merged_devices(&self) -> Result<Vec<Device>, AppError> {
-        let saved = self.repository.list_devices().await?;
-        let mut by_endpoint: BTreeMap<EndpointIdentity, Device> = BTreeMap::new();
-        for device in saved {
-            by_endpoint.insert(device.endpoint_id.clone(), device);
-        }
-
-        if let Some(discovery) = &self.lan_discovery {
-            for peer in discovery.discovered_peers().await? {
-                let clean_lan_name = crate::ports::storage::clean_peer_display_name_for_os(
-                    &peer.device_name,
-                    peer.os,
-                );
-                if let Some(existing) = by_endpoint.get_mut(&peer.endpoint_id) {
-                    existing.mark_online(peer.addresses, peer.discovered_at);
-                    if crate::ports::storage::is_placeholder_device_name(&existing.name)
-                        && !crate::ports::storage::is_placeholder_device_name(&peer.device_name)
-                        && existing.name != clean_lan_name
-                    {
-                        existing.name = clean_lan_name;
-                        self.repository.save_device_details(existing).await?;
-                    }
-                } else if let Ok(mut discovered) = Device::new(
-                    clean_lan_name,
-                    peer.endpoint_id.clone(),
-                    peer.os,
-                    peer.discovered_at,
-                ) {
-                    let identity = blake3::hash(peer.endpoint_id.as_str().as_bytes());
-                    discovered.id = DeviceId(Uuid::from_bytes(
-                        *identity
-                            .as_bytes()
-                            .first_chunk()
-                            .expect("BLAKE3 固定 32 字节"),
-                    ));
-                    discovered.discovery_source = DeviceDiscoverySource::LanMdns;
-                    discovered.status = DeviceStatus::Online;
-                    discovered.lan_addresses = peer.addresses;
-                    discovered.last_seen_at = Some(peer.discovered_at);
-                    by_endpoint.insert(peer.endpoint_id, discovered);
-                }
-            }
-        }
-
-        let mut merged: Vec<Device> = by_endpoint.into_values().collect();
+        let mut merged = self.repository.list_devices().await?;
         merged.sort_by(|lhs, rhs| {
             rhs.favorite
                 .cmp(&lhs.favorite)
@@ -228,14 +171,9 @@ impl DeviceDirectoryService {
         Ok(device)
     }
 
-    /// 发现记录的随机 ID 可能随刷新改变，始终以已保存节点的主键为准。
+    /// 确保设备已持久化并返回其主键（同节点已存在时返回既有主键，不覆盖原记录）。
     pub async fn ensure_device_persisted(&self, device: &Device) -> Result<DeviceId, AppError> {
-        if device.discovery_source != DeviceDiscoverySource::LanMdns {
-            return Ok(self.load_required_device(device.id).await?.id);
-        }
-        let mut saved = device.clone();
-        saved.discovery_source = DeviceDiscoverySource::Saved;
-        self.repository.ensure_device_persisted(&saved).await
+        self.repository.ensure_device_persisted(device).await
     }
 
     /// 写锁内完成查重、额度检查与插入，不再回写过期聚合。

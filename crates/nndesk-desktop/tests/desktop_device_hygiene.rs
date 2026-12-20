@@ -241,7 +241,6 @@ async fn ghost_old_key_self_device_zero_false_positive_and_sqlite_purge() {
     let offline_cfg = AppSettings {
         device_name: "MY-DEV-RIG".to_owned(),
         relay_policy: RelayPolicy::Disabled,
-        enable_lan_discovery: false,
         ..AppSettings::default()
     };
     store

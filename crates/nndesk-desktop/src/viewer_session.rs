@@ -137,7 +137,7 @@ pub type TransportReadyHook =
 /// 收到远端 `HostInfo.host_name` 真实计算机名后的自愈通知钩子。
 pub type RemoteHostNameHook = Arc<dyn Fn(EndpointIdentity, Option<DeviceOs>, String) + Send + Sync>;
 
-/// 重连前按最新云端心跳、mDNS 局域网发现与本地系统服务快照动态刷新目标直连地址与中继提示的回调类型。
+/// 重连前按最新云端心跳与本地系统服务快照动态刷新目标直连地址与中继提示的回调类型。
 pub type PeerAddressRefresher = Arc<dyn Fn(&PeerAddress) -> PeerAddress + Send + Sync>;
 
 pub use mic::{

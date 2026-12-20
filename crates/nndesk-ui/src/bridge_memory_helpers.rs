@@ -10,7 +10,7 @@ use chrono::Utc;
 use nndesk_application::ports::{
     storage::AppSettings,
     system::{PermissionStatus, PlatformPermissionState},
-    transport::{DiscoveredLanPeer, RelayPolicy},
+    transport::RelayPolicy,
 };
 use nndesk_domain::{
     Device, DeviceId, EndpointIdentity, QuickLaunchApp, TransferId, TransferState,
@@ -31,7 +31,6 @@ pub(crate) struct InMemoryBridgeState {
     pub(crate) temporary_pin: String,
     pub(crate) pin_counter: u32,
     pub(crate) devices: Vec<Device>,
-    pub(crate) lan_peers: Vec<DiscoveredLanPeer>,
     pub(crate) incoming_controllers: Vec<IncomingControllerSession>,
     pub(crate) transfers: Vec<TransferProgressItem>,
     pub(crate) port_forward_rules: Vec<PortForwardRuleView>,
@@ -60,11 +59,10 @@ pub(crate) struct InMemoryBridgeState {
 }
 
 impl InMemoryUiBridge {
-    /// 按给定本机节点标识、设备列表、局域网发现列表与设置创建内存桥接实例。
+    /// 按给定本机节点标识、设备列表与设置创建内存桥接实例。
     pub fn new(
         local_endpoint: EndpointIdentity,
         devices: Vec<Device>,
-        lan_peers: Vec<DiscoveredLanPeer>,
         settings: AppSettings,
     ) -> Self {
         let share_ticket = format!("nnd1:{}", local_endpoint.as_str());
@@ -75,7 +73,6 @@ impl InMemoryUiBridge {
                 temporary_pin: "847291".to_owned(),
                 pin_counter: 1,
                 devices,
-                lan_peers,
                 incoming_controllers: Vec::new(),
                 transfers: Vec::new(),
                 port_forward_rules: Vec::new(),

@@ -17,7 +17,7 @@ use nndesk_application::{
     DefaultHostAuthVerifier, DisplayDescriptor, FEAT_APPS_CATALOG_V2, FEAT_DIAG_PROBE,
     HostPlatformCapabilities, HostSessionConfig, HostSessionOrchestrator, InstalledAppDescriptor,
     MobileViewportFitParams, PeerCapabilitiesExtInfo, ReliableInputEvent, RemotePowerAction,
-    ShutdownDeadline, ViewerConnectRequest, ViewerSessionOrchestrator, WebRtcSignalKind,
+    ShutdownDeadline, ViewerConnectRequest, ViewerSessionOrchestrator,
     ports::{
         media::InputInjector,
         system::HostPowerControlPort,
@@ -413,10 +413,6 @@ async fn extension_control_routing_enforces_view_only_and_port_defaults_fallback
         })
         .await
         .expect("send ext caps");
-    viewer
-        .send_webrtc_signal(WebRtcSignalKind::Offer, "v=0".to_owned(), None, None)
-        .await
-        .expect("send webrtc signal");
 
     let mut inj = NoopInjector;
     host.handle_control_message(

@@ -321,8 +321,6 @@ pub struct ResolveAliasResponse {
 struct AuthRequest<'a> {
     username: &'a str,
     password: &'a str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    invite_code: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -405,13 +403,11 @@ impl ServerApiClient {
         server_url: &str,
         username: &str,
         password: &str,
-        invite_code: Option<&str>,
     ) -> Result<ServerAuthResponse, String> {
         let base = Self::normalize_base_url(server_url)?;
         let body = AuthRequest {
             username: username.trim(),
             password,
-            invite_code: invite_code.map(str::trim).filter(|s| !s.is_empty()),
         };
         self.send_json(
             Method::POST,
@@ -433,7 +429,6 @@ impl ServerApiClient {
         let body = AuthRequest {
             username: username.trim(),
             password,
-            invite_code: None,
         };
         self.send_json(
             Method::POST,

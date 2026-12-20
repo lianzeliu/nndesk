@@ -125,8 +125,8 @@ pub struct LinkDiagReport {
     pub loss_percent: f32,
     pub local_env: PeerNetEnvSnapshot,
     pub remote_env: PeerNetEnvSnapshot,
-    /// 局域网 mDNS 已发现对端，但实际链路却走了中继或公网（多见 AP 隔离/TUN 劫持）。
-    pub same_lan_mdns_missed: bool,
+    /// 对端直连地址与本机同局域网网段，但实际链路却走了中继或公网（多见 AP 隔离/TUN 劫持）。
+    pub same_lan_missed: bool,
 }
 
 /// RTT 样本统计结果。

@@ -31,7 +31,6 @@ pub struct AppSettings {
     pub default_profile: StreamProfile,
     pub access_policy: AccessPolicy,
     pub launch_on_startup: bool,
-    pub enable_lan_discovery: bool,
 }
 
 impl Default for AppSettings {
@@ -45,14 +44,13 @@ impl Default for AppSettings {
             default_profile: StreamProfile::balanced(),
             access_policy: AccessPolicy::default(),
             launch_on_startup: false,
-            enable_lan_discovery: false,
         }
     }
 }
 
 /// 根据远端设备操作系统返回人类可读的友好占位展示名（绝不把裸 UUID 或截断公钥哈希当设备名）。
 ///
-/// 该名称会被 `is_placeholder_device_name` 识别为占位值：一旦设备上线通过云端注册、mDNS
+/// 该名称会被 `is_placeholder_device_name` 识别为占位值：一旦设备上线通过云端注册
 /// 或 `HostInfo` 握手通告真实计算机名，系统会自动无感自愈替换为真实主机名。
 pub const fn default_device_display_name(os: DeviceOs) -> &'static str {
     match os {
@@ -147,7 +145,7 @@ pub trait DeviceRepository: Send + Sync {
     /// 按主键读取单个设备。
     async fn get_device(&self, id: DeviceId) -> Result<Option<Device>, AppError>;
 
-    /// 按 `EndpointIdentity` 查找已保存设备，用于 mDNS 去重与信任匹配。
+    /// 按 `EndpointIdentity` 查找已保存设备，用于去重与信任匹配。
     async fn find_by_endpoint(
         &self,
         endpoint_id: &EndpointIdentity,

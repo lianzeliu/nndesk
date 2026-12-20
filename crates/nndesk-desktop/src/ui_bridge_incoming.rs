@@ -230,31 +230,14 @@ impl DesktopUiBridge {
             return Err("不能将本机自身加入远端收藏设备".to_owned());
         }
 
-        let lan_match = self
-            .discovered_lan_peers_impl()
-            .into_iter()
-            .find(|p| p.endpoint_id == ep);
-        let preferred_os = ticket
-            .os
-            .or_else(|| lan_match.as_ref().map(|p| p.os))
-            .unwrap_or(DeviceOs::Unknown);
+        let preferred_os = ticket.os.unwrap_or(DeviceOs::Unknown);
         let preferred_name = ticket
             .device_name
             .as_deref()
             .filter(|n| !is_placeholder_device_name(n))
             .map(|n| clean_peer_display_name_for_os(n, preferred_os))
-            .or_else(|| {
-                lan_match
-                    .as_ref()
-                    .filter(|p| !is_placeholder_device_name(&p.device_name))
-                    .map(|p| clean_peer_display_name_for_os(&p.device_name, preferred_os))
-            })
             .unwrap_or_else(|| default_device_display_name(preferred_os).to_owned());
-        let direct_addrs = if !ticket.address.direct_addrs.is_empty() {
-            ticket.address.direct_addrs.clone()
-        } else {
-            lan_match.map(|p| p.addresses).unwrap_or_default()
-        };
+        let direct_addrs = ticket.address.direct_addrs.clone();
 
         if is_real_gui_thread() {
             if let Some(existing) = self

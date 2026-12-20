@@ -1,4 +1,4 @@
-//! 被控端鉴权与防爆破锁定、设备目录 mDNS 合并、文件传输 BLAKE3 校验与端口映射冲突测试。
+//! 被控端鉴权与防爆破锁定、设备目录、文件传输 BLAKE3 校验与端口映射冲突测试。
 //!
 //! @author kongweiguang
 
@@ -19,13 +19,13 @@ use nndesk_application::{
     ports::{
         media::{InputInjector, VirtualDisplayHandle, VirtualDisplayPort, VirtualDisplaySpec},
         storage::DeviceRepository,
-        transport::{DiscoveredLanPeer, LanDiscovery, PeerAddress, TransportEndpoint},
+        transport::{PeerAddress, TransportEndpoint},
     },
 };
 use nndesk_domain::{
-    AccessMode, AccessPolicy, Device, DeviceDiscoverySource, DeviceId, DeviceOs, DeviceStatus,
-    DomainErrorCode, EndpointIdentity, PortForwardDirection, PortMappingRule, PortProtocol,
-    StreamProfile, TransferState,
+    AccessMode, AccessPolicy, Device, DeviceDiscoverySource, DeviceId, DeviceOs, DomainErrorCode,
+    EndpointIdentity, PortForwardDirection, PortMappingRule, PortProtocol, StreamProfile,
+    TransferState,
 };
 use support::{MemoryBulkStream, MemoryEndpoint};
 use uuid::Uuid;
@@ -134,25 +134,6 @@ impl DeviceRepository for InMemoryDeviceRepo {
 
     async fn delete_device(&self, id: DeviceId) -> Result<bool, AppError> {
         Ok(self.devices.lock().expect("lock").remove(&id).is_some())
-    }
-}
-
-struct StaticLanDiscovery {
-    peers: Vec<DiscoveredLanPeer>,
-}
-
-#[async_trait::async_trait]
-impl LanDiscovery for StaticLanDiscovery {
-    async fn start_advertising(&self, _name: &str, _os: DeviceOs) -> Result<(), AppError> {
-        Ok(())
-    }
-
-    async fn stop_advertising(&self) -> Result<(), AppError> {
-        Ok(())
-    }
-
-    async fn discovered_peers(&self) -> Result<Vec<DiscoveredLanPeer>, AppError> {
-        Ok(self.peers.clone())
     }
 }
 
@@ -361,56 +342,24 @@ async fn host_enforces_brute_force_lockout_and_restores_virtual_display_on_shutd
     assert!(*vdisp.restored_all.lock().expect("lock"));
 }
 
-/// 合并发现快照后须保持节点主键，防止后续工具操作和应用编辑无法找到原选择。
+/// 设备目录返回已保存设备，票据编解码保持节点标识。
 #[tokio::test]
-async fn directory_merges_lan_peers_and_tools_verify_blake3_and_port_conflicts() {
+async fn directory_lists_saved_devices_and_tools_verify_blake3_and_port_conflicts() {
     let saved_id = peer_id("saved");
-    let lan_only_id = peer_id("lanonly");
     let repo = Arc::new(InMemoryDeviceRepo::default());
-    let discovery = Arc::new(StaticLanDiscovery {
-        peers: vec![
-            DiscoveredLanPeer {
-                endpoint_id: saved_id.clone(),
-                device_name: "bwy-bjb".to_owned(),
-                os: DeviceOs::Windows,
-                addresses: vec!["192.168.1.20:4433".to_owned()],
-                discovered_at: Utc::now(),
-            },
-            DiscoveredLanPeer {
-                endpoint_id: lan_only_id.clone(),
-                device_name: "studio-mac".to_owned(),
-                os: DeviceOs::MacOs,
-                addresses: vec!["192.168.1.35:4433".to_owned()],
-                discovered_at: Utc::now(),
-            },
-        ],
-    });
-    let dir = DeviceDirectoryService::new(repo, Some(discovery), None);
+    let dir = DeviceDirectoryService::new(repo, None);
     dir.add_device("我的笔记本", saved_id.clone(), DeviceOs::Windows)
         .await
         .expect("device added");
 
     let merged = dir.list_merged_devices().await.expect("merged list");
-    assert_eq!(merged.len(), 2);
+    assert_eq!(merged.len(), 1);
     let saved_item = merged
         .iter()
         .find(|item| item.endpoint_id == saved_id)
         .expect("saved item");
     assert_eq!(saved_item.name, "我的笔记本");
-    assert_eq!(saved_item.status, DeviceStatus::Online);
     assert_eq!(saved_item.discovery_source, DeviceDiscoverySource::Saved);
-
-    let lan_item = merged
-        .iter()
-        .find(|item| item.endpoint_id == lan_only_id)
-        .expect("lan item");
-    assert_eq!(lan_item.discovery_source, DeviceDiscoverySource::LanMdns);
-    let refreshed = dir.list_merged_devices().await.expect("refresh discovery");
-    assert!(
-        refreshed
-            .iter()
-            .any(|item| item.id == lan_item.id && item.endpoint_id == lan_only_id)
-    );
 
     let ticket = dir
         .generate_share_ticket(

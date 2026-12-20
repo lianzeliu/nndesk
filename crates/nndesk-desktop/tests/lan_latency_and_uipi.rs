@@ -17,9 +17,9 @@ fn sample_endpoint() -> EndpointIdentity {
 }
 
 #[test]
-fn enrich_peer_address_always_prioritizes_fresh_mdns_lan_addrs_over_cloud_and_stale_addrs() {
+fn enrich_peer_address_prioritizes_lan_addrs_over_cloud_and_stale_addrs() {
     let ep = sample_endpoint();
-    // 场景：目标已有旧公网/历史地址，过去会跳过 mDNS 合并导致内网被迫走公网 Relay（~80ms）。
+    // 场景：目标已有旧公网/历史地址，云端提示带新局域网地址，私网必须置顶去重。
     let mut target = PeerAddress {
         endpoint_id: ep.clone(),
         direct_addrs: vec![
@@ -31,24 +31,21 @@ fn enrich_peer_address_always_prioritizes_fresh_mdns_lan_addrs_over_cloud_and_st
     let cloud_hint = PeerAddress {
         endpoint_id: ep,
         direct_addrs: vec![
+            "192.168.1.20:54321".to_owned(),
+            "192.168.1.20:40001".to_owned(),
             "203.0.113.10:51820".to_owned(),
             "198.51.100.8:51821".to_owned(),
         ],
         relay_url: Some("https://relay.example.com/".to_owned()),
     };
-    let mdns_lan = vec![
-        "192.168.1.20:54321".to_owned(),
-        "192.168.1.20:40001".to_owned(),
-    ];
 
-    enrich_peer_address_with_hints(&mut target, Some(&cloud_hint), &mdns_lan);
+    enrich_peer_address_with_hints(&mut target, Some(&cloud_hint));
 
-    // 实时 mDNS 地址必须严格置顶且完成去重，同时保留公网/历史地址与补全后的 relay_url 兜底。
     assert_eq!(
         target.direct_addrs,
         vec![
-            "192.168.1.20:54321".to_owned(),
             "192.168.1.20:40001".to_owned(),
+            "192.168.1.20:54321".to_owned(),
             "203.0.113.10:51820".to_owned(),
             "198.51.100.8:51821".to_owned(),
         ]
@@ -58,8 +55,8 @@ fn enrich_peer_address_always_prioritizes_fresh_mdns_lan_addrs_over_cloud_and_st
         Some("https://relay.example.com/")
     );
 
-    // 场景 2：即使路由器屏蔽 mDNS（mdns_lan 为空），云端/历史地址中混排的私网 LAN 地址也必须排在公网 IP 之前！
-    let mut no_mdns_target = PeerAddress {
+    // 场景 2：云端/历史地址中混排的私网 LAN 地址也必须排在公网 IP 之前。
+    let mut mixed_target = PeerAddress {
         endpoint_id: sample_endpoint(),
         direct_addrs: vec!["203.0.113.10:51820".to_owned()],
         relay_url: None,
@@ -72,9 +69,9 @@ fn enrich_peer_address_always_prioritizes_fresh_mdns_lan_addrs_over_cloud_and_st
         ],
         relay_url: Some("https://relay.example.com/".to_owned()),
     };
-    enrich_peer_address_with_hints(&mut no_mdns_target, Some(&mixed_cloud), &[]);
+    enrich_peer_address_with_hints(&mut mixed_target, Some(&mixed_cloud));
     assert_eq!(
-        no_mdns_target.direct_addrs,
+        mixed_target.direct_addrs,
         vec![
             "192.168.50.18:51821".to_owned(),
             "203.0.113.10:51820".to_owned(),

@@ -21,7 +21,6 @@ use gpui_kit::{
 use nndesk_application::ports::{
     storage::{AppSettings, ThemePreference},
     system::PlatformPermissionState,
-    transport::DiscoveredLanPeer,
 };
 use nndesk_domain::{Device, DeviceId, TransferId};
 
@@ -146,7 +145,6 @@ pub struct MainConsoleView {
     pub(crate) temporary_pin: String,
     pub(crate) devices: Vec<Device>,
     pub(crate) active_session_counts: HashMap<DeviceId, usize>,
-    pub(crate) lan_peers: Vec<DiscoveredLanPeer>,
     pub(crate) incoming_controllers: Vec<IncomingControllerSession>,
     pub(crate) controlled_view_dismissed: bool,
     pub(crate) transfers: Vec<TransferProgressItem>,
@@ -275,7 +273,6 @@ impl MainConsoleView {
         let share_ticket = bridge.local_share_ticket();
         let temporary_pin = bridge.local_temporary_pin();
         let devices = bridge.devices();
-        let lan_peers = bridge.discovered_lan_peers();
         let incoming_controllers = bridge.incoming_controllers();
         let transfers = bridge.transfers();
         let port_forward_rules = bridge.port_forward_rules();
@@ -516,7 +513,6 @@ impl MainConsoleView {
             temporary_pin,
             devices,
             active_session_counts,
-            lan_peers,
             incoming_controllers,
             controlled_view_dismissed: false,
             transfers,

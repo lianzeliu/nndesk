@@ -1,4 +1,4 @@
-//! NNDesk 传输层适配 crate：基于 Iroh 1.5 的四平面 QUIC 复用端点、局域网 mDNS 发现、
+//! NNDesk 传输层适配 crate：基于 Iroh 1.5 的四平面 QUIC 复用端点、
 //! 多屏 GoP 槽位隔离、抗 TUN 劫持网络环境嗅探与 AIMD/GCC-Lite 自适应码率控制。
 //!
 //! @author kongweiguang
@@ -14,7 +14,6 @@ pub(crate) mod control_plane;
 mod control_writer;
 pub mod diag_executor;
 pub(crate) mod diag_router;
-pub mod discovery;
 pub mod endpoint;
 pub(crate) mod endpoint_builder;
 pub(crate) mod endpoint_config;
@@ -53,18 +52,6 @@ pub mod video_queue;
 pub mod video_receiver;
 pub mod video_sender;
 pub mod video_sender_recovery;
-#[cfg(feature = "webrtc-host")]
-pub mod webrtc_host_bridge;
-#[cfg(feature = "webrtc-host")]
-pub(crate) mod webrtc_host_channel_io;
-#[cfg(feature = "webrtc-host")]
-pub(crate) mod webrtc_host_ice;
-#[cfg(feature = "webrtc-host")]
-pub(crate) mod webrtc_host_loop;
-#[cfg(feature = "webrtc-host")]
-pub(crate) mod webrtc_media_gate;
-#[cfg(feature = "webrtc-host")]
-pub(crate) mod webrtc_reliable_queue;
 
 pub use abr::{
     AbrAdjustmentReason, AbrConfig, AbrController, AbrDecision, AbrLinkActivity, AbrSample,
@@ -80,12 +67,6 @@ pub use diag_executor::{
     DEFAULT_DIAG_TOTAL_BUDGET, DEFAULT_DIAG_UPLINK_CHUNK_BYTES, DEFAULT_DIAG_UPLINK_CHUNKS,
     DiagProbeReply, DiagProbeRouter, LinkDiagExecConfig, build_diag_probe_response,
     classify_link_path_mode, run_live_session_diagnostics, run_standalone_link_diagnostics,
-};
-pub use discovery::{
-    LanDiscoveryConfig, MdnsLanDiscovery, NNDESK_MDNS_SERVICE_NAME,
-    build_peer_address_from_endpoint, build_share_ticket, decode_mdns_user_data,
-    encode_mdns_user_data, parse_share_ticket, peer_address_to_endpoint_addr,
-    resolve_effective_dial_target,
 };
 pub use endpoint::{
     CustomRelayHint, EndpointConfig, IrohTransportEndpoint, PeerConnectOptions, QadState,
@@ -114,9 +95,8 @@ pub use net_env::{
     sanitize_direct_socket_addrs, shares_ipv4_lan_subnet,
 };
 pub use nndesk_application::ports::transport::{
-    BulkStream, DEFAULT_VIDEO_BACKPRESSURE_LAG_THRESHOLD, DiscoveredLanPeer, IncomingVideoFrame,
-    LanDiscovery, PeerAddress, PeerConnectionStats, PeerTransport, RelayPolicy, TransportEndpoint,
-    VideoSendBackpressureToken,
+    BulkStream, DEFAULT_VIDEO_BACKPRESSURE_LAG_THRESHOLD, IncomingVideoFrame, PeerAddress,
+    PeerConnectionStats, PeerTransport, RelayPolicy, TransportEndpoint, VideoSendBackpressureToken,
 };
 pub use proxy::{normalize_http_proxy_url, parse_windows_proxy_server, resolve_system_http_proxy};
 pub use stats::{
@@ -134,6 +114,10 @@ pub use stun::{
     probe_domestic_stun_mapping, probe_stun_holding_socket_with_custom, probe_stun_on_socket,
     probe_stun_on_socket_with_extra, probe_stun_on_socket_with_tcp_targets, probe_stun_topology,
     probe_stun_topology_with_servers, select_cone_external_addr,
+};
+pub use ticket_addr::{
+    build_peer_address_from_endpoint, build_share_ticket, parse_share_ticket,
+    peer_address_to_endpoint_addr, resolve_effective_dial_target,
 };
 pub use udp_socket::{
     bind_resilient_udp_socket, disable_udp_connreset, is_transient_udp_recv_error,
@@ -165,16 +149,6 @@ pub use video_sender::{
 pub use video_sender_recovery::{
     SenderDeferredOutcome, SenderFrameSelection, SenderRecoveryCoordinator,
 };
-#[cfg(feature = "webrtc-host")]
-pub use webrtc_host_bridge::{
-    VideoChunkFeedOutcome, WEBRTC_HARD_NEGOTIATION_TIMEOUT, WEBRTC_INITIAL_VIDEO_HOLD,
-    WEBRTC_MEDIA_BACKPRESSURE_BYTES, WEBRTC_RELIABLE_HIGH_WATER_BYTES,
-    WEBRTC_RELIABLE_LOW_WATER_BYTES, WEBRTC_RELIABLE_QUEUE_MAX_BYTES,
-    WEBRTC_SCTP_MAX_BUFFERED_BYTES, WEBRTC_SOFT_FALLBACK_TIMEOUT, WebRtcHostBridge,
-    WebRtcHostBridgeConfig, WebRtcInboundEvent, WebRtcVideoRxGate, add_standard_offer_channels,
-    media_pr_sctp_channel_config, ordered_reliable_channel_config,
-};
-
 /// 返回传输层冻结的协议 ALPN 标识，供组合根与测试确认线缆契约版本。
 pub fn protocol_alpn() -> &'static [u8] {
     nndesk_protocol::PROTOCOL_ALPN

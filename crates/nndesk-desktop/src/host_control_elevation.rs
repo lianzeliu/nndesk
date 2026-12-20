@@ -150,7 +150,7 @@ impl Drop for ElevationInProgressGuard {
 /// 采集当前内嵌被控端用于 `AdoptAndSync` / `UpdateConfig` 移交给 `NNDeskHostService` 的完整配置补丁。
 ///
 /// 设计原因：与 `runtime_bootstrap::connect_service_host_and_select_seed` 保持 100% 字段对齐，
-/// 必须同步携带 `unattended_secret_b64`、`account_session_json`、`allow_same_account` 与 `enable_lan_discovery`，
+/// 必须同步携带 `unattended_secret_b64`、`account_session_json`、`allow_same_account`，
 /// 确保主控端在 `HostServiceTakeover` 后立即自动重连时，系统服务不会因缺失无人值守密钥或同账号会话而返回 `AuthFailed`。
 async fn build_pre_takeover_service_config_patch(ctx: &ControlRxContext) -> HostServiceConfigPatch {
     if let Some(builder) = &ctx.service_adopt_patch_builder {

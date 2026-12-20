@@ -8,7 +8,7 @@ use chrono::Utc;
 use nndesk_domain::{CursorMode, DeviceOs, SessionGeneration, StreamProfile, VirtualDisplayMode};
 use nndesk_protocol::{
     ControlMessage, DatagramPacket, HostPlatformCapabilities, IdrReason, MobileViewportFitParams,
-    PeerCapabilitiesExtInfo, ReliableInputEvent, WebRtcSignalKind,
+    PeerCapabilitiesExtInfo, ReliableInputEvent,
 };
 
 use crate::{
@@ -369,26 +369,5 @@ impl ViewerSessionOrchestrator {
     ) -> Result<(), AppError> {
         let transport = self.require_control_transport()?;
         transport.send_control(&params.to_message()).await
-    }
-
-    /// 发送 WebRTC P2P 升级或回退信令（已鉴权会话的传输层升级，观看模式同样允许）。
-    pub async fn send_webrtc_signal(
-        &self,
-        kind: WebRtcSignalKind,
-        payload: String,
-        mid: Option<String>,
-        mline_index: Option<u16>,
-    ) -> Result<(), AppError> {
-        let transport = self
-            .active_transport()
-            .ok_or_else(|| AppError::InvalidState("会话尚未连接".to_owned()))?;
-        transport
-            .send_control(&ControlMessage::WebRtcSignal {
-                kind,
-                payload,
-                mid,
-                mline_index,
-            })
-            .await
     }
 }

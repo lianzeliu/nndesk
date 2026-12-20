@@ -212,11 +212,6 @@ pub(crate) fn reply_diag_probe_request(
         args.echo_bytes,
         host_env,
     );
-    if let Some(slot) = webrtc_slot
-        && slot.try_send_control_p2p(&resp)
-    {
-        return;
-    }
     if !peer.try_enqueue_control(resp.clone()) {
         let peer_async = Arc::clone(peer);
         let slot_async = webrtc_slot.cloned();

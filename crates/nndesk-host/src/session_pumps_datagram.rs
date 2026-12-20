@@ -29,7 +29,7 @@ use crate::{host_ext_handlers::WebRtcSessionSlot, shared_peer::now_unix_us};
 pub(crate) struct DatagramRxArgs {
     pub peer: Arc<IrohPeerTransport>,
     pub webrtc_slot: WebRtcSessionSlot,
-    pub webrtc_dgram_rx: mpsc::Receiver<DatagramPacket>,
+    pub inject_dgram_rx: mpsc::Receiver<DatagramPacket>,
     pub injector: Arc<Mutex<Box<dyn InputInjector>>>,
     pub media_runner: Arc<Mutex<Option<HostMediaRunner>>>,
     pub mic_passthrough_enabled: Arc<AtomicBool>,
@@ -52,7 +52,7 @@ pub(crate) fn spawn_datagram_rx_task(mut args: DatagramRxArgs) -> JoinHandle<()>
         loop {
             let pkt = tokio::select! {
                 _ = args.cancel.cancelled() => break,
-                maybe_p2p = args.webrtc_dgram_rx.recv() => match maybe_p2p {
+                maybe_p2p = args.inject_dgram_rx.recv() => match maybe_p2p {
                     Some(pkt) => pkt,
                     None => match args.peer.recv_datagram().await {
                         Ok(Some(pkt)) => pkt,
