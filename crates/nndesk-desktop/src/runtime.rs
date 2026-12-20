@@ -224,6 +224,7 @@ impl DesktopRuntime {
         isolated_env: bool,
         override_service_host: Option<Arc<ServiceHostClient>>,
     ) -> Result<Arc<Self>, AppError> {
+        let startup_started_at = Instant::now();
         crate::host_service::ensure_physical_input_executor_installed()?;
         let executor = Arc::new(TokioTaskExecutor::new(runtime_handle.clone()));
         let device_repo = Arc::new(SqliteDeviceRepository::open(layout.devices_db_path())?);
@@ -269,6 +270,27 @@ impl DesktopRuntime {
         }
         let ui_prefs = prefs.ui_preferences();
         let (window_cmd_tx, window_cmd_rx) = unbounded();
+
+        // 启动并行化：硬编解码隔离探针（跨进程子进程 + 显示器枚举）是冷启动最慢的
+        // 单项之一，且只依赖 ui_prefs 与数据目录，与后续 Vault 密钥读取、系统服务
+        // 管道连接、Iroh endpoint bind 互不依赖。提前 spawn 到阻塞线程池，后面
+        // 装配 host_config 前才 await，把探针耗时藏进其余串行装配里。
+        let codec_probe_task = {
+            let probe_root = layout.root().to_path_buf();
+            let hw_user_pref = ui_prefs.hardware_codec_enabled;
+            tokio::task::spawn_blocking(move || {
+                let outcome = hw_codec::run_runtime_codec_probe(
+                    &probe_root,
+                    isolated_env,
+                    hw_user_pref,
+                    false,
+                );
+                let raw_displays = CaptureFactory::enumerate_displays().unwrap_or_default();
+                let (displays, fallback) =
+                    Self::probe_acceptance_host_capture_fallback(raw_displays);
+                (outcome, displays, fallback)
+            })
+        };
 
         let loaded_secrets = bootstrap::load_vault_service_secrets(vault.as_ref()).await;
         let startup_relay_hint = if isolated_env {
@@ -318,52 +340,6 @@ impl DesktopRuntime {
         }
         let terminal_port = create_persistent_terminal_port();
 
-        let probe_root = layout.root().to_path_buf();
-        let hw_user_pref = ui_prefs.hardware_codec_enabled;
-        let (codec_outcome, displays, use_acceptance_capturer) =
-            tokio::task::spawn_blocking(move || {
-                let outcome = hw_codec::run_runtime_codec_probe(
-                    &probe_root,
-                    isolated_env,
-                    hw_user_pref,
-                    false,
-                );
-                let raw_displays = CaptureFactory::enumerate_displays().unwrap_or_default();
-                let (displays, fallback) =
-                    Self::probe_acceptance_host_capture_fallback(raw_displays);
-                (outcome, displays, fallback)
-            })
-            .await
-            .map_err(|err| AppError::Internal(format!("后台探测本机媒体能力失败：{err}")))?;
-        let codec_report = codec_outcome.report;
-        let initial_hw_codec_status = hw_codec::map_guard_state_to_ui_snapshot(
-            &codec_outcome.guard_state,
-            codec_outcome.freshly_tripped_fault,
-        );
-        let display_descriptors = display_infos_to_descriptors(&displays);
-        // 4:4:4/HDR 需双端能力交集，日志如实记录本机双侧真值，便于定位打不开是哪一侧不支持。
-        let preprobed = codec_report.preprobed_format_support.unwrap_or_default();
-        info!(
-            hw_encoder = codec_report.has_hardware_encoder(),
-            hw_decoder = codec_report.has_hardware_decoder(),
-            host_yuv444 = preprobed.host_yuv444,
-            viewer_yuv444 = preprobed.viewer_yuv444,
-            host_hdr10 = preprobed.host_hdr10,
-            viewer_hdr10 = preprobed.viewer_hdr10,
-            encoders = ?codec_report
-                .encoders
-                .iter()
-                .map(|e| format!("{:?}/{:?}", e.codec, e.backend))
-                .collect::<Vec<_>>(),
-            decoders = ?codec_report
-                .decoders
-                .iter()
-                .map(|d| format!("{:?}/{:?}", d.codec, d.backend))
-                .collect::<Vec<_>>(),
-            displays = displays.len(),
-            "本机编解码器与显示器能力探测完成"
-        );
-
         let mut ep_config = build_startup_endpoint_config(
             loopback_only,
             *endpoint_seed,
@@ -398,6 +374,40 @@ impl DesktopRuntime {
             pf_owners,
             port_forward_runtime,
         } = init_transfer_and_port_forward(&prefs, &window_cmd_tx);
+
+        // 探针已在启动早期并行 spawn（见 codec_probe_task），此处才收结果：
+        // Vault/服务连接/endpoint bind/设备列表的耗时已与探针重叠。
+        let (codec_outcome, displays, use_acceptance_capturer) = codec_probe_task
+            .await
+            .map_err(|err| AppError::Internal(format!("后台探测本机媒体能力失败：{err}")))?;
+        let codec_report = codec_outcome.report;
+        let initial_hw_codec_status = hw_codec::map_guard_state_to_ui_snapshot(
+            &codec_outcome.guard_state,
+            codec_outcome.freshly_tripped_fault,
+        );
+        let display_descriptors = display_infos_to_descriptors(&displays);
+        // 4:4:4/HDR 需双端能力交集，日志如实记录本机双侧真值，便于定位打不开是哪一侧不支持。
+        let preprobed = codec_report.preprobed_format_support.unwrap_or_default();
+        info!(
+            hw_encoder = codec_report.has_hardware_encoder(),
+            hw_decoder = codec_report.has_hardware_decoder(),
+            host_yuv444 = preprobed.host_yuv444,
+            viewer_yuv444 = preprobed.viewer_yuv444,
+            host_hdr10 = preprobed.host_hdr10,
+            viewer_hdr10 = preprobed.viewer_hdr10,
+            encoders = ?codec_report
+                .encoders
+                .iter()
+                .map(|e| format!("{:?}/{:?}", e.codec, e.backend))
+                .collect::<Vec<_>>(),
+            decoders = ?codec_report
+                .decoders
+                .iter()
+                .map(|d| format!("{:?}/{:?}", d.codec, d.backend))
+                .collect::<Vec<_>>(),
+            displays = displays.len(),
+            "本机编解码器与显示器能力探测完成"
+        );
 
         let host_config = HostSessionConfig {
             host_name: settings.device_name.clone(),
@@ -590,6 +600,10 @@ impl DesktopRuntime {
             window_cmd_tx,
             window_cmd_rx: Mutex::new(Some(window_cmd_rx)),
         });
+        info!(
+            elapsed_ms = startup_started_at.elapsed().as_millis() as u64,
+            "桌面组合根装配完成（窗口打开前串行段，探针已并行）"
+        );
         rt.set_cached_devices(raw_initial_devices);
         if !isolated_env {
             rt.spawn_other_devices_status_refresh();
