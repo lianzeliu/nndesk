@@ -641,9 +641,8 @@ fn render_focus_connect_section(
                     ),
                 ),
         )
-        .when(!recent_targets.is_empty(), |card| {
-            card.child(render_recent_chips_bar(view, recent_targets, theme, cx))
-        })
+        // 最近连接固定预留位置：无记录时也占同样高度，出现时不撑动下方布局。
+        .child(render_recent_chips_bar(view, recent_targets, theme, cx))
         .when_some(error_text, |card, err| {
             card.child(
                 div()
@@ -727,13 +726,22 @@ pub fn resolve_recent_target_info(target: &str, devices: &[Device]) -> RecentTar
 }
 
 /// 渲染输入栏下方的紧凑「最近连接」胶囊行，支持点击回填、单条移除与一键清空。
+/// 固定高度预留（表头 20 + 间距 6 + 胶囊行 26）：无记录时留空占位，
+/// 胶囊单行不折行溢出隐藏，记录出现/消失都不改变卡片高度。
 fn render_recent_chips_bar(
     view: &MainConsoleView,
     recent_targets: Vec<String>,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let mut tags_row = div().flex().flex_wrap().items_center().gap(px(6.0));
+    let has_recent = !recent_targets.is_empty();
+    let mut tags_row = div()
+        .h(px(26.0))
+        .flex()
+        .flex_nowrap()
+        .overflow_hidden()
+        .items_center()
+        .gap(px(6.0));
     for target in recent_targets {
         let info = resolve_recent_target_info(&target, &view.devices);
         let chip_label = info.chip_label;
@@ -803,11 +811,13 @@ fn render_recent_chips_bar(
     }
 
     div()
+        .h(px(52.0))
         .flex()
         .flex_col()
         .gap(px(6.0))
         .child(
             div()
+                .h(px(20.0))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -817,17 +827,19 @@ fn render_recent_chips_bar(
                         .text_color(theme.subtle)
                         .child("最近连接"),
                 )
-                .child(
-                    Button::new("assist-clear-recent")
-                        .ghost()
-                        .xsmall()
-                        .label("清空")
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.recent_assist_targets.clear();
-                            view.persist_recent_assist_targets();
-                            cx.notify();
-                        })),
-                ),
+                .when(has_recent, |header| {
+                    header.child(
+                        Button::new("assist-clear-recent")
+                            .ghost()
+                            .xsmall()
+                            .label("清空")
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.recent_assist_targets.clear();
+                                view.persist_recent_assist_targets();
+                                cx.notify();
+                            })),
+                    )
+                }),
         )
         .child(tags_row)
         .into_any_element()

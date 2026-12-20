@@ -347,6 +347,8 @@ fn render_alert_banner(spec: AlertBannerSpec, theme: ThemeTokens) -> AnyElement 
 }
 
 /// 渲染带左侧标题与右侧状态副文案的凭证区块骨架，统一票据、临时 PIN 与无人值守槽位的纵向间距。
+/// 表头固定两行高：右侧副文案折行（如验证码轮换说明）时不把本列凭证框顶低，
+/// 保证票据框与验证码框上下边始终对齐。
 fn render_field_section(
     label: &'static str,
     right_header: AnyElement,
@@ -354,6 +356,7 @@ fn render_field_section(
     theme: ThemeTokens,
 ) -> Div {
     let header = div()
+        .h(px(36.0))
         .flex()
         .flex_wrap()
         .items_center()
@@ -465,7 +468,7 @@ fn render_ticket_block(
     )
     .into_any_element();
     let body = render_credential_box(
-        40.0,
+        44.0,
         ticket_display,
         13.5,
         FontWeight::SEMIBOLD,

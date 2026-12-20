@@ -416,8 +416,12 @@ fn normalize_banner_client_geometry(
 
 /// 计算固定悬浮窗的窗口区域矩形（窗口坐标物理像素，含非客户区内缩）：
 /// 收起态为圆点椭圆包围盒，展开态为胶囊圆角矩形包围盒。区域比视觉
-/// 形状外扩 1 物理像素保住 GPUI 自绘抗锯齿边缘（区域硬裁剪恰贴合
-/// 视觉边缘会锯齿），热区仅多 1px 不可见环。纯函数供回归测试锁定。
+/// 形状外扩保住 GPUI 自绘抗锯齿边缘（区域硬裁剪恰贴合视觉边缘会
+/// 锯齿），热区仅多 1px 不可见环。左/上外扩 1 物理像素，右/下外扩
+/// 2 物理像素：GDI 椭圆/圆角矩形区域的右、下边缘不包含在区域内，
+/// 四边同外扩 1px 时右/下余量被吃光，区域阶梯硬裁圆点右半圈与
+/// 胶囊右/下边缘的抗锯齿像素（表现为右半圈锯齿、左半圈正常）。
+/// 纯函数供回归测试锁定。
 #[cfg(any(windows, test))]
 pub(crate) fn banner_region_rect(
     expanded: bool,
@@ -441,8 +445,9 @@ pub(crate) fn banner_region_rect(
     (
         inset.0 + (x * scale).round() as i32 - 1,
         inset.1 + (y * scale).round() as i32 - 1,
-        inset.0 + ((x + w) * scale).round() as i32 + 1,
-        inset.1 + ((y + h) * scale).round() as i32 + 1,
+        // 右/下多外扩 1px 补偿 GDI 区域右、下边缘不包含（见上）。
+        inset.0 + ((x + w) * scale).round() as i32 + 2,
+        inset.1 + ((y + h) * scale).round() as i32 + 2,
     )
 }
 
