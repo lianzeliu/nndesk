@@ -2,7 +2,7 @@
 //! - 采样率固定 `48_000 Hz`，标准帧长 `10 ms`（每声道 `480` 样本）；
 //! - 系统立体声采用 `Application::Audio`（音乐/系统音质优先），麦克风语音采用 `Application::Voip`
 //!   （SILK/Hybrid 带内 LBRR FEC 实际生效）；关闭 DTX 防止系统音乐/环境音/语音尾音被门控切碎产生颤音；
-//! - 系统立体声默认 `112 kbps`（`96~128 kbps`）、麦克风单声道默认 `56 kbps`（`48~64 kbps`）；
+//! - 系统立体声固定 `256 kbps`（音质优先）、麦克风单声道默认 `56 kbps`（`48~64 kbps`）；
 //! - 解码端诚实区分真带内 LBRR FEC（先校验 TOC 与 LBRR 标志）与原生 PLC，绝不把 CELT-only 的
 //!   `decode_fec` 回退静默误计为 FEC 恢复。
 //!
@@ -22,12 +22,12 @@ use crate::audio::{decode_pcm16_le_to_f32, samples_per_frame};
 pub const OPUS_AUDIO_FRAME_MS: u8 = 10;
 /// 48kHz 下单个 10ms Opus 帧的每声道采样点数。
 pub const OPUS_FRAME_SAMPLES_PER_CHANNEL: usize = 480;
-/// 系统立体声音频推荐比特率下限（96 kbps）。
-pub const OPUS_STEREO_MIN_BITRATE_BPS: u32 = 96_000;
-/// 系统立体声音频默认比特率（112 kbps，兼顾音乐细节与超低包体积 ~140B/包）。
-pub const OPUS_STEREO_DEFAULT_BITRATE_BPS: u32 = 112_000;
-/// 系统立体声音频推荐比特率上限（128 kbps）。
-pub const OPUS_STEREO_MAX_BITRATE_BPS: u32 = 128_000;
+/// 系统立体声音频比特率下限（256 kbps，固定音质优先，不随自适应降码率）。
+pub const OPUS_STEREO_MIN_BITRATE_BPS: u32 = 256_000;
+/// 系统立体声音频默认比特率（256 kbps，10ms 帧约 320B/包，远小于 QUIC Datagram MTU）。
+pub const OPUS_STEREO_DEFAULT_BITRATE_BPS: u32 = 256_000;
+/// 系统立体声音频比特率上限（256 kbps）。
+pub const OPUS_STEREO_MAX_BITRATE_BPS: u32 = 256_000;
 /// 麦克风单声道语音推荐比特率下限（48 kbps）。
 pub const OPUS_MONO_MIN_BITRATE_BPS: u32 = 48_000;
 /// 麦克风单声道语音默认比特率（56 kbps，平均仅 ~70B/包）。
@@ -50,7 +50,7 @@ pub struct OpusAudioEncoder {
 }
 
 impl OpusAudioEncoder {
-    /// 创建被控端系统音频立体声编码器（`Application::Audio`, 48kHz, 2ch, 112kbps, In-band FEC, DTX 关闭）。
+    /// 创建被控端系统音频立体声编码器（`Application::Audio`, 48kHz, 2ch, 256kbps, In-band FEC, DTX 关闭）。
     ///
     /// 设计取舍：系统音频包含音乐/视频/提示音与语音尾音，使用 `Application::Audio` 保留完整音质，
     /// 并禁用 DTX 避免静音检测把弱音/尾音切碎成断续帧造成远端颤音。
@@ -154,7 +154,7 @@ impl OpusAudioEncoder {
         self.inner.dtx()
     }
 
-    /// 动态热调整目标编码码率（立体声自动钳位 `96~128 kbps`，单声道钳位 `48~64 kbps`）。
+    /// 动态热调整目标编码码率（立体声固定钳位 `256 kbps`，单声道钳位 `48~64 kbps`）。
     pub fn set_bitrate_bps(&mut self, bitrate_bps: u32) {
         let clamped = clamp_bitrate_for_channels(self.channels, bitrate_bps);
         if let Some(nz) = NonZeroU32::new(clamped) {

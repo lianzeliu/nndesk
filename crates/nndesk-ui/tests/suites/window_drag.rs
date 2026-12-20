@@ -385,10 +385,12 @@ fn banner_toggle_anchors_dot_center() {
         BANNER_COLLAPSED_SIZE, BANNER_EXPANDED_DOT_SIZE, BANNER_EXPANDED_HEIGHT,
         BANNER_EXPANDED_PADDING_X, banner_collapsed_origin, banner_toggle_origin,
     };
+    // 两态圆点同尺寸：展开/缩回圆点大小不变。
+    assert_eq!(BANNER_EXPANDED_DOT_SIZE, BANNER_COLLAPSED_SIZE);
     let collapsed = at(100.0, 50.0);
     let expanded = banner_toggle_origin(collapsed, true);
-    // 展开原点反向偏移圆点中心差（右 11px、下 14px）。
-    assert_eq!(expanded, (89.0, 36.0));
+    // 展开原点反向偏移圆点中心差（右 12px、下 14px）。
+    assert_eq!(expanded, (88.0, 36.0));
     // 两态圆点中心重合：收起 (108,58)，展开左端圆点中心同为 (108,58)。
     let collapsed_center = (
         collapsed.x.as_f32() + BANNER_COLLAPSED_SIZE / 2.0,

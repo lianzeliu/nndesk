@@ -50,9 +50,10 @@ pub use devices::{
     resolve_paired_virtual_mic_devices, try_open_with_default_fallback,
 };
 pub use jitter_buffer::{
-    AdaptiveJitterBuffer, DECLICK_CROSSFADE_MS, DEFAULT_INITIAL_TARGET_MS, DEFAULT_MAX_BUFFER_MS,
-    DEFAULT_MAX_TARGET_MS, DEFAULT_MIN_TARGET_MS, DEFAULT_PREBUFFER_MS, DEFAULT_TRIM_TARGET_MS,
-    JitterBufferStats, JitterPacketDecoder, MAX_CONSECUTIVE_PLC,
+    AdaptiveJitterBuffer, DECLICK_CROSSFADE_MS, DEEP_BUFFER_MAX_MS, DEEP_BUFFER_TARGET_MS,
+    DEFAULT_INITIAL_TARGET_MS, DEFAULT_MAX_BUFFER_MS, DEFAULT_MAX_TARGET_MS, DEFAULT_MIN_TARGET_MS,
+    DEFAULT_PREBUFFER_MS, DEFAULT_TRIM_TARGET_MS, JitterBufferStats, JitterPacketDecoder,
+    MAX_CONSECUTIVE_PLC,
 };
 #[cfg(feature = "desktop")]
 pub use mic::CpalMicrophoneCapturer;

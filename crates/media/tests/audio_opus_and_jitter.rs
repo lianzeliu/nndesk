@@ -23,7 +23,7 @@ fn compute_rms(samples: &[f32]) -> f32 {
     (sum_sq / (samples.len() as f64)).sqrt() as f32
 }
 
-/// 验证真 Opus 立体声（112kbps, `Application::Audio`）与单声道麦克风（56kbps, `Application::Voip`）
+/// 验证真 Opus 立体声（256kbps, `Application::Audio`）与单声道麦克风（56kbps, `Application::Voip`）
 /// 在 10ms 帧长下关闭 DTX（防止系统音频/语音尾音被门控切碎）、In-band FEC 配置与正弦波高保真往返解码。
 #[test]
 fn true_opus_lowdelay_roundtrip_and_bitrate_budget() {
@@ -73,8 +73,8 @@ fn true_opus_lowdelay_roundtrip_and_bitrate_budget() {
             .encode_10ms_frame(&pcm_stereo, &mut packet)
             .expect("立体声 10ms Opus 编码成功");
         assert!(
-            !packet.is_empty() && packet.len() < 320,
-            "10ms @ 112kbps 立体声真 Opus 包长应远小于旧裸 PCM（实际 {} 字节）",
+            !packet.is_empty() && packet.len() <= 340,
+            "10ms @ 256kbps 立体声真 Opus 包长应约 320B 且远小于旧裸 PCM（实际 {} 字节）",
             packet.len()
         );
         total_stereo_bytes += packet.len();
@@ -107,8 +107,8 @@ fn true_opus_lowdelay_roundtrip_and_bitrate_budget() {
         "Opus 往返解码正弦波 RMS 能量应忠实还原（理论 0.6/sqrt(2)≈0.424，实际 {last_decoded_rms}）"
     );
     assert!(
-        total_stereo_bytes < 4_500,
-        "200ms 立体声真 Opus 总字节数（{total_stereo_bytes} B）相比裸 PCM（38,400 B）必须降低 85% 以上"
+        total_stereo_bytes < 6_800,
+        "200ms 立体声真 Opus 总字节数（{total_stereo_bytes} B）相比裸 PCM（38,400 B）256kbps 下仍应降低 82% 以上"
     );
 }
 

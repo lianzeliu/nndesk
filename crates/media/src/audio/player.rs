@@ -47,10 +47,18 @@ use crate::audio::{
 
 /// 48kHz 到非标准声卡采样率重采样每次拉取的步进帧数（5ms = 240 frames/ch @ 48kHz）。
 const RESAMPLE_PULL_FRAMES_48K: usize = 240;
-/// 解码线程待解码网络音频包队列上限（64 帧 × 10ms = 640ms，满时丢弃最旧陈旧帧保留最新音频）。
-const MAX_QUEUED_PLAYER_PACKETS: usize = 64;
-/// 播放环形缓冲最小容量（16384 个 f32 样本：48kHz 双声道约 170ms，足以吸收突发与回调抖动）。
-const PLAYBACK_RING_MIN_SAMPLES: usize = 16_384;
+/// 解码线程待解码网络音频包队列上限（160 帧 × 10ms = 1.6s，覆盖深缓冲起播与突发到达）。
+const MAX_QUEUED_PLAYER_PACKETS: usize = 160;
+/// 播放环形缓冲最小容量（262144 个 f32 样本：48kHz 双声道约 2.7s，RustDesk 式大环形缓冲，
+/// 突发积压先入环等待水位回落，而不是被迫裁剪或欠载）。
+const PLAYBACK_RING_MIN_SAMPLES: usize = 262_144;
+/// 水位直方图评估周期（12 秒，与 RustDesk 的周期水位统计一致）。
+const WATERLINE_HISTOGRAM_PERIOD_US: u64 = 12_000_000;
+/// 水位直方图桶宽（100ms @48kHz）与桶数（覆盖 0~3.2s 占用）。
+const WATERLINE_BUCKET_FRAMES: f64 = 4_800.0;
+const WATERLINE_BUCKETS: usize = 32;
+/// 典型水位超过目标该余量（600ms）时启用追赶排空，避免长期高延迟积压。
+const WATERLINE_EXCESS_FRAMES: f64 = 28_800.0;
 /// 设备切换前等待旧流完成 5ms 增益归零的上限；这是有意的硬件淡出窗口，不是错误重试退避。
 const DEVICE_SWITCH_FADE_WAIT: Duration = Duration::from_millis(10);
 
@@ -387,6 +395,11 @@ pub struct PlaybackDriftController {
     integral_ppm: f64,
     last_update_us: Option<u64>,
     last_ppm: f64,
+    /// 12 秒窗口内总占用水位直方图（100ms/桶），用于判断典型水位而非瞬时尖峰。
+    waterline_buckets: [u64; WATERLINE_BUCKETS],
+    waterline_window_start_us: Option<u64>,
+    typical_occupancy_frames: f64,
+    histogram_drain_ppm: f64,
 }
 
 impl PlaybackDriftController {
@@ -398,6 +411,10 @@ impl PlaybackDriftController {
             integral_ppm: 0.0,
             last_update_us: None,
             last_ppm: 0.0,
+            waterline_buckets: [0; WATERLINE_BUCKETS],
+            waterline_window_start_us: None,
+            typical_occupancy_frames: 0.0,
+            histogram_drain_ppm: 0.0,
         }
     }
 
@@ -416,6 +433,45 @@ impl PlaybackDriftController {
         self.last_ppm
     }
 
+    /// 返回最近一个 12 秒窗口的典型（中位）总占用帧数，未满一个窗口时为 0。
+    pub fn typical_occupancy_frames(&self) -> f64 {
+        self.typical_occupancy_frames
+    }
+
+    /// 记录水位直方图；每 12 秒评估典型水位：长期积压超过目标+600ms 时给出追赶排空 ppm，
+    /// 典型水位正常则清零。瞬时突发不触发，避免误裁正常深缓冲。
+    fn note_waterline(&mut self, now_us: u64, occupancy_frames: f64) {
+        let start = *self.waterline_window_start_us.get_or_insert(now_us);
+        if now_us.saturating_sub(start) >= WATERLINE_HISTOGRAM_PERIOD_US {
+            let total: u64 = self.waterline_buckets.iter().sum();
+            if total > 0 {
+                let mut cumulative = 0u64;
+                for (idx, count) in self.waterline_buckets.iter().enumerate() {
+                    cumulative += count;
+                    if cumulative * 2 >= total {
+                        self.typical_occupancy_frames =
+                            (idx as f64 + 0.5) * WATERLINE_BUCKET_FRAMES;
+                        break;
+                    }
+                }
+                self.histogram_drain_ppm = if self.typical_occupancy_frames
+                    > self.target_frames + WATERLINE_EXCESS_FRAMES
+                {
+                    MAX_CATCHUP_DRIFT_PPM
+                } else {
+                    0.0
+                };
+            }
+            self.waterline_buckets = [0; WATERLINE_BUCKETS];
+            self.waterline_window_start_us = Some(now_us);
+        }
+        if occupancy_frames.is_finite() && occupancy_frames >= 0.0 {
+            let idx =
+                ((occupancy_frames / WATERLINE_BUCKET_FRAMES) as usize).min(WATERLINE_BUCKETS - 1);
+            self.waterline_buckets[idx] += 1;
+        }
+    }
+
     /// 输入当前环形缓冲占用帧数与单调时间戳，返回新的 ppm 补偿值（正值加速消耗积压）。
     pub fn update(&mut self, now_us: u64, occupancy_frames: f64) -> f64 {
         let dt_sec = match self.last_update_us {
@@ -423,6 +479,7 @@ impl PlaybackDriftController {
             None => 0.002,
         };
         self.last_update_us = Some(now_us);
+        self.note_waterline(now_us, occupancy_frames);
         let error_frames = occupancy_frames - self.target_frames;
         let alpha = (dt_sec / 0.05).clamp(0.01, 0.5);
         self.filtered_error_frames += (error_frames - self.filtered_error_frames) * alpha;
@@ -432,7 +489,7 @@ impl PlaybackDriftController {
                 .clamp(-MAX_STEADY_DRIFT_PPM, MAX_STEADY_DRIFT_PPM);
         }
         let proportional_ppm = filtered;
-        let raw_ppm = self.integral_ppm + proportional_ppm;
+        let raw_ppm = self.integral_ppm + proportional_ppm + self.histogram_drain_ppm;
         let limit = if filtered.abs() > 120.0 {
             MAX_CATCHUP_DRIFT_PPM
         } else {
@@ -464,12 +521,25 @@ pub struct PlaybackPipeline {
 impl PlaybackPipeline {
     /// 构建适配目标输出声卡采样率与声道数的解码抗抖动流水线（所有缓冲预分配）。
     pub fn new(dst_rate: u32, dst_channels: usize) -> Result<Self, AppError> {
+        Self::build(dst_rate, dst_channels, false)
+    }
+
+    /// 构建 RustDesk 式深缓冲流水线：400ms 目标水位 + 大环形缓冲，以延迟换稳定。
+    pub fn new_deep_buffer(dst_rate: u32, dst_channels: usize) -> Result<Self, AppError> {
+        Self::build(dst_rate, dst_channels, true)
+    }
+
+    fn build(dst_rate: u32, dst_channels: usize, deep_buffer: bool) -> Result<Self, AppError> {
         let safe_rate = dst_rate.max(8_000);
         let safe_ch = dst_channels.max(1);
         let src_rate = STREAM_AUDIO_SAMPLE_RATE;
         let src_ch = usize::from(STREAM_AUDIO_CHANNELS);
         Ok(Self {
-            jitter: AdaptiveJitterBuffer::new(src_rate, src_ch),
+            jitter: if deep_buffer {
+                AdaptiveJitterBuffer::new_deep_buffer(src_rate, src_ch)
+            } else {
+                AdaptiveJitterBuffer::new(src_rate, src_ch)
+            },
             decoder: PlayerPacketDecoder::new_stereo()?,
             resampler: StatefulResampler::new(src_rate, src_ch, safe_rate, safe_ch),
             dst_rate: safe_rate,
@@ -1197,7 +1267,7 @@ fn build_playback_session(
         volume,
         reference_tap,
     ));
-    let pipeline = PlaybackPipeline::new(dst_rate, dst_channels)?;
+    let pipeline = PlaybackPipeline::new_deep_buffer(dst_rate, dst_channels)?;
     let output_errors = CpalOutputErrorSink::new(invalidated);
     let runtime = Arc::new(PlayerRuntime::new(
         Arc::clone(&playback),

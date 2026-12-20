@@ -982,3 +982,46 @@ fn mac_coreaudio_asbd_buffer_validation_and_monotonic_sample_clock() {
     assert_eq!(after_resync, 1_020_001);
     assert!(clock.next_timestamp(480) > after_resync);
 }
+
+/// 验证 RustDesk 式深缓冲：400ms 目标水位不收缩到低水位，200ms 到达空窗不触发 PLC，
+/// 且 12 秒水位直方图能识别长期高水位并给出追赶排空。
+#[test]
+fn deep_buffer_absorbs_200ms_gap_without_plc_and_histogram_detects_high_waterline() {
+    let mut jb = AdaptiveJitterBuffer::new_deep_buffer(48_000, 1);
+    assert_eq!(jb.target_delay_frames(), 19_200, "深缓冲目标应为 400ms");
+    let mut decoder = ConstantDecoder::new(1, 0.25);
+    let payload = 0.25f32.to_le_bytes();
+    let mut out = vec![0.0f32; 480];
+    // 交错推/拉模拟真实时间：0~1s 正常，1.0~1.2s 到达空窗，随后恢复（整体迟到 200ms）。
+    for step in 0..160u64 {
+        let now_us = step * 10_000;
+        if step < 100 {
+            jb.push_packet_at(step as u32, 10, &payload, now_us, &mut decoder)
+                .expect("推入深缓冲");
+        } else if step >= 120 {
+            let seq = 100 + (step - 120) as u32;
+            jb.push_packet_at(seq, 10, &payload, now_us, &mut decoder)
+                .expect("恢复包推入深缓冲");
+        }
+        if step >= 40 {
+            let written = jb
+                .pop_available_at(&mut out, now_us, &mut decoder)
+                .expect("深缓冲弹出");
+            assert_eq!(written, 480, "深缓冲存量应覆盖 200ms 空窗 step={step}");
+        }
+    }
+    assert_eq!(jb.stats().plc_concealed_frames, 0, "200ms 空窗不应触发 PLC");
+    assert!(
+        jb.target_delay_frames() >= 19_200,
+        "深缓冲目标不得收缩到低水位"
+    );
+
+    // 水位直方图：典型占用长期高于目标+600ms 时，12 秒后应启用追赶排空。
+    let mut drift = PlaybackDriftController::new(20_640.0);
+    let mut ppm = 0.0;
+    for step in 0..6_100u64 {
+        ppm = drift.update(step * 2_000, 60_000.0);
+    }
+    assert!(drift.typical_occupancy_frames() > 49_440.0);
+    assert!(ppm > 0.0, "长期高水位应加速排空 ppm={ppm}");
+}

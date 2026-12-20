@@ -34,12 +34,13 @@ pub const BANNER_EXPANDED_WIDTH: f32 = 388.0;
 pub const BANNER_EXPANDED_HEIGHT: f32 = 44.0;
 /// 收起态圆点区分点击展开与拖动移动的位移阈值（逻辑像素）。
 pub const BANNER_DRAG_THRESHOLD_PX: f32 = 4.0;
-/// 展开态胶囊左端圆点直径（逻辑像素）。
-pub const BANNER_EXPANDED_DOT_SIZE: f32 = 14.0;
+/// 展开态胶囊左端圆点直径（逻辑像素）：与收起态圆点同源同尺寸，
+/// 展开/缩回时圆点大小不变，只多出右侧胶囊内容。
+pub const BANNER_EXPANDED_DOT_SIZE: f32 = BANNER_COLLAPSED_SIZE;
 /// 展开态胶囊水平内边距（逻辑像素）：左端圆点距窗左缘的距离。
 pub const BANNER_EXPANDED_PADDING_X: f32 = 12.0;
 /// 展开态圆点中心相对收起态圆点中心的偏移：展开只改窗尺寸会让圆点
-/// 右移 11px、下移 14px（点开换位置、缩回回原位），切换时须反向移窗抵消。
+/// 右移 12px、下移 14px（点开换位置、缩回回原位），切换时须反向移窗抵消。
 const BANNER_DOT_CENTER_DELTA_X: f32 =
     BANNER_EXPANDED_PADDING_X + BANNER_EXPANDED_DOT_SIZE / 2.0 - BANNER_COLLAPSED_SIZE / 2.0;
 const BANNER_DOT_CENTER_DELTA_Y: f32 = BANNER_EXPANDED_HEIGHT / 2.0 - BANNER_COLLAPSED_SIZE / 2.0;
@@ -169,9 +170,9 @@ impl HostControlledBannerView {
     }
 
     /// 切换圆点/详情展开态：以圆点中心为锚点同步移窗+改尺寸，
-    /// 展开胶囊左端圆点与收起圆点同位置，不跳动。桌面层先原子
-    /// 改位置+尺寸（Windows 一次 `SetWindowPos`），再 `resize` 同步
-    /// GPUI 内部视口（非 Windows 移窗为空操作时至少尺寸生效）。
+    /// 展开胶囊左端圆点与收起圆点同大小同位置，不跳动。桌面层先原子
+    /// 改位置+尺寸（Windows 一次 `SetWindowPos`），再 `resize` 兜底
+    /// 非 Windows 平台（移窗为空操作时至少尺寸生效）。
     fn toggle_expanded(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.expanded = !self.expanded;
         let (width, height) = if self.expanded {
@@ -181,9 +182,14 @@ impl HostControlledBannerView {
         };
         let (x, y) = banner_toggle_origin(window.bounds().origin, self.expanded);
         (self.on_move_window)(x, y, Some((width, height)));
+        // Windows 同步 SetWindowPos 在点击派发栈内重入 WM_SIZE/WM_MOVE，
+        // GPUI 的 resize 回调此时更新窗口失败（App 已借用），viewport_size
+        // 停留在旧尺寸：展开后仍按 16px 视口布局，圆点被裁得只剩一点点
+        // 且位置对不齐；随后 resize 同尺寸不再触发 WM_SIZE，永远不自愈。
+        // 手动 bounds_changed 从平台层重读 content_size 同步视口并重绘
+        // （同时清理透明区域的重绘残留）。
+        window.bounds_changed(cx);
         window.resize(size(px(width), px(height)));
-        // 尺寸变化后强制整窗重绘，清理透明区域的重绘残留（右侧蓝色溢出）。
-        window.refresh();
         // 通知桌面层同步悬浮窗状态（置顶/防录屏属性刷新）。
         (self.on_layout_changed)();
         cx.notify();

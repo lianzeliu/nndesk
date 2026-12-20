@@ -30,8 +30,13 @@ pub const DEFAULT_MAX_TARGET_MS: usize = 150;
 pub const DEFAULT_MIN_TARGET_MS: usize = 20;
 /// 强制防爆音线性交叉淡入淡出窗口时长（5 ms = 48kHz 下严格 240 samples/ch）。
 pub const DECLICK_CROSSFADE_MS: usize = 5;
-/// 乱序重排窗口最大包数上限。
-const MAX_REORDER_WINDOW_PACKETS: usize = 64;
+/// RustDesk 式深缓冲目标水位（400 ms）：以约 0.4 秒固定延迟换取对发送端突发、
+/// 声卡回调抖动与时钟漂移的吸收余量，避免低水位下周期性欠载/PLC 爆音。
+pub const DEEP_BUFFER_TARGET_MS: usize = 400;
+/// 深缓冲自适应上限（800 ms）：仅不稳定时扩张，稳定后收缩回深缓冲目标而非低水位。
+pub const DEEP_BUFFER_MAX_MS: usize = 800;
+/// 乱序重排窗口最大包数上限（160 包 × 10ms = 1.6s，覆盖深缓冲起播攒包）。
+const MAX_REORDER_WINDOW_PACKETS: usize = 160;
 /// 突发空窗期最多连续生成的 PLC 帧数（3 × 10ms = 30ms），随后平滑淡出归零等待新预缓冲。
 pub const MAX_CONSECUTIVE_PLC: usize = 3;
 /// 序号跳变重锚定阈值：若发送端重绑重置序号导致偏移超过该窗口，需经确认后重锚定而非死锁丢包。
@@ -176,6 +181,17 @@ impl AdaptiveJitterBuffer {
             DEFAULT_PREBUFFER_MS,
             DEFAULT_INITIAL_TARGET_MS,
             DEFAULT_MAX_TARGET_MS,
+        )
+    }
+
+    /// 创建 RustDesk 式深缓冲：目标/下限 400ms、上限 800ms，稳定期不收缩到低水位。
+    pub fn new_deep_buffer(sample_rate: u32, channels: usize) -> Self {
+        Self::with_watermarks(
+            sample_rate,
+            channels,
+            DEEP_BUFFER_TARGET_MS,
+            DEEP_BUFFER_MAX_MS,
+            DEEP_BUFFER_TARGET_MS,
         )
     }
 
