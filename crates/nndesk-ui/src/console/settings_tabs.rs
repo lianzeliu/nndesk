@@ -37,13 +37,77 @@ pub(crate) fn render_server_relay_section(
         .flex_col()
         .gap(px(10.0))
         .child(
-            div().flex().flex_col().gap(px(4.0)).child(
-                div()
-                    .text_size(px(16.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.foreground)
-                    .child("自建服务器 / 中继"),
-            ),
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child("自建服务器 / 中继"),
+                )
+                .child(
+                    Button::new("settings-test-server")
+                        .outline()
+                        .small()
+                        .disabled(probe_busy)
+                        .label(if probe_busy {
+                            "探测中…"
+                        } else {
+                            "测试连通性"
+                        })
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            if view.server_probe_busy {
+                                return;
+                            }
+                            let url = view.server_url_input.read(cx).value().trim().to_owned();
+                            let url_for_probe = url.clone();
+                            let bridge = Arc::clone(&view.bridge);
+                            view.server_probe_busy = true;
+                            view.server_probe_note = None;
+                            cx.notify();
+                            cx.spawn(async move |this, cx| {
+                                let res =
+                                    cx.background_executor()
+                                        .spawn(async move {
+                                            bridge.test_server_connection(&url_for_probe)
+                                        })
+                                        .await;
+                                let _ = this.update(cx, |view, cx| {
+                                    view.server_probe_busy = false;
+                                    match res {
+                                        Ok(probe) => {
+                                            let port_suffix = match probe.relay_quic_port {
+                                                Some(port) => format!(" · UDP {port}"),
+                                                None => String::new(),
+                                            };
+                                            view.server_probe_note = Some((
+                                                true,
+                                                format!(
+                                                    "连通正常 · 延迟 {} ms · {}{port_suffix}",
+                                                    probe.latency_ms, probe.relay_status
+                                                ),
+                                            ));
+                                            if view.commit_ui_prefs_change(
+                                                |p| p.server_url = url.clone(),
+                                                cx,
+                                            ) {
+                                                view.account_snapshot.server_url = url;
+                                            }
+                                            cx.notify();
+                                        }
+                                        Err(err) => {
+                                            view.server_probe_note = Some((false, err));
+                                            cx.notify();
+                                        }
+                                    }
+                                });
+                            })
+                            .detach();
+                        })),
+                ),
         )
         .child(
             div()
@@ -129,63 +193,6 @@ pub(crate) fn render_server_relay_section(
                             }
                         })),
                 ),
-        )
-        .child(
-            Button::new("settings-test-server")
-                .outline()
-                .small()
-                .disabled(probe_busy)
-                .label(if probe_busy {
-                    "探测中…"
-                } else {
-                    "测试连通性"
-                })
-                .on_click(cx.listener(|view, _, _, cx| {
-                    if view.server_probe_busy {
-                        return;
-                    }
-                    let url = view.server_url_input.read(cx).value().trim().to_owned();
-                    let url_for_probe = url.clone();
-                    let bridge = Arc::clone(&view.bridge);
-                    view.server_probe_busy = true;
-                    view.server_probe_note = None;
-                    cx.notify();
-                    cx.spawn(async move |this, cx| {
-                        let res = cx
-                            .background_executor()
-                            .spawn(async move { bridge.test_server_connection(&url_for_probe) })
-                            .await;
-                        let _ = this.update(cx, |view, cx| {
-                            view.server_probe_busy = false;
-                            match res {
-                                Ok(probe) => {
-                                    let port_suffix = match probe.relay_quic_port {
-                                        Some(port) => format!(" · UDP {port}"),
-                                        None => String::new(),
-                                    };
-                                    view.server_probe_note = Some((
-                                        true,
-                                        format!(
-                                            "连通正常 · 延迟 {} ms · {}{port_suffix}",
-                                            probe.latency_ms, probe.relay_status
-                                        ),
-                                    ));
-                                    if view
-                                        .commit_ui_prefs_change(|p| p.server_url = url.clone(), cx)
-                                    {
-                                        view.account_snapshot.server_url = url;
-                                    }
-                                    cx.notify();
-                                }
-                                Err(err) => {
-                                    view.server_probe_note = Some((false, err));
-                                    cx.notify();
-                                }
-                            }
-                        });
-                    })
-                    .detach();
-                })),
         )
         .into_any_element()
 }

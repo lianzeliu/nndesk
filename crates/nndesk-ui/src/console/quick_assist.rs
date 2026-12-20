@@ -134,8 +134,8 @@ pub(crate) fn effective_local_custom_alias(view: &MainConsoleView) -> String {
     view.ui_prefs.custom_alias.clone()
 }
 
-/// 主页本机身份卡片：左右分栏，左列本机 ID / 本机密码 / 自建服务器，右列账号与被控蓝卡，
-/// 中间竖分隔线；两个「更改」按钮同列上下对齐。
+/// 主页本机身份卡片：左右分栏，左列本机 ID 与本机密码并排、下方自建服务器，
+/// 右列账号与被控蓝卡，中间竖分隔线。
 fn render_local_identity_card(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -153,8 +153,7 @@ fn render_local_identity_card(
         "未设置"
     };
     let controlled_count = count_unique_controller_devices(&view.incoming_controllers);
-    // 两个「更改」按钮上下对齐：值列固定宽，按钮同列起始。
-    let value_col_w = px(120.0);
+    // 本机 ID 与本机密码左右并排，各占一半。
     let label = |text: &'static str| {
         div()
             .text_size(theme.text_sm)
@@ -176,58 +175,79 @@ fn render_local_identity_card(
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
-                        .child(label("本机 ID"))
                         .child(
                             div()
                                 .flex()
-                                .items_center()
-                                .gap(px(12.0))
+                                .flex_row()
+                                .gap(px(24.0))
                                 .child(
                                     div()
-                                        .w(value_col_w)
-                                        .flex_shrink_0()
-                                        .truncate()
-                                        .text_size(px(20.0))
-                                        .line_height(gpui_kit::relative(1.2))
-                                        .font_weight(FontWeight::BOLD)
-                                        .font_family(ThemeTokens::mono_font_family())
-                                        .text_color(theme.foreground)
-                                        .child(display),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(label("本机 ID"))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(12.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(20.0))
+                                                        .line_height(gpui_kit::relative(1.2))
+                                                        .font_weight(FontWeight::BOLD)
+                                                        .font_family(ThemeTokens::mono_font_family())
+                                                        .text_color(theme.foreground)
+                                                        .child(display),
+                                                )
+                                                .child(
+                                                    Button::new("home-change-custom-alias")
+                                                        .small()
+                                                        .label("更改")
+                                                        .on_click(cx.listener(|view, _, window, cx| {
+                                                            view.open_change_custom_alias_modal(window, cx);
+                                                        })),
+                                                ),
+                                        ),
                                 )
-                                .child(
-                                    Button::new("home-change-custom-alias")
-                                        .small()
-                                        .label("更改")
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.open_change_custom_alias_modal(window, cx);
-                                        })),
-                                ),
-                        )
-                        .child(label("本机密码"))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(12.0))
                                 .child(
                                     div()
-                                        .w(value_col_w)
-                                        .flex_shrink_0()
-                                        .text_size(px(15.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.foreground)
-                                        .child(password_state),
-                                )
-                                .child(
-                                    Button::new("home-change-unattended-password")
-                                        .small()
-                                        .label("更改")
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.open_change_unattended_password_modal(window, cx);
-                                        })),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(label("本机密码"))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(12.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .text_size(px(15.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(theme.foreground)
+                                                        .child(password_state),
+                                                )
+                                                .child(
+                                                    Button::new("home-change-unattended-password")
+                                                        .small()
+                                                        .label("更改")
+                                                        .on_click(cx.listener(|view, _, window, cx| {
+                                                            view.open_change_unattended_password_modal(window, cx);
+                                                        })),
+                                                ),
+                                        ),
                                 ),
                         )
-                        .child(div().h(px(10.0)))
                         .child(render_server_relay_section(view, theme, cx)),
                 )
                 .child(div().w(px(1.0)).flex_shrink_0().bg(theme.border))
