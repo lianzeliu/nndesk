@@ -429,12 +429,18 @@ unsafe fn parse_waveformat(
     if fmt_ptr.is_null() {
         return Err(AppError::Media("MixFormat 指针为空".to_owned()));
     }
+    // WAVEFORMATEX 是 packed(1) 结构，字段一律先按值拷到局部变量再用，
+    // 直接引用字段（如喂给 format! 宏）会生成未对齐引用（E0793）。
     let wf = unsafe { ptr::read_unaligned(fmt_ptr) };
     let (tag, bits) = (wf.wFormatTag, wf.wBitsPerSample);
+    let channels = wf.nChannels;
+    let block_align = wf.nBlockAlign;
+    let cb_size = wf.cbSize;
+    let sample_rate = wf.nSamplesPerSec;
     // 容器字节数以 nBlockAlign 为准：24-bit 有效位装 4 字节容器（虚拟声卡常见）
     // 若按 3 字节紧凑解码会全面错位成满幅电流声。
-    let container_bytes = if wf.nChannels > 0 {
-        usize::from(wf.nBlockAlign) / usize::from(wf.nChannels)
+    let container_bytes = if channels > 0 {
+        usize::from(block_align) / usize::from(channels)
     } else {
         0
     };
@@ -447,10 +453,9 @@ unsafe fn parse_waveformat(
         (t, 24) if u32::from(t) == WAVE_FORMAT_PCM => WasapiSampleEncoding::Pcm24Packed,
         (t, 32) if u32::from(t) == WAVE_FORMAT_PCM => WasapiSampleEncoding::Pcm32,
         (WAVE_FORMAT_EXTENSIBLE_TAG, 32 | 24 | 16) => {
-            if wf.cbSize < 22 {
+            if cb_size < 22 {
                 return Err(AppError::Media(format!(
-                    "WASAPI Extensible 格式 cbSize={} 过小，拒绝越界读 SubFormat",
-                    wf.cbSize
+                    "WASAPI Extensible 格式 cbSize={cb_size} 过小，拒绝越界读 SubFormat"
                 )));
             }
             let sub =
@@ -477,9 +482,5 @@ unsafe fn parse_waveformat(
             )));
         }
     };
-    Ok((
-        wf.nSamplesPerSec,
-        usize::from(wf.nChannels).max(1),
-        encoding,
-    ))
+    Ok((sample_rate, usize::from(channels).max(1), encoding))
 }

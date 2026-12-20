@@ -34,14 +34,17 @@ impl SilentRenderKeepAlive {
             .map_err(|err| AppError::Media(format!("保活流 GetMixFormat 失败：{err}")))?;
         // 诊断：端点真实 mix 格式（进程环回请求 48k 时引擎 SRC 是否 engaged 靠它判断）。
         if !mix_ptr.is_null() {
+            // WAVEFORMATEX 是 packed(1) 结构，字段必须先按值拷到局部变量，
+            // 直接把字段喂给 tracing 宏会生成未对齐引用（E0793）。
             let wf = unsafe { std::ptr::read_unaligned(mix_ptr) };
+            let mix_rate = wf.nSamplesPerSec;
+            let mix_channels = wf.nChannels;
+            let mix_bits = wf.wBitsPerSample;
+            let mix_block_align = wf.nBlockAlign;
+            let mix_format_tag = wf.wFormatTag;
             info!(
-                mix_rate = wf.nSamplesPerSec,
-                mix_channels = wf.nChannels,
-                mix_bits = wf.wBitsPerSample,
-                mix_block_align = wf.nBlockAlign,
-                mix_format_tag = wf.wFormatTag,
-                "WASAPI 渲染端点 mix 格式"
+                mix_rate,
+                mix_channels, mix_bits, mix_block_align, mix_format_tag, "WASAPI 渲染端点 mix 格式"
             );
         }
         let init_res = unsafe {
