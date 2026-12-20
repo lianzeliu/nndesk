@@ -421,7 +421,7 @@ pub fn diagnose_connect_failure(
 
     if matches!(policy, RelayPolicy::Disabled) {
         return format!(
-            "{prefix}：当前已禁用公网中继（仅允许局域网直连），跨网连接请在「设置 → 网络」启用自建中继{detail_suffix}"
+            "{prefix}：当前已禁用公网中继（仅允许局域网直连），跨网连接请在「快速连接」配置自建服务器/中继{detail_suffix}"
         );
     }
 

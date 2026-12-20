@@ -23,7 +23,7 @@ use crate::{
     bridge::SessionLaunchRequest,
     console::{
         MainConsoleView, NoticeKind, controlled_view::count_unique_controller_devices,
-        quick_assist_local::render_local_device_card,
+        quick_assist_local::render_local_device_card, settings_tabs::render_server_relay_section,
     },
     theme::ThemeTokens,
 };
@@ -50,25 +50,7 @@ pub fn render(
         .bg(theme.background)
         .flex()
         .flex_col()
-        .gap(px(16.0))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .child(
-                    div()
-                        .text_size(theme.text_title)
-                        .font_weight(FontWeight::BOLD)
-                        .child("快速连接"),
-                )
-                .child(
-                    div()
-                        .text_size(theme.text_sm)
-                        .text_color(theme.muted)
-                        .child("输入自定义 ID 经自建服务器解析连接，或粘贴分享口令自动拆填票据与验证码"),
-                )
-        )
+        .gap(px(14.0))
         .child(render_local_identity_card(view, theme, cx))
         .child(render_focus_connect_card(view, theme, cx))
         .child(
@@ -154,8 +136,8 @@ pub(crate) fn effective_local_custom_alias(view: &MainConsoleView) -> String {
     view.ui_prefs.custom_alias.clone()
 }
 
-/// 主页本机身份卡片：「本机 ID」标签 + 比正文大两档的加粗等宽 ID + 更改按钮，靠独立卡片区块显眼，
-/// 下方本机密码（无人值守密码）状态与更改入口。ID 数据以服务端同步结果为准（含已被强制转移走的 null），未登录/未同步才回退本地偏好。
+/// 主页本机身份卡片：本机 ID + 本机密码（两个「更改」按钮同列上下对齐），
+/// 分隔线下嵌「自建服务器 / 中继」二合一区；被控中时右侧蓝卡提示保留。
 fn render_local_identity_card(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -173,78 +155,97 @@ fn render_local_identity_card(
         "未设置"
     };
     let controlled_count = count_unique_controller_devices(&view.incoming_controllers);
+    // 两个「更改」按钮上下对齐：值列固定宽，按钮同列起始。
+    let value_col_w = px(190.0);
     crate::theme::ui_surface::panel_card(theme)
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(16.0))
+        .gap(px(12.0))
         .child(
             div()
-                .flex_1()
-                .min_w_0()
                 .flex()
-                .flex_col()
-                .gap(px(10.0))
+                .flex_row()
+                .items_center()
+                .gap(px(16.0))
                 .child(
                     div()
-                        .text_size(theme.text_sm)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.muted)
-                        .child("本机 ID"),
-                )
-                .child(
-                    div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
-                        .items_center()
-                        .gap(px(16.0))
-                        .child(
-                            div()
-                                .text_size(px(22.0))
-                                .line_height(gpui_kit::relative(1.2))
-                                .font_weight(FontWeight::BOLD)
-                                .font_family(ThemeTokens::mono_font_family())
-                                .text_color(theme.foreground)
-                                .child(display),
-                        )
-                        .child(
-                            Button::new("home-change-custom-alias")
-                                .label("更改")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.open_change_custom_alias_modal(window, cx);
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.0))
+                        .flex_col()
+                        .gap(px(8.0))
                         .child(
                             div()
                                 .text_size(theme.text_sm)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(theme.muted)
-                                .child("本机密码："),
+                                .child("本机 ID"),
                         )
                         .child(
                             div()
-                                .text_size(theme.text_body)
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme.foreground)
-                                .child(password_state),
+                                .flex()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .w(value_col_w)
+                                        .flex_shrink_0()
+                                        .text_size(px(22.0))
+                                        .line_height(gpui_kit::relative(1.2))
+                                        .font_weight(FontWeight::BOLD)
+                                        .font_family(ThemeTokens::mono_font_family())
+                                        .text_color(theme.foreground)
+                                        .child(display),
+                                )
+                                .child(
+                                    Button::new("home-change-custom-alias")
+                                        .small()
+                                        .label("更改")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.open_change_custom_alias_modal(window, cx);
+                                        })),
+                                ),
                         )
                         .child(
-                            Button::new("home-change-unattended-password")
-                                .small()
-                                .label("更改")
-                                .on_click(cx.listener(|view, _, window, cx| {
-                                    view.open_change_unattended_password_modal(window, cx);
-                                })),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .w(value_col_w)
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(
+                                            div()
+                                                .text_size(theme.text_sm)
+                                                .text_color(theme.muted)
+                                                .child("本机密码："),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(theme.text_body)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.foreground)
+                                                .child(password_state),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("home-change-unattended-password")
+                                        .small()
+                                        .label("更改")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.open_change_unattended_password_modal(window, cx);
+                                        })),
+                                ),
                         ),
-                ),
+                )
+                .when(controlled_count > 0, |row| {
+                    row.child(render_controlled_message_card(controlled_count, theme, cx))
+                }),
         )
-        .when(controlled_count > 0, |card| {
-            card.child(render_controlled_message_card(controlled_count, theme, cx))
-        })
+        .child(div().h(px(1.0)).bg(theme.border))
+        .child(render_server_relay_section(view, theme, cx))
         .into_any_element()
 }
 

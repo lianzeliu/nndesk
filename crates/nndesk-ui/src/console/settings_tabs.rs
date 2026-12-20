@@ -21,33 +21,45 @@ pub(crate) use keyboard_tab::render_keyboard_tab;
 use crate::{
     console::{MainConsoleView, NoticeKind},
     link_diagnostics_panel::{LinkDiagSectionSpec, render_link_diagnostics_section},
-    theme::{
-        ThemeTokens,
-        ui_surface::{panel_card, section_header},
-    },
+    theme::{ThemeTokens, ui_surface::panel_card},
 };
 
-/// 渲染「网络」分页：自建服务器地址/访问密钥/本机自定义 ID、Iroh 中继策略与自定义 Relay 地址。
-pub(crate) fn render_network_tab(
+/// 渲染快速连接本机 ID 卡内的「自建服务器 / 中继」区：同一地址同时作账号/ID 解析与中继，
+/// 保存地址即同步中继指向该服务器（二合一），不再有独立 P2P 中继地址行。
+pub(crate) fn render_server_relay_section(
     view: &MainConsoleView,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let settings = &view.settings_draft;
-    // 中继只能用自建服务器：旧配置的「仅直连」读入时已迁移为默认自建服务器，UI 不再提供该选项。
-    let is_custom_relay =
-        view.editing_custom_relay || matches!(settings.relay_policy, RelayPolicy::Custom(_));
     let probe_busy = view.server_probe_busy;
     let probe_note = view.server_probe_note.clone();
-
-    let server_card = panel_card(theme)
-        .child(section_header(
-            theme,
-            "自建服务器（nnDesk Server）",
-            Some(SharedString::from(
-                "所有连接经自建服务器协调：自定义 ID 解析、账号设备簿与中继打洞",
-            )),
-        ))
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(theme.text_sm)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme.foreground)
+                        .child("自建服务器 / 中继"),
+                )
+                .when_some(probe_note, |row, (ok, text)| {
+                    row.child(
+                        div()
+                            .min_w_0()
+                            .text_size(theme.text_xs)
+                            .text_color(if ok { theme.success_text } else { theme.danger })
+                            .child(text),
+                    )
+                }),
+        )
         .child(
             div()
                 .flex()
@@ -79,8 +91,7 @@ pub(crate) fn render_network_tab(
                                 let relay_url = url.clone();
                                 view.commit_settings_change(
                                     |draft| {
-                                        draft.relay_policy =
-                                            RelayPolicy::Custom(vec![relay_url])
+                                        draft.relay_policy = RelayPolicy::Custom(vec![relay_url])
                                     },
                                     window,
                                     cx,
@@ -179,10 +190,9 @@ pub(crate) fn render_network_tab(
                                 .value()
                                 .trim()
                                 .to_owned();
-                            if view.commit_ui_prefs_change(
-                                |p| p.server_access_key = key.clone(),
-                                cx,
-                            ) {
+                            if view
+                                .commit_ui_prefs_change(|p| p.server_access_key = key.clone(), cx)
+                            {
                                 view.show_notice(
                                     NoticeKind::Success,
                                     "已保存服务器访问密钥（API 与中继立即生效）",
@@ -195,154 +205,37 @@ pub(crate) fn render_network_tab(
                         })),
                 ),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&view.custom_alias_input)),
-                )
-                .child(
-                    Button::new("settings-save-custom-alias")
-                        .small()
-                        .disabled(view.custom_alias_busy)
-                        .label(if view.custom_alias_busy {
-                            "保存中…"
-                        } else {
-                            "保存自定义 ID"
-                        })
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            let alias = view
-                                .custom_alias_input
-                                .read(cx)
-                                .value()
-                                .trim()
-                                .to_owned();
-                            view.submit_custom_alias(alias, cx);
-                        })),
-                ),
-        )
-        .child(
-            div()
-                .text_size(theme.text_xs)
-                .text_color(theme.muted)
-                .child("自定义 ID 全局唯一，不登录也可设置（凭上方访问密钥绑定）；他人在快速连接输入该 ID 即可连接本机（仍需验证码/无人值守密码）。"),
-        )
-        .when_some(probe_note, |card, (ok, text)| {
-            card.child(
-                div()
-                    .text_size(theme.text_xs)
-                    .text_color(if ok { theme.success_text } else { theme.danger })
-                    .child(text),
-            )
-        })
-        ;
+        .into_any_element()
+}
 
-    let relay_card = panel_card(theme)
-        .child(section_header(theme, "P2P 传输与中继策略", None))
-        .child(setting_row(
-            "Iroh 中继策略",
-            "优先 UDP 打洞直连，仅穿透失败时自动走端到端加密中继",
-            true,
+/// 渲染「网络」分页：服务器/中继设置已搬到快速连接本机 ID 卡，此处只保留链路诊断。
+pub(crate) fn render_network_tab(
+    view: &MainConsoleView,
+    theme: ThemeTokens,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    panel_card(theme)
+        .child(render_link_diagnostics_section(
+            LinkDiagSectionSpec {
+                id_prefix: "settings-net",
+                expanded: view.link_diag.expanded,
+                compact: false,
+                model: view.build_console_link_diag_model(),
+                on_toggle: cx.listener(|view, _, _, cx| {
+                    view.toggle_console_link_diag(cx);
+                }),
+                on_run_probe: cx.listener(|view, _, _, cx| {
+                    view.trigger_console_link_diag(cx);
+                }),
+                on_copy_rules: cx.listener(|view, _, _, cx| {
+                    view.copy_console_proxy_rules(cx);
+                }),
+                on_copy_ai_prompt: cx.listener(|view, _, _, cx| {
+                    view.copy_console_ai_prompt(cx);
+                }),
+            },
             theme,
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .child(choice_button(
-                    "settings-relay-custom",
-                    "自建私有中继",
-                    is_custom_relay,
-                    theme,
-                    cx.listener(|view, _, window, cx| {
-                        view.editing_custom_relay = true;
-                        let urls = parse_relay_urls(&view.custom_relay_input.read(cx).value());
-                        if urls.is_empty() {
-                            view.settings_save_error = None;
-                            view.settings_status_note =
-                                Some("请输入自建 iroh-relay 地址并点击“应用地址”保存".to_owned());
-                            cx.notify();
-                        } else {
-                            view.commit_settings_change(
-                                |draft| draft.relay_policy = RelayPolicy::Custom(urls),
-                                window,
-                                cx,
-                            );
-                        }
-                    }),
-                ))
-                .into_any_element(),
         ))
-        .when(is_custom_relay, |card| {
-            card.child(
-                div()
-                    .pb(px(12.0))
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&view.custom_relay_input)),
-                    )
-                    .child(
-                        Button::new("settings-apply-custom-relay")
-                            .small()
-                            .label("应用地址")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                let urls =
-                                    parse_relay_urls(&view.custom_relay_input.read(cx).value());
-                                view.commit_settings_change(
-                                    |draft| draft.relay_policy = RelayPolicy::Custom(urls),
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    ),
-            )
-        })
-        .child(
-            div()
-                .pt(px(10.0))
-                .border_t_1()
-                .border_color(theme.border)
-                .child(render_link_diagnostics_section(
-                    LinkDiagSectionSpec {
-                        id_prefix: "settings-net",
-                        expanded: view.link_diag.expanded,
-                        compact: false,
-                        model: view.build_console_link_diag_model(),
-                        on_toggle: cx.listener(|view, _, _, cx| {
-                            view.toggle_console_link_diag(cx);
-                        }),
-                        on_run_probe: cx.listener(|view, _, _, cx| {
-                            view.trigger_console_link_diag(cx);
-                        }),
-                        on_copy_rules: cx.listener(|view, _, _, cx| {
-                            view.copy_console_proxy_rules(cx);
-                        }),
-                        on_copy_ai_prompt: cx.listener(|view, _, _, cx| {
-                            view.copy_console_ai_prompt(cx);
-                        }),
-                    },
-                    theme,
-                )),
-        );
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(14.0))
-        .child(server_card)
-        .child(relay_card)
         .into_any_element()
 }
 
@@ -502,13 +395,4 @@ pub(crate) fn choice_button(
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> AnyElement {
     choice_button_with_disabled(id, label, active, false, theme, on_click)
-}
-
-/// 将逗号或换行分隔的自定义私有中继 URL 文本清洗为非空地址列表。
-fn parse_relay_urls(raw: &str) -> Vec<String> {
-    raw.split([',', '\n', ';'])
-        .map(str::trim)
-        .filter(|item| !item.is_empty())
-        .map(str::to_owned)
-        .collect()
 }

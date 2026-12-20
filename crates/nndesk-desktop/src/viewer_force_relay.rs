@@ -42,7 +42,7 @@ impl ForceRelayResolution {
 
 /// 不可用时展示给用户的中文原因（不暴露底层错误码）。
 pub const FORCE_RELAY_UNAVAILABLE_REASON: &str =
-    "本机尚未连上中继服务器，暂时无法切换安全中转；请检查「设置 → 网络」中继策略后重试";
+    "本机尚未连上中继服务器，暂时无法切换安全中转；请检查「快速连接」自建服务器地址后重试";
 
 /// 把可能为空白的 URL 规整为 `None`，避免空字符串被当作有效中继。
 fn normalize_relay(raw: Option<&str>) -> Option<String> {

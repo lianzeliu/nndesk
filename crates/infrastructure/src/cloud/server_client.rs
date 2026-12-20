@@ -673,7 +673,7 @@ impl ServerApiClient {
                 || err.contains("HTTP 403")
                 || err.contains("access_key")
             {
-                "服务器访问密钥错误，请在「设置 → 网络」核对访问密钥".to_owned()
+                "服务器访问密钥错误，请在「快速连接」核对访问密钥".to_owned()
             } else {
                 err
             }

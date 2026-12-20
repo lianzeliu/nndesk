@@ -543,7 +543,7 @@ impl AccountSyncManager {
                 .map_err(|err| match err.status {
                     Some(409) => nndesk_ui::SetCustomAliasError::Conflict(err.message),
                     Some(403) => nndesk_ui::SetCustomAliasError::Other(
-                        "服务端未启用不登录设置 ID，或访问密钥错误：请核对「设置 → 网络」的访问密钥，并确认服务端已配置 --access-key"
+                        "服务端未启用不登录设置 ID，或访问密钥错误：请核对「快速连接」的访问密钥，并确认服务端已配置 --access-key"
                             .to_owned(),
                     ),
                     _ => nndesk_ui::SetCustomAliasError::Other(err.message),

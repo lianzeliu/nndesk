@@ -29,7 +29,7 @@ pub(super) fn login_account(
     let server = server_url.trim();
     let user = username.trim();
     if server.is_empty() {
-        return Err("请先在「设置 → 网络」配置自建服务器地址".to_owned());
+        return Err("请先在「快速连接」配置自建服务器地址".to_owned());
     }
     if user.is_empty() || password.is_empty() {
         return Err("请输入用户名与密码".to_owned());
