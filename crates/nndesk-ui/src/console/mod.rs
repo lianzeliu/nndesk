@@ -185,7 +185,7 @@ pub struct MainConsoleView {
     /// 快速连接「保存到其他设备」手动保存进行中标记。
     pub(crate) save_alias_device_busy: bool,
     pub(crate) server_probe_busy: bool,
-    pub(crate) server_probe_note: Option<(bool, String)>,
+    pub(crate) server_probe_note: Option<(bool, String, String)>,
     pub(crate) unattended_password_input: Entity<InputState>,
     /// 主页「更改」本机密码（无人值守密码）弹层的输入框（掩码）。
     pub(crate) home_unattended_password_input: Entity<InputState>,

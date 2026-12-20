@@ -1,5 +1,6 @@
-//! 远程协助左卡`本机协助凭证`视图：允许外部接入开关（关闭柔和降饱和并显示全局安全提示）、
-//! 等宽协助票据复制、按鉴权策略动态切换 6 位临时 PIN 或无人值守专用状态槽，以及一致性底部主动作按钮。
+//! 快速连接下卡`本机协助凭证`区：标题行（凭证/临时码小字标签 + 允许外部接入开关）
+//! 与下一行三框（协助票据、临时 PIN 或无人值守状态槽、复制分享口令主按钮）同高对齐，
+//! 票据框弹性收缩截断，窄窗不重叠；关闭接入时柔和降饱和并显示全局安全提示。
 //!
 //! 纯展示语义状态模型拆离在 `console/quick_assist_local_model.rs`，保持单文件 `<480` 行高内聚。
 //!
@@ -72,7 +73,14 @@ fn banner_spec(
     }
 }
 
-/// 渲染左卡`本机协助凭证`：与右卡局域网发现 50% / 50% 并排对称，依据鉴权策略与入站开关动态呈现凭证与主操作。
+/// 临时码/无人值守槽列宽与主按钮列宽：标题行与三框行共用，保证标签与框上下对齐；
+/// 票据列弹性占剩余宽并截断，窗口最小宽 900px 时三框不重叠。
+const PIN_COL_W: f32 = 190.0;
+const ACTION_COL_W: f32 = 200.0;
+const CREDENTIAL_BOX_H: f32 = 48.0;
+const CREDENTIAL_COL_GAP: f32 = 16.0;
+
+/// 渲染下卡`本机协助凭证`区：标题行 + 三框同高一行，依据鉴权策略与入站开关动态呈现凭证与主操作。
 pub fn render_local_device_card(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -87,17 +95,7 @@ pub fn render_local_device_card(
         is_valid_share_ticket(&view.share_ticket),
         &view.host_service_status,
     );
-    let mut top_col = div()
-        .flex()
-        .flex_col()
-        .gap(px(12.0))
-        .child(render_card_header(
-            allow_assist,
-            presentation.status_tag,
-            presentation.status_tone,
-            theme,
-            cx,
-        ));
+    let mut banners: Vec<AnyElement> = Vec::new();
 
     if let Some((summary, primary_perm)) = permission_banner_summary(&view.permission_state) {
         let btn = Button::new("assist-open-permission-settings")
@@ -117,7 +115,7 @@ pub fn render_local_device_card(
             theme.foreground,
         );
         spec.action_button = Some(btn);
-        top_col = top_col.child(render_alert_banner(spec, theme));
+        banners.push(render_alert_banner(spec, theme));
     }
     if presentation.show_paused_banner {
         let spec = banner_spec(
@@ -128,7 +126,7 @@ pub fn render_local_device_card(
             presentation.paused_banner_text,
             theme.muted,
         );
-        top_col = top_col.child(render_alert_banner(spec, theme));
+        banners.push(render_alert_banner(spec, theme));
     } else if let Some(banner_text) = presentation.host_service_banner_text {
         let is_warning = presentation.status_tone == LocalAssistStatusTone::Warning;
         let spec = banner_spec(
@@ -155,104 +153,179 @@ pub fn render_local_device_card(
                 theme.muted
             },
         );
-        top_col = top_col.child(render_alert_banner(spec, theme));
+        banners.push(render_alert_banner(spec, theme));
     }
 
     let credentials_active = allow_assist && presentation.host_service_ready;
-    // 票据与验证码并排：票据占剩余宽，验证码固定宽，窄窗折行。
+    // 三框一行同高对齐：票据弹性收缩截断，临时码与主按钮固定列宽，单行不折行不重叠。
     let credentials_row = div()
         .flex()
         .flex_row()
-        .flex_wrap()
+        .flex_nowrap()
         .items_start()
-        .gap(px(16.0))
-        .opacity(if credentials_active { 1.0 } else { 0.52 })
-        .child(div().flex_1().min_w(px(260.0)).child(render_ticket_block(
-            view,
-            &presentation,
-            theme,
-            cx,
-        )))
+        .gap(px(CREDENTIAL_COL_GAP))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(140.0))
+                .opacity(if credentials_active { 1.0 } else { 0.52 })
+                .child(render_ticket_block(view, &presentation, theme, cx)),
+        )
         .when(presentation.show_temp_pin_block, |row| {
             row.child(
                 div()
-                    .w(px(280.0))
+                    .w(px(PIN_COL_W))
                     .flex_shrink_0()
+                    .opacity(if credentials_active { 1.0 } else { 0.52 })
                     .child(render_temp_pin_block(view, &presentation, theme, cx)),
             )
         })
         .when(presentation.show_unattended_only_slot, |row| {
             row.child(
                 div()
-                    .w(px(280.0))
+                    .w(px(PIN_COL_W))
                     .flex_shrink_0()
+                    .opacity(if credentials_active { 1.0 } else { 0.52 })
                     .child(render_unattended_only_slot(
                         credentials_active,
                         presentation.unattended_only_ready,
                         theme,
                     )),
             )
-        });
+        })
+        .child(
+            div()
+                .w(px(ACTION_COL_W))
+                .flex_shrink_0()
+                .child(render_primary_action_button(&presentation, cx)),
+        );
 
     div()
         .flex()
         .flex_col()
         .min_w_0()
-        .gap(px(12.0))
-        .child(top_col.child(credentials_row))
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .child(render_primary_action_button(&presentation, cx)),
-        )
+        .gap(px(10.0))
+        .children(banners)
+        .child(render_card_header(view, &presentation, theme, cx))
+        .child(credentials_row)
+        .when(presentation.show_credential_initializing_hint, |col| {
+            col.child(
+                div()
+                    .text_size(theme.text_xs)
+                    .text_color(theme.muted)
+                    .child("临时验证码正在初始化，就绪后即可复制"),
+            )
+        })
         .into_any_element()
 }
 
-/// 渲染左卡顶栏：标题、语义化状态胶囊与「允许外部接入」全局开关。
+/// 渲染凭证区标题行：三列与下方三框同宽对齐——左「本机协助凭证」小字灰色标签
+/// 加状态胶囊与中继状态，中「临时码/验证方式」加副说明，右「允许外部接入」加开关。
 fn render_card_header(
-    allow_assist: bool,
-    status_tag: &'static str,
-    status_tone: LocalAssistStatusTone,
+    view: &MainConsoleView,
+    presentation: &LocalAssistCardPresentation,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let title = div()
-        .text_size(theme.text_body)
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme.foreground)
-        .child("本机协助凭证");
+    let allow_assist = view.settings_draft.access_policy.allow_incoming;
+    let relay_ready = presentation.host_service_ready && view.node_status.ready;
+    let status_summary = if !presentation.host_service_ready && view.node_status.ready {
+        presentation.status_tag.to_owned()
+    } else {
+        view.node_status.path_summary.clone()
+    };
+    let label = |text: &'static str| {
+        div()
+            .flex_shrink_0()
+            .text_size(theme.text_xs)
+            .text_color(theme.muted)
+            .child(text)
+    };
     let switch =
         Switch::new("assist-allow-incoming")
             .checked(allow_assist)
             .on_click(cx.listener(|v, checked: &bool, w, cx| {
                 toggle_allow_incoming_assist(v, *checked, w, cx)
             }));
+    let middle_label = if presentation.show_unattended_only_slot {
+        "验证方式"
+    } else {
+        "临时码"
+    };
+    let middle_note = if presentation.show_unattended_only_slot {
+        Some("无人值守密码 · 端到端加密".to_owned())
+    } else {
+        let note = temp_pin_header_note(
+            view.settings_draft.access_policy.pin_rotation,
+            presentation.temp_pin_secondary_note,
+        );
+        (!note.is_empty()).then(|| note.to_owned())
+    };
     div()
         .flex()
-        .flex_wrap()
+        .flex_row()
+        .flex_nowrap()
         .items_center()
-        .justify_between()
-        .gap(px(8.0))
+        .gap(px(CREDENTIAL_COL_GAP))
         .child(
             div()
+                .flex_1()
+                .min_w(px(140.0))
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(title)
-                .child(render_status_pill(status_tag, status_tone, theme)),
+                .child(label("本机协助凭证"))
+                .child(render_status_pill(
+                    presentation.status_tag,
+                    presentation.status_tone,
+                    theme,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_size(theme.text_xs)
+                        .text_color(if relay_ready {
+                            theme.muted
+                        } else {
+                            theme.warning_text
+                        })
+                        .child(status_dot(theme, relay_ready))
+                        .child(div().min_w_0().truncate().child(status_summary)),
+                ),
         )
         .child(
             div()
+                .w(px(PIN_COL_W))
+                .flex_shrink_0()
                 .flex()
                 .items_center()
+                .gap(px(8.0))
+                .child(label(middle_label))
+                .when_some(middle_note, |col, note| {
+                    col.child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(theme.text_xs)
+                            .text_color(theme.subtle)
+                            .child(note),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .w(px(ACTION_COL_W))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_end()
                 .gap(px(7.0))
-                .child(
-                    div()
-                        .text_size(theme.text_xs)
-                        .text_color(theme.muted)
-                        .child("允许外部接入"),
-                )
+                .child(label("允许外部接入"))
                 .child(switch),
         )
         .into_any_element()
@@ -346,37 +419,6 @@ fn render_alert_banner(spec: AlertBannerSpec, theme: ThemeTokens) -> AnyElement 
         .into_any_element()
 }
 
-/// 渲染带左侧标题与右侧状态副文案的凭证区块骨架，统一票据、临时 PIN 与无人值守槽位的纵向间距。
-/// 表头固定两行高：右侧副文案折行（如验证码轮换说明）时不把本列凭证框顶低，
-/// 保证票据框与验证码框上下边始终对齐。
-fn render_field_section(
-    label: &'static str,
-    right_header: AnyElement,
-    body: AnyElement,
-    theme: ThemeTokens,
-) -> Div {
-    let header = div()
-        .h(px(36.0))
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(
-            div()
-                .text_size(theme.text_xs)
-                .text_color(theme.muted)
-                .child(label),
-        )
-        .child(right_header);
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(5.0))
-        .child(header)
-        .child(body)
-}
-
 /// 渲染等宽凭证展示槽（供 Iroh 票据与 6 位临时验证码复用统一圆角边框与操作区对齐）。
 fn render_credential_box(
     height_px: f32,
@@ -388,6 +430,8 @@ fn render_credential_box(
     theme: ThemeTokens,
 ) -> AnyElement {
     let mut text_el = div()
+        .flex_1()
+        .min_w_0()
         .font_family(ThemeTokens::mono_font_family())
         .text_size(px(text_size_px))
         .font_weight(font_weight)
@@ -407,7 +451,7 @@ fn render_credential_box(
         .justify_between()
         .gap(px(8.0))
         .child(text_el.child(text))
-        .child(trailing)
+        .child(div().flex_shrink_0().child(trailing))
         .into_any_element()
 }
 
@@ -428,37 +472,19 @@ fn small_icon_button(
         .on_click(on_click)
 }
 
-/// 渲染「本机协助票据 (Iroh P2P)」及中继在线状态与单键复制按钮，复制前二次校验委派服务与票据有效性。
+/// 渲染协助票据框（截断显示 + 复制图标），复制前二次校验委派服务与票据有效性；
+/// 标签与中继状态在标题行，本框与临时码/主按钮同高 48px。
 fn render_ticket_block(
     view: &MainConsoleView,
     presentation: &LocalAssistCardPresentation,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let relay_ready = presentation.host_service_ready && view.node_status.ready;
-    let status_summary = if !presentation.host_service_ready && view.node_status.ready {
-        presentation.status_tag.to_owned()
-    } else {
-        view.node_status.path_summary.clone()
-    };
     let ticket_display = if view.share_ticket.trim().is_empty() {
         "正在生成协助票据…".to_owned()
     } else {
         compact_ticket(&view.share_ticket)
     };
-    let header_status = div()
-        .flex()
-        .items_center()
-        .gap(px(5.0))
-        .text_size(theme.text_xs)
-        .text_color(if relay_ready {
-            theme.muted
-        } else {
-            theme.warning_text
-        })
-        .child(status_dot(theme, relay_ready))
-        .child(status_summary)
-        .into_any_element();
     let copy_btn = small_icon_button(
         "assist-copy-ticket",
         IconName::Copy,
@@ -467,19 +493,19 @@ fn render_ticket_block(
         cx.listener(|v, _, _, cx| copy_verified_ticket(v, "已复制最新本机 Iroh 协助票据", cx)),
     )
     .into_any_element();
-    let body = render_credential_box(
-        44.0,
+    render_credential_box(
+        CREDENTIAL_BOX_H,
         ticket_display,
         13.5,
         FontWeight::SEMIBOLD,
         true,
         copy_btn,
         theme,
-    );
-    render_field_section("本机协助票据 (Iroh P2P)", header_status, body, theme).into_any_element()
+    )
 }
 
-/// 渲染 6 位临时验证码槽位及轮换策略/混合模式副说明、复制、显隐、刷新按钮与初始化轻提示。
+/// 渲染 6 位临时验证码框（掩码 + 复制/显隐/刷新图标），与票据框/主按钮同高 48px；
+/// 轮换说明在标题行，初始化提示在三框行下方。
 fn render_temp_pin_block(
     view: &MainConsoleView,
     presentation: &LocalAssistCardPresentation,
@@ -491,15 +517,6 @@ fn render_temp_pin_block(
     } else {
         "••• •••".to_owned()
     };
-    let note = temp_pin_header_note(
-        view.settings_draft.access_policy.pin_rotation,
-        presentation.temp_pin_secondary_note,
-    );
-    let header_note = div()
-        .text_size(theme.text_xs)
-        .text_color(theme.subtle)
-        .child(note)
-        .into_any_element();
     let copy_btn = small_icon_button(
         "assist-copy-pin",
         IconName::Copy,
@@ -540,39 +557,25 @@ fn render_temp_pin_block(
         .child(eye_btn)
         .child(refresh_btn)
         .into_any_element();
-    let body = render_credential_box(
-        44.0,
+    render_credential_box(
+        CREDENTIAL_BOX_H,
         pin_display,
         17.0,
         FontWeight::BOLD,
         false,
         actions,
         theme,
-    );
-    render_field_section("临时验证码", header_note, body, theme)
-        .when(presentation.show_credential_initializing_hint, |col| {
-            col.child(
-                div()
-                    .text_size(theme.text_xs)
-                    .text_color(theme.muted)
-                    .child("临时验证码正在初始化，就绪后即可复制"),
-            )
-        })
-        .into_any_element()
+    )
 }
 
-/// 渲染「仅无人值守密码」模式下的专用状态槽；入站暂停或委派服务未就绪时降级为中性说明，避免双告警或误导性绿点。
+/// 渲染「仅无人值守密码」模式状态框，与票据框/主按钮同高 48px 单行截断；
+/// 入站暂停或委派服务未就绪时降级为中性说明，避免双告警或误导性绿点。
 fn render_unattended_only_slot(
     credentials_active: bool,
     ready: bool,
     theme: ThemeTokens,
 ) -> AnyElement {
-    let header_note = div()
-        .text_size(theme.text_xs)
-        .text_color(theme.subtle)
-        .child("无人值守密码 · 端到端加密")
-        .into_any_element();
-    let body = if !ready && credentials_active {
+    if !ready && credentials_active {
         let mut spec = banner_spec(
             "assist-unattended-only-slot",
             theme.warning,
@@ -581,44 +584,35 @@ fn render_unattended_only_slot(
             "尚未设置无人值守密码，外部设备暂时无法验证连接",
             theme.foreground,
         );
-        spec.min_h = Some(px(44.0));
+        spec.min_h = Some(px(CREDENTIAL_BOX_H));
         spec.px_pad = 12.0;
-        render_alert_banner(spec, theme)
+        return render_alert_banner(spec, theme);
+    }
+    let slot = slot_container("assist-unattended-only-slot", 12.0, theme.border, theme)
+        .h(px(CREDENTIAL_BOX_H))
+        .flex()
+        .items_center()
+        .overflow_hidden();
+    if ready {
+        slot.child(setting_status_indicator(
+            "仅限无人值守密码接入",
+            if credentials_active {
+                SettingStatusTone::Success
+            } else {
+                SettingStatusTone::Muted
+            },
+            theme,
+        ))
+        .into_any_element()
     } else {
-        let slot = slot_container("assist-unattended-only-slot", 12.0, theme.border, theme)
-            .min_h(px(44.0))
-            .flex()
-            .flex_col()
-            .justify_center();
-        if ready {
-            let desc = div()
-                .text_size(theme.text_xs)
-                .line_height(relative(1.35))
-                .text_color(theme.muted)
-                .child("临时验证码已停用，对方凭本机票据与无人值守密码连接");
-            slot.gap(px(4.0))
-                .child(setting_status_indicator(
-                    "仅限无人值守密码接入",
-                    if credentials_active {
-                        SettingStatusTone::Success
-                    } else {
-                        SettingStatusTone::Muted
-                    },
-                    theme,
-                ))
-                .child(desc)
-                .into_any_element()
-        } else {
-            slot.text_size(theme.text_xs)
-                .text_color(theme.muted)
-                .child("尚未设置无人值守密码")
-                .into_any_element()
-        }
-    };
-    render_field_section("验证方式", header_note, body, theme).into_any_element()
+        slot.text_size(theme.text_xs)
+            .text_color(theme.muted)
+            .child("尚未设置无人值守密码")
+            .into_any_element()
+    }
 }
 
-/// 渲染底部右对齐主动作按钮，保持稳定 ID `assist-copy-and-share` 并统一收口前往安全设置与凭证复制动作。
+/// 渲染三框行右侧主动作按钮（与票据/临时码框同高 48px、占满按钮列宽），保持稳定 ID `assist-copy-and-share` 并统一收口前往安全设置与凭证复制动作。
 fn render_primary_action_button(
     presentation: &LocalAssistCardPresentation,
     cx: &mut Context<MainConsoleView>,
@@ -630,8 +624,8 @@ fn render_primary_action_button(
         LocalAssistPrimaryAction::GoToSecuritySettings => IconName::Settings,
     };
     let btn = Button::new("assist-copy-and-share")
-        .w(px(160.0))
-        .small()
+        .w_full()
+        .h(px(CREDENTIAL_BOX_H))
         .disabled(presentation.primary_button_disabled)
         .icon(icon)
         .label(presentation.primary_button_label);

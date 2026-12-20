@@ -79,17 +79,30 @@ pub(crate) fn render_server_relay_section(
                                     view.server_probe_busy = false;
                                     match res {
                                         Ok(probe) => {
-                                            let port_suffix = match probe.relay_quic_port {
-                                                Some(port) => format!(" · UDP {port}"),
-                                                None => String::new(),
-                                            };
-                                            view.server_probe_note = Some((
-                                                true,
-                                                format!(
-                                                    "连通正常 · 延迟 {} ms · {}{port_suffix}",
-                                                    probe.latency_ms, probe.relay_status
+                                            // 绿点小卡两行：标题只报结论与延迟，地址细节放第二行小字。
+                                            let (title, detail) = match &probe.relay_url {
+                                                Some(relay_url) => {
+                                                    let port_suffix = match probe.relay_quic_port {
+                                                        Some(port) => format!(" · UDP {port}"),
+                                                        None => String::new(),
+                                                    };
+                                                    (
+                                                        format!(
+                                                            "连通正常 · 延迟 {} ms · 中继可用",
+                                                            probe.latency_ms
+                                                        ),
+                                                        format!("{relay_url}{port_suffix}"),
+                                                    )
+                                                }
+                                                None => (
+                                                    format!(
+                                                        "连通正常 · 延迟 {} ms · 纯目录/直连",
+                                                        probe.latency_ms
+                                                    ),
+                                                    "未通告内置中继".to_owned(),
                                                 ),
-                                            ));
+                                            };
+                                            view.server_probe_note = Some((true, title, detail));
                                             if view.commit_ui_prefs_change(
                                                 |p| p.server_url = url.clone(),
                                                 cx,
@@ -99,7 +112,8 @@ pub(crate) fn render_server_relay_section(
                                             cx.notify();
                                         }
                                         Err(err) => {
-                                            view.server_probe_note = Some((false, err));
+                                            view.server_probe_note =
+                                                Some((false, "连通失败".to_owned(), err));
                                             cx.notify();
                                         }
                                     }
@@ -123,6 +137,8 @@ pub(crate) fn render_server_relay_section(
                 .child(
                     Button::new("settings-save-server-url")
                         .small()
+                        .w(px(84.0))
+                        .flex_shrink_0()
                         .label("保存地址")
                         .on_click(cx.listener(|view, _, window, cx| {
                             let url = view.server_url_input.read(cx).value().trim().to_owned();
@@ -171,6 +187,8 @@ pub(crate) fn render_server_relay_section(
                 .child(
                     Button::new("settings-save-access-key")
                         .small()
+                        .w(px(84.0))
+                        .flex_shrink_0()
                         .label("保存密钥")
                         .on_click(cx.listener(|view, _, _, cx| {
                             let key = view

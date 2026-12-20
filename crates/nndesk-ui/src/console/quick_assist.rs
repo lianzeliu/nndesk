@@ -23,7 +23,6 @@ use crate::{
     bridge::SessionLaunchRequest,
     console::{
         MainConsoleView, NoticeKind, account_view::render_account_panel,
-        controlled_view::count_unique_controller_devices,
         quick_assist_local::render_local_device_card, settings_tabs::render_server_relay_section,
     },
     theme::ThemeTokens,
@@ -134,9 +133,10 @@ pub(crate) fn effective_local_custom_alias(view: &MainConsoleView) -> String {
     view.ui_prefs.custom_alias.clone()
 }
 
-/// 主页本机身份卡片：左右分栏，左列本机 ID / 本机密码上下排列、下方自建服务器，
-/// 右列账号、连通提示与被控蓝卡，中间竖分隔线；两个「更改」按钮同列上下对齐。
-/// 右列连通提示与被控蓝卡各预留固定高度槽位，出现/消失时卡片高度不跳动。
+/// 主页本机身份卡片：左右分栏，左列本机 ID / 本机密码标签与值同行收紧、
+/// 下方自建服务器，右列账号（被控蓝块在账号行最右侧）与连通绿点小卡；
+/// 「更改」与「保存地址/保存密钥」同宽同列右对齐。连通小卡预留固定高度槽位，
+/// 出现/消失不撑高跳动；被控蓝块未被控时不渲染、不占槽位。
 fn render_local_identity_card(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -153,11 +153,10 @@ fn render_local_identity_card(
     } else {
         "未设置"
     };
-    let controlled_count = count_unique_controller_devices(&view.incoming_controllers);
-    // 两个「更改」按钮上下对齐：值列固定宽，按钮同列起始。
-    let value_col_w = px(120.0);
     let label = |text: &'static str| {
         div()
+            .w(px(76.0))
+            .flex_shrink_0()
             .text_size(theme.text_sm)
             .text_color(theme.muted)
             .child(text)
@@ -177,167 +176,166 @@ fn render_local_identity_card(
                         .flex()
                         .flex_col()
                         .justify_between()
-                        .gap(px(12.0))
+                        .gap(px(10.0))
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .gap(px(6.0))
+                                .items_center()
+                                .gap(px(12.0))
+                                .h(px(40.0))
                                 .child(label("本机 ID"))
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(12.0))
-                                        .child(
-                                            div()
-                                                .w(value_col_w)
-                                                .flex_shrink_0()
-                                                .truncate()
-                                                .text_size(px(20.0))
-                                                .line_height(gpui_kit::relative(1.2))
-                                                .font_weight(FontWeight::BOLD)
-                                                .font_family(ThemeTokens::mono_font_family())
-                                                .text_color(theme.foreground)
-                                                .child(display),
-                                        )
-                                        .child(
-                                            Button::new("home-change-custom-alias")
-                                                .small()
-                                                .label("更改")
-                                                .on_click(cx.listener(|view, _, window, cx| {
-                                                    view.open_change_custom_alias_modal(window, cx);
-                                                })),
-                                        ),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(px(20.0))
+                                        .line_height(gpui_kit::relative(1.2))
+                                        .font_weight(FontWeight::BOLD)
+                                        .font_family(ThemeTokens::mono_font_family())
+                                        .text_color(theme.foreground)
+                                        .child(display),
+                                )
+                                .child(
+                                    Button::new("home-change-custom-alias")
+                                        .small()
+                                        .w(px(84.0))
+                                        .flex_shrink_0()
+                                        .label("更改")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.open_change_custom_alias_modal(window, cx);
+                                        })),
                                 ),
                         )
                         .child(
                             div()
                                 .flex()
-                                .flex_col()
-                                .gap(px(6.0))
+                                .items_center()
+                                .gap(px(12.0))
+                                .h(px(40.0))
                                 .child(label("本机密码"))
                                 .child(
                                     div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(12.0))
-                                        .child(
-                                            div()
-                                                .w(value_col_w)
-                                                .flex_shrink_0()
-                                                .text_size(px(15.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(theme.foreground)
-                                                .child(password_state),
-                                        )
-                                        .child(
-                                            Button::new("home-change-unattended-password")
-                                                .small()
-                                                .label("更改")
-                                                .on_click(cx.listener(|view, _, window, cx| {
-                                                    view.open_change_unattended_password_modal(
-                                                        window, cx,
-                                                    );
-                                                })),
-                                        ),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(15.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.foreground)
+                                        .child(password_state),
+                                )
+                                .child(
+                                    Button::new("home-change-unattended-password")
+                                        .small()
+                                        .w(px(84.0))
+                                        .flex_shrink_0()
+                                        .label("更改")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.open_change_unattended_password_modal(window, cx);
+                                        })),
                                 ),
                         )
+                        .child(div().h(px(1.0)).bg(theme.border))
                         .child(render_server_relay_section(view, theme, cx)),
                 )
                 .child(div().w(px(1.0)).flex_shrink_0().bg(theme.border))
                 .child(
                     div()
-                        .w(px(360.0))
+                        .w(px(380.0))
                         .flex_shrink_0()
                         .flex()
                         .flex_col()
                         .justify_between()
-                        .gap(px(14.0))
-                        .child(render_account_panel(view, theme, cx))
-                        // 连通提示预留两行固定高度：无提示时留空占位，出现时不撑高卡片。
-                        .child(div().h(px(36.0)).flex_shrink_0().min_w_0().when_some(
-                            view.server_probe_note.clone(),
-                            |slot, (ok, text)| {
-                                slot.child(
-                                    div()
-                                        .text_size(theme.text_xs)
-                                        .line_height(gpui_kit::relative(1.5))
-                                        .text_color(if ok {
-                                            theme.success_text
-                                        } else {
-                                            theme.danger
-                                        })
-                                        .child(text),
-                                )
-                            },
+                        .gap(px(12.0))
+                        .child(render_account_panel(
+                            view,
+                            theme,
+                            &view.incoming_controllers,
+                            cx,
                         ))
-                        // 被控蓝卡预留固定高度：未被控时留空占位，被控时填入不撑高卡片。
-                        .child(div().h(px(66.0)).flex_shrink_0().when(
-                            controlled_count > 0,
-                            |slot| {
-                                slot.child(render_controlled_message_card(
-                                    controlled_count,
-                                    theme,
-                                    cx,
-                                ))
-                            },
-                        )),
+                        // 连通绿点小卡预留固定高度：未测试时留空占位，出现时不撑高卡片。
+                        .child(render_probe_note_slot(view, theme)),
                 ),
         )
         .into_any_element()
 }
 
-/// 右侧主区域本机 ID 卡片空白处的蓝色「本机被控中」提示（原左上侧栏卡片移此）：
-/// 点击跳转「本机被控中」详情，保留原详情入口功能。
-fn render_controlled_message_card(
-    count: usize,
-    theme: ThemeTokens,
-    cx: &mut Context<MainConsoleView>,
-) -> AnyElement {
-    div()
-        .id("home-controlled-card")
-        .flex_shrink_0()
-        .w_full()
-        .h_full()
-        .px(px(14.0))
-        .py(px(12.0))
-        .rounded(theme.radius_panel)
-        .bg(theme.accent)
-        .text_color(theme.primary_foreground)
-        .cursor_pointer()
-        .hover(move |s| s.opacity(0.92))
-        .flex()
-        .flex_col()
-        .gap(px(4.0))
-        .on_click(cx.listener(|view, _, _, cx| {
-            view.open_being_controlled_view(cx);
-        }))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .text_size(theme.text_sm)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(Icon::new(IconName::Shield).size(px(14.0)))
-                        .child("本机被控中"),
+/// 连通状态槽位（固定 58px）：成功绿卡、失败红卡、探测中灰卡、未测试留空，
+/// 状态切换只换内容不改高度。标题报结论，地址/错误细节放第二行小字截断。
+fn render_probe_note_slot(view: &MainConsoleView, theme: ThemeTokens) -> AnyElement {
+    let slot = div().h(px(58.0)).flex_shrink_0().min_w_0();
+    let (dot, bg, border, title_color, title, detail) =
+        if let Some((ok, title, detail)) = view.server_probe_note.clone() {
+            if ok {
+                (
+                    theme.success_dot,
+                    theme.success.opacity(0.08),
+                    theme.success.opacity(0.35),
+                    theme.success_text,
+                    title,
+                    detail,
                 )
-                .child(Icon::new(IconName::Maximize2).size(px(13.0))),
-        )
-        .child(
-            div()
-                .text_size(theme.text_xs)
-                .text_color(theme.primary_foreground.opacity(0.9))
-                .child(format!("当前有 {count} 台设备正在控制此电脑")),
-        )
-        .into_any_element()
+            } else {
+                (
+                    theme.danger,
+                    theme.danger.opacity(0.07),
+                    theme.danger.opacity(0.35),
+                    theme.danger,
+                    title,
+                    detail,
+                )
+            }
+        } else if view.server_probe_busy {
+            (
+                theme.subtle,
+                theme.surface_subtle,
+                theme.border,
+                theme.muted,
+                "正在测试连通性…".to_owned(),
+                String::new(),
+            )
+        } else {
+            return slot.into_any_element();
+        };
+    slot.child(
+        div()
+            .w_full()
+            .h_full()
+            .px(px(14.0))
+            .rounded(theme.radius_panel)
+            .bg(bg)
+            .border_1()
+            .border_color(border)
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(div().size(px(10.0)).flex_shrink_0().rounded_full().bg(dot))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(theme.text_xs)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(title_color)
+                            .child(title),
+                    )
+                    .when(!detail.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .truncate()
+                                .text_size(theme.text_xs)
+                                .text_color(theme.muted)
+                                .child(detail),
+                        )
+                    }),
+            ),
+    )
+    .into_any_element()
 }
 
 /// 手动把输入框里的自定义 ID 解析后保存到「其他设备」（不发起连接）。
@@ -641,8 +639,10 @@ fn render_focus_connect_section(
                     ),
                 ),
         )
-        // 最近连接固定预留位置：无记录时也占同样高度，出现时不撑动下方布局。
-        .child(render_recent_chips_bar(view, recent_targets, theme, cx))
+        // 最近连接为空时整行收起不留空白（用户确认的预览形态）；有记录时标题后跟胶囊单行展示。
+        .when(!recent_targets.is_empty(), |section| {
+            section.child(render_recent_chips_bar(view, recent_targets, theme, cx))
+        })
         .when_some(error_text, |card, err| {
             card.child(
                 div()
@@ -725,23 +725,23 @@ pub fn resolve_recent_target_info(target: &str, devices: &[Device]) -> RecentTar
     }
 }
 
-/// 渲染输入栏下方的紧凑「最近连接」胶囊行，支持点击回填、单条移除与一键清空。
-/// 固定高度预留（表头 20 + 间距 6 + 胶囊行 26）：无记录时留空占位，
-/// 胶囊单行不折行溢出隐藏，记录出现/消失都不改变卡片高度。
+/// 渲染输入栏下方的「最近连接」行：标题后直接跟胶囊，支持点击回填、单条移除与一键清空。
+/// 仅在有记录时调用（为空整行收起）；胶囊单行不折行、溢出隐藏，最多 6 个的记录规则不变。
 fn render_recent_chips_bar(
     view: &MainConsoleView,
     recent_targets: Vec<String>,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let has_recent = !recent_targets.is_empty();
     let mut tags_row = div()
-        .h(px(26.0))
+        .flex_1()
+        .min_w_0()
+        .h(px(32.0))
         .flex()
         .flex_nowrap()
         .overflow_hidden()
         .items_center()
-        .gap(px(6.0));
+        .gap(px(8.0));
     for target in recent_targets {
         let info = resolve_recent_target_info(&target, &view.devices);
         let chip_label = info.chip_label;
@@ -752,9 +752,10 @@ fn render_recent_chips_bar(
 
         tags_row = tags_row.child(
             div()
-                .h(px(26.0))
-                .pl(px(8.0))
-                .pr(px(4.0))
+                .h(px(32.0))
+                .flex_shrink_0()
+                .pl(px(12.0))
+                .pr(px(6.0))
                 .rounded_full()
                 .border_1()
                 .border_color(theme.border)
@@ -811,36 +812,31 @@ fn render_recent_chips_bar(
     }
 
     div()
-        .h(px(52.0))
+        .h(px(32.0))
         .flex()
-        .flex_col()
-        .gap(px(6.0))
+        .flex_nowrap()
+        .items_center()
+        .gap(px(12.0))
         .child(
             div()
-                .h(px(20.0))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(theme.text_xs)
-                        .text_color(theme.subtle)
-                        .child("最近连接"),
-                )
-                .when(has_recent, |header| {
-                    header.child(
-                        Button::new("assist-clear-recent")
-                            .ghost()
-                            .xsmall()
-                            .label("清空")
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.recent_assist_targets.clear();
-                                view.persist_recent_assist_targets();
-                                cx.notify();
-                            })),
-                    )
-                }),
+                .flex_shrink_0()
+                .text_size(theme.text_xs)
+                .text_color(theme.subtle)
+                .child("最近连接"),
         )
         .child(tags_row)
+        .child(
+            div().flex_shrink_0().child(
+                Button::new("assist-clear-recent")
+                    .ghost()
+                    .xsmall()
+                    .label("清空")
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.recent_assist_targets.clear();
+                        view.persist_recent_assist_targets();
+                        cx.notify();
+                    })),
+            ),
+        )
         .into_any_element()
 }

@@ -18,16 +18,20 @@ use gpui_kit::{
     px,
 };
 
+use nndesk_domain::DeviceStatus;
+
 use crate::{
+    bridge::IncomingControllerSession,
     console::{AccountBusyState, MainConsoleView, NoticeKind},
     theme::{ThemeTokens, ui_surface::soft_tag},
 };
 
 /// 渲染本机 ID 卡右侧的紧凑账号区：未登录为用户名/密码/登录/注册，
-/// 已登录为账号名/同步状态/立即同步/退出。
+/// 已登录为账号名/同步状态/立即同步/退出；被控时账号行最右侧显示小蓝块。
 pub fn render_account_panel(
     view: &MainConsoleView,
     theme: ThemeTokens,
+    controllers: &[IncomingControllerSession],
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
     let account = &view.account_snapshot;
@@ -40,36 +44,82 @@ pub fn render_account_panel(
             .username
             .clone()
             .unwrap_or_else(|| "已登录用户".to_owned());
-        let sync_line = match &account.last_synced_at {
-            Some(ts) => format!("{} · 最近同步 {}", account.sync_summary, ts),
-            None => account.sync_summary.clone(),
+        // 同步回显两行短文案：账号设备数取同步集，在线数取同步集内设备在线状态
+        // （与侧栏「我的设备」同一数据源），不再显示免密主控数。
+        let synced_ids = &account.synced_endpoint_ids;
+        let online_count = view
+            .devices
+            .iter()
+            .filter(|device| {
+                device.status == DeviceStatus::Online
+                    && synced_ids
+                        .iter()
+                        .any(|ep| ep == device.endpoint_id.as_str())
+            })
+            .count();
+        let (sync_line_1, sync_line_2) = match &account.last_synced_at {
+            Some(ts) => (
+                format!("{} 台账号设备 · 在线 {} 台", synced_ids.len(), online_count),
+                format!("心跳 30s · 同步 {ts}"),
+            ),
+            None => ("正在同步账号设备…".to_owned(), "心跳 30s".to_owned()),
         };
         col = col
             .child(
                 div()
-                    .text_size(theme.text_sm)
-                    .text_color(theme.muted)
-                    .child("账号"),
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .min_h(px(86.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(theme.text_sm)
+                                    .text_color(theme.muted)
+                                    .child("账号"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(22.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .truncate()
+                                            .child(username),
+                                    )
+                                    .child(soft_tag(theme, "已登录")),
+                            ),
+                    )
+                    .child(render_controlled_block_column(controllers, theme, cx)),
             )
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .gap(px(10.0))
+                    .flex_col()
+                    .gap(px(2.0))
                     .child(
                         div()
-                            .text_size(px(22.0))
-                            .font_weight(FontWeight::BOLD)
-                            .truncate()
-                            .child(username),
+                            .text_size(theme.text_xs)
+                            .text_color(theme.muted)
+                            .child(sync_line_1),
                     )
-                    .child(soft_tag(theme, "已登录")),
-            )
-            .child(
-                div()
-                    .text_size(theme.text_xs)
-                    .text_color(theme.muted)
-                    .child(sync_line),
+                    .child(
+                        div()
+                            .text_size(theme.text_xs)
+                            .text_color(theme.subtle)
+                            .child(sync_line_2),
+                    ),
             )
             .child(
                 div()
@@ -172,13 +222,22 @@ pub fn render_account_panel(
         col = col
             .child(
                 div()
-                    .text_size(theme.text_sm)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(if register_mode {
-                        "注册账号"
-                    } else {
-                        "账号登录"
-                    }),
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .min_h(px(86.0))
+                    .child(
+                        div()
+                            .text_size(theme.text_sm)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if register_mode {
+                                "注册账号"
+                            } else {
+                                "账号登录"
+                            }),
+                    )
+                    .child(render_controlled_block_column(controllers, theme, cx)),
             )
             .child(Input::new(&view.account_username_input))
             .child(Input::new(&view.account_password_input))
@@ -309,6 +368,104 @@ pub(crate) fn submit_account_auth(
         });
     })
     .detach();
+}
+
+/// 账号区最右侧被控列（固定 110×86 槽位）：蓝块 110×64（绿点在上、「被控中」
+/// 三字在下，点击跳转详情），下方右对齐灰色小字「谁在控制 · 已连接多久」。
+/// 未被控时整列留空占位，出现/消失不撑高跳动；时长随快照刷新（connected_secs）。
+fn render_controlled_block_column(
+    controllers: &[IncomingControllerSession],
+    theme: ThemeTokens,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    let column = div()
+        .flex_shrink_0()
+        .w(px(110.0))
+        .h(px(86.0))
+        .flex()
+        .flex_col()
+        .gap(px(4.0));
+    if controllers.is_empty() {
+        return column.into_any_element();
+    }
+    // 多台控制时显示连接最久的一台名称并标注台数，时长取最长会话。
+    let longest = controllers
+        .iter()
+        .max_by_key(|item| item.connected_secs)
+        .expect("controllers 非空");
+    let unique_count = {
+        let mut seen = std::collections::HashSet::new();
+        for item in controllers {
+            seen.insert(&item.peer_endpoint);
+        }
+        seen.len()
+    };
+    let name = if longest.client_name.trim().is_empty() {
+        "未知设备".to_owned()
+    } else {
+        longest.client_name.clone()
+    };
+    let caption = if unique_count > 1 {
+        format!(
+            "{name} 等{unique_count}台 · {}",
+            format_connected_duration(longest.connected_secs)
+        )
+    } else {
+        format!(
+            "{name} · {}",
+            format_connected_duration(longest.connected_secs)
+        )
+    };
+    column
+        .child(
+            div()
+                .id("home-controlled-block")
+                .flex_shrink_0()
+                .w(px(110.0))
+                .h(px(64.0))
+                .rounded(theme.radius_panel)
+                .bg(theme.accent)
+                .text_color(theme.primary_foreground)
+                .cursor_pointer()
+                .hover(move |s| s.opacity(0.92))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.0))
+                .on_click(cx.listener(|view, _, _, cx| {
+                    view.open_being_controlled_view(cx);
+                }))
+                .child(div().size(px(10.0)).rounded_full().bg(theme.success_dot))
+                .child(
+                    div()
+                        .text_size(theme.text_sm)
+                        .font_weight(FontWeight::BOLD)
+                        .child("被控中"),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .truncate()
+                .text_right()
+                .text_size(theme.text_xs)
+                .text_color(theme.muted)
+                .child(caption),
+        )
+        .into_any_element()
+}
+
+/// 已连接时长格式化：1 小时内 mm:ss，超 1 小时 h:mm:ss。
+fn format_connected_duration(total_secs: u64) -> String {
+    let hours = total_secs / 3600;
+    let minutes = (total_secs % 3600) / 60;
+    let seconds = total_secs % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
 }
 
 /// 获取当前生效的自建服务器地址（优先界面偏好，其次账号快照）。
