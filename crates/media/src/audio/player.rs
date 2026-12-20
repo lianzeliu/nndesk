@@ -234,6 +234,7 @@ pub struct RealtimeAudioRenderer {
     trim_threshold_frames: usize,
     trim_target_frames: usize,
     trim_scratch: Vec<f32>,
+    priority_elevated: bool,
 }
 
 impl RealtimeAudioRenderer {
@@ -272,12 +273,24 @@ impl RealtimeAudioRenderer {
             trim_threshold_frames: (dst_rate as usize * TRIM_THRESHOLD_MS) / 1000,
             trim_target_frames: (dst_rate as usize * TRIM_TARGET_MS) / 1000,
             trim_scratch: vec![0.0; 8192],
+            priority_elevated: false,
         }
     }
 
     /// 将输出切片填充为最终送往声卡的 `f32` 样本：
     /// 无锁拉取环形缓冲 -> 增益/静音 5ms 斜坡 -> 真实欠载 5ms 淡出归零 -> 恢复 5ms 淡入 -> 旁路 AEC 参考流。
     pub fn render_into_f32(&mut self, dst: &mut [f32]) {
+        if !self.priority_elevated {
+            self.priority_elevated = true;
+            // CPAL 回调线程默认普通优先级，易被视频/周期任务抢占迟到；首帧提至 ABOVE_NORMAL。
+            #[cfg(windows)]
+            unsafe {
+                use windows::Win32::System::Threading::{
+                    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                };
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+            }
+        }
         let shared = &self.shared;
         let ch = shared.dst_channels;
         let total_frames = dst.len() / ch;
@@ -933,7 +946,7 @@ impl CpalAudioPlayer {
                 let rate = new_session.runtime.playback.dst_rate();
                 let channels = new_session.runtime.playback.dst_channels();
                 self.session = Some(new_session);
-                self.rebind.record_rebind_success(now);
+                self.rebind.record_rebind_success(Instant::now());
                 debug!(
                     rebind_count = self.rebind.rebind_count(),
                     rate,
@@ -943,7 +956,7 @@ impl CpalAudioPlayer {
                 );
             }
             Err(err) => {
-                self.rebind.record_rebind_failure(now);
+                self.rebind.record_rebind_failure(Instant::now());
                 warn!("音频播放流热重绑暂未就绪，稍后自动重试：{err}");
             }
         }

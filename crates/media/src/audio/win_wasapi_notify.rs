@@ -121,13 +121,10 @@ unsafe extern "system" fn com_on_device_added(_this: *mut c_void, _device_id: PC
     S_OK
 }
 
-/// `IMMNotificationClient::OnDeviceRemoved` 回调：设备拔出时递增代数触发安全检查。
-unsafe extern "system" fn com_on_device_removed(this: *mut c_void, _device_id: PCWSTR) -> HRESULT {
-    if !this.is_null() {
-        // SAFETY: `this` 指向存活的 `ComNotificationClient`。
-        let obj = unsafe { &*this.cast::<ComNotificationClient>() };
-        obj.change_epoch.fetch_add(1, Ordering::Release);
-    }
+/// `IMMNotificationClient::OnDeviceRemoved` 回调：忽略无关端点移除。
+/// 旧实现任何端点（蓝牙/USB/虚拟设备）移除都触发采集+播放整流重建，制造秒级断流；
+/// 真正使用的默认端点被移除时 OnDefaultDeviceChanged 会触发，指定端点失效走流 invalidated。
+unsafe extern "system" fn com_on_device_removed(_this: *mut c_void, _device_id: PCWSTR) -> HRESULT {
     S_OK
 }
 

@@ -27,7 +27,9 @@ use nndesk_application::{
     AppError,
     ports::media::{AudioCapturer, AudioFrame},
 };
-use tracing::{debug, info, warn};
+#[cfg(windows)]
+use tracing::debug;
+use tracing::{info, warn};
 
 pub(crate) use crate::audio::cpal_stream::{
     CpalOutputErrorSink, HOTSWAP_FADE_IN_FRAMES_48K, RawPcmCaptureChunk, apply_hotswap_fade_in,
@@ -137,6 +139,7 @@ pub struct CpalAudioCapturer {
     rebind: AudioHotRebindTracker,
     selected_device: Option<String>,
     fade_in_remaining: usize,
+    last_discontinuity_fade: Option<Instant>,
     #[cfg(windows)]
     _wasapi_watcher: Option<crate::audio::win_wasapi_notify::WasapiDefaultDeviceWatcher>,
     sample_rate: u32,
@@ -183,6 +186,7 @@ impl CpalAudioCapturer {
             rebind,
             selected_device: normalized,
             fade_in_remaining: HOTSWAP_FADE_IN_FRAMES_48K,
+            last_discontinuity_fade: None,
             #[cfg(windows)]
             _wasapi_watcher: wasapi_watcher,
             sample_rate: STREAM_AUDIO_SAMPLE_RATE,
@@ -277,15 +281,15 @@ impl CpalAudioCapturer {
                 self.fade_in_remaining = HOTSWAP_FADE_IN_FRAMES_48K;
                 // 热重绑后新后端块序号从头计数：清除旧基准，输出序号不回退。
                 self.seq_mapper.note_backend_reset();
-                self.rebind.record_rebind_success(now);
-                debug!(
+                self.rebind.record_rebind_success(Instant::now());
+                info!(
                     rebind_count = self.rebind.rebind_count(),
                     target = self.selected_device.as_deref().unwrap_or("<default>"),
                     "系统音频环回采集流已完成无缝热重绑"
                 );
             }
             Err(err) => {
-                self.rebind.record_rebind_failure(now);
+                self.rebind.record_rebind_failure(Instant::now());
                 warn!("系统音频环回采集流热重绑暂未就绪，稍后自动重试：{err}");
             }
         }
@@ -333,8 +337,13 @@ impl AudioCapturer for CpalAudioCapturer {
                 // 先映射序号再编码：编码失败丢弃该帧时序号已被消耗，
                 // 缺口对接收端可见（PLC 隐藏），而不是前后帧硬拼接。
                 let seq = self.seq_mapper.map_chunk_seq(chunk.seq);
-                if chunk.discontinuity {
-                    // 时间轴断裂后的首块重新淡入，消除波形跳变咔哒声。
+                if chunk.discontinuity
+                    && self
+                        .last_discontinuity_fade
+                        .is_none_or(|prev| prev.elapsed() >= Duration::from_millis(200))
+                {
+                    // 时间轴断裂后的首块重新淡入；限频防驱动隔包置位时每块淡入形成幅度调制颤音。
+                    self.last_discontinuity_fade = Some(Instant::now());
                     self.fade_in_remaining = HOTSWAP_FADE_IN_FRAMES_48K;
                 }
                 apply_hotswap_fade_in(

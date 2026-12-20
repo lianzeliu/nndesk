@@ -189,7 +189,7 @@ impl CpalMicrophoneCapturer {
                 self.stream = Some(new_stream);
                 self.rx = new_rx;
                 self.error_sink = new_error_sink;
-                self.rebind.record_rebind_success(now);
+                self.rebind.record_rebind_success(Instant::now());
                 debug!(
                     rebind_count = self.rebind.rebind_count(),
                     target = self.selected_device.as_deref().unwrap_or("<default>"),
@@ -197,7 +197,7 @@ impl CpalMicrophoneCapturer {
                 );
             }
             Err(err) => {
-                self.rebind.record_rebind_failure(now);
+                self.rebind.record_rebind_failure(Instant::now());
                 warn!("麦克风采集流热重绑暂未就绪，稍后自动重试：{err}");
             }
         }
