@@ -125,6 +125,9 @@ fn spawn_split(
     let _ = std::thread::Builder::new()
         .name("nndesk-viewer-audio".to_owned())
         .spawn(move || {
+            // 与视频解码线程同级：旧实现普通优先级，144Hz 解码/渲染持续抢占时
+            // 解码入环被推迟成串，表现为爆音；采集侧早已 MMCSS 提权，播放侧补齐。
+            nndesk_media::elevate_current_thread_priority();
             let mut context = ViewerAudioWorkerContext {
                 player: None,
                 selected_device: initial_device,

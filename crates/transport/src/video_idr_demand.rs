@@ -195,7 +195,12 @@ pub fn evaluate_gop_budget_step(
             DeltaAdmission::Drop => GopBudgetStep::Drop,
         };
     }
-    if estimated_unsent_bytes <= sample.budget_bytes {
+    // Direct 同样执行帧包含准入：旧逻辑只查 unsent<=budget，unsent 贴满 2MiB 时
+    // 还能再塞整帧，视频在途量可冲到预算+整帧并长期占满 cwnd，音频 datagram
+    // 只能在发送队列里成串迟到。空流时单帧超预算仍放行，避免大帧永久卡死。
+    if estimated_unsent_bytes == 0
+        || estimated_unsent_bytes.saturating_add(frame_bytes) <= sample.budget_bytes
+    {
         GopBudgetStep::Ready
     } else if remaining_deadline.is_zero() {
         GopBudgetStep::Drop
@@ -285,10 +290,21 @@ pub(crate) fn resolve_video_pacing(
         );
         (pacing.slot_bps, pacing.budget_bytes)
     } else {
-        let slot_bps =
+        let mut slot_bps =
             estimate_gop_drain_rate_bps(link_snap.path_kind, link_snap.rtt, cwnd_bytes, slots);
         let (_, max_bytes) = in_flight_budget_for_link(link_snap.path_kind, link_snap.rtt_ms);
-        let budget_bytes = ((max_bytes as u64) / slots_u64).max(DIRECT_MIN_IN_FLIGHT_BYTES);
+        let mut budget_bytes = ((max_bytes as u64) / slots_u64).max(DIRECT_MIN_IN_FLIGHT_BYTES);
+        if configured_target_kbps > 0 {
+            // Direct 在途预算改时间耦合：固定 2MiB 在 30Mbps 下等于 559ms 视频量，
+            // 与音频共用 cwnd/pacing 时足以把 datagram 堵到预缓冲之外。按目标码率
+            // 50ms 封顶（30Mbps 约 187KiB），下限 64KiB 容纳正常帧突发。
+            let target_bps = u64::from(configured_target_kbps).saturating_mul(1_000) / 8;
+            let time_budget = (target_bps / slots_u64).saturating_mul(50) / 1_000;
+            budget_bytes = budget_bytes.min(time_budget.clamp(64 * 1024, 512 * 1024));
+            // 排空估算不得远超目标码率：裸 cwnd/srtt 在 1ms RTT 下可虚高到
+            // 256MiB/s，估算 unsent 瞬间归零使预算门失效。钳到目标 2 倍。
+            slot_bps = slot_bps.min((target_bps / slots_u64).saturating_mul(2).max(1));
+        }
         (slot_bps, budget_bytes)
     };
     let slot_kbps = ((slot_bps.saturating_mul(8)) / 1_000).clamp(1, u64::from(u32::MAX)) as u32;

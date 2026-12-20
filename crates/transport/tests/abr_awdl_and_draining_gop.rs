@@ -715,9 +715,11 @@ fn direct_paths_keep_large_delta_admission_and_multi_display_budgets() {
         GopBudgetStep::Ready,
         "DirectWan 两屏空流上 400 KiB 大 P 帧必须放行，不能因帧体积或截止时间为 0 丢弃"
     );
+    // 帧包含准入：unsent 已贴满预算时再塞整帧必须等待/丢弃，
+    // 否则视频在途量冲过预算长期占满 cwnd，音频 datagram 成串迟到。
     assert_eq!(
         evaluate_gop_budget_step(&sample, budget_two, large_delta, Duration::ZERO),
-        GopBudgetStep::Ready
+        GopBudgetStep::Drop
     );
     let wait = evaluate_gop_budget_step(
         &sample,
@@ -759,7 +761,8 @@ fn direct_paths_keep_large_delta_admission_and_multi_display_budgets() {
                 1024 * 1024,
                 Duration::from_millis(160)
             ),
-            GopBudgetStep::Ready
+            // 帧包含准入后贴满预算必须等待排空，不能再叠整帧占满 cwnd 饿死音频。
+            GopBudgetStep::Wait(Duration::from_millis(5))
         );
     }
 

@@ -148,12 +148,10 @@ pub(crate) fn spawn_audio_tx_task(
                     let notified = queue_notify.notified();
                     tokio::pin!(notified);
                     notified.as_mut().enable();
-                    tokio::select! {
-                        biased;
-                        _ = session_cancel.cancelled() => break None,
-                        _ = audio_stop.cancelled() => break None,
-                        _ = rebind_notify.notified() => break None,
-                        _ = tokio::task::yield_now() => {}
+                    // 不再每帧 yield_now 自让步排到就绪队列尾部（250ms 周期任务簇
+                    // 同拍唤醒时音频发送被系统性推迟）；取消在等待分支与循环顶检查。
+                    if session_cancel.is_cancelled() || audio_stop.is_cancelled() {
+                        break None;
                     }
                     if !audio_enabled.load(Ordering::Relaxed) {
                         break None;
@@ -164,6 +162,7 @@ pub(crate) fn spawn_audio_tx_task(
                         Err(TryRecvError::Empty) => {}
                     }
                     tokio::select! {
+                        _ = session_cancel.cancelled() => break None,
                         _ = audio_stop.cancelled() => break None,
                         _ = rebind_notify.notified() => break None,
                         _ = &mut notified => {}

@@ -298,8 +298,10 @@ pub fn sidecar_transport_config() -> noq_proto::TransportConfig {
         .ack_frequency_config(Some(ack))
         .keep_alive_interval(Some(Duration::from_secs(5)))
         .max_idle_timeout(Some(noq::VarInt::from_u32(15_000).into()))
-        .datagram_receive_buffer_size(Some(256 * 1024))
-        .datagram_send_buffer_size(256 * 1024);
+        // 与主路径对齐：旧 256KiB 发送队列可积约 7.5 秒陈旧音频，
+        // sidecar 直连时爆音比主路径更重；16KiB 约 470ms 封顶丢旧保新。
+        .datagram_receive_buffer_size(Some(64 * 1024))
+        .datagram_send_buffer_size(16 * 1024);
     cfg
 }
 

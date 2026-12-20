@@ -1017,7 +1017,11 @@ fn build_playback_session(
     let worker_runtime = Arc::clone(&runtime);
     let worker = thread::Builder::new()
         .name("nndesk-audio-decode".to_owned())
-        .spawn(move || run_playback_worker(worker_runtime, pipeline))
+        .spawn(move || {
+            // 解码入环线程与视频解码同级，避免 144Hz 视频持续抢占造成成串迟到。
+            crate::pipeline::elevate_current_thread_priority();
+            run_playback_worker(worker_runtime, pipeline)
+        })
         .map_err(|err| AppError::Media(format!("启动音频解码播放线程失败：{err}")))?;
 
     let mut renderer = RealtimeAudioRenderer::new(Arc::clone(&playback));
