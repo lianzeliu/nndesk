@@ -186,7 +186,6 @@ fn microphone_pcm_chunk_fits_single_mic_audio_datagram_with_header() {
         channels: frame.channels,
         frame_ms: frame.frame_ms,
         discontinuity: false,
-        stream_restart: false,
         payload: frame.payload.clone(),
     };
     let encoded = packet

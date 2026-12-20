@@ -192,7 +192,6 @@ async fn plane1_datagrams_roundtrip_without_blocking_control()
             channels: 2,
             frame_ms: 10,
             discontinuity: false,
-            stream_restart: false,
             payload: vec![0x5A; 160],
         },
         DatagramPacket::TelemetryPing {
@@ -222,41 +221,6 @@ async fn plane1_datagrams_roundtrip_without_blocking_control()
     viewer_conn.send_control(&profile_update).await?;
     assert_eq!(host_conn.recv_control().await?, Some(profile_update));
 
-    let deadline = Instant::now() + Duration::from_secs(5);
-    viewer_conn.close("done", deadline).await?;
-    host_conn.close("done", deadline).await?;
-    viewer_ep.shutdown(deadline).await?;
-    host_ep.shutdown(deadline).await?;
-    Ok(())
-}
-
-/// 验证音频走可靠有序流：200 包严格按序无丢到达，鼠标仍走 datagram。
-#[tokio::test]
-async fn audio_reliable_stream_ordered_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
-    let (host_ep, viewer_ep, host_conn, viewer_conn) = connect_loopback_pair().await?;
-    for seq in 0..200u32 {
-        viewer_conn
-            .send_datagram(&DatagramPacket::OpusAudio {
-                seq,
-                timestamp_us: u64::from(seq) * 10_000,
-                channels: 2,
-                frame_ms: 10,
-                discontinuity: false,
-                stream_restart: false,
-                payload: vec![(seq % 251) as u8; 320],
-            })
-            .await?;
-    }
-    for expect in 0..200u32 {
-        let got = tokio::time::timeout(Duration::from_secs(5), host_conn.recv_datagram()).await??;
-        match got {
-            Some(DatagramPacket::OpusAudio { seq, payload, .. }) => {
-                assert_eq!(seq, expect, "音频流必须严格有序");
-                assert_eq!(payload.len(), 320);
-            }
-            other => panic!("预期音频包，收到 {other:?}"),
-        }
-    }
     let deadline = Instant::now() + Duration::from_secs(5);
     viewer_conn.close("done", deadline).await?;
     host_conn.close("done", deadline).await?;

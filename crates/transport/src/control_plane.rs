@@ -11,11 +11,7 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use crate::{
-    audio_stream::{STREAM_TAG_AUDIO, run_audio_stream_reader},
-    bulk_stream::IrohBulkStream,
-    multiplexer_sidecar::DatagramItem,
-};
+use crate::bulk_stream::IrohBulkStream;
 
 pub(crate) const STREAM_TAG_CONTROL: u8 = 0x00;
 pub(crate) const CONTROL_STREAM_PRIORITY: i32 = 100;
@@ -124,7 +120,6 @@ pub(crate) async fn run_bi_stream_router(
     conn: crate::quic_adapter::QuicConn,
     control: Arc<ControlPlane>,
     bulk_tx: mpsc::Sender<(BulkChannelKind, Box<dyn BulkStream>)>,
-    audio_tx: mpsc::Sender<DatagramItem>,
     shutdown: CancellationToken,
 ) {
     loop {
@@ -168,17 +163,6 @@ pub(crate) async fn run_bi_stream_router(
                     .stop(VarInt::from_u32(INVALID_STREAM_TAG_ERROR_CODE));
                 continue;
             }
-        }
-
-        if tag[0] == STREAM_TAG_AUDIO {
-            // 音频可靠流：独立读泵解帧投递 datagram 通道，不阻塞路由循环。
-            tokio::spawn(run_audio_stream_reader(
-                send,
-                recv,
-                audio_tx.clone(),
-                shutdown.clone(),
-            ));
-            continue;
         }
 
         if tag[0] == STREAM_TAG_CONTROL {

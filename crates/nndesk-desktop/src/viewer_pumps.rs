@@ -422,7 +422,6 @@ pub(crate) async fn start_viewer_pipelines(
                     channels,
                     frame_ms,
                     discontinuity,
-                    stream_restart,
                     payload,
                 } => {
                     let volume = session_dgram.audio_volume();
@@ -441,7 +440,6 @@ pub(crate) async fn start_viewer_pipelines(
                                 channels,
                                 frame_ms,
                                 discontinuity,
-                                stream_restart,
                                 payload,
                             },
                             volume,

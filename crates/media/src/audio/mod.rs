@@ -18,7 +18,6 @@ pub(crate) mod cpal_input;
 pub(crate) mod cpal_stream;
 #[cfg(feature = "desktop")]
 pub mod devices;
-pub mod diag_dump;
 #[cfg(all(feature = "desktop", target_os = "linux"))]
 pub mod linux_audio;
 #[cfg(feature = "desktop")]
@@ -323,7 +322,6 @@ pub fn build_pcm_audio_frame(
         channels,
         frame_ms,
         discontinuity: false,
-        stream_restart: false,
         payload,
     }
 }

@@ -41,11 +41,11 @@ use crate::audio::{
     opus_codec::PlayerPacketDecoder,
 };
 
-/// 解码线程待解码包队列上限（256 帧 × 10ms = 2.56s，突发到达不丢帧制造缺口）。
-const MAX_QUEUED_PLAYER_PACKETS: usize = 256;
+/// 解码线程待解码包队列上限（160 帧 × 10ms = 1.6s，突发到达不丢帧）。
+const MAX_QUEUED_PLAYER_PACKETS: usize = 160;
 /// 播放环形缓冲容量（262144 样本：48kHz 双声道约 2.7s，与 RustDesk 大环一致）。
 const PLAYBACK_RING_MIN_SAMPLES: usize = 262_144;
-/// 预缓冲门控水位（200ms）：可靠流重传抖动由它吸收，延迟与抗抖平衡。
+/// 预缓冲门控水位（200ms）：datagram 到达抖动由它吸收，延迟与抗抖平衡。
 pub const PREBUFFER_MS: usize = 200;
 /// 积压裁剪阈值与回落水位（600ms -> 300ms）：仅突发积压/长期漂移时稀有触发。
 const TRIM_THRESHOLD_MS: usize = 600;
@@ -478,7 +478,6 @@ impl PlaybackPipeline {
             crate::audio::PacketMeta {
                 generation: None,
                 discontinuity: frame.discontinuity,
-                stream_restart: frame.stream_restart,
             },
             &mut self.decoder,
         );
@@ -499,7 +498,6 @@ impl PlaybackPipeline {
             crate::audio::PacketMeta {
                 generation: Some(generation),
                 discontinuity: frame.discontinuity,
-                stream_restart: frame.stream_restart,
             },
             &mut self.decoder,
         );

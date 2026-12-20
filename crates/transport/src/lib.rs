@@ -6,7 +6,6 @@
 pub mod abr;
 pub mod abr_config;
 pub(crate) mod abr_eval;
-pub(crate) mod audio_stream;
 pub mod bulk_stream;
 mod control_cutover;
 pub mod control_decode;

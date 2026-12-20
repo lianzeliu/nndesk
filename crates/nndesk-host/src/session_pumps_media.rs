@@ -592,8 +592,8 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
     })
 }
 
-/// 音频帧队列上限（200 × 10ms = 2s）：吸收数秒抖动，避免丢旧制造序号缺口。
-const MAX_QUEUED_HEADLESS_AUDIO_FRAMES: usize = 200;
+/// 音频帧队列上限（30 × 10ms = 300ms）：满时丢最旧保实时。
+const MAX_QUEUED_HEADLESS_AUDIO_FRAMES: usize = 30;
 /// 连续发送失败退避阈值与退避时长（仅短暂退避，绝不永久退出音频发送泵）。
 const HEADLESS_SEND_ERROR_BACKOFF_THRESHOLD: u32 = 10;
 const HEADLESS_SEND_ERROR_BACKOFF: Duration = Duration::from_millis(100);
@@ -792,7 +792,6 @@ pub(super) fn spawn_audio_tx_task(
                     channels: frame.channels,
                     frame_ms: frame.frame_ms,
                     discontinuity: frame.discontinuity,
-                    stream_restart: frame.stream_restart,
                     payload: frame.payload,
                 };
                 let send_result = webrtc_slot

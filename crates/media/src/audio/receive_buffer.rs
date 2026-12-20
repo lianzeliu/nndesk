@@ -1,7 +1,7 @@
 //! RustDesk 式极简接收缓冲（重写版，替代原自适应抖动缓冲全套补丁）：
 //! - 到包即按序号解码进 PCM 队列，不设播放截止锚点、不算自适应目标、不做漂移 PI；
-//! - 音频走可靠有序流，乱序仅剩路径切换瞬态，小窗口（60ms 或 6 包）足够；
-//!   小缺口（≤30ms）PLC 补齐，大缺口/不连续/流重开跳过重置淡入，PLC 长猜必变质；
+//! - 音频走 datagram，小乱序窗口（60ms 或 6 包）；
+//!   小缺口（≤30ms）PLC 补齐，大缺口/不连续跳过重置淡入，PLC 长猜必变质；
 //! - 稳定性全部交给下游大环形缓冲 + 预缓冲门控（见 player.rs），这里只保证
 //!   解码顺序正确、波形连续、内存有界。
 //!
@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use nndesk_application::AppError;
 
-/// 乱序等待上限：可靠流内有序，缺口只来自流重置丢陈旧，等 60ms 即补齐。
+/// 乱序等待上限：datagram 乱序/丢失时等 60ms 即补齐。
 pub const REORDER_WAIT_US: u64 = 60_000;
 /// 缺口后未来包攒够该数量即证明缺包不会来，立即补齐不等超时。
 const REORDER_RESOLVE_PACKETS: usize = 6;
@@ -25,12 +25,11 @@ const MAX_PCM_FRAMES: usize = 57_600;
 /// 无包间隔超过该时长后序号回跳视为发送端重启。
 const RESTART_GAP_US: u64 = 300_000;
 
-/// 包标志：采集不连续 / 流重开首帧，播放端据此淡入或重置而非 PLC 硬补。
+/// 包标志：采集不连续，播放端据此淡入而非 PLC 硬补。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PacketMeta {
     pub generation: Option<u64>,
     pub discontinuity: bool,
-    pub stream_restart: bool,
 }
 
 /// 供接收缓冲驱动的解码策略（真 Opus FEC/PLC 及测试解码器）。
@@ -92,7 +91,6 @@ pub struct ReceiveBuffer {
     decode_scratch: Vec<f32>,
     /// 不连续/大缺口后待淡入帧数（每声道样本数），解码输出逐帧爬升。
     fade_in_remaining: usize,
-    diag_decoded: crate::audio::diag_dump::DiagWavWriter,
     stats: ReceiveStats,
 }
 
@@ -113,7 +111,6 @@ impl ReceiveBuffer {
             last_arrival_us: 0,
             decode_scratch: Vec::new(),
             fade_in_remaining: 0,
-            diag_decoded: crate::audio::diag_dump::DiagWavWriter::new("decoded"),
             stats: ReceiveStats::default(),
         }
     }
@@ -147,7 +144,7 @@ impl ReceiveBuffer {
         );
     }
 
-    /// 推入带采集不连续/流重开标志的包：重开即重置解码与缓冲，不连续则淡入不 PLC。
+    /// 推入带采集不连续标志的包：淡入不 PLC。
     pub fn push_packet_with_flags_at<D: PacketDecoder>(
         &mut self,
         seq: u32,
@@ -194,7 +191,6 @@ impl ReceiveBuffer {
     ) {
         let generation = meta.generation;
         let discontinuity = meta.discontinuity;
-        let stream_restart = meta.stream_restart;
         if payload.is_empty() {
             return;
         }
@@ -204,12 +200,6 @@ impl ReceiveBuffer {
             || decoder.validate_packet_duration(payload, frame_ms).is_err()
         {
             self.stats.decode_errors += 1;
-            return;
-        }
-        if stream_restart && self.anchor_raw.is_some() {
-            // 流重开首帧是权威新流边界：清旧缓冲重置解码，序号断层不当大缺口 PLC。
-            self.begin_stream(seq, now_us, decoder, true);
-            self.enqueue(i64::from(seq), frame_ms, payload, now_us, true, decoder);
             return;
         }
         if let Some(generation_value) = generation {
@@ -401,8 +391,6 @@ impl ReceiveBuffer {
             }
             self.stats.plc_concealed_frames += 1;
         }
-        // 诊断落盘：解码后（含 PLC）PCM（默认关闭，见 diag_dump）。
-        self.diag_decoded.write_frame(&self.decode_scratch);
         self.pcm.extend(self.decode_scratch.iter().copied());
     }
 
@@ -436,8 +424,6 @@ impl ReceiveBuffer {
                 self.fade_in_remaining = self.frame_samples_per_ch / 2;
             }
             self.apply_fade_in();
-            // 诊断落盘：解码后（含 PLC）PCM（默认关闭，见 diag_dump）。
-            self.diag_decoded.write_frame(&self.decode_scratch);
             self.pcm.extend(self.decode_scratch.iter().copied());
             self.expected = Some(expected + 1);
         }

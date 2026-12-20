@@ -26,9 +26,8 @@ use tracing::debug;
 
 use crate::host_ext_handlers::WebRtcSessionSlot;
 
-/// 采集线程到发送任务的音频帧队列容量（200 × 10ms = 2s）：吸收发送任务被视频
-/// 负载抢占的数秒抖动，避免丢旧制造序号缺口触发接收端 PLC 震荡。
-const MAX_QUEUED_AUDIO_FRAMES: usize = 200;
+/// 采集线程到发送任务的音频帧队列容量（30 × 10ms = 300ms）：满时丢最旧保实时。
+const MAX_QUEUED_AUDIO_FRAMES: usize = 30;
 /// 连续发送失败达到该阈值时短暂退避，避免传输已关闭时空转占满 CPU（但仍不永久退出泵）。
 const SEND_ERROR_BACKOFF_THRESHOLD: u32 = 10;
 /// 连续发送失败退避间隔。
@@ -177,7 +176,6 @@ pub(crate) fn spawn_audio_tx_task(
                     channels: frame.channels,
                     frame_ms: frame.frame_ms,
                     discontinuity: frame.discontinuity,
-                    stream_restart: frame.stream_restart,
                     payload: frame.payload,
                 };
                 let send_result = webrtc_slot

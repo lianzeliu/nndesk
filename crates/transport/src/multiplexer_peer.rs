@@ -104,12 +104,6 @@ impl PeerTransport for IrohPeerTransport {
 
     /// 报文整体写入；若直连已关闭可安全地在主路径重试失败的提交。
     async fn send_datagram(&self, packet: &DatagramPacket) -> Result<(), AppError> {
-        // 音频改走可靠有序流（重传不丢不乱序），其余仍走 datagram。
-        if crate::audio_stream::is_audio_packet(packet) {
-            let encoded = packet.to_bytes()?;
-            let mut sender = self.audio_stream.lock().await;
-            return sender.send(&self.mux.route, &encoded).await;
-        }
         let (_, conn) = self.mux.route.snapshot();
         let encoded = packet.to_bytes()?;
         if let Some(max_size) = conn.max_datagram_size()

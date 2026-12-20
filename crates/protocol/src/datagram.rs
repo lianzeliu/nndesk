@@ -33,7 +33,6 @@ pub enum DatagramPacket {
         /// 采集时间轴断裂（本帧前不连续）：接收端淡入且不 PLC 硬补。
         discontinuity: bool,
         /// 音频流重开后的首帧：接收端重置解码器与缓冲，不把序号断层当大缺口 PLC。
-        stream_restart: bool,
         payload: Vec<u8>,
     },
     TelemetryPing {
@@ -54,7 +53,6 @@ pub enum DatagramPacket {
         channels: u8,
         frame_ms: u8,
         discontinuity: bool,
-        stream_restart: bool,
         payload: Vec<u8>,
     },
 }
@@ -90,7 +88,6 @@ impl DatagramPacket {
                 channels,
                 frame_ms,
                 discontinuity,
-                stream_restart,
                 payload,
             } => {
                 encode_audio_datagram(
@@ -102,7 +99,6 @@ impl DatagramPacket {
                         channels: *channels,
                         frame_ms: *frame_ms,
                         discontinuity: *discontinuity,
-                        stream_restart: *stream_restart,
                     },
                     payload,
                 )?;
@@ -132,7 +128,6 @@ impl DatagramPacket {
                 channels,
                 frame_ms,
                 discontinuity,
-                stream_restart,
                 payload,
             } => {
                 encode_audio_datagram(
@@ -144,7 +139,6 @@ impl DatagramPacket {
                         channels: *channels,
                         frame_ms: *frame_ms,
                         discontinuity: *discontinuity,
-                        stream_restart: *stream_restart,
                     },
                     payload,
                 )?;
@@ -200,7 +194,6 @@ impl DatagramPacket {
                     channels: f.channels,
                     frame_ms: f.frame_ms,
                     discontinuity: f.discontinuity,
-                    stream_restart: f.stream_restart,
                     payload,
                 })
             }
@@ -228,7 +221,6 @@ impl DatagramPacket {
                     channels: f.channels,
                     frame_ms: f.frame_ms,
                     discontinuity: f.discontinuity,
-                    stream_restart: f.stream_restart,
                     payload,
                 })
             }
@@ -247,7 +239,6 @@ struct AudioDatagramFields {
     channels: u8,
     frame_ms: u8,
     discontinuity: bool,
-    stream_restart: bool,
 }
 
 /// 将系统音频或麦克风音频 Datagram 编码至复用缓冲，共享声道与帧长上限校验（支持 2.5ms 整数倍及标准 5/10/20/40/60ms）。
@@ -258,7 +249,7 @@ fn encode_audio_datagram(
     payload: &[u8],
 ) -> Result<(), ProtocolError> {
     let (seq, timestamp_us, channels, frame_ms) = (f.seq, f.timestamp_us, f.channels, f.frame_ms);
-    let flags = u8::from(f.discontinuity) | (u8::from(f.stream_restart) << 1);
+    let flags = u8::from(f.discontinuity);
     if channels == 0 || channels > 8 {
         return Err(ProtocolError::InvalidPayload {
             reason: "音频声道数必须在 1 到 8 之间".to_owned(),
@@ -330,7 +321,6 @@ fn decode_audio_datagram(bytes: &[u8]) -> Result<(AudioDatagramFields, Vec<u8>),
             channels,
             frame_ms,
             discontinuity: flags & 1 != 0,
-            stream_restart: flags & 2 != 0,
         },
         bytes[18..].to_vec(),
     ))

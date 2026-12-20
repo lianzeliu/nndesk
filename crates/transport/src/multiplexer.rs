@@ -50,7 +50,6 @@ pub struct IrohPeerTransport {
     pub(crate) upgrade: Option<crate::p2p_upgrade_actor::P2pUpgradeController>,
     pub(crate) control_rx: Mutex<mpsc::Receiver<crate::control_ingress::ControlItem>>,
     pub(crate) datagram_rx: Mutex<mpsc::Receiver<crate::multiplexer_sidecar::DatagramItem>>,
-    pub(crate) audio_stream: Mutex<crate::audio_stream::AudioStreamSender>,
     pub(crate) conn: Connection,
     pub(crate) remote_id: EndpointIdentity,
     pub(crate) control: Arc<ControlPlane>,
@@ -136,13 +135,10 @@ impl IrohPeerTransport {
         ));
         let (writer, control_write_task) =
             crate::control_writer::ControlWriter::start(control.clone(), shutdown.clone());
-        // 音频可靠流读泵与 datagram 泵共用同一投递通道，上层接收零改动。
-        let (datagrams, datagram_rx) = mpsc::channel(256);
         let bi_task = tokio::spawn(run_bi_stream_router(
             crate::quic_adapter::QuicConn::Iroh(conn.clone()),
             Arc::clone(&control),
             bulk_tx.clone(),
-            datagrams.clone(),
             shutdown.clone(),
         ));
         let recv_hook = build_throttled_recv_reset_hook(Arc::clone(&receiver_reset_cb));
@@ -158,6 +154,7 @@ impl IrohPeerTransport {
         ));
 
         let stats_tracker = StdMutex::new(ConnectionStatsTracker::new(&conn));
+        let (datagrams, datagram_rx) = mpsc::channel(256);
         let dg_task = tokio::spawn(crate::multiplexer_sidecar::pump_datagrams(
             primary,
             datagrams.clone(),
@@ -190,7 +187,6 @@ impl IrohPeerTransport {
             upgrade: None,
             control_rx: Mutex::new(control_rx),
             datagram_rx: Mutex::new(datagram_rx),
-            audio_stream: Mutex::new(crate::audio_stream::AudioStreamSender::new()),
             conn,
             remote_id,
             control,

@@ -120,7 +120,6 @@ fn simulate_burst(
                 channels: 2,
                 frame_ms: 10,
                 discontinuity: false,
-                stream_restart: false,
                 payload: packets[seq as usize].clone(),
             };
             pipeline.push_frame_at(&frame, now);
@@ -177,16 +176,16 @@ fn slow_sender_drift_rebuffers_at_most_once() {
     assert!(r.max_delta < 0.2, "波形阶跃过大: {}", r.max_delta);
 }
 
-/// 预缓冲门控：环形缓冲不足 500ms 时静音，攒够后起播。
+/// 预缓冲门控：环形缓冲不足 200ms 时静音，攒够后起播。
 #[test]
-fn prebuffer_gate_holds_until_500ms() {
+fn prebuffer_gate_holds_until_200ms() {
     let packets = encode_packets(1);
     let shared = Arc::new(PlaybackSharedState::new(48_000, 2, false, 1.0, None));
     let mut producer = shared.take_ring_producer().expect("producer");
     let mut renderer = RealtimeAudioRenderer::new(Arc::clone(&shared));
     let mut pipeline = PlaybackPipeline::new(48_000, 2).expect("pipeline");
     let mut out = vec![0.0f32; 512 * 2];
-    for seq in 0..20u32 {
+    for seq in 0..10u32 {
         let frame = AudioFrame {
             seq,
             timestamp_us: u64::from(seq) * 10_000,
@@ -194,15 +193,14 @@ fn prebuffer_gate_holds_until_500ms() {
             channels: 2,
             frame_ms: 10,
             discontinuity: false,
-            stream_restart: false,
             payload: packets[seq as usize].clone(),
         };
         pipeline.push_frame_at(&frame, u64::from(seq) * 10_000);
     }
-    pipeline.pump_into_ring(&mut producer, 200_000);
+    pipeline.pump_into_ring(&mut producer, 100_000);
     renderer.render_into_f32(&mut out);
-    assert!(out.iter().all(|s| *s == 0.0), "200ms 不应起播");
-    for seq in 20..60u32 {
+    assert!(out.iter().all(|s| *s == 0.0), "100ms 不应起播");
+    for seq in 10..30u32 {
         let frame = AudioFrame {
             seq,
             timestamp_us: u64::from(seq) * 10_000,
@@ -210,14 +208,13 @@ fn prebuffer_gate_holds_until_500ms() {
             channels: 2,
             frame_ms: 10,
             discontinuity: false,
-            stream_restart: false,
             payload: packets[seq as usize].clone(),
         };
         pipeline.push_frame_at(&frame, u64::from(seq) * 10_000);
     }
-    pipeline.pump_into_ring(&mut producer, 600_000);
+    pipeline.pump_into_ring(&mut producer, 300_000);
     renderer.render_into_f32(&mut out);
-    assert!(out.iter().any(|s| s.abs() > 0.01), "600ms 应起播");
+    assert!(out.iter().any(|s| s.abs() > 0.01), "300ms 应起播");
 }
 
 /// 常量测试解码器：载荷单 f32，解码为 480 帧常量。
@@ -316,9 +313,9 @@ fn stream_reset_gap_resolves_fast() {
     assert_eq!(rb.pop_pcm(&mut dst), 480 * 10);
 }
 
-/// 采集不连续/流重开标志：不 PLC 硬补，流重开干净重置序号。
+/// 采集不连续标志：跳过缺口不 PLC 硬补。
 #[test]
-fn discontinuity_and_stream_restart_skip_plc() {
+fn discontinuity_skips_plc() {
     let mut rb = ReceiveBuffer::new(48_000, 1);
     let mut dec = ConstDecoder;
     let pkt = |v: f32| v.to_le_bytes().to_vec();
@@ -332,26 +329,10 @@ fn discontinuity_and_stream_restart_skip_plc() {
         PacketMeta {
             generation: None,
             discontinuity: true,
-            stream_restart: false,
         },
         &mut dec,
     );
     rb.flush_at(30_000 + 201_000, &mut dec);
     assert_eq!(rb.stats().plc_concealed_frames, 0);
     assert_eq!(rb.stats().skipped_gap_frames, 2);
-    // 流重开首帧序号回跳：重置而非当大缺口
-    rb.push_packet_with_flags_at(
-        0,
-        10,
-        &pkt(2.0),
-        300_000,
-        PacketMeta {
-            generation: None,
-            discontinuity: false,
-            stream_restart: true,
-        },
-        &mut dec,
-    );
-    assert_eq!(rb.stats().sequence_resets, 1);
-    assert_eq!(rb.stats().plc_concealed_frames, 0);
 }

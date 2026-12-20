@@ -197,7 +197,6 @@ fn audio_pcm_framing_fits_single_quic_datagram_and_roundtrips() {
         channels: frame.channels,
         frame_ms: frame.frame_ms,
         discontinuity: false,
-        stream_restart: false,
         payload: frame.payload.clone(),
     };
     let encoded = datagram
