@@ -113,7 +113,7 @@ impl ReceiveBuffer {
             last_arrival_us: 0,
             decode_scratch: Vec::new(),
             fade_in_remaining: 0,
-            diag_decoded: crate::audio::diag_dump::DiagWavWriter::from_env("decoded"),
+            diag_decoded: crate::audio::diag_dump::DiagWavWriter::new("decoded"),
             stats: ReceiveStats::default(),
         }
     }

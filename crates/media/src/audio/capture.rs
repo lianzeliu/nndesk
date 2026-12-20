@@ -187,7 +187,7 @@ impl CpalAudioCapturer {
             rebind,
             selected_device: normalized,
             fade_in_remaining: HOTSWAP_FADE_IN_FRAMES_48K,
-            diag_capture: crate::audio::diag_dump::DiagWavWriter::from_env("capture"),
+            diag_capture: crate::audio::diag_dump::DiagWavWriter::new("capture"),
             last_discontinuity_fade: None,
             #[cfg(windows)]
             _wasapi_watcher: wasapi_watcher,
