@@ -1,7 +1,7 @@
 //! RustDesk 式极简播放器（重写版）：
 //! 1. 解码工作线程：到包即按序解码（ReceiveBuffer 小乱序窗口 + PLC），PCM 直推大环形缓冲；
-//! 2. CPAL 回调零锁零分配：环形缓冲预缓冲门控——攒够 500ms 才起播，抽空后静音并
-//!    重新攒够 500ms 才恢复（滞回防爆音），积压超 1100ms 一次裁回 700ms 追赶实时；
+//! 2. CPAL 回调零锁零分配：环形缓冲预缓冲门控——攒够 200ms 才起播，抽空后静音并
+//!    重新攒够 200ms 才恢复（滞回防爆音），积压超 600ms 一次裁回 300ms 追赶实时；
 //! 3. 无漂移 PI、无自适应目标、无截止锚点：时钟漂移靠大缓冲吸收 + 稀有裁剪/重缓冲；
 //! 4. 48kHz 双声道同格式直通零重采样；仅声卡格式不同时固定比率重采样。
 //!
@@ -45,12 +45,11 @@ use crate::audio::{
 const MAX_QUEUED_PLAYER_PACKETS: usize = 160;
 /// 播放环形缓冲容量（262144 样本：48kHz 双声道约 2.7s，与 RustDesk 大环一致）。
 const PLAYBACK_RING_MIN_SAMPLES: usize = 262_144;
-/// 预缓冲门控水位（500ms）：WiFi 省电成批迟到/漫游短断可达数百毫秒，
-/// 300ms 水位会被一次突发吃穿后棘轮下坠反复欠载；500ms 起播/恢复滞回吸收突发。
-pub const PREBUFFER_MS: usize = 500;
-/// 积压裁剪阈值与回落水位（1100ms -> 700ms）：仅突发积压/长期漂移时稀有触发。
-const TRIM_THRESHOLD_MS: usize = 1100;
-const TRIM_TARGET_MS: usize = 700;
+/// 预缓冲门控水位（200ms）：可靠流重传抖动由它吸收，延迟与抗抖平衡。
+pub const PREBUFFER_MS: usize = 200;
+/// 积压裁剪阈值与回落水位（600ms -> 300ms）：仅突发积压/长期漂移时稀有触发。
+const TRIM_THRESHOLD_MS: usize = 600;
+const TRIM_TARGET_MS: usize = 300;
 /// 设备切换前等待旧流增益归零的上限。
 const DEVICE_SWITCH_FADE_WAIT: Duration = Duration::from_millis(10);
 
@@ -229,7 +228,7 @@ pub struct RealtimeAudioRenderer {
     resume_fade_start: Vec<f32>,
     resume_fade_pos: usize,
     in_underrun: bool,
-    /// 预缓冲门控：false 时静音攒包，环形缓冲达 500ms 才起播。
+    /// 预缓冲门控：false 时静音攒包，环形缓冲达 200ms 才起播。
     playing: bool,
     prebuffer_frames: usize,
     trim_threshold_frames: usize,
@@ -312,7 +311,7 @@ impl RealtimeAudioRenderer {
             f32::from_bits(shared.volume_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
         };
         // 预缓冲门控与积压裁剪（RustDesk 式单环水位管理，无控制器）：
-        // 未攒够 500ms 不出声；积压超 1100ms 丢弃最旧部分回落 700ms 并淡入防拼接。
+        // 未攒够 200ms 不出声；积压超 600ms 丢弃最旧部分回落 300ms 并淡入防拼接。
         let ring_frames = self.consumer.available_read() / ch;
         if !self.playing {
             if ring_frames >= self.prebuffer_frames {
@@ -379,7 +378,7 @@ impl RealtimeAudioRenderer {
                 // 真实环形缓冲欠载：在第一个缺失帧处从最后有效输出样本启动 5ms 平滑淡出。
                 if !self.in_underrun {
                     self.in_underrun = true;
-                    // 抽空即回预缓冲门控：重新攒够 500ms 才恢复，杜绝低水位反复欠载爆音。
+                    // 抽空即回预缓冲门控：重新攒够 200ms 才恢复，杜绝低水位反复欠载爆音。
                     self.playing = false;
                     self.underrun_fade_start.copy_from_slice(&self.last_output);
                     self.underrun_fade_remaining = fade_frames;

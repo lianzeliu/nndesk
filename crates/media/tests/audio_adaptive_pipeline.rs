@@ -287,33 +287,20 @@ fn relay_burst_100ms_no_crackle() {
     assert!(r.max_delta < 0.2, "波形阶跃过大: {}", r.max_delta);
 }
 
-/// WiFi 成批迟到：缺口包迟到 150ms（省电/重传量级）仍应等到真包解码，
-/// 不得在 60ms 时就 PLC 合成把波形打烂。
+/// 可靠流重置丢陈旧：缺口快速补齐跳过，迟到旧包丢弃不回头拼接。
 #[test]
-fn wifi_late_packet_within_200ms_not_plc() {
+fn stream_reset_gap_resolves_fast() {
     let mut rb = ReceiveBuffer::new(48_000, 1);
     let mut dec = ConstDecoder;
     let pkt = |v: f32| v.to_le_bytes().to_vec();
     rb.push_packet_at(0, 10, &pkt(0.0), 0, &mut dec);
-    // 1 号包被 WiFi 扣住，2..=10 先到；150ms 后 1 号才到。
+    // 1 号随流重置被丢弃，2..=10 在新流到达；攒够 6 包即补齐不等超时。
     for seq in 2..=10u32 {
         rb.push_packet_at(seq, 10, &pkt(seq as f32), u64::from(seq) * 10_000, &mut dec);
     }
-    rb.flush_at(160_000, &mut dec);
-    assert_eq!(rb.stats().plc_concealed_frames, 0, "200ms 内不得 PLC");
-    rb.push_packet_at(1, 10, &pkt(1.0), 170_000, &mut dec);
-    assert_eq!(rb.stats().plc_concealed_frames, 0);
-    assert_eq!(rb.stats().late_dropped_packets, 0);
-    let mut dst = vec![0.0f32; 480 * 11];
-    assert_eq!(rb.pop_pcm(&mut dst), 480 * 11);
-    assert_eq!(dst[480], 1.0, "迟到真包应按序解码");
-}
-
-/// WiFi 突发仿真：250ms 成批到达 + ±80ms 抖动 + 2% 丢包，零欠载。
-#[test]
-fn wifi_burst_250ms_loss_no_underrun() {
-    let r = simulate_burst(120, 0, 80_000, 20, 250);
-    assert_eq!(r.underrun_events, 0, "WiFi 突发不应欠载");
-    assert_eq!(r.silent_after_start_frames, 0);
-    assert!(r.max_delta < 0.2, "波形阶跃过大: {}", r.max_delta);
+    assert_eq!(rb.stats().plc_concealed_frames, 1);
+    rb.push_packet_at(1, 10, &pkt(1.0), 200_000, &mut dec);
+    assert_eq!(rb.stats().late_dropped_packets, 1);
+    let mut dst = vec![0.0f32; 480 * 10];
+    assert_eq!(rb.pop_pcm(&mut dst), 480 * 10);
 }

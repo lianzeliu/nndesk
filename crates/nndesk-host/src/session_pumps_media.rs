@@ -746,10 +746,6 @@ pub(super) fn spawn_audio_tx_task(
             });
 
             let mut consecutive_send_errors: u32 = 0;
-            // WiFi 冗余：每帧先重发上一帧再发当前帧。原包被 WiFi 丢弃时副本在
-            // 下一拍补齐缺口免 PLC 合成；原包已到时副本按同 seq 被接收端去重。
-            // 音频 256kbps 翻倍仍远小于视频流量，旧接收端同样按重复序号丢弃。
-            let mut prev_pkt: Option<DatagramPacket> = None;
             loop {
                 if session_cancel.is_cancelled()
                     || audio_stop.is_cancelled()
@@ -794,13 +790,9 @@ pub(super) fn spawn_audio_tx_task(
                     frame_ms: frame.frame_ms,
                     payload: frame.payload,
                 };
-                if let Some(prev) = &prev_pkt {
-                    let _ = webrtc_slot.send_datagram_prefer_p2p(&peer_audio, prev).await;
-                }
                 let send_result = webrtc_slot
                     .send_datagram_prefer_p2p(&peer_audio, &pkt)
                     .await;
-                prev_pkt = Some(pkt);
                 if send_result.is_err() {
                     // 单条瞬时/畸形音频数据报错误不得永久杀死发送泵：计数跳过并在连续失败时限次退避。
                     queue.record_send_error();

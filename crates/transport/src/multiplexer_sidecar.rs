@@ -224,7 +224,7 @@ impl SidecarMux {
             _ = watch_direct(sidecar, timing.direct_heartbeat_interval, timing.direct_blackhole_timeout)=>(),
             _ = self.primary.closed()=>(),
             _ = self.ingress.direct(nonce,recv,&self.writer.receipts)=>(),
-            _ = run_bi_stream_router(direct.clone(),ControlPlane::pending(),self.bulk.clone(),cancel.clone())=>(),
+            _ = run_bi_stream_router(direct.clone(),ControlPlane::pending(),self.bulk.clone(),self.datagrams.clone(),cancel.clone())=>(),
             _ = run_video_receiver(direct.clone(),self.received_epoch.clone(),self.queue.clone(),self.metrics.clone(),self.reset.clone(),cancel.clone())=>(),
             _ = pump_datagrams(direct.clone(), self.datagrams.clone(),cancel.clone())=>(),
         }

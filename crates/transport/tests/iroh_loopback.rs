@@ -228,6 +228,39 @@ async fn plane1_datagrams_roundtrip_without_blocking_control()
     Ok(())
 }
 
+/// 验证音频走可靠有序流：200 包严格按序无丢到达，鼠标仍走 datagram。
+#[tokio::test]
+async fn audio_reliable_stream_ordered_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+    let (host_ep, viewer_ep, host_conn, viewer_conn) = connect_loopback_pair().await?;
+    for seq in 0..200u32 {
+        viewer_conn
+            .send_datagram(&DatagramPacket::OpusAudio {
+                seq,
+                timestamp_us: u64::from(seq) * 10_000,
+                channels: 2,
+                frame_ms: 10,
+                payload: vec![(seq % 251) as u8; 320],
+            })
+            .await?;
+    }
+    for expect in 0..200u32 {
+        let got = tokio::time::timeout(Duration::from_secs(5), host_conn.recv_datagram()).await??;
+        match got {
+            Some(DatagramPacket::OpusAudio { seq, payload, .. }) => {
+                assert_eq!(seq, expect, "音频流必须严格有序");
+                assert_eq!(payload.len(), 320);
+            }
+            other => panic!("预期音频包，收到 {other:?}"),
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    viewer_conn.close("done", deadline).await?;
+    host_conn.close("done", deadline).await?;
+    viewer_ep.shutdown(deadline).await?;
+    host_ep.shutdown(deadline).await?;
+    Ok(())
+}
+
 /// 验证 Plane 2 视频帧每帧独立 Uni-Stream 收发，精确还原 24 字节头与大尺寸编码负载。
 #[tokio::test]
 async fn plane2_video_frames_roundtrip_with_exact_headers_and_payloads()

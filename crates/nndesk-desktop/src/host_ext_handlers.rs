@@ -191,7 +191,13 @@ impl WebRtcSessionSlot {
         peer: &IrohPeerTransport,
         pkt: &DatagramPacket,
     ) -> Result<(), AppError> {
-        if let Some(bridge) = self.current_bridge()
+        // 音频走 QUIC 可靠流（peer.send_datagram 内部分流），不走 WebRTC datagram。
+        let is_audio = matches!(
+            pkt,
+            DatagramPacket::OpusAudio { .. } | DatagramPacket::MicAudio { .. }
+        );
+        if !is_audio
+            && let Some(bridge) = self.current_bridge()
             && bridge.try_send_datagram(pkt).unwrap_or(false)
         {
             return Ok(());
