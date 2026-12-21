@@ -231,3 +231,26 @@ fn passphrase_key_file_rejects_excessive_argon2_cost_and_oversized_file() -> Tes
     );
     Ok(())
 }
+
+/// 验证 SMBIOS Type 1 UUID 解析与全 0/全 FF 无效 UUID 识别。
+#[test]
+fn smbios_uuid_parse_and_invalid_detection() {
+    use nndesk_infrastructure::parse_smbios_uuid;
+    let uuid: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let mut raw = vec![0u8; 8];
+    // Type 0 结构（长度 4 + 字符串集双 NUL）后跟 Type 1。
+    raw.extend_from_slice(&[0, 4, 0, 0, 0, 0]);
+    raw.extend_from_slice(&[1, 27, 1, 0]);
+    raw.extend_from_slice(&[0, 0, 0, 0]);
+    raw.extend_from_slice(&uuid);
+    raw.extend_from_slice(&[0, 0, 0]);
+    assert_eq!(parse_smbios_uuid(&raw), Some(uuid));
+
+    let mut zero = raw.clone();
+    zero[22..38].copy_from_slice(&[0u8; 16]);
+    assert_eq!(parse_smbios_uuid(&zero), None);
+    let mut ff = raw;
+    ff[22..38].copy_from_slice(&[0xFFu8; 16]);
+    assert_eq!(parse_smbios_uuid(&ff), None);
+    assert_eq!(parse_smbios_uuid(&[]), None);
+}

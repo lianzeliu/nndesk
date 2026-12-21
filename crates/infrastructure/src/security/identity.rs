@@ -23,6 +23,9 @@ pub const NODE_IDENTITY_SEED_KEY: &str = "node.ed25519.seed";
 /// 无人值守访问密码 Argon2id PHC 哈希在 `SecretVault` 中的标准键名。
 pub const UNATTENDED_PASSWORD_HASH_KEY: &str = "auth.unattended.argon2id";
 
+/// 本机主板 SMBIOS UUID 指纹哈希在 `SecretVault` 中的标准键名（防整目录拷贝克隆身份）。
+pub const MACHINE_FINGERPRINT_KEY: &str = "node.machine.fingerprint";
+
 /// Ed25519 节点身份种子固定字节长度。
 pub const ED25519_SEED_BYTES: usize = 32;
 
@@ -143,10 +146,51 @@ impl NodeIdentityStore {
         Self { vault }
     }
 
+    /// 判断当前主板指纹与存档是否不一致（换机/整目录拷贝到另一台机）。
+    ///
+    /// 读不到 SMBIOS UUID、或旧配置尚无指纹时返回 `false` 不误判；
+    /// 本函数不更新存档，供组合根在轮换主身份前同步处理其他身份种子。
+    pub async fn machine_fingerprint_changed(&self) -> Result<bool, AppError> {
+        let Some(current) = current_machine_fingerprint() else {
+            return Ok(false);
+        };
+        let Some(stored) = self.vault.load_secret(MACHINE_FINGERPRINT_KEY).await? else {
+            return Ok(false);
+        };
+        Ok(stored.as_slice() != current.as_slice())
+    }
+
     /// 读取已保存的 32 字节 Ed25519 种子；首次启动不存在时生成密码学随机种子并加密落盘。
+    ///
+    /// 主板指纹与存档不一致时判定换机：轮换新身份种子并更新指纹，
+    /// 账号令牌与保存的密码等其他 Vault 内容保留，不冒用旧设备 ID。
+    /// 旧配置无指纹时写入当前指纹、不重置身份；读不到 UUID 时保持现状。
     pub async fn load_or_create_seed(
         &self,
     ) -> Result<Zeroizing<[u8; ED25519_SEED_BYTES]>, AppError> {
+        let current = current_machine_fingerprint();
+        let stored = self.vault.load_secret(MACHINE_FINGERPRINT_KEY).await?;
+        let machine_changed = match (&current, &stored) {
+            (Some(current), Some(stored)) => stored.as_slice() != current.as_slice(),
+            _ => false,
+        };
+        if machine_changed {
+            tracing::warn!("检测到主板指纹变化（换机或配置拷贝），生成新设备身份");
+            let seed = self.rotate_seed().await?;
+            if let Some(current) = current {
+                self.vault
+                    .store_secret(MACHINE_FINGERPRINT_KEY, &current)
+                    .await?;
+            }
+            return Ok(seed);
+        }
+        if stored.is_none()
+            && let Some(current) = current
+        {
+            self.vault
+                .store_secret(MACHINE_FINGERPRINT_KEY, &current)
+                .await?;
+        }
         if let Some(existing) = self.load_seed().await? {
             return Ok(existing);
         }
@@ -388,6 +432,92 @@ fn parse_phc_argon2id(phc: &str) -> Result<ParsedPhc, InfraError> {
         salt,
         expected_hash,
     })
+}
+
+/// 读取当前主板 SMBIOS UUID 并哈希为机器指纹；读不到或非 Windows 返回 `None`。
+///
+/// 只存哈希不存原始 UUID。重装系统指纹不变，换主板才变。
+pub fn current_machine_fingerprint() -> Option<[u8; 32]> {
+    let uuid = read_smbios_uuid()?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"nndesk:smbios-uuid-fingerprint:v1:");
+    hasher.update(&uuid);
+    Some(*hasher.finalize().as_bytes())
+}
+
+/// Windows 经 `GetSystemFirmwareTable('RSMB')` 读取原始 SMBIOS 表并解析 Type 1 UUID。
+#[cfg(windows)]
+fn read_smbios_uuid() -> Option<[u8; 16]> {
+    unsafe extern "system" {
+        fn GetSystemFirmwareTable(
+            firmware_table_provider_signature: u32,
+            firmware_table_id: u32,
+            firmware_table_buffer: *mut u8,
+            buffer_size: u32,
+        ) -> u32;
+    }
+    const RSMB: u32 = u32::from_be_bytes(*b"RSMB");
+    // SAFETY: 先以空缓冲查询所需大小，再按大小分配并填充；两次调用参数均合法。
+    let size = unsafe { GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0) };
+    if size == 0 || size > 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    // SAFETY: buf 长度为上一步返回的所需大小。
+    let written = unsafe { GetSystemFirmwareTable(RSMB, 0, buf.as_mut_ptr(), size) };
+    if written == 0 || written > size {
+        return None;
+    }
+    buf.truncate(written as usize);
+    parse_smbios_uuid(&buf)
+}
+
+/// 非 Windows 暂不读取主板 UUID，返回 `None` 保持现有身份行为。
+#[cfg(not(windows))]
+fn read_smbios_uuid() -> Option<[u8; 16]> {
+    None
+}
+
+/// 解析 RawSMBIOSData：8 字节头后逐结构扫描 Type 1（System Information）的 UUID 字段。
+///
+/// 全 0 / 全 FF 视为固件未写入有效 UUID，返回 `None` 防误判换机。
+pub fn parse_smbios_uuid(raw: &[u8]) -> Option<[u8; 16]> {
+    let table = raw.get(8..)?;
+    let mut offset = 0usize;
+    while offset + 4 <= table.len() {
+        let kind = table[offset];
+        let length = table[offset + 1] as usize;
+        if length < 4 || offset + length > table.len() {
+            return None;
+        }
+        if kind == 1 {
+            if length < 24 {
+                return None;
+            }
+            let uuid: [u8; 16] = table[offset + 8..offset + 24].try_into().ok()?;
+            if uuid.iter().all(|&b| b == 0) || uuid.iter().all(|&b| b == 0xFF) {
+                return None;
+            }
+            return Some(uuid);
+        }
+        if kind == 127 {
+            return None;
+        }
+        // 跳过格式化区与字符串集（双 NUL 结尾）。
+        let mut next = offset + length;
+        loop {
+            if next + 1 >= table.len() {
+                return None;
+            }
+            if table[next] == 0 && table[next + 1] == 0 {
+                next += 2;
+                break;
+            }
+            next += 1;
+        }
+        offset = next;
+    }
+    None
 }
 
 /// 生成 32 字节密码学随机 Ed25519 种子并封装为 `Zeroizing`。

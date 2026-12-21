@@ -247,6 +247,13 @@ impl DesktopRuntime {
         let vault_port: Arc<dyn SecretVault> = vault.clone();
         let identity_store = NodeIdentityStore::new(Arc::clone(&vault_port));
         let password_store = UnattendedPasswordStore::new(Arc::clone(&vault_port));
+        // 换机（主板指纹变化）时纯主控种子同步失效，避免克隆配置冒用旧主控身份；
+        // 必须在 load_or_create_seed 更新指纹存档之前判定。
+        if identity_store.machine_fingerprint_changed().await? {
+            vault_port
+                .delete_secret(VIEWER_IDENTITY_SEED_VAULT_KEY)
+                .await?;
+        }
         let host_seed = identity_store.load_or_create_seed().await?;
         let prefs = Arc::new(DesktopPrefsManager::load_with_isolation(
             layout.root(),
