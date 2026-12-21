@@ -191,9 +191,11 @@ impl HookCaptureState {
         phys: HookPhysicalModifiers,
     ) -> HookKeyRoute {
         // 通用修饰 VK（VK_SHIFT/VK_CONTROL/VK_MENU）与左右侧 VK 可能在按下/抬起间不一致
-        // （部分键盘驱动/重映射软件混发），账本键必须先归一到左侧 VK，否则抬起查不到账本、
-        // 释放事件丢失，修饰键在被控端粘滞。
-        let vk_code = normalize_modifier_vk(vk_code);
+        // （部分键盘驱动/重映射软件混发），账本键必须按扫描码/扩展位归一到实际一侧，
+        // 否则右 Shift 按下记 VK_RSHIFT、抬起报通用 VK_SHIFT 时查不到账本、释放丢失而粘滞
+        // （上一版无条件归一左侧，左 Shift 正常、右 Shift 恰好漏掉）。
+        let raw_vk_code = vk_code;
+        let vk_code = normalize_modifier_vk(vk_code, scan_code_raw, extended);
         let normalized_scan = normalize_hook_scancode(scan_code_raw, extended);
         let resolved_hid =
             hid::win_scancode_to_hid(normalized_scan).or_else(|| vk_code_to_hid_usage(vk_code));
@@ -229,7 +231,25 @@ impl HookCaptureState {
                     local_action_owner: None,
                 };
             }
-            return HookKeyRoute::default();
+            // 抬起查不到账本的兜底：通用修饰 VK 无扫描码时归一侧别可能与账本不一致
+            // （如右 Shift 抬起只报 VK_SHIFT 且 scan=0），按同族账本合成释放；
+            // 普通透传键抬起时也顺带清理物理已松开却仍在账本的修饰键（抬起整段丢失）。
+            // 不抑制本地投递：透传键的 KeyUp 仍须到达 GPUI 成对释放其跟踪键。
+            let mut deliveries = Vec::new();
+            if let Some(hid_usage) = resolved_hid.filter(|hid| is_modifier_hid(*hid)) {
+                deliveries.extend(self.release_family_on_modifier_keyup(
+                    raw_vk_code,
+                    hid_usage,
+                    phys,
+                ));
+            }
+            deliveries.extend(self.release_stale_modifiers(phys));
+            return HookKeyRoute {
+                suppress_local: false,
+                deliveries,
+                local_action: None,
+                local_action_owner: None,
+            };
         }
 
         let Some(target) = target else {
@@ -561,6 +581,65 @@ impl HookCaptureState {
         deliveries
     }
 
+    /// 通用修饰 VK 抬起查不到账本时的同族合成释放：抬起事件本身证明该族已有一侧松开，
+    /// 账本只剩一侧时直接释放（物理采样可能因异步状态未更新仍报按下，不能等采样）；
+    /// 两侧都在账本时只释放采样已松开的一侧，采样都报按下则释放抬起解析出的一侧，
+    /// 仍按住的一侧会在下一次组合键时由 `synthesize_missing_modifiers` 补回。
+    /// 侧别明确的抬起（如小键盘伪左 Shift 序列）不走此路，避免误释真按住的右 Shift。
+    fn release_family_on_modifier_keyup(
+        &mut self,
+        raw_vk_code: u32,
+        hid_usage: u16,
+        phys: HookPhysicalModifiers,
+    ) -> Vec<HookKeyDelivery> {
+        if !matches!(raw_vk_code, 0x10 | 0x11 | 0x12) {
+            return Vec::new();
+        }
+        let family: [u16; 2] = match hid_usage {
+            usage::SHIFT_LEFT | usage::SHIFT_RIGHT => [usage::SHIFT_LEFT, usage::SHIFT_RIGHT],
+            usage::CONTROL_LEFT | usage::CONTROL_RIGHT => {
+                [usage::CONTROL_LEFT, usage::CONTROL_RIGHT]
+            }
+            usage::ALT_LEFT | usage::ALT_RIGHT => [usage::ALT_LEFT, usage::ALT_RIGHT],
+            _ => return Vec::new(),
+        };
+        let candidates: Vec<(u32, OwnedPhysicalKey)> = self
+            .owned_down
+            .iter()
+            .filter(|(_, key)| key.is_modifier && family.contains(&key.hid_usage))
+            .map(|(vk, key)| (*vk, key.clone()))
+            .collect();
+        let stale: Vec<(u32, OwnedPhysicalKey)> = candidates
+            .iter()
+            .filter(|(_, key)| !modifier_side_physically_down(key.hid_usage, phys))
+            .cloned()
+            .collect();
+        let targets = if !stale.is_empty() {
+            stale
+        } else if candidates.len() == 1 {
+            candidates
+        } else {
+            candidates
+                .into_iter()
+                .filter(|(_, key)| key.hid_usage == hid_usage)
+                .collect()
+        };
+        let mut deliveries = Vec::with_capacity(targets.len());
+        for (vk, key) in targets {
+            self.owned_down.remove(&vk);
+            deliveries.push(HookKeyDelivery {
+                owner: key.owner,
+                event: ReliableInputEvent::Key {
+                    scancode: key.scancode,
+                    hid_usage: Some(key.hid_usage),
+                    state: KeyState::Released,
+                    modifiers: release_modifier_flags(key.modifiers, key.hid_usage),
+                },
+            });
+        }
+        deliveries
+    }
+
     fn owned_has_hid(&self, hid_usage: u16) -> bool {
         self.owned_down
             .values()
@@ -635,12 +714,32 @@ pub fn normalize_hook_scancode(scan_code: u32, extended: bool) -> u32 {
     }
 }
 
-/// 将通用修饰虚拟键归一到左侧虚拟键，保证账本按下/抬起配对（VK_SHIFT→VK_LSHIFT 等）。
-fn normalize_modifier_vk(vk_code: u32) -> u32 {
+/// 将通用修饰虚拟键按扫描码/扩展位归一到实际一侧，保证账本按下/抬起配对：
+/// Shift 左扫描码 0x2A、右 0x36；Ctrl/Alt 左右同扫描码（0x1D/0x38），靠 E0 扩展位区分右侧。
+/// 扫描码缺失时退回左侧，抬起侧别对不上账本的残余情形由同族兜底释放清理。
+fn normalize_modifier_vk(vk_code: u32, scan_code_raw: u32, extended: bool) -> u32 {
     match vk_code {
-        0x10 => 0xA0,
-        0x11 => 0xA2,
-        0x12 => 0xA4,
+        0x10 => {
+            if scan_code_raw & 0xFF == 0x36 {
+                0xA1
+            } else {
+                0xA0
+            }
+        }
+        0x11 => {
+            if extended {
+                0xA3
+            } else {
+                0xA2
+            }
+        }
+        0x12 => {
+            if extended {
+                0xA5
+            } else {
+                0xA4
+            }
+        }
         other => other,
     }
 }

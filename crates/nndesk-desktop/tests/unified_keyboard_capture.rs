@@ -1366,3 +1366,154 @@ fn combo_keyup_releases_stale_modifier() {
     );
     assert_eq!(state.owned_count(), 0);
 }
+
+/// 验证右 Shift+Del 成对释放：按下 VK_RSHIFT、抬起通用 VK_SHIFT（扫描码 0x36）不得粘滞，
+/// 通用按下、右侧抬起同理。上一版通用 VK 无条件归一左侧，右 Shift 抬起查不到账本。
+#[test]
+fn right_shift_delete_generic_vk_keyup_releases() {
+    let target = desktop_target();
+    let phys = HookPhysicalModifiers {
+        shift: true,
+        rshift: true,
+        ..Default::default()
+    };
+    for (down_vk, up_vk) in [(0xA1u32, 0x10u32), (0x10, 0xA1), (0xA1, 0xA1)] {
+        let mut state = HookCaptureState::default();
+        let mut all = Vec::new();
+        for route in [
+            state.route(Some(&target), down_vk, 0x36, false, true, phys),
+            state.route(Some(&target), 0x2E, 0x53, true, true, phys),
+            state.route(Some(&target), 0x2E, 0x53, true, false, phys),
+            state.route(
+                Some(&target),
+                up_vk,
+                0x36,
+                false,
+                false,
+                HookPhysicalModifiers::default(),
+            ),
+        ] {
+            assert!(route.suppress_local);
+            all.extend(key_events(&route));
+        }
+        assert_eq!(
+            all,
+            vec![
+                (usage::SHIFT_RIGHT, KeyState::Pressed),
+                (0x4C, KeyState::Pressed),
+                (0x4C, KeyState::Released),
+                (usage::SHIFT_RIGHT, KeyState::Released),
+            ],
+            "down_vk={down_vk:#x} up_vk={up_vk:#x}"
+        );
+        assert_eq!(state.owned_count(), 0);
+    }
+}
+
+/// 验证右 Ctrl/Alt 通用 VK 抬起靠扩展位归一右侧成对释放，不误记左侧。
+#[test]
+fn right_ctrl_alt_generic_vk_keyup_releases() {
+    let target = desktop_target();
+    for (down_vk, up_vk, scan, hid) in [
+        (0xA3u32, 0x11u32, 0x1Du32, usage::CONTROL_RIGHT),
+        (0xA5, 0x12, 0x38, usage::ALT_RIGHT),
+    ] {
+        let mut state = HookCaptureState::default();
+        let down = state.route(
+            Some(&target),
+            down_vk,
+            scan,
+            true,
+            true,
+            HookPhysicalModifiers::default(),
+        );
+        let up = state.route(
+            Some(&target),
+            up_vk,
+            scan,
+            true,
+            false,
+            HookPhysicalModifiers::default(),
+        );
+        assert_eq!(key_events(&down), vec![(hid, KeyState::Pressed)]);
+        assert_eq!(key_events(&up), vec![(hid, KeyState::Released)]);
+        assert_eq!(state.owned_count(), 0);
+    }
+}
+
+/// 验证通用 VK_SHIFT 抬起无扫描码时同族兜底释放账本里的右 Shift，
+/// 即使物理采样因异步状态未更新仍报右 Shift 按下。
+#[test]
+fn generic_shift_keyup_without_scancode_releases_right_shift() {
+    let target = desktop_target();
+    let phys = HookPhysicalModifiers {
+        shift: true,
+        rshift: true,
+        ..Default::default()
+    };
+    let mut state = HookCaptureState::default();
+    let _ = state.route(Some(&target), 0xA1, 0x36, false, true, phys);
+    let up = state.route(Some(&target), 0x10, 0, false, false, phys);
+    assert_eq!(
+        key_events(&up),
+        vec![(usage::SHIFT_RIGHT, KeyState::Released)]
+    );
+    assert_eq!(state.owned_count(), 0);
+}
+
+/// 验证小键盘伪左 Shift 抬起不误释真按住的右 Shift（侧别明确的抬起不走同族兜底）。
+#[test]
+fn fake_left_shift_keyup_keeps_right_shift() {
+    let target = desktop_target();
+    let phys = HookPhysicalModifiers {
+        shift: true,
+        rshift: true,
+        ..Default::default()
+    };
+    let mut state = HookCaptureState::default();
+    let _ = state.route(Some(&target), 0xA1, 0x36, false, true, phys);
+    let fake_up = state.route(Some(&target), 0xA0, 0x2A, true, false, phys);
+    assert!(key_events(&fake_up).is_empty());
+    assert_eq!(state.owned_count(), 1);
+    let up = state.route(
+        Some(&target),
+        0xA1,
+        0x36,
+        false,
+        false,
+        HookPhysicalModifiers::default(),
+    );
+    assert_eq!(
+        key_events(&up),
+        vec![(usage::SHIFT_RIGHT, KeyState::Released)]
+    );
+    assert_eq!(state.owned_count(), 0);
+}
+
+/// 验证右 Shift 抬起整段丢失时，下一次透传键抬起顺带合成释放且不抑制本地 KeyUp。
+#[test]
+fn passthrough_keyup_clears_stale_right_shift() {
+    let target = desktop_target();
+    let phys = HookPhysicalModifiers {
+        shift: true,
+        rshift: true,
+        ..Default::default()
+    };
+    let mut state = HookCaptureState::default();
+    let _ = state.route(Some(&target), 0xA1, 0x36, false, true, phys);
+    // 字母键抬起走透传（账本无此键），物理采样右 Shift 已松开，必须补发释放。
+    let letter_up = state.route(
+        Some(&target),
+        0x41,
+        0x1E,
+        false,
+        false,
+        HookPhysicalModifiers::default(),
+    );
+    assert!(!letter_up.suppress_local);
+    assert_eq!(
+        key_events(&letter_up),
+        vec![(usage::SHIFT_RIGHT, KeyState::Released)]
+    );
+    assert_eq!(state.owned_count(), 0);
+}
