@@ -1517,3 +1517,130 @@ fn passthrough_keyup_clears_stale_right_shift() {
     );
     assert_eq!(state.owned_count(), 0);
 }
+
+/// 验证右 Shift+字母时采样误报左 Shift 不造幻影左 Shift：字母放行 GPUI，
+/// 右 Shift 抬起成对释放并追加释放屏障，账本清零不粘滞。
+#[test]
+fn right_shift_letter_phantom_left_sample_no_sticky() {
+    let target = desktop_target();
+    // 部分键盘/驱动右 Shift 按下时异步采样左右两侧同时报按下。
+    let phys = HookPhysicalModifiers {
+        shift: true,
+        lshift: true,
+        rshift: true,
+        ..Default::default()
+    };
+    let mut state = HookCaptureState::default();
+    let down = state.route(Some(&target), 0xA1, 0x36, false, true, phys);
+    assert_eq!(
+        key_events(&down),
+        vec![(usage::SHIFT_RIGHT, KeyState::Pressed)]
+    );
+    // 字母键放行 GPUI，钩子不产生事件也不抑制。
+    let letter_down = state.route(Some(&target), 0x41, 0x1E, false, true, phys);
+    assert!(!letter_down.suppress_local);
+    assert!(letter_down.deliveries.is_empty());
+    let letter_up = state.route(Some(&target), 0x41, 0x1E, false, false, phys);
+    assert!(!letter_up.suppress_local);
+    assert!(letter_up.deliveries.is_empty());
+    let up = state.route(
+        Some(&target),
+        0xA1,
+        0x36,
+        false,
+        false,
+        HookPhysicalModifiers::default(),
+    );
+    assert_eq!(
+        key_events(&up),
+        vec![(usage::SHIFT_RIGHT, KeyState::Released)]
+    );
+    assert!(matches!(
+        up.deliveries.last().map(|d| &d.event),
+        Some(ReliableInputEvent::ReleaseAllModifiers)
+    ));
+    assert_eq!(state.owned_count(), 0);
+}
+
+/// 验证账本已有幻影左 Shift 时右 Shift 抬起顺带合成释放左 Shift，不粘滞。
+#[test]
+fn right_shift_keyup_releases_phantom_left_shift() {
+    let target = desktop_target();
+    let phys_left = HookPhysicalModifiers {
+        shift: true,
+        lshift: true,
+        ..Default::default()
+    };
+    let mut state = HookCaptureState::default();
+    // 采样误报左 Shift 时按功能键，合成补发左 Shift 进账本（幻影）。
+    let _ = state.route(Some(&target), 0x74, 0x3F, false, true, phys_left);
+    let _ = state.route(Some(&target), 0x74, 0x3F, false, false, phys_left);
+    let phys_both = HookPhysicalModifiers {
+        shift: true,
+        lshift: true,
+        rshift: true,
+        ..Default::default()
+    };
+    let _ = state.route(Some(&target), 0xA1, 0x36, false, true, phys_both);
+    let up = state.route(
+        Some(&target),
+        0xA1,
+        0x36,
+        false,
+        false,
+        HookPhysicalModifiers::default(),
+    );
+    assert_eq!(
+        key_events(&up),
+        vec![
+            (usage::SHIFT_RIGHT, KeyState::Released),
+            (usage::SHIFT_LEFT, KeyState::Released),
+        ]
+    );
+    assert_eq!(state.owned_count(), 0);
+}
+
+/// 验证左右 Shift 真同时按住时释放右 Shift 不误释左 Shift，也不发屏障。
+#[test]
+fn both_shifts_held_release_right_keeps_left() {
+    let target = desktop_target();
+    let phys_both = HookPhysicalModifiers {
+        shift: true,
+        lshift: true,
+        rshift: true,
+        ..Default::default()
+    };
+    let mut state = HookCaptureState::default();
+    let _ = state.route(Some(&target), 0xA0, 0x2A, false, true, phys_both);
+    let _ = state.route(Some(&target), 0xA1, 0x36, false, true, phys_both);
+    let phys_left = HookPhysicalModifiers {
+        shift: true,
+        lshift: true,
+        ..Default::default()
+    };
+    let up_right = state.route(Some(&target), 0xA1, 0x36, false, false, phys_left);
+    assert_eq!(
+        key_events(&up_right),
+        vec![(usage::SHIFT_RIGHT, KeyState::Released)]
+    );
+    assert!(
+        !up_right
+            .deliveries
+            .iter()
+            .any(|d| matches!(d.event, ReliableInputEvent::ReleaseAllModifiers))
+    );
+    assert_eq!(state.owned_count(), 1);
+    let up_left = state.route(
+        Some(&target),
+        0xA0,
+        0x2A,
+        false,
+        false,
+        HookPhysicalModifiers::default(),
+    );
+    assert_eq!(
+        key_events(&up_left),
+        vec![(usage::SHIFT_LEFT, KeyState::Released)]
+    );
+    assert_eq!(state.owned_count(), 0);
+}

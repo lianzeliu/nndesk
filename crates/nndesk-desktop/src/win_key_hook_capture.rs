@@ -223,6 +223,19 @@ impl HookCaptureState {
                 // 真按住的修饰键采样为按下，不会误释。
                 if !owned.is_modifier {
                     deliveries.extend(self.release_stale_modifiers(phys));
+                } else {
+                    // 修饰键抬起时清同族另一侧的幻影账本：部分键盘/驱动在右 Shift 按下时
+                    // 异步采样同时报左 Shift 按下，合成补发会造出永等不到抬起的左 Shift，
+                    // 右 Shift 释放后被控端仍粘滞。另一侧真按住时采样为按下，不会误释。
+                    deliveries.extend(self.release_stale_family_sibling(owned.hid_usage, phys));
+                    // 账本已无修饰键时追加释放屏障，清掉 GPUI 通道可能重复补发的
+                    // 通用修饰键（左 Shift/Ctrl/Alt），双通道竞态下不留粘滞。
+                    if !self.owned_down.values().any(|key| key.is_modifier) {
+                        deliveries.push(HookKeyDelivery {
+                            owner: owned.owner,
+                            event: ReliableInputEvent::ReleaseAllModifiers,
+                        });
+                    }
                 }
                 return HookKeyRoute {
                     suppress_local: true,
@@ -451,6 +464,17 @@ impl HookCaptureState {
             {
                 continue;
             }
+            // 同族另一侧已在账本或正是本次按下的键时不再合成：部分键盘/驱动在右 Shift
+            // 按下时异步采样同时报左 Shift，按采样合成会造出永等不到抬起的幻影左 Shift，
+            // 右 Shift 释放后被控端粘滞。两侧真同时按住时另一侧有自己的物理按下事件补齐。
+            if let Some(family) = modifier_family(hid)
+                && (exclude_hid.is_some_and(|excluded| family.contains(&excluded))
+                    || self.owned_down.values().any(|key| {
+                        key.owner == target.registration_id && family.contains(&key.hid_usage)
+                    }))
+            {
+                continue;
+            }
             candidates.push((vk, hid));
         }
         let mut route = HookKeyRoute::default();
@@ -595,13 +619,8 @@ impl HookCaptureState {
         if !matches!(raw_vk_code, 0x10 | 0x11 | 0x12) {
             return Vec::new();
         }
-        let family: [u16; 2] = match hid_usage {
-            usage::SHIFT_LEFT | usage::SHIFT_RIGHT => [usage::SHIFT_LEFT, usage::SHIFT_RIGHT],
-            usage::CONTROL_LEFT | usage::CONTROL_RIGHT => {
-                [usage::CONTROL_LEFT, usage::CONTROL_RIGHT]
-            }
-            usage::ALT_LEFT | usage::ALT_RIGHT => [usage::ALT_LEFT, usage::ALT_RIGHT],
-            _ => return Vec::new(),
+        let Some(family) = modifier_family(hid_usage) else {
+            return Vec::new();
         };
         let candidates: Vec<(u32, OwnedPhysicalKey)> = self
             .owned_down
@@ -626,6 +645,43 @@ impl HookCaptureState {
         };
         let mut deliveries = Vec::with_capacity(targets.len());
         for (vk, key) in targets {
+            self.owned_down.remove(&vk);
+            deliveries.push(HookKeyDelivery {
+                owner: key.owner,
+                event: ReliableInputEvent::Key {
+                    scancode: key.scancode,
+                    hid_usage: Some(key.hid_usage),
+                    state: KeyState::Released,
+                    modifiers: release_modifier_flags(key.modifiers, key.hid_usage),
+                },
+            });
+        }
+        deliveries
+    }
+
+    /// 修饰键抬起时合成释放同族另一侧物理已松开的幻影账本（见调用处注释）；
+    /// 只查同族另一侧，不碰其他修饰键，避免采样失真误释真按住的 Ctrl/Alt。
+    fn release_stale_family_sibling(
+        &mut self,
+        released_hid: u16,
+        phys: HookPhysicalModifiers,
+    ) -> Vec<HookKeyDelivery> {
+        let Some(family) = modifier_family(released_hid) else {
+            return Vec::new();
+        };
+        let stale: Vec<(u32, OwnedPhysicalKey)> = self
+            .owned_down
+            .iter()
+            .filter(|(_, key)| {
+                key.is_modifier
+                    && key.hid_usage != released_hid
+                    && family.contains(&key.hid_usage)
+                    && !modifier_side_physically_down(key.hid_usage, phys)
+            })
+            .map(|(vk, key)| (*vk, key.clone()))
+            .collect();
+        let mut deliveries = Vec::with_capacity(stale.len());
+        for (vk, key) in stale {
             self.owned_down.remove(&vk);
             deliveries.push(HookKeyDelivery {
                 owner: key.owner,
@@ -741,6 +797,19 @@ fn normalize_modifier_vk(vk_code: u32, scan_code_raw: u32, extended: bool) -> u3
             }
         }
         other => other,
+    }
+}
+
+/// 返回修饰键所属左右同族（Shift/Ctrl/Alt/Win），非修饰键返回 `None`。
+fn modifier_family(hid_usage: u16) -> Option<[u16; 2]> {
+    match hid_usage {
+        usage::SHIFT_LEFT | usage::SHIFT_RIGHT => Some([usage::SHIFT_LEFT, usage::SHIFT_RIGHT]),
+        usage::CONTROL_LEFT | usage::CONTROL_RIGHT => {
+            Some([usage::CONTROL_LEFT, usage::CONTROL_RIGHT])
+        }
+        usage::ALT_LEFT | usage::ALT_RIGHT => Some([usage::ALT_LEFT, usage::ALT_RIGHT]),
+        usage::META_LEFT | usage::META_RIGHT => Some([usage::META_LEFT, usage::META_RIGHT]),
+        _ => None,
     }
 }
 
