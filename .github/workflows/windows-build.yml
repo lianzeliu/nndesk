@@ -1,12 +1,12 @@
 name: NNDesk Windows Build (manual)
 
 # 手动触发的 Windows x86_64 构建：复用 release.yml 的 Windows 打包步骤，
-# 只产出安装包 artifact，不创建 Release、不影响现有 release 流程。
+# 产出安装包 artifact，并发布到滚动 release windows-latest 供直接下载。
 on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-windows:
@@ -121,3 +121,14 @@ jobs:
           name: windows-x86_64-setup
           path: dist/*
           if-no-files-found: error
+
+      - name: Publish installer to rolling release
+        shell: bash
+        run: cp "dist/nnDesk-v${RELEASE_VERSION}-windows-x86_64-setup.exe" dist/nnDesk-windows-x86_64-setup.exe
+
+      - name: Upload to rolling release (fixed download URL)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: windows-latest
+          name: nnDesk Windows (latest)
+          files: dist/nnDesk-windows-x86_64-setup.exe
