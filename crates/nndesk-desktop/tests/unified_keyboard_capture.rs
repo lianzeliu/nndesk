@@ -1644,3 +1644,51 @@ fn both_shifts_held_release_right_keeps_left() {
     );
     assert_eq!(state.owned_count(), 0);
 }
+
+/// 验证 Caps Lock 由钩子捕获转发（GPUI 只报修饰状态变化、放行则远程无效），
+/// 按下/抬起成对、长按自动重复不重复转发 Pressed，被控端每次物理按下只翻转一次。
+#[test]
+fn caps_lock_captured_by_hook_without_repeat_toggle() {
+    let target = desktop_target();
+    let phys = HookPhysicalModifiers::default();
+    // VK_CAPITAL 0x14 / 扫描码 0x3A / HID 0x39；NumLock、ScrollLock 同类。
+    assert_eq!(
+        classify_captured_key(&target, 0x14, usage::CAPS_LOCK, &phys),
+        HookCaptureDecision::Remote,
+        "Caps Lock 必须由钩子捕获，不得放行 GPUI"
+    );
+    assert_eq!(
+        classify_captured_key(&target, 0x90, 0x53, &phys),
+        HookCaptureDecision::Remote
+    );
+    assert_eq!(
+        classify_captured_key(&target, 0x91, 0x47, &phys),
+        HookCaptureDecision::Remote
+    );
+    let mut state = HookCaptureState::default();
+    let down = state.route(Some(&target), 0x14, 0x3A, false, true, phys);
+    assert!(down.suppress_local, "抑制本地投递，本机 Caps 状态不被改动");
+    assert_eq!(
+        key_events(&down),
+        vec![(usage::CAPS_LOCK, KeyState::Pressed)]
+    );
+    // 长按自动重复：不得再转发 Pressed，否则被控端大小写来回翻转。
+    let repeat = state.route(Some(&target), 0x14, 0x3A, false, true, phys);
+    assert!(repeat.suppress_local);
+    assert!(key_events(&repeat).is_empty());
+    let up = state.route(Some(&target), 0x14, 0x3A, false, false, phys);
+    assert!(up.suppress_local);
+    assert_eq!(
+        key_events(&up),
+        vec![(usage::CAPS_LOCK, KeyState::Released)]
+    );
+    assert_eq!(state.owned_count(), 0);
+    // 再次按下正常转发（第二次翻转回小写）。
+    let down2 = state.route(Some(&target), 0x14, 0x3A, false, true, phys);
+    assert_eq!(
+        key_events(&down2),
+        vec![(usage::CAPS_LOCK, KeyState::Pressed)]
+    );
+    let _ = state.route(Some(&target), 0x14, 0x3A, false, false, phys);
+    assert_eq!(state.owned_count(), 0);
+}

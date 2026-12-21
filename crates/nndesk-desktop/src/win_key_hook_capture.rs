@@ -332,6 +332,11 @@ impl HookCaptureState {
             if existing.owner != target.registration_id {
                 return HookKeyRoute::suppressed();
             }
+            // 锁定键（Caps/Num/Scroll Lock）长按自动重复不得重复转发 Pressed：
+            // 被控端每次 Pressed 都翻转锁定状态，重复转发会让大小写状态来回乱跳。
+            if is_lock_key_hid(existing.hid_usage) {
+                return HookKeyRoute::suppressed();
+            }
             let modifiers = self.effective_modifiers(phys);
             return HookKeyRoute {
                 suppress_local: true,
@@ -989,11 +994,26 @@ pub fn classify_captured_key(
     // 小键盘必须走钩子物理扫描码：GPUI 只报字符名（`+`/`*`），与主键盘 Shift+=/Shift+8 不可区分，
     // 且别名表会把 `+`→`=`、`*`→`8` 且无 Shift 伴随，被控端打出等号/8。
     // VK 0x60..=0x6F 为小键盘数字与 * + - . /，小键盘 Enter 为 VK_RETURN 扩展键（HID 0x58）。
-    if (0x70..=0x87).contains(&vk_code) || (0x60..=0x6F).contains(&vk_code) || hid_usage == 0x58 {
+    // 锁定键（Caps/Num/Scroll Lock）必须走钩子：GPUI 把它们当修饰状态变化而非普通按键事件，
+    // 放行后远端收不到任何事件、Caps 在远程里无效；钩子捕获同时抑制本地投递，
+    // 本机锁定状态不被远程会话改动，被控端每次物理按下只翻转一次。
+    if (0x70..=0x87).contains(&vk_code)
+        || (0x60..=0x6F).contains(&vk_code)
+        || hid_usage == 0x58
+        || is_lock_key_hid(hid_usage)
+    {
         HookCaptureDecision::Remote
     } else {
         HookCaptureDecision::PassThrough
     }
+}
+
+/// 判断给定 HID 是否为锁定键（Caps Lock / Scroll Lock / Num Lock）。
+///
+/// 设计原因：锁定键在 GPUI 通道只表现为修饰状态变化、没有普通按键事件，必须由钩子
+/// 单通道捕获转发；且长按自动重复不得重复转发 Pressed，否则被控端锁定状态来回翻转。
+pub const fn is_lock_key_hid(hid_usage: u16) -> bool {
+    matches!(hid_usage, usage::CAPS_LOCK | 0x47 | 0x53)
 }
 
 /// 判断给定 HID 是否代表标准粘贴键 `V`（用于钩子捕获 `Ctrl+V` 时保留粘贴前剪贴板抢同步）。
