@@ -15,7 +15,7 @@ use windows::{
         Security::{
             AdjustTokenPrivileges, GetTokenInformation, LookupPrivilegeValueW,
             SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES,
-            TOKEN_QUERY, TokenElevation,
+            TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
         },
         System::{
             Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
@@ -417,7 +417,52 @@ pub(crate) fn is_current_process_elevated() -> Result<bool, InfraError> {
         action: "token_elevation",
         reason: format!("查询进程提权状态失败：{err}"),
     })?;
-    Ok(elevation.TokenIsElevated != 0)
+    if elevation.TokenIsElevated != 0 {
+        return Ok(true);
+    }
+    // LocalSystem 服务令牌无 UAC 分割，TokenIsElevated 恒为 0，
+    // 必须按令牌用户 SID（S-1-5-18）识别，否则服务态被误判未提权，
+    // supports_ctrl_alt_del=false 且 SendSAS 在执行前就被拒绝。
+    Ok(token_user_is_local_system(token))
+}
+
+/// 判定令牌用户是否为 LocalSystem（S-1-5-18）。
+fn token_user_is_local_system(token: HANDLE) -> bool {
+    let mut needed = 0u32;
+    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
+    if needed == 0 || needed > 64 * 1024 {
+        return false;
+    }
+    let mut buf = vec![0u8; needed as usize];
+    if unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+    }
+    .is_err()
+    {
+        return false;
+    }
+    // SAFETY: 成功返回后缓冲区头部即 TOKEN_USER，Sid 指向缓冲区内 SID。
+    let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
+    // SID 结构：Revision(1) SubAuthorityCount(1) IdentifierAuthority(6) SubAuthority[n](4)
+    // S-1-5-18 => revision=1, count=1, authority=5, sub[0]=18。
+    let sid = user.User.Sid.0.cast::<u8>();
+    if sid.is_null() {
+        return false;
+    }
+    let revision = unsafe { *sid };
+    let count = unsafe { *sid.add(1) };
+    let authority = unsafe { std::slice::from_raw_parts(sid.add(2), 6) };
+    if revision != 1 || count != 1 || authority != [0, 0, 0, 0, 0, 5] {
+        return false;
+    }
+    let sub = unsafe { u32::from_le_bytes(*(sid.add(8).cast::<[u8; 4]>())) };
+    sub == 18
 }
 
 fn enable_shutdown_privilege(action: &'static str) -> Result<(), InfraError> {
