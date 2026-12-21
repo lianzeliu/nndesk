@@ -379,9 +379,11 @@ pub(crate) fn submit_account_auth(
     .detach();
 }
 
-/// 账号区最右侧被控列（固定 110×86 槽位）：蓝块 110×64（绿点在上、「被控中」
-/// 三字在下，点击跳转详情），下方右对齐灰色小字「谁在控制 · 已连接多久」。
-/// 未被控时整列留空占位，出现/消失不撑高跳动；时长随快照刷新（connected_secs）。
+/// 账号区最右侧被控列（宽 190）：蓝块 110×50 靠右（绿点在上、「被控中」
+/// 三字在下，点击跳转详情），下方逐台列出控制者（机名完整 + 各自时长，
+/// 右对齐，最多 3 台、超出写「等N台」），利用同步回显右侧的空白高度。
+/// 列高超出账号行预留的 86px 部分用负下边距抵消，列表溢进空白区而不撑卡片；
+/// 未被控时整列留空占位，出现/消失不跳动；时长随快照刷新（connected_secs）。
 fn render_controlled_block_column(
     controllers: &[IncomingControllerSession],
     theme: ThemeTokens,
@@ -389,49 +391,60 @@ fn render_controlled_block_column(
 ) -> AnyElement {
     let column = div()
         .flex_shrink_0()
-        .w(px(110.0))
-        .h(px(86.0))
+        .w(px(190.0))
         .flex()
         .flex_col()
+        .items_end()
         .gap(px(4.0));
     if controllers.is_empty() {
-        return column.into_any_element();
+        return column.h(px(86.0)).into_any_element();
     }
-    // 多台控制时显示连接最久的一台名称并标注台数，时长取最长会话。
-    let longest = controllers
-        .iter()
-        .max_by_key(|item| item.connected_secs)
-        .expect("controllers 非空");
-    let unique_count = {
-        let mut seen = std::collections::HashSet::new();
-        for item in controllers {
-            seen.insert(&item.peer_endpoint);
+    // 同一设备多会话只列一台（取连接最久的），按时长降序逐台列出。
+    let mut devices: Vec<&IncomingControllerSession> = Vec::new();
+    for item in controllers {
+        match devices
+            .iter_mut()
+            .find(|seen| seen.peer_endpoint == item.peer_endpoint)
+        {
+            Some(seen) => {
+                if item.connected_secs > seen.connected_secs {
+                    *seen = item;
+                }
+            }
+            None => devices.push(item),
         }
-        seen.len()
-    };
-    let name = if longest.client_name.trim().is_empty() {
-        "未知设备".to_owned()
-    } else {
-        longest.client_name.clone()
-    };
-    let caption = if unique_count > 1 {
-        format!(
-            "{name} 等{unique_count}台 · {}",
-            format_connected_duration(longest.connected_secs)
-        )
-    } else {
-        format!(
-            "{name} · {}",
-            format_connected_duration(longest.connected_secs)
-        )
-    };
+    }
+    devices.sort_by_key(|item| std::cmp::Reverse(item.connected_secs));
+    let mut lines: Vec<String> = devices
+        .iter()
+        .take(3)
+        .map(|item| {
+            let name = if item.client_name.trim().is_empty() {
+                "未知设备"
+            } else {
+                item.client_name.trim()
+            };
+            format!(
+                "{name} · {}",
+                format_connected_duration(item.connected_secs)
+            )
+        })
+        .collect();
+    if devices.len() > 3 {
+        lines.push(format!("等{}台", devices.len() - 3));
+    }
+    // 蓝块 50 + 间距 4 + 每行 16；超出预留 86 的部分负边距抵消不撑高。
+    let total_h = 54.0 + lines.len() as f32 * 16.0;
+    let excess = (total_h - 86.0).max(0.0);
     column
+        .h(px(total_h.max(86.0)))
+        .mb(px(-excess))
         .child(
             div()
                 .id("home-controlled-block")
                 .flex_shrink_0()
                 .w(px(110.0))
-                .h(px(64.0))
+                .h(px(50.0))
                 .rounded(theme.radius_panel)
                 .bg(theme.accent)
                 .text_color(theme.primary_foreground)
@@ -456,11 +469,14 @@ fn render_controlled_block_column(
         .child(
             div()
                 .w_full()
-                .truncate()
+                .flex()
+                .flex_col()
+                .items_end()
                 .text_right()
-                .text_size(theme.text_xs)
+                .text_size(px(11.0))
+                .line_height(px(16.0))
                 .text_color(theme.muted)
-                .child(caption),
+                .children(lines.into_iter().map(|line| div().child(line))),
         )
         .into_any_element()
 }
