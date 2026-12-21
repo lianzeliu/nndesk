@@ -126,9 +126,20 @@ jobs:
         shell: bash
         run: cp "dist/nnDesk-v${RELEASE_VERSION}-windows-x86_64-setup.exe" dist/nnDesk-windows-x86_64-setup.exe
 
+      - name: Generate release notes from recent commits
+        shell: bash
+        run: |
+          {
+            echo "编译时间: $(date -u '+%Y-%m-%d %H:%M UTC')"
+            echo
+            echo "最近更新:"
+            git log -15 --pretty=format:'- %s (%ad)' --date=format:'%m-%d %H:%M'
+          } > dist/release-notes.md
+
       - name: Upload to rolling release (fixed download URL)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: windows-latest
           name: nnDesk Windows (latest)
+          body_path: dist/release-notes.md
           files: dist/nnDesk-windows-x86_64-setup.exe
