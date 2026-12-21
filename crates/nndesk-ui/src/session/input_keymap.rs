@@ -174,6 +174,15 @@ pub fn hid_to_wire_scancode(hid_usage: u16) -> u32 {
 
 /// 将 GPUI / W3C 逻辑键名解析为 USB HID Usage Page 0x07 键码，补齐 Numpad、右修饰键、ContextMenu 与 Pause/Break 别名。
 pub fn resolve_key_name_to_hid(key_name: &str) -> Option<u16> {
+    // GPUI 字符名路径下小键盘 `+`/`*` 与主键盘 Shift+=/Shift+8 同名且 Shift 已被 GPUI 清除，
+    // 协议别名表会把 `+`→`=`、`*`→`8` 且无 Shift 伴随（被控端打出等号/8）。
+    // 映射到小键盘 HID 保证字符正确；Windows 主路径由低级钩子按物理扫描码区分两组键，
+    // 此处仅为钩子未接管/非 Windows 时的回退，主键盘 Shift+=/Shift+8 在回退路径会被当作小键盘键。
+    match key_name {
+        "+" => return Some(0x57), // NumpadAdd
+        "*" => return Some(0x55), // NumpadMultiply
+        _ => {}
+    }
     if let Some(code) = hid::key_name_to_hid(key_name) {
         return Some(code);
     }

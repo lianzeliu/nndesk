@@ -1230,3 +1230,33 @@ fn dropped_handle_dispatches_pending_release_before_unregistering() {
     );
     assert!(!hook_processing_required());
 }
+
+/// 验证未修饰小键盘键由钩子按物理扫描码捕获转发，不放行 GPUI 字符名路径
+/// （GPUI 把小键盘 +/* 报成字符名且无 Shift，经别名表会变成主键盘 =/8）。
+#[test]
+fn unmodified_numpad_keys_are_captured_by_hook() {
+    let target = desktop_target();
+    let phys = HookPhysicalModifiers::default();
+    // VK_NUMPAD0..=VK_DIVIDE：数字 0-9 与 * + - . /
+    for vk in 0x60..=0x6F {
+        assert_eq!(
+            classify_captured_key(&target, vk, 0x57, &phys),
+            HookCaptureDecision::Remote,
+            "小键盘 VK {vk:#04X} 必须由钩子捕获"
+        );
+    }
+    // 小键盘 Enter：VK_RETURN + 扩展扫描码，HID 0x58
+    assert_eq!(
+        classify_captured_key(&target, 0x0D, 0x58, &phys),
+        HookCaptureDecision::Remote
+    );
+    // 主键盘等号/8 未修饰仍放行 GPUI 保 IME
+    assert_eq!(
+        classify_captured_key(&target, 0xBB, 0x2E, &phys),
+        HookCaptureDecision::PassThrough
+    );
+    assert_eq!(
+        classify_captured_key(&target, 0x38, 0x25, &phys),
+        HookCaptureDecision::PassThrough
+    );
+}

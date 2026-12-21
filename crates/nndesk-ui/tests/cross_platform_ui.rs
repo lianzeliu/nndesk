@@ -54,6 +54,11 @@ fn hid_hub_populates_hid_usage_across_all_key_paths_and_extended_keys() {
         Some(hid::usage::NUMPAD_ENTER)
     );
     assert_eq!(resolve_key_name_to_hid("numpadadd"), Some(0x57));
+    // GPUI 字符名回退：小键盘 +/* 不得经别名表变成主键盘 =/8（无 Shift 时被控端打出等号/8）
+    assert_eq!(resolve_key_name_to_hid("+"), Some(0x57));
+    assert_eq!(resolve_key_name_to_hid("*"), Some(0x55));
+    assert_eq!(key_name_to_scancode("+"), Some(0x4E));
+    assert_eq!(key_name_to_scancode("*"), Some(0x37));
     assert_eq!(
         resolve_key_name_to_hid("controlright"),
         Some(hid::usage::CONTROL_RIGHT)

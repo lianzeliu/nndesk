@@ -748,8 +748,11 @@ pub fn classify_captured_key(
         }
     }
 
-    // 未修饰时仅拦截功能键，普通文本/编辑/导航键留给 GPUI 以保留中文 IME 与本地组合输入。
-    if (0x70..=0x87).contains(&vk_code) {
+    // 未修饰时拦截功能键与小键盘键，普通文本/编辑/导航键留给 GPUI 以保留中文 IME 与本地组合输入。
+    // 小键盘必须走钩子物理扫描码：GPUI 只报字符名（`+`/`*`），与主键盘 Shift+=/Shift+8 不可区分，
+    // 且别名表会把 `+`→`=`、`*`→`8` 且无 Shift 伴随，被控端打出等号/8。
+    // VK 0x60..=0x6F 为小键盘数字与 * + - . /，小键盘 Enter 为 VK_RETURN 扩展键（HID 0x58）。
+    if (0x70..=0x87).contains(&vk_code) || (0x60..=0x6F).contains(&vk_code) || hid_usage == 0x58 {
         HookCaptureDecision::Remote
     } else {
         HookCaptureDecision::PassThrough
