@@ -287,7 +287,135 @@ pub(crate) fn ensure_software_sas_generation_enabled() -> Result<(), InfraError>
     Ok(())
 }
 
-/// 校验提权上下文与 `SoftwareSASGeneration` 策略后，动态加载 `sas.dll` 并调用 `SendSAS(FALSE)`。
+/// 服务进程 SAS broker 命名事件：仅 SYSTEM/管理员可触发。
+const SAS_BROKER_EVENT_NAME: &str = r"Global\NNDeskSendSas-v1";
+const SAS_BROKER_EVENT_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)";
+const EVENT_MODIFY_STATE: u32 = 0x0002;
+const WAIT_OBJECT_0: u32 = 0;
+const INFINITE: u32 = 0xFFFF_FFFF;
+const ERROR_ALREADY_EXISTS_CODE: u32 = 183;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CreateEventW(
+        lp_event_attributes: *const c_void,
+        b_manual_reset: i32,
+        b_initial_state: i32,
+        lp_name: *const u16,
+    ) -> isize;
+    fn OpenEventW(dw_desired_access: u32, b_inherit_handle: i32, lp_name: *const u16) -> isize;
+    fn SetEvent(h_event: isize) -> i32;
+    fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
+    fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+}
+
+#[link(name = "advapi32")]
+unsafe extern "system" {
+    fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_security_descriptor: *const u16,
+        string_sd_revision: u32,
+        security_descriptor: *mut *mut c_void,
+        security_descriptor_size: *mut u32,
+    ) -> i32;
+}
+
+/// 在 SCM 服务进程（Session 0）内启动 SAS broker 监听线程。
+///
+/// 设计原因：`SendSAS(FALSE)` 要求调用方是真正的系统服务进程；服务派生到
+/// 用户会话的 SYSTEM Worker（sidecar）直接调用会被 Windows 静默丢弃
+/// （返回 void、无错误码，表现为「已发送但安全桌面不弹」）。
+/// Worker 改为触发本命名事件，由服务进程亲自调用 `SendSAS(FALSE)`。
+pub fn start_sas_broker_listener() -> Result<(), InfraError> {
+    let sddl_w = to_wide_null(SAS_BROKER_EVENT_SDDL);
+    let mut sd: *mut c_void = ptr::null_mut();
+    // SAFETY: SDDL 为静态字符串，输出安全描述符由 LocalFree 释放。
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl_w.as_ptr(),
+            1,
+            &mut sd,
+            ptr::null_mut(),
+        )
+    } == 0
+    {
+        let code = unsafe { GetLastError().0 };
+        return Err(InfraError::SystemControl {
+            action: "send_ctrl_alt_del",
+            reason: format!("构造 SAS broker 事件安全描述符失败（OS 错误码 {code}）"),
+        });
+    }
+    // SECURITY_ATTRIBUTES 布局：nLength(DWORD) + lpSecurityDescriptor + bInheritHandle(BOOL)
+    #[repr(C)]
+    struct SecurityAttributes {
+        length: u32,
+        security_descriptor: *mut c_void,
+        inherit_handle: i32,
+    }
+    let attrs = SecurityAttributes {
+        length: size_of::<SecurityAttributes>() as u32,
+        security_descriptor: sd,
+        inherit_handle: 0,
+    };
+    let name_w = to_wide_null(SAS_BROKER_EVENT_NAME);
+    unsafe { SetLastError(0) };
+    // SAFETY: attrs/name_w 在调用期间存活；自动重置事件，初始无信号。
+    let event = unsafe {
+        CreateEventW(
+            (&attrs as *const SecurityAttributes).cast(),
+            0,
+            0,
+            name_w.as_ptr(),
+        )
+    };
+    let last = unsafe { GetLastError().0 };
+    unsafe { LocalFree(sd) };
+    if event == 0 || last == ERROR_ALREADY_EXISTS_CODE {
+        if event != 0 {
+            let _ = unsafe { CloseHandle(HANDLE(event as *mut c_void)) };
+        }
+        return Err(InfraError::SystemControl {
+            action: "send_ctrl_alt_del",
+            reason: format!("创建 SAS broker 事件失败或已被占用（OS 错误码 {last}）"),
+        });
+    }
+    let event_addr = event;
+    std::thread::Builder::new()
+        .name("nndesk-sas-broker".to_owned())
+        .spawn(move || {
+            let event = event_addr;
+            loop {
+                // SAFETY: event 由本线程独占持有，进程存活期间不关闭。
+                if unsafe { WaitForSingleObject(event, INFINITE) } != WAIT_OBJECT_0 {
+                    break;
+                }
+                if let Err(err) = send_sas_direct() {
+                    tracing::warn!(%err, "SAS broker 执行 SendSAS 失败");
+                }
+            }
+        })
+        .map_err(|err| InfraError::SystemControl {
+            action: "send_ctrl_alt_del",
+            reason: format!("启动 SAS broker 线程失败：{err}"),
+        })?;
+    Ok(())
+}
+
+/// 触发服务进程 SAS broker 事件；事件不存在（服务未运行/旧版服务）返回 false 走直调兜底。
+fn signal_sas_broker() -> bool {
+    let name_w = to_wide_null(SAS_BROKER_EVENT_NAME);
+    // SAFETY: name_w 在调用期间存活。
+    let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name_w.as_ptr()) };
+    if event == 0 {
+        return false;
+    }
+    // SAFETY: event 为刚打开的有效句柄，用后关闭。
+    let ok = unsafe { SetEvent(event) } != 0;
+    let _ = unsafe { CloseHandle(HANDLE(event as *mut c_void)) };
+    ok
+}
+
+/// 发送 Ctrl+Alt+Del：优先经服务进程 broker 执行（Worker 直调会被静默丢弃），
+/// broker 不存在时回退本进程直调（本进程即服务/管理员场景）。
 pub(crate) fn send_sas_ctrl_alt_del() -> Result<(), InfraError> {
     if !is_current_process_elevated()? {
         return Err(InfraError::PermissionDenied {
@@ -295,6 +423,15 @@ pub(crate) fn send_sas_ctrl_alt_del() -> Result<(), InfraError> {
             reason: "发送 Ctrl+Alt+Del（SendSAS）需要以系统服务或管理员权限运行".to_owned(),
         });
     }
+    if signal_sas_broker() {
+        return Ok(());
+    }
+    send_sas_direct()
+}
+
+/// 校验 `SoftwareSASGeneration` 策略后动态加载 `sas.dll` 并调用 `SendSAS(FALSE)`。
+/// 仅应在 SCM 服务进程内调用；非服务进程调用会被 Windows 静默丢弃。
+fn send_sas_direct() -> Result<(), InfraError> {
     ensure_software_sas_generation_enabled()?;
     let dll_wide = to_wide_null("sas.dll");
     unsafe { SetLastError(0) };

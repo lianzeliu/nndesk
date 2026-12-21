@@ -281,6 +281,8 @@ pub use win_mtt_pnp::*;
 pub use win_mtt_settings::*;
 #[cfg(feature = "desktop")]
 pub use win_power::*;
+#[cfg(all(feature = "desktop", windows))]
+pub use win_power_win32::start_sas_broker_listener;
 #[cfg(feature = "desktop")]
 pub use win_privacy_curtain::*;
 #[cfg(all(feature = "desktop", windows))]

@@ -391,6 +391,12 @@ fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
         }),
     };
 
+    // SAS broker 必须在 SCM 服务进程内执行 SendSAS，Worker 直调会被静默丢弃。
+    #[cfg(windows)]
+    if let Err(err) = nndesk_infrastructure::start_sas_broker_listener() {
+        warn!("启动 SAS broker 失败，Ctrl+Alt+Del 可能无效：{err}");
+    }
+
     run_windows_service_dispatcher(&options.service_name, hooks).map_err(|err| {
         error!("Windows SCM 服务运行异常：{err}");
         AppError::from(err)
