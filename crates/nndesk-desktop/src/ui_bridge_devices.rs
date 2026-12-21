@@ -52,21 +52,18 @@ impl DesktopUiBridge {
             if scm_unavailable || !svc.is_online() {
                 let (path_summary, detail_prefix) = if scm.supported && !scm.installed {
                     (
-                        "后台系统服务未安装（需重启切回普通模式）",
+                        "服务未安装",
                         "Windows 后台系统服务已卸载，请重启 nnDesk 切回普通模式",
                     )
                 } else if scm.supported && scm.stopping {
-                    ("后台系统服务停用中…", "Windows 后台系统服务正在停用")
+                    ("服务停用中", "Windows 后台系统服务正在停用")
                 } else if scm.supported && !scm.running && !scm.starting {
                     (
-                        "后台系统服务已停止",
+                        "服务已停止",
                         "Windows 后台系统服务未运行，请在设置中重新启用或停用服务",
                     )
                 } else {
-                    (
-                        "正在连接后台系统服务…",
-                        "Windows 后台系统服务正在初始化控制通道",
-                    )
+                    ("连接服务中", "Windows 后台系统服务正在初始化控制通道")
                 };
                 return LocalNodeStatus {
                     ready: false,
@@ -82,7 +79,7 @@ impl DesktopUiBridge {
             let (ready, path_summary, detail_tooltip) = match policy {
                 RelayPolicy::Disabled => (
                     true,
-                    "系统服务就绪 · 仅直连".to_owned(),
+                    "服务就绪 · 仅直连".to_owned(),
                     format!(
                         "Windows 后台系统服务在线（支持息屏唤醒/锁屏解锁/UAC）\n已禁用公网中继\n本机 EndpointId：{}",
                         endpoint_id.as_str()
@@ -93,7 +90,7 @@ impl DesktopUiBridge {
                         let host = snap.relay_url.as_deref().unwrap_or("自定义中继");
                         (
                             true,
-                            "系统服务就绪 · 自建中继已连".to_owned(),
+                            "服务就绪 · 中继已连".to_owned(),
                             format!(
                                 "Windows 后台系统服务在线（支持息屏唤醒/锁屏解锁/UAC）\n自定义私有中继已连通：{host}（直连候选 {} 个）\n点击复制本机 EndpointId：{}",
                                 snap.observed_public_addrs,
@@ -103,7 +100,7 @@ impl DesktopUiBridge {
                     } else if let Some(err) = snap.relay_last_error {
                         (
                             false,
-                            "系统服务 · 自建中继重试中".to_owned(),
+                            "中继重试中".to_owned(),
                             format!(
                                 "后台系统服务在线，自定义中继连接失败：{err}\n本机 EndpointId：{}",
                                 endpoint_id.as_str()
@@ -112,7 +109,7 @@ impl DesktopUiBridge {
                     } else {
                         (
                             true,
-                            "系统服务就绪 · 连接自建中继…".to_owned(),
+                            "连接中继中".to_owned(),
                             format!(
                                 "Windows 后台系统服务在线，正在连接自定义中继\n本机 EndpointId：{}",
                                 endpoint_id.as_str()
@@ -155,7 +152,7 @@ impl DesktopUiBridge {
                     let host = relay.home_relay_url.as_deref().unwrap_or("自定义中继");
                     (
                         true,
-                        "P2P 就绪 · 自建中继已连".to_owned(),
+                        "P2P 就绪 · 中继已连".to_owned(),
                         format!(
                             "自定义私有中继已连通：{host}（已探测公网直连候选 {} 个）\n点击复制本机 EndpointId：{}",
                             relay.observed_public_addrs,
@@ -165,7 +162,7 @@ impl DesktopUiBridge {
                 } else if let Some(err) = relay.last_error {
                     (
                         false,
-                        "自建中继未连通 · 重试中".to_owned(),
+                        "中继重试中".to_owned(),
                         format!(
                             "自定义中继连接失败：{err}\n本机 EndpointId：{}",
                             endpoint_id.as_str()
@@ -174,7 +171,7 @@ impl DesktopUiBridge {
                 } else {
                     (
                         false,
-                        "正在连接自建中继…".to_owned(),
+                        "连接中继中".to_owned(),
                         format!(
                             "正在连接自定义私有中继\n本机 EndpointId：{}",
                             endpoint_id.as_str()

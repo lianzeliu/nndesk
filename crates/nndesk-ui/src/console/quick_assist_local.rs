@@ -28,7 +28,10 @@ use gpui_kit::{
 use crate::{
     console::{
         ConsoleNav, MainConsoleView, NoticeKind,
-        quick_assist::{compact_ticket, format_pin},
+        quick_assist::{
+            CONNECT_COL_GAP, CONNECT_CREDENTIAL_COL_W, CONNECT_ROW_H, CONNECT_SAVE_COL_W,
+            CONNECT_SUBMIT_COL_W, compact_ticket, format_pin,
+        },
         settings_tabs::{SettingStatusTone, setting_status_indicator},
         settings_view::SettingsTab,
     },
@@ -73,12 +76,12 @@ fn banner_spec(
     }
 }
 
-/// 临时码/无人值守槽列宽与主按钮列宽：标题行与三框行共用，保证标签与框上下对齐；
-/// 票据列弹性占剩余宽并截断，窗口最小宽 900px 时三框不重叠。
-const PIN_COL_W: f32 = 190.0;
-const ACTION_COL_W: f32 = 200.0;
-const CREDENTIAL_BOX_H: f32 = 48.0;
-const CREDENTIAL_COL_GAP: f32 = 16.0;
+/// 下排列宽与上排共用 `quick_assist` 的列定义：票据对 ID 输入框弹性占剩余宽，
+/// 临时码对验证码框、复制口令对保存按钮同宽，发起连接下方留空列。
+const PIN_COL_W: f32 = CONNECT_CREDENTIAL_COL_W;
+const ACTION_COL_W: f32 = CONNECT_SAVE_COL_W;
+const CREDENTIAL_BOX_H: f32 = CONNECT_ROW_H;
+const CREDENTIAL_COL_GAP: f32 = CONNECT_COL_GAP;
 
 /// 渲染下卡`本机协助凭证`区：标题行 + 三框同高一行，依据鉴权策略与入站开关动态呈现凭证与主操作。
 pub fn render_local_device_card(
@@ -198,7 +201,9 @@ pub fn render_local_device_card(
                 .w(px(ACTION_COL_W))
                 .flex_shrink_0()
                 .child(render_primary_action_button(&presentation, cx)),
-        );
+        )
+        // 发起连接下方留空列，与上排同宽，保证复制口令与保存按钮同列对齐。
+        .child(div().w(px(CONNECT_SUBMIT_COL_W)).flex_shrink_0());
 
     div()
         .flex()
@@ -247,19 +252,11 @@ fn render_card_header(
             .on_click(cx.listener(|v, checked: &bool, w, cx| {
                 toggle_allow_incoming_assist(v, *checked, w, cx)
             }));
+    // 标题改短不截断：轮换说明并入标题，副说明（无人值守支持情况）不再显示。
     let middle_label = if presentation.show_unattended_only_slot {
-        "验证方式"
+        "验证方式".to_owned()
     } else {
-        "临时码"
-    };
-    let middle_note = if presentation.show_unattended_only_slot {
-        Some("无人值守密码 · 端到端加密".to_owned())
-    } else {
-        let note = temp_pin_header_note(
-            view.settings_draft.access_policy.pin_rotation,
-            presentation.temp_pin_secondary_note,
-        );
-        (!note.is_empty()).then(|| note.to_owned())
+        temp_pin_header_note(view.settings_draft.access_policy.pin_rotation)
     };
     div()
         .flex()
@@ -294,7 +291,7 @@ fn render_card_header(
                             theme.warning_text
                         })
                         .child(status_dot(theme, relay_ready))
-                        .child(div().min_w_0().truncate().child(status_summary)),
+                        .child(div().flex_shrink_0().child(status_summary)),
                 ),
         )
         .child(
@@ -304,22 +301,17 @@ fn render_card_header(
                 .flex()
                 .items_center()
                 .gap(px(8.0))
-                .child(label(middle_label))
-                .when_some(middle_note, |col, note| {
-                    col.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(theme.text_xs)
-                            .text_color(theme.subtle)
-                            .child(note),
-                    )
-                }),
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(theme.text_xs)
+                        .text_color(theme.muted)
+                        .child(middle_label),
+                ),
         )
         .child(
             div()
-                .w(px(ACTION_COL_W))
+                .w(px(ACTION_COL_W + CREDENTIAL_COL_GAP + CONNECT_SUBMIT_COL_W))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -581,7 +573,7 @@ fn render_unattended_only_slot(
             theme.warning,
             IconName::CircleAlert,
             theme.warning,
-            "尚未设置无人值守密码，外部设备暂时无法验证连接",
+            "未设无人值守密码",
             theme.foreground,
         );
         spec.min_h = Some(px(CREDENTIAL_BOX_H));
@@ -595,7 +587,7 @@ fn render_unattended_only_slot(
         .overflow_hidden();
     if ready {
         slot.child(setting_status_indicator(
-            "仅限无人值守密码接入",
+            "无人值守接入",
             if credentials_active {
                 SettingStatusTone::Success
             } else {
@@ -607,7 +599,7 @@ fn render_unattended_only_slot(
     } else {
         slot.text_size(theme.text_xs)
             .text_color(theme.muted)
-            .child("尚未设置无人值守密码")
+            .child("未设无人值守密码")
             .into_any_element()
     }
 }

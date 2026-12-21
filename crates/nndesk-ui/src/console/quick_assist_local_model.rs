@@ -66,7 +66,6 @@ pub struct LocalAssistCardPresentation {
     pub show_paused_banner: bool,
     pub paused_banner_text: &'static str,
     pub show_temp_pin_block: bool,
-    pub temp_pin_secondary_note: Option<&'static str>,
     pub show_unattended_only_slot: bool,
     pub unattended_only_ready: bool,
     pub show_credential_initializing_hint: bool,
@@ -168,7 +167,6 @@ pub fn describe_local_assist_card(
         ready_status_tag,
         ready_status_tone,
         show_temp_pin_block,
-        temp_pin_secondary_note,
         show_unattended_only_slot,
         unattended_only_ready,
         primary_action,
@@ -178,25 +176,19 @@ pub fn describe_local_assist_card(
             "可被接入",
             LocalAssistStatusTone::Ready,
             true,
-            None,
             false,
             false,
             LocalAssistPrimaryAction::CopyShareBundle,
-            "复制分享口令",
+            "复制口令",
         ),
         AssistAuthMode::Both => (
             "可被接入",
             LocalAssistStatusTone::Ready,
             true,
-            Some(if unattended_configured {
-                "同时支持无人值守密码"
-            } else {
-                "未设无人值守密码"
-            }),
             false,
             false,
             LocalAssistPrimaryAction::CopyShareBundle,
-            "复制分享口令",
+            "复制口令",
         ),
         AssistAuthMode::UnattendedOnly => {
             if unattended_configured {
@@ -204,18 +196,16 @@ pub fn describe_local_assist_card(
                     "可被接入",
                     LocalAssistStatusTone::Ready,
                     false,
-                    None,
                     true,
                     true,
                     LocalAssistPrimaryAction::CopyTicketOnly,
-                    "复制协助票据",
+                    "复制票据",
                 )
             } else {
                 (
                     "待设密码",
                     LocalAssistStatusTone::Warning,
                     false,
-                    None,
                     true,
                     false,
                     LocalAssistPrimaryAction::GoToSecuritySettings,
@@ -306,7 +296,6 @@ pub fn describe_local_assist_card(
             PAUSED_BANNER_TEXT
         },
         show_temp_pin_block,
-        temp_pin_secondary_note,
         show_unattended_only_slot,
         unattended_only_ready,
         show_credential_initializing_hint,
@@ -345,18 +334,11 @@ pub fn permission_banner_summary(state: &PlatformPermissionState) -> Option<(Str
     Some((summary, primary))
 }
 
-/// 将领域层的临时验证码轮换策略与可选副说明组合为右对齐辅助文案。
-pub(super) fn temp_pin_header_note(
-    policy: PinRotationPolicy,
-    secondary_note: Option<&'static str>,
-) -> String {
-    let base = match policy {
-        PinRotationPolicy::EveryMinutes(mins) => format!("每 {mins} 分钟自动轮换 · 端到端加密"),
-        PinRotationPolicy::PerSession => "单次连接后自动轮换 · 端到端加密".to_owned(),
-        PinRotationPolicy::Disabled => "手动刷新轮换 · 端到端加密".to_owned(),
-    };
-    match secondary_note {
-        Some(note) => format!("{base} · {note}"),
-        None => base,
+/// 临时码标题短文案：轮换策略并入标题，不带副说明，避免标题行截断出省略号。
+pub(super) fn temp_pin_header_note(policy: PinRotationPolicy) -> String {
+    match policy {
+        PinRotationPolicy::EveryMinutes(mins) => format!("临时码·{mins}分钟轮换"),
+        PinRotationPolicy::PerSession => "临时码·单次轮换".to_owned(),
+        PinRotationPolicy::Disabled => "临时码·手动轮换".to_owned(),
     }
 }

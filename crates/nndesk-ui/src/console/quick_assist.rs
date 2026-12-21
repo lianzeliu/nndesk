@@ -33,6 +33,14 @@ pub use crate::console::quick_assist_lan::{
     preferred_lan_address_label,
 };
 
+/// 下卡上下两排共用列宽与行高：协助凭证对 ID 输入框、临时码对验证码框、
+/// 复制口令对保存按钮同宽同列，发起连接下方留空，保证两排严格对齐。
+pub(super) const CONNECT_CREDENTIAL_COL_W: f32 = 190.0;
+pub(super) const CONNECT_SAVE_COL_W: f32 = 146.0;
+pub(super) const CONNECT_SUBMIT_COL_W: f32 = 124.0;
+pub(super) const CONNECT_ROW_H: f32 = 48.0;
+pub(super) const CONNECT_COL_GAP: f32 = 16.0;
+
 /// 渲染快速连接主内容区：上卡左右分栏（左本机 ID/密码/服务器，右账号/被控蓝卡），
 /// 下卡连接远程设备与本机协助凭证二合一。
 pub fn render(
@@ -73,7 +81,7 @@ pub(super) fn init_assist_inputs(
     });
     let credential_input = cx.new(|cx| {
         InputState::new(window, cx)
-            .placeholder("验证码 / 无人值守密码")
+            .placeholder("验证码")
             .masked(true)
     });
     let target_sub = cx.subscribe_in(
@@ -189,7 +197,7 @@ fn render_local_identity_card(
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
-                                        .text_size(px(20.0))
+                                        .text_size(px(26.0))
                                         .line_height(gpui_kit::relative(1.2))
                                         .font_weight(FontWeight::BOLD)
                                         .font_family(ThemeTokens::mono_font_family())
@@ -599,24 +607,28 @@ fn render_focus_connect_section(
             div()
                 .flex()
                 .flex_row()
-                .flex_wrap()
+                .flex_nowrap()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(CONNECT_COL_GAP))
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(200.0))
-                        .child(Input::new(&view.assist_target_input)),
+                        .min_w(px(140.0))
+                        .h(px(CONNECT_ROW_H))
+                        .child(Input::new(&view.assist_target_input).h(px(CONNECT_ROW_H))),
                 )
                 .child(
                     div()
-                        .w(px(140.0))
+                        .w(px(CONNECT_CREDENTIAL_COL_W))
                         .flex_shrink_0()
-                        .child(Input::new(&view.assist_credential_input)),
+                        .h(px(CONNECT_ROW_H))
+                        .child(Input::new(&view.assist_credential_input).h(px(CONNECT_ROW_H))),
                 )
                 .child(
                     div().flex_shrink_0().child(
                         Button::new("assist-save-alias-device")
+                            .w(px(CONNECT_SAVE_COL_W))
+                            .h(px(CONNECT_ROW_H))
                             .disabled(view.save_alias_device_busy)
                             .label(if view.save_alias_device_busy {
                                 "保存中…"
@@ -631,6 +643,8 @@ fn render_focus_connect_section(
                 .child(
                     div().flex_shrink_0().child(
                         Button::new("assist-connect-submit")
+                            .w(px(CONNECT_SUBMIT_COL_W))
+                            .h(px(CONNECT_ROW_H))
                             .primary()
                             .label("发起连接")
                             .on_click(cx.listener(|view, _, window, cx| {
