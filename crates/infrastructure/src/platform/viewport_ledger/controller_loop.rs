@@ -233,7 +233,10 @@ fn run_poller_loop(shared: &ControllerShared) {
         if ledger.is_handing_off() {
             return;
         }
-        if should_sample_fg && !ledger.is_in_disconnect_grace() {
+        // 前台采样为 None（锁屏/UAC 安全桌面切换、服务 Worker 线程桌面未跟随等）不等于
+        // 用户切走了窗口：此时 set_active_target(None) 会把已适配窗口排入 1.5s 还原，
+        // 表现为开关刚生效就被还原。采样失败时保持现有目标，仅采到真实前台才更新。
+        if should_sample_fg && !ledger.is_in_disconnect_grace() && foreground.is_some() {
             ledger.set_active_target(foreground, false, now_ms);
         }
         if let Err(err) = ledger.poll(shared.backend.as_ref(), now_ms) {

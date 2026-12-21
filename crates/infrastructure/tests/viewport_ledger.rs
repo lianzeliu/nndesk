@@ -251,6 +251,29 @@ fn maximized_window_roundtrip_restores_rect_then_maximizes() {
     assert!(p_rect < p_max);
 }
 
+#[test]
+fn refit_after_user_maximizes_restores_normal_before_placing() {
+    // 已建档窗口被用户最大化后再次适配：不得误判漂移让权，也不得只改还原矩形假装已适配，
+    // 必须先 restore_normal 再落位。
+    let h = Harness::new();
+    let mut l = h.start(OwnerKind::UserWorker, "u1", 0);
+    l.fit_window(&h.be, &req(1, 430, None), 10).unwrap();
+    h.be.set_maximized(1).unwrap();
+    let out = l.fit_window(&h.be, &req(1, 500, None), 20).unwrap();
+    assert_eq!(
+        out,
+        FitOutcome::Fitted {
+            settled: WindowRect::new(100, 50, 500, 900)
+        }
+    );
+    assert!(!h.be.state(1).maximized);
+    assert_eq!(h.be.state(1).rect, WindowRect::new(100, 50, 500, 900));
+    let log = h.be.log();
+    let p_restore = log.iter().rposition(|x| x == "restore_normal:1");
+    let p_rect = log.iter().rposition(|x| x == "set_rect:1");
+    assert!(p_restore < p_rect, "{log:?}");
+}
+
 /// 尺寸不变的平移也要让出控制权，原始小窗口必须能精确往返。
 #[test]
 fn position_only_override_and_small_window_restore() {

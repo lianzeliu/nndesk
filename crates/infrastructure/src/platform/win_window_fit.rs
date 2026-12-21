@@ -18,9 +18,9 @@ use windows::Win32::{
             MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_OEM_MINUS, VK_OEM_PLUS,
         },
         WindowsAndMessaging::{
-            BringWindowToTop, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
-            IsIconic, IsWindow, IsZoomed, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT,
-            SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER,
+            BringWindowToTop, GetClassNameW, GetForegroundWindow, GetWindowRect,
+            GetWindowThreadProcessId, IsIconic, IsWindow, IsZoomed, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+            SMTO_ERRORONEXIT, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SWP_NOACTIVATE, SWP_NOZORDER,
             SendMessageTimeoutW, SetForegroundWindow, SetWindowPos, ShowWindow, WM_NULL,
         },
     },
@@ -104,6 +104,30 @@ impl WindowsWindowFitBackend {
     /// 构造 Windows 窗口后端实例（无状态零开销）。
     pub const fn new() -> Self {
         Self
+    }
+
+    /// 将当前线程附着到活动输入桌面（服务 Worker 在锁屏/UAC 桌面切换后必须跟随，
+    /// 否则 `GetForegroundWindow`/`SetWindowPos` 作用在旧桌面上：取不到前台窗口或改了看不见的窗口）。
+    /// 与剪贴板/隐私幕布线程同一机制；附着失败（如线程已建窗口）时静默继续按原桌面执行。
+    #[cfg(windows)]
+    fn sync_input_desktop() {
+        let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
+    }
+
+    /// 判断是否为桌面 Shell 窗口（桌面图标层/任务栏）：对它们改尺寸无意义且会误报已适配。
+    #[cfg(windows)]
+    fn is_shell_window(hwnd: HWND) -> bool {
+        let mut buf = [0u16; 64];
+        // SAFETY: `buf` 为栈上有效宽字符缓冲，`GetClassNameW` 按传入长度写入并返回字符数。
+        let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+        if len <= 0 {
+            return false;
+        }
+        let class = String::from_utf16_lossy(&buf[..len as usize]);
+        matches!(
+            class.as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        )
     }
 
     /// 将 `window_id` 还原为 `HWND` 并校验窗口当前仍然存活。
@@ -194,6 +218,7 @@ impl WindowsWindowFitBackend {
 impl WindowFitBackend for WindowsWindowFitBackend {
     /// 读取当前前台窗口句柄；桌面锁屏或无前台窗口时返回 `Ok(None)`。
     fn foreground_window(&self) -> Result<Option<u64>, InfraError> {
+        Self::sync_input_desktop();
         // SAFETY: `GetForegroundWindow` 无前置参数，无前台窗口时返回空指针。
         let hwnd = unsafe { GetForegroundWindow() };
         if hwnd.0.is_null() {
@@ -203,12 +228,16 @@ impl WindowFitBackend for WindowsWindowFitBackend {
         if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
             return Ok(None);
         }
+        if Self::is_shell_window(hwnd) {
+            return Ok(None);
+        }
         Ok(Some(hwnd.0 as usize as u64))
     }
 
     /// 读取窗口所属 PID、物理像素矩形及最大化/最小化态；窗口已销毁时返回 `Ok(None)`。
     /// 还原之前即取得正常态边界，保证首次预写不会持久化最大化外框。
     fn window_state(&self, window_id: u64) -> Result<Option<WindowState>, InfraError> {
+        Self::sync_input_desktop();
         if window_id == 0 {
             return Ok(None);
         }
@@ -258,6 +287,7 @@ impl WindowFitBackend for WindowsWindowFitBackend {
 
     /// 移动并调整窗口尺寸，保持 Z 序且不抢占前台焦点。
     fn set_rect(&self, window_id: u64, rect: WindowRect) -> Result<(), InfraError> {
+        Self::sync_input_desktop();
         let width = rect.width.max(1);
         let height = rect.height.max(1);
         // SAFETY: `hwnd` 已校验为存活窗口，使用 `SWP_NOZORDER | SWP_NOACTIVATE` 不改 Z 序不抢焦点。
@@ -284,6 +314,7 @@ impl WindowFitBackend for WindowsWindowFitBackend {
     ///
     /// 注意：`ShowWindow` 的布尔返回值表示调用前窗口是否可见而非成败，故仅前置校验窗口存活。
     fn restore_normal(&self, window_id: u64) -> Result<(), InfraError> {
+        Self::sync_input_desktop();
         Self::with_responsive_hwnd(window_id, "win_restore_normal", |hwnd| {
             let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
             Ok(())
@@ -292,6 +323,7 @@ impl WindowFitBackend for WindowsWindowFitBackend {
 
     /// 将窗口恢复为最大化态。
     fn set_maximized(&self, window_id: u64) -> Result<(), InfraError> {
+        Self::sync_input_desktop();
         Self::with_responsive_hwnd(window_id, "win_set_maximized", |hwnd| {
             let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
             Ok(())
@@ -300,6 +332,7 @@ impl WindowFitBackend for WindowsWindowFitBackend {
 
     /// 将窗口恢复为最小化态。
     fn set_minimized(&self, window_id: u64) -> Result<(), InfraError> {
+        Self::sync_input_desktop();
         Self::with_responsive_hwnd(window_id, "win_set_minimized", |hwnd| {
             let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
             Ok(())
@@ -311,6 +344,7 @@ impl WindowFitBackend for WindowsWindowFitBackend {
     /// 设计取舍：Win32 下注入快捷键必须先将窗口置前，且受 UIPI 隔离限制，若向更高完整性窗口发送
     /// `SendInput` 返回注入数不足则显式报错，交由账本回滚步数记录。
     fn send_zoom_steps(&self, window_id: u64, steps: i32) -> Result<(), InfraError> {
+        Self::sync_input_desktop();
         if steps == 0 {
             return Ok(());
         }

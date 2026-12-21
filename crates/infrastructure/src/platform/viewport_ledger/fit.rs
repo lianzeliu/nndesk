@@ -65,6 +65,22 @@ impl ViewportLedger {
             return Ok(FitOutcome::YieldedToUser);
         }
 
+        // 已建档窗口后来被最大化/最小化（或首次建档时 restore_normal 未真正生效）时，
+        // 直接 SetWindowPos 只会改还原矩形、窗口仍保持最大化，视觉上等于没生效却回 Fitted。
+        // 落位前必须先恢复普通态并回读确认，仍处于最大化/最小化则显式报错让 ack 如实回传。
+        let live = backend.window_state(id)?.unwrap_or(state);
+        if live.maximized || live.minimized {
+            backend.restore_normal(id)?;
+            if let Some(after) = backend.window_state(id)?
+                && (after.maximized || after.minimized)
+            {
+                return Err(InfraError::SystemControl {
+                    action: "viewport_fit_restore_normal",
+                    reason: "目标窗口未能退出最大化/最小化状态，无法就地适配".to_owned(),
+                });
+            }
+        }
+
         let settled = self.place_geometry(backend, id, request.target, now_ms)?;
         if let Some(desired) = request.zoom_steps {
             self.apply_zoom(backend, id, desired, now_ms)?;
@@ -83,7 +99,11 @@ impl ViewportLedger {
         let Some(record) = self.records.get_mut(&id) else {
             return Ok(());
         };
-        if record.user_overridden || state.minimized || record.pid != 0 && record.pid != state.pid {
+        if record.user_overridden
+            || state.minimized
+            || state.maximized
+            || record.pid != 0 && record.pid != state.pid
+        {
             return Ok(());
         }
         if exceeds_drift(record, state.rect, threshold) {
