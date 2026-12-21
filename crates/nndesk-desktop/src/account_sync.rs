@@ -1,5 +1,5 @@
 //! 自建服务器账号与设备同步管理器（`AccountSyncManager`）：
-//! 负责加密保存/恢复 Bearer Token（经 `EncryptedSecretVault`）、登录后自动绑定本机与 30s 心跳、
+//! 负责加密保存/恢复 Bearer Token（经 `EncryptedSecretVault`）、登录后自动绑定本机与 15s 心跳、
 //! 云端设备在线态与直连地址同步、同账号免 PIN 信任白名单注入及退出注销清理。
 //!
 //! @author kongweiguang
@@ -47,7 +47,8 @@ use crate::{
 pub(crate) const ACCOUNT_SESSION_VAULT_KEY: &str = "nndesk/account/session/v1";
 /// 显式注销后若无法删除 Vault 条目，则回写该墓碑标记覆盖旧凭据，确保下次启动不会静默恢复已注销会话。
 pub(crate) const ACCOUNT_SESSION_LOGOUT_MARKER_JSON: &[u8] = br#"{"state":"logged_out"}"#;
-pub(crate) const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const HEARTBEAT_INTERVAL: Duration =
+    Duration::from_secs(nndesk_domain::ONLINE_HEARTBEAT_SECS);
 
 /// 判断 Vault 原始字节是否为显式注销墓碑标记；仅接受固定 state 字符串，避免误判正常会话 JSON。
 fn is_logged_out_session_marker(raw: &[u8]) -> bool {
@@ -119,7 +120,7 @@ pub(crate) struct AccountRuntimeState {
     pub(crate) controller_endpoints: Vec<EndpointIdentity>,
 }
 
-/// 桌面端自建服务器账号、30s 心跳与同账号免 PIN 信任协调器。
+/// 桌面端自建服务器账号、15s 心跳与同账号免 PIN 信任协调器。
 pub struct AccountSyncManager {
     pub(crate) api: ServerApiClient,
     pub(crate) runtime_handle: tokio::runtime::Handle,
@@ -141,7 +142,7 @@ pub struct AccountSyncManager {
     pub(crate) heartbeat_cancel: AsyncMutex<Option<CancellationToken>>,
     /// 偏好中的自建服务器地址（未登录免登录心跳用）。
     pub(crate) preferred_server_url: Mutex<Option<String>>,
-    /// 免登录心跳立即触发信号：地址热更新/绑定 ID 后不等下一个 30s 周期。
+    /// 免登录心跳立即触发信号：地址热更新/绑定 ID 后不等下一个 15s 周期。
     pub(crate) unauth_heartbeat_notify: Arc<tokio::sync::Notify>,
     /// 单调递增的登录会话代次；仅在 `session_op_lock` 保护下切换会话或清理时推进，
     /// 防止旧登录/心跳/预检任务收到的延迟 `401 unauthorized` 误清空更新的登录态。
@@ -196,7 +197,7 @@ impl AccountSyncManager {
         Ok(mgr)
     }
 
-    /// 启动时从 `EncryptedSecretVault` 静默恢复已保存的账号会话，刷新健康检查 QAD 提示并启动 30s 心跳。
+    /// 启动时从 `EncryptedSecretVault` 静默恢复已保存的账号会话，刷新健康检查 QAD 提示并启动 15s 心跳。
     ///
     /// 设计约束：加载与写入内存会话在 `session_op_lock` 下推进 `session_generation` 并清除旧动态信任；
     /// 显式注销墓碑直接跳过恢复；等待 `api.me`/`health` 后若代次已变化则放弃过期覆盖。
@@ -308,12 +309,17 @@ impl AccountSyncManager {
         match &guard.session {
             Some(sess) => {
                 let sync_summary = if guard.controller_endpoints.is_empty() {
-                    format!("已同步 {} 台账号设备 · 30s 在线心跳", guard.last_sync_count)
+                    format!(
+                        "已同步 {} 台账号设备 · {}s 在线心跳",
+                        guard.last_sync_count,
+                        nndesk_domain::ONLINE_HEARTBEAT_SECS
+                    )
                 } else {
                     format!(
-                        "已同步 {} 台账号设备（含 {} 台免密主控端）· 30s 在线心跳",
+                        "已同步 {} 台账号设备（含 {} 台免密主控端）· {}s 在线心跳",
                         guard.last_sync_count,
-                        guard.controller_endpoints.len()
+                        guard.controller_endpoints.len(),
+                        nndesk_domain::ONLINE_HEARTBEAT_SECS
                     )
                 };
                 let advertised_relay_url = sess
@@ -380,7 +386,7 @@ impl AccountSyncManager {
     }
 
     /// 免登录心跳常驻任务（仅单进程模式；服务委派模式由被控服务自己发）：
-    /// 未登录时每 30s 凭 X-Access-Key 续期本机在线态，已登录跳过走原账号心跳。
+    /// 未登录时每 15s 凭 X-Access-Key 续期本机在线态，已登录跳过走原账号心跳。
     fn spawn_unauth_heartbeat_task(self: &Arc<Self>) {
         if self.service_host.is_some() {
             return;
@@ -389,7 +395,7 @@ impl AccountSyncManager {
         self.runtime_handle.spawn(async move {
             let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
             loop {
-                // 首个 tick 立即触发；地址热更新/绑定后经 Notify 立即再发，不等满 30s。
+                // 首个 tick 立即触发；地址热更新/绑定后经 Notify 立即再发，不等满 15s。
                 tokio::select! {
                     _ = interval.tick() => {}
                     _ = mgr.unauth_heartbeat_notify.notified() => {}
@@ -473,7 +479,7 @@ impl AccountSyncManager {
         }
     }
 
-    /// 改 ID 成功后立即回写本地快照并触发一轮同步，不等 30s 周期：
+    /// 改 ID 成功后立即回写本地快照并触发一轮同步，不等 15s 周期：
     /// 主页/设置页马上显示新 ID，设备列表随即刷新（其他机器下一轮同步可见）。
     fn note_local_alias_changed(self: &Arc<Self>, alias: &str) {
         let normalized = alias.trim().to_ascii_lowercase();
@@ -983,7 +989,7 @@ impl AccountSyncManager {
         });
     }
 
-    /// 应用退出时停止 30s 后台心跳任务。
+    /// 应用退出时停止 15s 后台心跳任务。
     pub async fn shutdown(&self) {
         if let Some(cancel) = self.heartbeat_cancel.lock().await.take() {
             cancel.cancel();

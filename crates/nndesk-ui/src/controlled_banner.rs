@@ -131,21 +131,11 @@ impl HostControlledBannerView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        apply_theme_preference(
-            theme_prefs.preference,
-            theme_prefs.reduce_motion,
-            window.appearance(),
-            cx,
-        );
+        apply_theme_preference(theme_prefs.preference, window.appearance(), cx);
         let controllers = bridge.incoming_controllers();
         let appearance_sub = cx.observe_window_appearance(window, |view, window, cx| {
             if view.theme_prefs.preference == ThemePreference::System {
-                apply_theme_preference(
-                    ThemePreference::System,
-                    view.theme_prefs.reduce_motion,
-                    window.appearance(),
-                    cx,
-                );
+                apply_theme_preference(ThemePreference::System, window.appearance(), cx);
                 cx.notify();
             }
         });
@@ -187,15 +177,11 @@ impl HostControlledBannerView {
     pub fn apply_theme(
         &mut self,
         preference: ThemePreference,
-        reduce_motion: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self.theme_prefs = ActiveThemePreferences {
-            preference,
-            reduce_motion,
-        };
-        apply_theme_preference(preference, reduce_motion, window.appearance(), cx);
+        self.theme_prefs = ActiveThemePreferences { preference };
+        apply_theme_preference(preference, window.appearance(), cx);
         cx.notify();
     }
 }

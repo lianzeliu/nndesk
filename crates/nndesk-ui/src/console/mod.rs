@@ -270,12 +270,7 @@ impl MainConsoleView {
         let unattended_password_configured = bridge.unattended_password_configured();
         let committed_revision = settings.revision;
 
-        apply_theme_preference(
-            settings.theme,
-            settings.reduce_motion,
-            window.appearance(),
-            cx,
-        );
+        apply_theme_preference(settings.theme, window.appearance(), cx);
 
         let fallback_nav = devices
             .first()
@@ -442,12 +437,7 @@ impl MainConsoleView {
 
         let appearance_sub = cx.observe_window_appearance(window, |view, window, cx| {
             if view.settings_draft.theme == ThemePreference::System {
-                apply_theme_preference(
-                    ThemePreference::System,
-                    view.settings_draft.reduce_motion,
-                    window.appearance(),
-                    cx,
-                );
+                apply_theme_preference(ThemePreference::System, window.appearance(), cx);
                 cx.notify();
             }
         });

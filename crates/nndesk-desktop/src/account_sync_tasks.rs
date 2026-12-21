@@ -1,4 +1,4 @@
-//! 自建服务器本机设备注册、30s 周期心跳与本地会话清理（`account_sync` 子模块）。
+//! 自建服务器本机设备注册、15s 周期心跳与本地会话清理（`account_sync` 子模块）。
 //!
 //! @author kongweiguang
 
@@ -134,7 +134,7 @@ impl AccountSyncManager {
         Ok(cloud_resp.devices.len())
     }
 
-    /// 重启 30s 周期心跳与设备/主控白名单拉取任务，先取消旧任务防重复并发。
+    /// 重启 15s 周期心跳与设备/主控白名单拉取任务，先取消旧任务防重复并发。
     pub(super) async fn restart_heartbeat_task(self: &Arc<Self>) {
         let next_cancel = CancellationToken::new();
         {
@@ -180,7 +180,7 @@ impl AccountSyncManager {
                             .await
                         {
                             if err.contains("unauthorized") {
-                                warn!("30s 心跳检测到账号会话令牌已失效，自动切回未登录态：{err}");
+                                warn!("15s 心跳检测到账号会话令牌已失效，自动切回未登录态：{err}");
                                 if let Err(clear_err) = mgr
                                     .clear_local_session_if_generation(expected_gen)
                                     .await
@@ -193,7 +193,7 @@ impl AccountSyncManager {
                                 let _ = mgr.register_local_and_sync().await;
                                 continue;
                             }
-                            debug!("自建服务器 30s 心跳上报失败：{err}");
+                            debug!("自建服务器 15s 心跳上报失败：{err}");
                             continue;
                         }
                         if mgr.session_generation.load(Ordering::SeqCst) != expected_gen {

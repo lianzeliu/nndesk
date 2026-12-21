@@ -78,12 +78,7 @@ impl FileTransferView {
     ) -> Self {
         let focus_handle = cx.focus_handle().tab_stop(true);
         window.focus(&focus_handle, cx);
-        apply_theme_preference(
-            theme_prefs.preference,
-            theme_prefs.reduce_motion,
-            window.appearance(),
-            cx,
-        );
+        apply_theme_preference(theme_prefs.preference, window.appearance(), cx);
 
         let local_hostname = bridge.local_hostname();
         let transfers = bridge.transfers();
@@ -123,12 +118,7 @@ impl FileTransferView {
 
         let appearance_sub = cx.observe_window_appearance(window, |view, window, cx| {
             if view.theme_prefs.preference == ThemePreference::System {
-                apply_theme_preference(
-                    ThemePreference::System,
-                    view.theme_prefs.reduce_motion,
-                    window.appearance(),
-                    cx,
-                );
+                apply_theme_preference(ThemePreference::System, window.appearance(), cx);
                 cx.notify();
             }
         });
@@ -173,12 +163,7 @@ impl FileTransferView {
         cx: &mut Context<Self>,
     ) {
         self.theme_prefs = prefs;
-        apply_theme_preference(
-            prefs.preference,
-            prefs.reduce_motion,
-            window.appearance(),
-            cx,
-        );
+        apply_theme_preference(prefs.preference, window.appearance(), cx);
         cx.notify();
     }
 

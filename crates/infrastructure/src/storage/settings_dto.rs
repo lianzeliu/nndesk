@@ -34,6 +34,9 @@ pub(crate) struct SettingsDocumentDto {
     pub schema_version: u32,
     pub revision: u64,
     pub theme: ThemePreferenceDto,
+    /// 旧版减少动态效果开关：仅解析兼容旧 `settings.toml`，不再写出。
+    #[serde(default, skip_serializing)]
+    #[allow(dead_code)]
     pub reduce_motion: bool,
     pub device_name: String,
     pub launch_on_startup: bool,
@@ -212,9 +215,9 @@ impl SettingsDocumentDto {
             schema_version: CURRENT_SETTINGS_SCHEMA_VERSION,
             revision: next_revision,
             theme: ThemePreferenceDto::from(settings.theme),
-            reduce_motion: settings.reduce_motion,
             device_name: settings.device_name.trim().to_owned(),
             launch_on_startup: settings.launch_on_startup,
+            reduce_motion: false,
             enable_lan_discovery: false,
             relay_policy: RelayPolicyDto::from(&settings.relay_policy),
             default_profile: StreamProfileDto::from(&settings.default_profile),
@@ -231,7 +234,6 @@ impl SettingsDocumentDto {
         let settings = AppSettings {
             revision: self.revision,
             theme: ThemePreference::from(self.theme),
-            reduce_motion: self.reduce_motion,
             device_name: self.device_name,
             relay_policy: RelayPolicy::from(self.relay_policy),
             default_profile: self.default_profile.into_domain().map_err(&corrupt)?,

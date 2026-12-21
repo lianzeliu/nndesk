@@ -15,8 +15,8 @@ pub use state::{
 };
 
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, Bounds, Context, DispatchPhase, FontWeight,
-    MouseExitEvent, MouseMoveEvent, Pixels, Point,
+    AnyElement, Bounds, Context, DispatchPhase, FontWeight, MouseExitEvent, MouseMoveEvent, Pixels,
+    Point,
     assets::IconName,
     canvas,
     component::{
@@ -30,7 +30,7 @@ use gpui_kit::{
 
 use crate::{
     session::RemoteSessionView,
-    theme::{ThemeTokens, UI_TRANSITION_DURATION, is_motion_allowed, ui_surface::status_dot},
+    theme::{ThemeTokens, ui_surface::status_dot},
 };
 
 /// 静止指针的布局采样与移动事件共用同一路由，命中变化时同步系统光标并重新绘制画布。
@@ -90,7 +90,6 @@ pub fn render(
     let pinned = view.fullscreen_hud.is_pinned();
     let online = view.is_streaming();
     let timer_text = view.formatted_elapsed();
-    let allow_motion = is_motion_allowed(cx);
 
     let track_pointer = cx.listener(|view, (position, bar, dragging), window, cx| {
         if window.is_window_active() && window.is_window_hovered() && !view.has_modal_dialog() {
@@ -256,15 +255,7 @@ pub fn render(
                     })),
             );
 
-        if allow_motion {
-            hud = hud.child(bar.with_animation(
-                "nndesk-fullscreen-reveal",
-                Animation::new(UI_TRANSITION_DURATION),
-                |bar, progress| bar.opacity(progress),
-            ));
-        } else {
-            hud = hud.child(bar);
-        }
+        hud = hud.child(bar);
     } else {
         let show_strip = view.fullscreen_hud.should_render_trigger_strip();
         hud = hud.w_full().h(px(5.0)).when(show_strip, |strip_host| {

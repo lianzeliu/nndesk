@@ -53,6 +53,8 @@ pub(crate) fn render_server_relay_section(
                         .outline()
                         .small()
                         .h(px(CONNECT_ROW_H))
+                        .min_h(px(CONNECT_ROW_H))
+                        .max_h(px(CONNECT_ROW_H))
                         .disabled(probe_busy)
                         .label(if probe_busy {
                             "探测中…"
@@ -130,17 +132,19 @@ pub(crate) fn render_server_relay_section(
                 .items_center()
                 .gap(px(8.0))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(CONNECT_ROW_H))
-                        .child(Input::new(&view.server_url_input).h(px(CONNECT_ROW_H))),
+                    div().flex_1().min_w_0().h(px(CONNECT_ROW_H)).child(
+                        Input::new(&view.server_url_input)
+                            .min_h(px(CONNECT_ROW_H))
+                            .max_h(px(CONNECT_ROW_H)),
+                    ),
                 )
                 .child(
                     Button::new("settings-save-server-url")
                         .small()
                         .w(px(84.0))
                         .h(px(CONNECT_ROW_H))
+                        .min_h(px(CONNECT_ROW_H))
+                        .max_h(px(CONNECT_ROW_H))
                         .flex_shrink_0()
                         .label("保存地址")
                         .on_click(cx.listener(|view, _, window, cx| {
@@ -182,17 +186,19 @@ pub(crate) fn render_server_relay_section(
                 .items_center()
                 .gap(px(8.0))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(CONNECT_ROW_H))
-                        .child(Input::new(&view.server_access_key_input).h(px(CONNECT_ROW_H))),
+                    div().flex_1().min_w_0().h(px(CONNECT_ROW_H)).child(
+                        Input::new(&view.server_access_key_input)
+                            .min_h(px(CONNECT_ROW_H))
+                            .max_h(px(CONNECT_ROW_H)),
+                    ),
                 )
                 .child(
                     Button::new("settings-save-access-key")
                         .small()
                         .w(px(84.0))
                         .h(px(CONNECT_ROW_H))
+                        .min_h(px(CONNECT_ROW_H))
+                        .max_h(px(CONNECT_ROW_H))
                         .flex_shrink_0()
                         .label("保存密钥")
                         .on_click(cx.listener(|view, _, _, cx| {

@@ -16,7 +16,6 @@ use super::WindowRegistry;
 pub(super) fn refresh_all_window_themes(
     registry: &Rc<RefCell<WindowRegistry>>,
     preference: ThemePreference,
-    reduce_motion: bool,
     cx: &mut App,
 ) {
     let sessions: Vec<(SessionId, AnyWindowHandle, WeakEntity<RemoteSessionView>)> = registry
@@ -30,7 +29,7 @@ pub(super) fn refresh_all_window_themes(
         let updated = handle.update(cx, |_, window, cx| {
             let appearance = window.appearance();
             let _ = weak.update(cx, |_, cx| {
-                apply_theme_preference(preference, reduce_motion, appearance, cx);
+                apply_theme_preference(preference, appearance, cx);
                 cx.notify();
             });
             window.refresh();
@@ -61,7 +60,7 @@ pub(super) fn refresh_all_window_themes(
         let updated = handle.update(cx, |_, window, cx| {
             let appearance = window.appearance();
             let _ = weak.update(cx, |_, cx| {
-                apply_theme_preference(preference, reduce_motion, appearance, cx);
+                apply_theme_preference(preference, appearance, cx);
                 cx.notify();
             });
             window.refresh();
@@ -83,10 +82,7 @@ pub(super) fn refresh_all_window_themes(
         .iter()
         .map(|(did, (handle, weak))| (*did, *handle, weak.clone()))
         .collect();
-    let prefs = ActiveThemePreferences {
-        preference,
-        reduce_motion,
-    };
+    let prefs = ActiveThemePreferences { preference };
     let mut dead_transfer_ids = Vec::new();
     for (did, handle, weak) in transfer_windows {
         let updated = handle.update(cx, |_, window, cx| {
@@ -110,7 +106,7 @@ pub(super) fn refresh_all_window_themes(
         && banner_handle
             .update(cx, |_, window, cx| {
                 let _ = weak_banner.update(cx, |view, cx| {
-                    view.apply_theme(preference, reduce_motion, window, cx);
+                    view.apply_theme(preference, window, cx);
                 });
                 window.refresh();
             })

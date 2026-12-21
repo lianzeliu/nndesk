@@ -45,12 +45,7 @@ impl MainConsoleView {
             Ok(saved) => {
                 self.settings_committed_revision = saved.revision;
                 self.settings_draft = saved;
-                apply_theme_preference(
-                    self.settings_draft.theme,
-                    self.settings_draft.reduce_motion,
-                    window.appearance(),
-                    cx,
-                );
+                apply_theme_preference(self.settings_draft.theme, window.appearance(), cx);
                 self.node_status = self.bridge.local_node_status();
                 self.share_ticket = self.bridge.local_share_ticket();
                 self.settings_save_error = None;
@@ -112,12 +107,7 @@ impl MainConsoleView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        apply_theme_preference(
-            self.settings_draft.theme,
-            self.settings_draft.reduce_motion,
-            window.appearance(),
-            cx,
-        );
+        apply_theme_preference(self.settings_draft.theme, window.appearance(), cx);
         match &self.settings_draft.relay_policy {
             RelayPolicy::Custom(urls) => {
                 self.editing_custom_relay = true;

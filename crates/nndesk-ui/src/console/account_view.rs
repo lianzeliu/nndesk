@@ -18,7 +18,7 @@ use gpui_kit::{
     px,
 };
 
-use nndesk_domain::DeviceStatus;
+use nndesk_domain::{DeviceStatus, ONLINE_HEARTBEAT_SECS};
 
 use crate::{
     bridge::IncomingControllerSession,
@@ -44,10 +44,12 @@ pub fn render_account_panel(
             .username
             .clone()
             .unwrap_or_else(|| "已登录用户".to_owned());
-        // 同步回显两行短文案：账号设备数取同步集，在线数取同步集内设备在线状态
-        // （与侧栏「我的设备」同一数据源），不再显示免密主控数。
+        // 同步回显两行短文案：账号设备数含本机（远程同步集 + 本机 1 台），
+        // 在线数含本机（远程在线 + 本机）；本机在线判断依据为已登录且已有
+        // 成功同步记录（last_synced_at），未同步完成时走「正在同步」形态不计数。
+        // 侧栏「我的设备」仍只数远程设备，不受此口径影响；不再显示免密主控数。
         let synced_ids = &account.synced_endpoint_ids;
-        let online_count = view
+        let remote_online_count = view
             .devices
             .iter()
             .filter(|device| {
@@ -59,10 +61,17 @@ pub fn render_account_panel(
             .count();
         let (sync_line_1, sync_line_2) = match &account.last_synced_at {
             Some(ts) => (
-                format!("{} 台账号设备 · 在线 {} 台", synced_ids.len(), online_count),
-                format!("心跳 30s · 同步 {ts}"),
+                format!(
+                    "{} 台账号设备 · 在线 {} 台",
+                    synced_ids.len() + 1,
+                    remote_online_count + 1
+                ),
+                format!("心跳 {ONLINE_HEARTBEAT_SECS}s · 同步 {ts}"),
             ),
-            None => ("正在同步账号设备…".to_owned(), "心跳 30s".to_owned()),
+            None => (
+                "正在同步账号设备…".to_owned(),
+                format!("心跳 {ONLINE_HEARTBEAT_SECS}s"),
+            ),
         };
         col = col
             .child(

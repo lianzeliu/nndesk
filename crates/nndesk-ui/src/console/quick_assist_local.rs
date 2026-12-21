@@ -433,6 +433,8 @@ fn render_credential_box(
     }
     div()
         .h(px(height_px))
+        .min_h(px(height_px))
+        .max_h(px(height_px))
         .px(px(12.0))
         .rounded(theme.radius_ctrl)
         .border_1()
@@ -582,6 +584,8 @@ fn render_unattended_only_slot(
     }
     let slot = slot_container("assist-unattended-only-slot", 12.0, theme.border, theme)
         .h(px(CREDENTIAL_BOX_H))
+        .min_h(px(CREDENTIAL_BOX_H))
+        .max_h(px(CREDENTIAL_BOX_H))
         .flex()
         .items_center()
         .overflow_hidden();
@@ -618,6 +622,8 @@ fn render_primary_action_button(
     let btn = Button::new("assist-copy-and-share")
         .w_full()
         .h(px(CREDENTIAL_BOX_H))
+        .min_h(px(CREDENTIAL_BOX_H))
+        .max_h(px(CREDENTIAL_BOX_H))
         .disabled(presentation.primary_button_disabled)
         .icon(icon)
         .label(presentation.primary_button_label);

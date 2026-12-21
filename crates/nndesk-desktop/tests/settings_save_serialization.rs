@@ -489,7 +489,6 @@ async fn theme_only_save_emits_theme_refresh_without_autostart_blocking() {
             cmd,
             WindowCommand::RefreshAllThemes {
                 preference: ThemePreference::Dark,
-                reduce_motion: false,
             }
         )),
         "仅改主题必须派发 RefreshAllThemes(Dark)"
@@ -524,7 +523,6 @@ async fn theme_only_save_emits_theme_refresh_without_autostart_blocking() {
             cmd,
             WindowCommand::RefreshAllThemes {
                 preference: ThemePreference::Light,
-                reduce_motion: false,
             }
         )),
         "非 GUI 线程仅改主题也必须派发 RefreshAllThemes(Light)"
@@ -627,7 +625,6 @@ async fn theme_pre_apply_failure_cancels_queued_allow_incoming_without_runtime_d
             cmd,
             WindowCommand::RefreshAllThemes {
                 preference: ThemePreference::Light,
-                reduce_motion: false,
             }
         )),
         "队列失败回滚后必须广播权威 Light 主题还原界面"
@@ -1191,7 +1188,6 @@ async fn double_persistence_failure_rolls_back_cache_and_runtime_to_last_confirm
             cmd,
             WindowCommand::RefreshAllThemes {
                 preference: ThemePreference::Light,
-                reduce_motion: false,
             }
         )),
         "双失败回滚后必须广播 last_confirmed 的 Light 主题"

@@ -94,7 +94,6 @@ pub(super) fn sync_incoming_host_banner(
     let settings = desktop_runtime.cached_settings();
     let theme_prefs = ActiveThemePreferences {
         preference: settings.theme,
-        reduce_motion: settings.reduce_motion,
     };
     let bridge = desktop_runtime.ui_bridge();
     let expand_tx = desktop_runtime.window_command_sender();

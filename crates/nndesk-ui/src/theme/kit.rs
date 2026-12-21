@@ -4,9 +4,11 @@
 
 use gpui_kit::component::Theme as KitTheme;
 
-use super::{ThemeTokens, UI_TRANSITION_DURATION};
+use std::time::Duration;
 
-/// 将 NNDesk 语义令牌投影到 `gpui-kit` 主题颜色、圆角、字体与短过渡时长。
+use super::ThemeTokens;
+
+/// 将 NNDesk 语义令牌投影到 `gpui-kit` 主题颜色、圆角与字体；界面无动效，组件过渡时长与弹簧全部归零。
 ///
 /// Windows 普通界面固定使用 `Segoe UI`（由 DirectWrite 自动回退中文），
 /// 统一关闭外扩焦点光晕以维持紧凑桌面几何。
@@ -136,7 +138,11 @@ pub fn apply_kit_palette(theme: &mut KitTheme, tokens: ThemeTokens) {
 
     theme.radius = tokens.radius_ctrl;
     theme.radius_lg = tokens.radius_panel;
-    theme.motion.duration_normal = UI_TRANSITION_DURATION;
+    theme.motion.duration_fast = Duration::ZERO;
+    theme.motion.duration_normal = Duration::ZERO;
+    theme.motion.duration_slow = Duration::ZERO;
+    theme.motion.spring_control = theme.motion.spring_control.with_travel(false);
+    theme.motion.spring_move = theme.motion.spring_move.with_travel(false);
     theme.focus_ring = true;
 
     #[cfg(target_os = "windows")]

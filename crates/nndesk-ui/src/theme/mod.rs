@@ -16,20 +16,17 @@ use nndesk_domain::DeviceOs;
 pub mod kit;
 pub mod metrics;
 pub mod palette;
-pub mod ui_motion;
 pub mod ui_popup;
 pub mod ui_surface;
 pub mod window_controls;
 
 pub use metrics::UiMetrics;
 pub use palette::{ThemePalette, contrast_ratio, contrasting_foreground, resolve_palette};
-pub use ui_motion::{OpacityTransition, UI_TRANSITION_DURATION, motion_allowed};
 
-/// 记录用户当前选择的主题偏好与减动效开关，作为窗口渲染时的只读全局投影源。
+/// 记录用户当前选择的主题偏好，作为窗口渲染时的只读全局投影源。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ActiveThemePreferences {
     pub preference: ThemePreference,
-    pub reduce_motion: bool,
 }
 
 impl Global for ActiveThemePreferences {}
@@ -296,17 +293,13 @@ pub const fn is_dark_appearance(appearance: WindowAppearance) -> bool {
     )
 }
 
-/// 应用用户主题偏好与减动效设置，同时更新 `gpui-kit` 全局主题并保留当前字号缩放。
+/// 应用用户主题偏好，同时更新 `gpui-kit` 全局主题并保留当前字号缩放。
 pub fn apply_theme_preference<T: 'static>(
     preference: ThemePreference,
-    reduce_motion: bool,
     appearance: WindowAppearance,
     cx: &mut Context<T>,
 ) {
-    cx.set_global(ActiveThemePreferences {
-        preference,
-        reduce_motion,
-    });
+    cx.set_global(ActiveThemePreferences { preference });
     let font_size = cx
         .try_global::<KitTheme>()
         .map(|theme| theme.font_size)
@@ -323,12 +316,4 @@ pub fn apply_theme_preference<T: 'static>(
         kit::apply_kit_palette(theme, tokens);
         theme.font_size = font_size;
     });
-}
-
-/// 读取当前全局配置的减动效标志，结合 GPUI 系统减动效判断最终是否允许过渡动效。
-pub fn is_motion_allowed(cx: &App) -> bool {
-    let user_reduce = cx
-        .try_global::<ActiveThemePreferences>()
-        .is_some_and(|prefs| prefs.reduce_motion);
-    motion_allowed(cx.reduce_motion(), user_reduce)
 }

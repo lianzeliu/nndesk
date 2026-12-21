@@ -5,7 +5,7 @@
 //!   及任何 `role == "controller"` / `os == "android" | "ios"` 条目，保证桌面设备列表零污染；
 //! - `apply_effective_access_policy` 始终以纯净静态 `base_policy` 为基底叠加当前云端主机与移动端主控节点，
 //!   当手机端退出登录（`DELETE /api/v1/devices/{id}`）后，下次心跳或入站预检自动将其从 `trusted_peers` 移除；
-//! - `refresh_trust_for_incoming_peer` 通过 `sync_lock` 串行消重与短超时拉取，彻底消除 30s 心跳窗口内的竞态。
+//! - `refresh_trust_for_incoming_peer` 通过 `sync_lock` 串行消重与短超时拉取，彻底消除 15s 心跳窗口内的竞态。
 //!
 //! @author kongweiguang
 
@@ -300,7 +300,7 @@ impl AccountSyncManager {
     }
 
     /// 入站连接进入鉴权握手前按需刷新云端同账号信任白名单：
-    /// 既解决手机刚登录尚未等到 30s 心跳时的首连免密，又确保手机刚退出登录 `DELETE` 吊销后即时撤销信任。
+    /// 既解决手机刚登录尚未等到 15s 心跳时的首连免密，又确保手机刚退出登录 `DELETE` 吊销后即时撤销信任。
     pub async fn refresh_trust_for_incoming_peer(&self, peer: &EndpointIdentity) {
         if self.is_self_endpoint(peer) {
             return;

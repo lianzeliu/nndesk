@@ -384,19 +384,6 @@ fn render_general_tab(
                 .into_any_element(),
         ))
         .child(setting_row(
-            "减少动态效果",
-            "禁用界面短过渡动效，提升静态视觉稳定性",
-            true,
-            theme,
-            Switch::new("settings-reduce-motion")
-                .checked(settings.reduce_motion)
-                .on_click(cx.listener(|view, checked: &bool, window, cx| {
-                    let enabled = *checked;
-                    view.commit_settings_change(|draft| draft.reduce_motion = enabled, window, cx);
-                }))
-                .into_any_element(),
-        ))
-        .child(setting_row(
             "开机自动启动",
             auto_start_setting_description(&view.host_service_status),
             true,

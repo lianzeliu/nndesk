@@ -39,6 +39,12 @@ pub(super) const CONNECT_CREDENTIAL_COL_W: f32 = 190.0;
 pub(super) const CONNECT_SAVE_COL_W: f32 = 146.0;
 pub(super) const CONNECT_SUBMIT_COL_W: f32 = 124.0;
 pub(super) const CONNECT_ROW_H: f32 = 40.0;
+/// 等高钳制说明：gpui-kit `Input::h()` 是多行专用字段，单行输入渲染忽略它，
+/// 高度由 `Size::Medium` 的 `input_h`（h_8=32px）决定；`Button` 则被实例样式
+/// refine 到 40px。只写 `.h(40)` 输入框仍是 32px，与按钮/凭证框不等高。
+/// 故所有目标控件统一加 `.min_h(40).max_h(40)`：min/max 走 Styled 样式，
+/// Input 渲染末尾 `refine_style(&self.style)` 叠加在 `input_h` 之上钳制，
+/// Button 同理叠加在尺寸档高度之上，布局层强制等高 40px。
 pub(super) const CONNECT_COL_GAP: f32 = 16.0;
 
 /// 渲染快速连接主内容区：上卡左右分栏（左本机 ID/密码/服务器，右账号/被控蓝卡），
@@ -608,24 +614,30 @@ fn render_focus_connect_section(
                 .items_center()
                 .gap(px(CONNECT_COL_GAP))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(140.0))
-                        .h(px(CONNECT_ROW_H))
-                        .child(Input::new(&view.assist_target_input).h(px(CONNECT_ROW_H))),
+                    div().flex_1().min_w(px(140.0)).h(px(CONNECT_ROW_H)).child(
+                        Input::new(&view.assist_target_input)
+                            .min_h(px(CONNECT_ROW_H))
+                            .max_h(px(CONNECT_ROW_H)),
+                    ),
                 )
                 .child(
                     div()
                         .w(px(CONNECT_CREDENTIAL_COL_W))
                         .flex_shrink_0()
                         .h(px(CONNECT_ROW_H))
-                        .child(Input::new(&view.assist_credential_input).h(px(CONNECT_ROW_H))),
+                        .child(
+                            Input::new(&view.assist_credential_input)
+                                .min_h(px(CONNECT_ROW_H))
+                                .max_h(px(CONNECT_ROW_H)),
+                        ),
                 )
                 .child(
                     div().flex_shrink_0().child(
                         Button::new("assist-save-alias-device")
                             .w(px(CONNECT_SAVE_COL_W))
                             .h(px(CONNECT_ROW_H))
+                            .min_h(px(CONNECT_ROW_H))
+                            .max_h(px(CONNECT_ROW_H))
                             .disabled(view.save_alias_device_busy)
                             .label(if view.save_alias_device_busy {
                                 "保存中…"
@@ -642,6 +654,8 @@ fn render_focus_connect_section(
                         Button::new("assist-connect-submit")
                             .w(px(CONNECT_SUBMIT_COL_W))
                             .h(px(CONNECT_ROW_H))
+                            .min_h(px(CONNECT_ROW_H))
+                            .max_h(px(CONNECT_ROW_H))
                             .primary()
                             .label("发起连接")
                             .on_click(cx.listener(|view, _, window, cx| {

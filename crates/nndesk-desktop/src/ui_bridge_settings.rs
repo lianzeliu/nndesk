@@ -108,8 +108,7 @@ impl DesktopUiBridge {
                 });
                 optimistic
             };
-            self.runtime
-                .notify_theme_changed(optimistic.theme, optimistic.reduce_motion);
+            self.runtime.notify_theme_changed(optimistic.theme);
 
             let rt = Arc::clone(&self.runtime);
             self.runtime.runtime_handle.spawn(async move {
@@ -178,7 +177,7 @@ impl DesktopUiBridge {
                     })
                     .await?;
                 }
-                rt.notify_theme_changed(saved.theme, saved.reduce_motion);
+                rt.notify_theme_changed(saved.theme);
                 Ok(saved)
             },
         )

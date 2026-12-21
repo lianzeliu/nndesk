@@ -41,7 +41,7 @@ use crate::shared_peer::{current_device_os, resolve_effective_device_name};
 
 /// 与桌面端共用的加密 Vault 账号会话存储键名，确保身份移交后可直接恢复登录态。
 pub const HOST_ACCOUNT_SESSION_VAULT_KEY: &str = "nndesk/account/session/v1";
-const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(nndesk_domain::ONLINE_HEARTBEAT_SECS);
 const PRE_HANDSHAKE_SYNC_TIMEOUT: Duration = Duration::from_millis(1_800);
 const UNKNOWN_PEER_SYNC_DEBOUNCE: Duration = Duration::from_millis(300);
 const KNOWN_PEER_SYNC_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -84,7 +84,7 @@ pub struct HostCloudSyncManager {
     /// 自建服务器地址（未登录免登录心跳用）；启动时从服务偏好加载，
     /// 服务单独重启、桌面未打开时也能立即发免登录心跳，不等桌面下发。
     server_url: Mutex<Option<String>>,
-    /// 免登录心跳立即触发信号：服务器地址热更新后不等下一个 30s 周期。
+    /// 免登录心跳立即触发信号：服务器地址热更新后不等下一个 15s 周期。
     unauth_heartbeat_notify: Arc<Notify>,
     coalesced_sync: Mutex<CoalescedCloudSync>,
     /// 单调递增的会话变更代次：每次外部/内部主动写入或清除会话时递增，
@@ -350,7 +350,7 @@ impl HostCloudSyncManager {
             .is_some()
     }
 
-    /// 在中继策略与端点热切换就绪后立即执行一次本机设备注册/云端同步并重启 30s 心跳。
+    /// 在中继策略与端点热切换就绪后立即执行一次本机设备注册/云端同步并重启 15s 心跳。
     pub async fn sync_and_restart_heartbeat(self: &Arc<Self>) {
         if !self.has_session() {
             return;
@@ -581,7 +581,7 @@ impl HostCloudSyncManager {
         }
     }
 
-    /// 停止后台 30s 心跳任务。
+    /// 停止后台 15s 心跳任务。
     pub async fn shutdown(&self) {
         if let Some(cancel) = self.heartbeat_cancel.lock().await.take() {
             cancel.cancel();
@@ -660,7 +660,7 @@ impl HostCloudSyncManager {
         Ok(list.devices.len())
     }
 
-    /// 免登录心跳常驻任务：未登录账号时每 30s 凭 X-Access-Key 向服务端续期
+    /// 免登录心跳常驻任务：未登录账号时每 15s 凭 X-Access-Key 向服务端续期
     /// 本机在线态（更新 last_seen），使他人 resolve 本机自定义 ID 时 online 准确；
     /// 已登录时跳过（走原账号心跳，不重复）。服务端无此接口时静默失败。
     fn spawn_unauth_heartbeat_task(self: &Arc<Self>) {
@@ -668,7 +668,7 @@ impl HostCloudSyncManager {
         self.runtime_handle.spawn(async move {
             let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
             loop {
-                // 首个 tick 立即触发；地址热更新经 Notify 立即再发一次，不等满 30s。
+                // 首个 tick 立即触发；地址热更新经 Notify 立即再发一次，不等满 15s。
                 tokio::select! {
                     _ = interval.tick() => {}
                     _ = mgr.unauth_heartbeat_notify.notified() => {}
@@ -749,7 +749,7 @@ impl HostCloudSyncManager {
                         match mgr.api.heartbeat_device(&sess.server_url, &sess.token, &hb_req).await {
                             Ok(_) => {}
                             Err(err) if err.contains("unauthorized") => {
-                                warn!("服务 30s 心跳检测到账号令牌失效，清理会话：{err}");
+                                warn!("服务 15s 心跳检测到账号令牌失效，清理会话：{err}");
                                 if mgr.clear_session_if_generation(expected_gen).await.unwrap_or(false)
                                     || !mgr.has_session()
                                 {
@@ -764,7 +764,7 @@ impl HostCloudSyncManager {
                                 continue;
                             }
                             Err(err) => {
-                                debug!("服务 30s 心跳上报失败：{err}");
+                                debug!("服务 15s 心跳上报失败：{err}");
                                 continue;
                             }
                         }

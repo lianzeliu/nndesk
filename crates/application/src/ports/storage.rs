@@ -21,7 +21,6 @@ pub enum ThemePreference {
 pub struct AppSettings {
     pub revision: u64,
     pub theme: ThemePreference,
-    pub reduce_motion: bool,
     pub device_name: String,
     pub relay_policy: RelayPolicy,
     pub default_profile: StreamProfile,
@@ -34,7 +33,6 @@ impl Default for AppSettings {
         Self {
             revision: 0,
             theme: ThemePreference::System,
-            reduce_motion: false,
             device_name: "NNDesk-Host".to_owned(),
             relay_policy: RelayPolicy::default(),
             default_profile: StreamProfile::balanced(),

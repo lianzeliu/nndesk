@@ -65,9 +65,8 @@ pub use session::{
     },
 };
 pub use theme::{
-    ActiveThemePreferences, ThemePalette, ThemeTokens, UI_TRANSITION_DURATION, UiMetrics,
-    apply_theme_preference, contrast_ratio, contrasting_foreground, is_dark_appearance,
-    is_motion_allowed, motion_allowed, resolve_is_dark, resolve_palette,
+    ActiveThemePreferences, ThemePalette, ThemeTokens, UiMetrics, apply_theme_preference,
+    contrast_ratio, contrasting_foreground, is_dark_appearance, resolve_is_dark, resolve_palette,
     ui_surface::{
         MACOS_TRAFFIC_LIGHT_INSET_PX, TitlebarLayoutBudget, console_titlebar_budget,
         control_center_right_offset_px, session_topbar_budget, titlebar_layout_budget,

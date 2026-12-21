@@ -29,7 +29,7 @@ use crate::{
     viewer_session::LiveViewerSession,
 };
 
-/// 其他设备状态立即刷新信号：窗口聚焦时唤醒 30s 周期刷新任务马上跑一轮。
+/// 其他设备状态立即刷新信号：窗口聚焦时唤醒 15s 周期刷新任务马上跑一轮。
 fn other_devices_refresh_notify() -> &'static tokio::sync::Notify {
     static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
     NOTIFY.get_or_init(tokio::sync::Notify::new)
@@ -122,7 +122,6 @@ pub enum WindowCommand {
     },
     RefreshAllThemes {
         preference: ThemePreference,
-        reduce_motion: bool,
     },
     /// 在 GPUI 主线程同步操作系统光标显隐状态，防止后台线程 Drop 会话桥接时 Windows `ShowCursor` 跨线程失效。
     SyncSystemCursorVisibility,
@@ -458,7 +457,7 @@ impl DesktopRuntime {
         {
             warn!("设置保存失败回滚被控端策略与设备名失败：{err}");
         }
-        self.notify_theme_changed(confirmed.theme, confirmed.reduce_motion);
+        self.notify_theme_changed(confirmed.theme);
     }
 
     /// 获取串行落盘锁并按 FIFO 顺序排空全部待落盘设置；用于 GUI 异步落盘任务及测试显式等待。
@@ -629,11 +628,10 @@ impl DesktopRuntime {
     }
 
     /// 通知全部已打开的 GPUI 窗口立即同步最新浅/深/跟随系统主题。
-    pub fn notify_theme_changed(&self, preference: ThemePreference, reduce_motion: bool) {
-        let _ = self.window_cmd_tx.send(WindowCommand::RefreshAllThemes {
-            preference,
-            reduce_motion,
-        });
+    pub fn notify_theme_changed(&self, preference: ThemePreference) {
+        let _ = self
+            .window_cmd_tx
+            .send(WindowCommand::RefreshAllThemes { preference });
     }
 
     /// 读取内存缓存的最新合并设备列表（GPUI 主线程 0ms 无阻塞读取）。
@@ -807,15 +805,16 @@ impl DesktopRuntime {
         other_devices_refresh_notify().notify_one();
     }
 
-    /// 其他设备在线状态定期刷新：每 30s 用 alias 调服务端 resolve 刷新
+    /// 其他设备在线状态定期刷新：每 15s 用 alias 调服务端 resolve 刷新
     /// online/endpoint 并回写本地库与缓存。服务端 online 依赖对方免登录心跳
     /// 续期 last_seen；对方未发心跳时 resolve 仍可能报离线。
     pub fn spawn_other_devices_status_refresh(self: &Arc<Self>) {
         let rt = Arc::clone(self);
         self.runtime_handle.spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(30));
+            let mut interval =
+                tokio::time::interval(Duration::from_secs(nndesk_domain::ONLINE_HEARTBEAT_SECS));
             loop {
-                // 首轮立即刷新；窗口聚焦经 trigger 立即再刷，周期保持 30s。
+                // 首轮立即刷新；窗口聚焦经 trigger 立即再刷，周期保持 15s。
                 tokio::select! {
                     _ = interval.tick() => {}
                     _ = other_devices_refresh_notify().notified() => {}

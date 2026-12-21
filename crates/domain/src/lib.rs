@@ -2,6 +2,10 @@
 //!
 //! @author kongweiguang
 
+/// 在线心跳间隔（秒）：对齐 RustDesk REG_INTERVAL 15s；服务端在线 TTL 为其 2 倍。
+/// 桌面端/宿主端心跳任务、设备在线刷新与 UI 回显文案共用此常量，防漂移。
+pub const ONLINE_HEARTBEAT_SECS: u64 = 15;
+
 pub mod cursor;
 pub mod device;
 pub mod diagnostics;

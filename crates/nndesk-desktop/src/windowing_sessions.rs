@@ -60,7 +60,6 @@ pub(super) fn open_or_focus_file_transfer_window(
     let settings = desktop_runtime.cached_settings();
     let theme_prefs = ActiveThemePreferences {
         preference: settings.theme,
-        reduce_motion: settings.reduce_motion,
     };
     let bridge = desktop_runtime.ui_bridge();
     let title = format!("文件传输 · {device_name}");

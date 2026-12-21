@@ -522,11 +522,8 @@ fn handle_window_command(
                 move |v, cx| v.open_port_forward_drawer_for(device_id, cx),
             );
         }
-        WindowCommand::RefreshAllThemes {
-            preference,
-            reduce_motion,
-        } => {
-            refresh_all_window_themes(registry, preference, reduce_motion, cx);
+        WindowCommand::RefreshAllThemes { preference } => {
+            refresh_all_window_themes(registry, preference, cx);
         }
         WindowCommand::SyncSystemCursorVisibility => {
             // P2-01：执行同步并回报真实结果；`sync_system_cursor_visibility` 内部

@@ -11,11 +11,11 @@ use chrono::Utc;
 use nndesk_application::{DisplayDescriptor, ports::storage::ThemePreference};
 use nndesk_domain::{Device, DeviceOs, EndpointIdentity};
 use nndesk_ui::{
-    ThemeTokens, UI_TRANSITION_DURATION,
+    ThemeTokens,
     console::device_grid::device_spec_summary,
     contrast_ratio,
     gpui_kit::{WindowAppearance, px},
-    motion_allowed, resolve_is_dark,
+    resolve_is_dark,
     session::{
         control_center::{CONTROL_CENTER_PANEL_WIDTH_PX, compute_control_center_panel_geometry},
         topbar::display_tab_label,
@@ -124,13 +124,6 @@ fn theme_preference_resolves_system_appearance_and_motion_gate() {
         ThemePreference::System,
         WindowAppearance::Light
     ));
-
-    // 统一短过渡时长必须锁定 140ms，系统或用户任一开启减动效即禁播
-    assert_eq!(UI_TRANSITION_DURATION.as_millis(), 140);
-    assert!(motion_allowed(false, false));
-    assert!(!motion_allowed(true, false));
-    assert!(!motion_allowed(false, true));
-    assert!(!motion_allowed(true, true));
 }
 
 #[test]

@@ -38,7 +38,6 @@ async fn settings_roundtrip_and_revision_increment() -> TestResult {
 
     let mut updated = initial.clone();
     updated.theme = ThemePreference::Dark;
-    updated.reduce_motion = true;
     updated.device_name = "Studio-PC".to_owned();
     updated.relay_policy = RelayPolicy::Custom(vec!["https://relay.example.internal".to_owned()]);
     updated.default_profile = StreamProfile::office_true_color();
