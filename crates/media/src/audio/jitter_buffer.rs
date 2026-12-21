@@ -1,7 +1,7 @@
 //! 自适应音频抗抖动缓冲（`AdaptiveJitterBuffer`）与 5ms 线性交叉淡入淡出防爆音引擎（Declick）：
 //! 1. 基于 `seq` 展开序号的轻量有序重排窗口，吸收 QUIC Datagram 乱序到达与重复包；
 //! 2. 真正基于到达抖动的自适应播放延迟（RFC 3550 EWMA 抖动 + 到达延迟峰值 + 硬件回调量子余量）：
-//!    初始 40ms、下限 `20ms + callback_margin`、上限 150ms；抖动突增/迟到/欠载时立即扩张，持续稳定后缓慢收缩；
+//!    初始 60ms、下限 `20ms + callback_margin`、上限 200ms；抖动突增/迟到/欠载时立即扩张，持续稳定后缓慢收缩；
 //! 3. 包播放截止时间锚定在发送端采样/序号时间轴上：**绝不在数据包真正播放截止时间之前合成 PLC 并推进期望序号**，
 //!    从根因上消除 30ms 突发到达 + 512/1024 帧声卡回调下把稍晚到达的有效包误判为迟到而丢弃的问题；
 //! 4. 仅在截止时间到达仍缺包时才执行有界连续 PLC（`MAX_CONSECUTIVE_PLC`），持续断流后 5ms 平滑淡出至静音，
@@ -22,10 +22,10 @@ pub const DEFAULT_PREBUFFER_MS: usize = 20;
 pub const DEFAULT_MAX_BUFFER_MS: usize = 60;
 /// 默认超限裁剪回落目标水位（35 ms，保留兼容常量；自适应实现回落到动态 target delay）。
 pub const DEFAULT_TRIM_TARGET_MS: usize = 35;
-/// 自适应初始目标延迟（40 ms，覆盖 30ms 突发到达与声卡回调抖动）。
-pub const DEFAULT_INITIAL_TARGET_MS: usize = 40;
-/// 自适应最大目标延迟（150 ms）。
-pub const DEFAULT_MAX_TARGET_MS: usize = 150;
+/// 自适应初始目标延迟（60 ms，覆盖突发到达与声卡回调抖动，抗卡顿优先）。
+pub const DEFAULT_INITIAL_TARGET_MS: usize = 60;
+/// 自适应最大目标延迟（200 ms）。
+pub const DEFAULT_MAX_TARGET_MS: usize = 200;
 /// 自适应最小目标延迟基准（20 ms，再叠加硬件回调量子余量）。
 pub const DEFAULT_MIN_TARGET_MS: usize = 20;
 /// 强制防爆音线性交叉淡入淡出窗口时长（5 ms = 48kHz 下严格 240 samples/ch）。
@@ -168,7 +168,7 @@ pub struct AdaptiveJitterBuffer {
 }
 
 impl AdaptiveJitterBuffer {
-    /// 创建默认自适应抗抖动缓冲（初始目标 40ms / 下限 20ms+callback_margin / 上限 150ms / 5ms Declick）。
+    /// 创建默认自适应抗抖动缓冲（初始目标 60ms / 下限 20ms+callback_margin / 上限 200ms / 5ms Declick）。
     pub fn new(sample_rate: u32, channels: usize) -> Self {
         Self::build(
             sample_rate,
