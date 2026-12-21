@@ -164,6 +164,8 @@ pub struct RemoteSessionView {
     pub(crate) frame_store: VideoFrameStore,
     pub(crate) cursor_overlay: CursorOverlayStore,
     pub(crate) local_pointer_canvas: Option<(f32, f32)>,
+    /// 外部文件拖拽悬停画布中（显示投放提示）。
+    pub(crate) file_drag_hover: bool,
     /// 本视图当前是否持有桥接层的原生光标隐藏声明（P2-01）。
     /// 与 `local_cursor_restore_pending` 分离，确保挂起的恢复重试不会阻止
     /// 重新切回隐藏需求时建立新的真实声明。
@@ -477,6 +479,7 @@ impl RemoteSessionView {
             frame_store: VideoFrameStore::default(),
             cursor_overlay: CursorOverlayStore::default(),
             local_pointer_canvas: None,
+            file_drag_hover: false,
             local_cursor_hidden_claimed: false,
             local_cursor_restore_pending: false,
             cursor_snapshot: ViewerCursorSnapshot::default(),

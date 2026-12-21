@@ -193,7 +193,14 @@ pub fn render(
             })
         })
         .drag_over::<ExternalPaths>(move |style, _, _, _| style.border_2().border_color(accent))
+        .on_drag_move::<ExternalPaths>(cx.listener(|view, _, _, cx| {
+            if !view.file_drag_hover {
+                view.file_drag_hover = true;
+                cx.notify();
+            }
+        }))
         .on_drop::<ExternalPaths>(cx.listener(|view, paths: &ExternalPaths, window, cx| {
+            view.file_drag_hover = false;
             let raw_paths: Vec<String> = paths
                 .paths()
                 .iter()
@@ -214,6 +221,25 @@ pub fn render(
             view.handle_canvas_hover(*hovered, cx);
         }))
         .child(drawing)
+        .when(view.file_drag_hover && cx.has_active_drag(), |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .px(px(18.0))
+                            .py(px(10.0))
+                            .rounded(px(10.0))
+                            .bg(theme.accent)
+                            .text_color(theme.primary_foreground)
+                            .child("松开传到被控机（落点目录，桌面兜底）"),
+                    ),
+            )
+        })
         .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
             view.handle_mouse_move(event.position, cx);
         }))

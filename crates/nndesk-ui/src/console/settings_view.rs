@@ -473,20 +473,17 @@ fn render_general_page(
         .into_any_element()
 }
 
-/// 渲染「网络与驱动」整页：链路诊断在上、驱动在下（非 Windows 只显示链路诊断段）。
+/// 渲染「网络与驱动」整页：驱动在上、链路诊断在页面最下方（非 Windows 只显示链路诊断段）。
 fn render_network_drivers_page(
     view: &MainConsoleView,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let page = div()
-        .flex()
-        .flex_col()
-        .gap(px(16.0))
-        .child(render_network_tab(view, theme, cx));
+    let page = div().flex().flex_col().gap(px(16.0));
     // 驱动段仅 Windows 展示；非 Windows 仍构造后丢弃，保持驱动视图代码跨平台参与编译检查。
     let _drivers_section = settings_drivers::render_drivers_tab(view, theme, cx);
     #[cfg(windows)]
     let page = page.child(_drivers_section);
-    page.into_any_element()
+    page.child(render_network_tab(view, theme, cx))
+        .into_any_element()
 }
