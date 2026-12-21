@@ -1336,7 +1336,8 @@ fn modifier_generic_vk_keyup_still_releases() {
     }
 }
 
-/// 验证组合键抬起时物理已松开的修饰键被合成释放（抬起丢失兜底），真按住不误释。
+/// 验证组合键抬起时采样已松开的**合成补发**修饰键被清理（幻影兜底）；
+/// 物理修饰键以账本为权威，不被采样误释（见 held_shift 回归测试）。
 #[test]
 fn combo_keyup_releases_stale_modifier() {
     let target = desktop_target();
@@ -1346,9 +1347,10 @@ fn combo_keyup_releases_stale_modifier() {
         lshift: true,
         ..Default::default()
     };
-    let _ = state.route(Some(&target), 0xA0, 0x2A, false, true, phys_shift);
+    // F5 按下时采样显示 Shift 按住但钩子未见其物理按下，合成补发左 Shift 进账本。
+    let _ = state.route(Some(&target), 0x74, 0x3F, false, true, phys_shift);
     let _ = state.route(Some(&target), 0x2E, 0x53, true, true, phys_shift);
-    // Shift 抬起丢失：Del 抬起时物理采样 Shift 已松开，必须合成释放 Shift。
+    // Del 抬起时采样 Shift 已松开，必须清理合成的左 Shift 幻影。
     let del_up = state.route(
         Some(&target),
         0x2E,
@@ -1363,6 +1365,16 @@ fn combo_keyup_releases_stale_modifier() {
             (0x4C, KeyState::Released),
             (usage::SHIFT_LEFT, KeyState::Released),
         ]
+    );
+    // F5 本身仍在账本，抬起后清零。
+    assert_eq!(state.owned_count(), 1);
+    let _ = state.route(
+        Some(&target),
+        0x74,
+        0x3F,
+        false,
+        false,
+        HookPhysicalModifiers::default(),
     );
     assert_eq!(state.owned_count(), 0);
 }
@@ -1490,7 +1502,8 @@ fn fake_left_shift_keyup_keeps_right_shift() {
     assert_eq!(state.owned_count(), 0);
 }
 
-/// 验证右 Shift 抬起整段丢失时，下一次透传键抬起顺带合成释放且不抑制本地 KeyUp。
+/// 验证合成补发的右 Shift 幻影在下一次透传键抬起时被清理且不抑制本地 KeyUp；
+/// 物理右 Shift 不走此路（账本权威，防 Shift 按住重复按键被误释）。
 #[test]
 fn passthrough_keyup_clears_stale_right_shift() {
     let target = desktop_target();
@@ -1500,8 +1513,11 @@ fn passthrough_keyup_clears_stale_right_shift() {
         ..Default::default()
     };
     let mut state = HookCaptureState::default();
-    let _ = state.route(Some(&target), 0xA1, 0x36, false, true, phys);
-    // 字母键抬起走透传（账本无此键），物理采样右 Shift 已松开，必须补发释放。
+    // F5 按下时采样显示右 Shift 按住但钩子未见其物理按下，合成补发进账本；
+    // F5 抬起时采样仍报按住，幻影保留。
+    let _ = state.route(Some(&target), 0x74, 0x3F, false, true, phys);
+    let _ = state.route(Some(&target), 0x74, 0x3F, false, false, phys);
+    // 字母键抬起走透传（账本无此键），采样右 Shift 已松开，必须清理幻影。
     let letter_up = state.route(
         Some(&target),
         0x41,
@@ -1643,6 +1659,77 @@ fn both_shifts_held_release_right_keeps_left() {
         vec![(usage::SHIFT_LEFT, KeyState::Released)]
     );
     assert_eq!(state.owned_count(), 0);
+}
+
+/// 验证 Shift 按住期间重复按数字/字母都保持 Shift：部分键盘/驱动只报通用
+/// `VK_SHIFT` 异步状态、左右侧采样恒为 false，普通键抬起的陈旧修饰键兜底
+/// 不得据此误释放仍按住的 Shift（否则第一次 Shift+2 出 `@`、第二次只出 `2`）。
+#[test]
+fn held_shift_survives_repeated_passthrough_keys_with_generic_sample_only() {
+    let target = desktop_target();
+    // 只有通用 shift 位为真，lshift/rshift 侧别采样恒为 false。
+    let phys_generic_shift = HookPhysicalModifiers {
+        shift: true,
+        ..Default::default()
+    };
+    for (shift_vk, shift_scan, shift_hid) in [
+        (0xA0u32, 0x2Au32, usage::SHIFT_LEFT),
+        (0xA1, 0x36, usage::SHIFT_RIGHT),
+    ] {
+        let mut state = HookCaptureState::default();
+        let shift_down = state.route(
+            Some(&target),
+            shift_vk,
+            shift_scan,
+            false,
+            true,
+            phys_generic_shift,
+        );
+        assert_eq!(
+            key_events(&shift_down),
+            vec![(shift_hid, KeyState::Pressed)],
+            "shift_vk={shift_vk:#x}"
+        );
+        // 数字 2（VK 0x32 / 扫描码 0x03）与字母 A（VK 0x41 / 扫描码 0x1E）
+        // 均放行 GPUI；连按两轮，抬起不得合成释放 Shift。
+        for (vk, scan) in [(0x32u32, 0x03u32), (0x41, 0x1E), (0x32, 0x03), (0x41, 0x1E)] {
+            let key_down = state.route(Some(&target), vk, scan, false, true, phys_generic_shift);
+            assert!(!key_down.suppress_local, "vk={vk:#x} 应放行 GPUI");
+            assert!(key_down.deliveries.is_empty(), "vk={vk:#x}");
+            // 抬起时采样甚至全为 false（钩子抑制 Shift 后异步状态失真），
+            // 物理 Shift 仍以账本为权威，不得被兜底误释放。
+            let key_up = state.route(
+                Some(&target),
+                vk,
+                scan,
+                false,
+                false,
+                HookPhysicalModifiers::default(),
+            );
+            assert!(!key_up.suppress_local, "vk={vk:#x} 抬起应透传 GPUI");
+            assert!(
+                key_up.deliveries.is_empty(),
+                "Shift 仍按住时 vk={vk:#x} 抬起不得误释放 Shift: {:?}",
+                key_events(&key_up)
+            );
+            assert_eq!(state.owned_count(), 1, "Shift 账本必须保留");
+        }
+        // 真正松开 Shift 后成对释放。
+        let shift_up = state.route(
+            Some(&target),
+            shift_vk,
+            shift_scan,
+            false,
+            false,
+            HookPhysicalModifiers::default(),
+        );
+        assert_eq!(
+            key_events(&shift_up),
+            vec![(shift_hid, KeyState::Released)],
+            "shift_vk={shift_vk:#x}"
+        );
+        assert_eq!(state.owned_count(), 0);
+    }
 }
 
 /// 验证 Caps Lock 由钩子捕获转发（GPUI 只报修饰状态变化、放行则远程无效），

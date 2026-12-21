@@ -97,6 +97,9 @@ struct OwnedPhysicalKey {
     scancode: u32,
     modifiers: ModifierFlags,
     is_modifier: bool,
+    /// 是否由采样合成补发（非钩子亲眼见到的物理按下）；只有合成键可被采样兜底清理，
+    /// 物理键以账本为权威、等真实抬起事件成对释放，采样失真不得误释仍按住的修饰键。
+    synthesized: bool,
 }
 
 /// 跨事件持久化的物理键盘捕获状态机（只含纯内存状态，可脱离 Windows 钩子做确定性单测）。
@@ -218,9 +221,9 @@ impl HookCaptureState {
                         modifiers,
                     },
                 }];
-                // 组合键结束兜底：普通键抬起时若物理采样显示某修饰键已松开、账本却仍持有
-                // （其抬起被吞/错位，如小键盘伪 Shift 序列），合成释放防被控端粘滞。
-                // 真按住的修饰键采样为按下，不会误释。
+                // 组合键结束兜底：普通键抬起时只清理采样已松开的合成补发修饰键；
+                // 物理修饰键以账本为权威（抑制后采样可能恒为 false），等真实抬起成对释放，
+                // 否则 Shift 按住重复按普通键时第一次抬起就误释放 Shift。
                 if !owned.is_modifier {
                     deliveries.extend(self.release_stale_modifiers(phys));
                 } else {
@@ -246,7 +249,7 @@ impl HookCaptureState {
             }
             // 抬起查不到账本的兜底：通用修饰 VK 无扫描码时归一侧别可能与账本不一致
             // （如右 Shift 抬起只报 VK_SHIFT 且 scan=0），按同族账本合成释放；
-            // 普通透传键抬起时也顺带清理物理已松开却仍在账本的修饰键（抬起整段丢失）。
+            // 普通透传键抬起时也顺带清理采样已松开的合成补发修饰键（幻影账本）。
             // 不抑制本地投递：透传键的 KeyUp 仍须到达 GPUI 成对释放其跟踪键。
             let mut deliveries = Vec::new();
             if let Some(hid_usage) = resolved_hid.filter(|hid| is_modifier_hid(*hid)) {
@@ -370,6 +373,7 @@ impl HookCaptureState {
                         scancode: normalized_scan,
                         modifiers: flags,
                         is_modifier: false,
+                        synthesized: false,
                     },
                 );
                 route.suppress_local = true;
@@ -424,6 +428,7 @@ impl HookCaptureState {
                 scancode,
                 modifiers: flags,
                 is_modifier: true,
+                synthesized: false,
             },
         );
         route.deliveries.push(HookKeyDelivery {
@@ -493,6 +498,7 @@ impl HookCaptureState {
                     scancode: 0,
                     modifiers: flags,
                     is_modifier: true,
+                    synthesized: true,
                 },
             );
             route.deliveries.push(HookKeyDelivery {
@@ -583,14 +589,21 @@ impl HookCaptureState {
         deliveries
     }
 
-    /// 合成释放物理采样已松开但账本仍持有的修饰键（抬起丢失兜底）；不登记抑制，
+    /// 合成释放物理采样已松开但账本仍持有的**合成补发**修饰键（幻影清理）；不登记抑制，
     /// 迟到的真实抬起查不到账本自然透传，下一次真实按下不受影响。
+    ///
+    /// 设计原因：钩子抑制修饰键按下后 `GetAsyncKeyState` 可能持续报 `false`
+    /// （见 `effective_modifiers_input`），采样无法区分「真松开但抬起丢失」与
+    /// 「仍按住但采样失真」。物理键以账本为权威、等真实抬起成对释放，
+    /// 否则 Shift 按住时第一次松开普通键就误释放 Shift，后续 Shift+2 只剩 `2`。
     fn release_stale_modifiers(&mut self, phys: HookPhysicalModifiers) -> Vec<HookKeyDelivery> {
         let stale: Vec<(u32, OwnedPhysicalKey)> = self
             .owned_down
             .iter()
             .filter(|(_, key)| {
-                key.is_modifier && !modifier_side_physically_down(key.hid_usage, phys)
+                key.is_modifier
+                    && key.synthesized
+                    && !modifier_side_physically_down(key.hid_usage, phys)
             })
             .map(|(vk, key)| (*vk, key.clone()))
             .collect();
@@ -679,6 +692,7 @@ impl HookCaptureState {
             .iter()
             .filter(|(_, key)| {
                 key.is_modifier
+                    && key.synthesized
                     && key.hid_usage != released_hid
                     && family.contains(&key.hid_usage)
                     && !modifier_side_physically_down(key.hid_usage, phys)
@@ -819,14 +833,19 @@ fn modifier_family(hid_usage: u16) -> Option<[u16; 2]> {
 }
 
 /// 按物理采样判断单侧修饰键是否仍被按住（Win 键无通用位，只看左右侧）。
+///
+/// 设计原因：部分键盘/驱动只更新通用 `VK_SHIFT`/`VK_CONTROL`/`VK_MENU` 异步状态，
+/// 左右侧采样恒为 `false`；若抬起兜底只看侧别，Shift 按住时第一次松开普通键
+/// 就会误判 Shift 已松开并合成释放，后续 Shift+2 只剩 `2`。通用位为真时必须
+/// 视为该族仍有键按住，宁可等真实修饰键抬起事件成对释放，也不误释。
 fn modifier_side_physically_down(hid_usage: u16, phys: HookPhysicalModifiers) -> bool {
     match hid_usage {
-        usage::SHIFT_LEFT => phys.lshift,
-        usage::SHIFT_RIGHT => phys.rshift,
-        usage::CONTROL_LEFT => phys.lctrl,
-        usage::CONTROL_RIGHT => phys.rctrl,
-        usage::ALT_LEFT => phys.lalt,
-        usage::ALT_RIGHT => phys.ralt,
+        usage::SHIFT_LEFT => phys.shift || phys.lshift,
+        usage::SHIFT_RIGHT => phys.shift || phys.rshift,
+        usage::CONTROL_LEFT => phys.ctrl || phys.lctrl,
+        usage::CONTROL_RIGHT => phys.ctrl || phys.rctrl,
+        usage::ALT_LEFT => phys.alt || phys.lalt,
+        usage::ALT_RIGHT => phys.alt || phys.ralt,
         usage::META_LEFT => phys.lwin,
         usage::META_RIGHT => phys.rwin,
         _ => true,
