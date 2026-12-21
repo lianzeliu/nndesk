@@ -38,7 +38,7 @@ pub use crate::console::quick_assist_lan::{
 pub(super) const CONNECT_CREDENTIAL_COL_W: f32 = 190.0;
 pub(super) const CONNECT_SAVE_COL_W: f32 = 146.0;
 pub(super) const CONNECT_SUBMIT_COL_W: f32 = 124.0;
-pub(super) const CONNECT_ROW_H: f32 = 48.0;
+pub(super) const CONNECT_ROW_H: f32 = 40.0;
 pub(super) const CONNECT_COL_GAP: f32 = 16.0;
 
 /// 渲染快速连接主内容区：上卡左右分栏（左本机 ID/密码/服务器，右账号/被控蓝卡），
@@ -75,10 +75,7 @@ pub(super) fn init_assist_inputs(
     window: &mut Window,
     cx: &mut Context<MainConsoleView>,
 ) -> (Entity<InputState>, Entity<InputState>, Vec<Subscription>) {
-    let target_input = cx.new(|cx| {
-        InputState::new(window, cx)
-            .placeholder("输入自定义 ID / 粘贴对端票据 / EndpointId / 分享口令")
-    });
+    let target_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入ID"));
     let credential_input = cx.new(|cx| {
         InputState::new(window, cx)
             .placeholder("验证码")
