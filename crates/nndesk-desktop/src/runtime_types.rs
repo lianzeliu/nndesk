@@ -853,10 +853,14 @@ impl DesktopRuntime {
                     let now = chrono::Utc::now();
                     if resolved.online {
                         dev.mark_online(dev.lan_addresses.clone(), now);
+                        dev.latency_ms = resolved.latency_ms;
                     } else {
                         dev.mark_offline(now);
                     }
-                    if dev.status != before.status || dev.endpoint_id != before.endpoint_id {
+                    if dev.status != before.status
+                        || dev.endpoint_id != before.endpoint_id
+                        || dev.latency_ms != before.latency_ms
+                    {
                         changed = true;
                         let _ = rt.device_repo.save_device_details(&dev).await;
                     }

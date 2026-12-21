@@ -591,6 +591,26 @@ fn device_nav_item(
                     )
                 }),
         )
+        // 在线延迟小字：设备自测到服务器的心跳往返毫秒，离线/未上报不显示；
+        // 与标题同行右置，不增加行高。颜色按 <50 绿、<150 黄、>=150 红。
+        .when_some(
+            online.then_some(device.latency_ms).flatten(),
+            |item, latency_ms| {
+                item.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.0))
+                        .text_color(if latency_ms < 50 {
+                            theme.success_text
+                        } else if latency_ms < 150 {
+                            theme.warning_text
+                        } else {
+                            theme.danger
+                        })
+                        .child(format!("{latency_ms} ms")),
+                )
+            },
+        )
         .when(active_sessions > 0, |item| {
             item.child(
                 div()

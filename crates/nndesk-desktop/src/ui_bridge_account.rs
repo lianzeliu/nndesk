@@ -105,6 +105,7 @@ impl DesktopUiBridge {
             online: resolved.online,
             relay_url: resolved.relay_url,
             alias: resolved.alias,
+            latency_ms: resolved.latency_ms,
         })
     }
 
@@ -204,6 +205,7 @@ impl DesktopUiBridge {
                 dev.custom_alias = Some(resolved.alias.clone());
                 if resolved.online {
                     dev.mark_online(dev.lan_addresses.clone(), now);
+                    dev.latency_ms = resolved.latency_ms;
                 } else {
                     dev.mark_offline(now);
                 }

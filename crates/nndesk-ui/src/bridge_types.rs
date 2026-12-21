@@ -125,6 +125,8 @@ pub struct ResolvedCustomId {
     pub online: bool,
     pub relay_url: Option<String>,
     pub alias: String,
+    /// 设备自测到服务端的最近心跳往返延迟（毫秒）；旧服务端不返回时为 `None`。
+    pub latency_ms: Option<u32>,
 }
 
 /// 设置本机自定义 ID 的错误：409 占用单独区分，UI 据此弹验证码强制更改框，不靠匹配文案。

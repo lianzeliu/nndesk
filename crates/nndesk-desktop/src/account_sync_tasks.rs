@@ -147,6 +147,8 @@ impl AccountSyncManager {
         let mgr = Arc::clone(self);
         self.runtime_handle.spawn(async move {
             let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
+            // 上一次心跳实测往返延迟，下一次心跳上报；首次为 None 不带。
+            let mut last_latency_ms: Option<u32> = None;
             interval.tick().await;
             loop {
                 tokio::select! {
@@ -173,12 +175,16 @@ impl AccountSyncManager {
                             direct_addrs: local_addr
                                 .map(|a| a.direct_addrs)
                                 .unwrap_or_default(),
+                            latency_ms: last_latency_ms,
                         };
-                        if let Err(err) = mgr
+                        let heartbeat_result = mgr
                             .api
                             .heartbeat_device(&sess.server_url, &sess.token, &hb_req)
-                            .await
-                        {
+                            .await;
+                        if let Ok((_, measured_ms)) = &heartbeat_result {
+                            last_latency_ms = Some(*measured_ms);
+                        }
+                        if let Err(err) = heartbeat_result {
                             if err.contains("unauthorized") {
                                 warn!("15s 心跳检测到账号会话令牌已失效，自动切回未登录态：{err}");
                                 if let Err(clear_err) = mgr

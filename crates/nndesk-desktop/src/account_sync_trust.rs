@@ -184,6 +184,8 @@ impl AccountSyncManager {
             }
             if item.online {
                 dev.mark_online(item.direct_addrs.clone(), now);
+                // 服务端下发的该设备自测心跳延迟，供侧栏卡片展示。
+                dev.latency_ms = item.latency_ms;
             } else {
                 dev.mark_offline(now);
             }

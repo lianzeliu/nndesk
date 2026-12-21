@@ -104,8 +104,11 @@ pub(super) fn migrate_schema(conn: &mut Connection, path: &Path) -> Result<(), I
     if initial < 4 {
         migrate_v4(conn)?;
     }
+    if initial < 5 {
+        migrate_v5(conn)?;
+    }
     validate_schema_tables(conn)?;
-    conn.prepare("SELECT last_app_tab, custom_alias FROM devices")
+    conn.prepare("SELECT last_app_tab, custom_alias, latency_ms FROM devices")
         .map_err(migration_error)?;
     conn.prepare("SELECT launch_mode,app_id FROM device_quick_apps")
         .map_err(migration_error)?;
@@ -226,6 +229,29 @@ fn migrate_v4(conn: &mut Connection) -> Result<(), InfraError> {
     .map_err(migration_error)?;
     tx.execute(
         "INSERT OR IGNORE INTO schema_migrations(version, description, applied_at) VALUES (4, 'add devices.custom_alias for saved custom-id peers', ?1)",
+        [Utc::now().to_rfc3339()],
+    )
+    .map_err(migration_error)?;
+    tx.commit().map_err(migration_error)
+}
+
+/// v5：设备表新增 `latency_ms` 列，缓存服务端下发的设备自测心跳延迟（毫秒）
+/// 供侧栏卡片展示；纯展示数据，旧库/降级打开时列缺失不影响核心字段。
+fn migrate_v5(conn: &mut Connection) -> Result<(), InfraError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(migration_error)?;
+    if read_schema_version(&tx)? >= 5 {
+        return Ok(());
+    }
+    if !table_has_column(&tx, "devices", "latency_ms")? {
+        tx.execute_batch("ALTER TABLE devices ADD COLUMN latency_ms INTEGER;")
+            .map_err(migration_error)?;
+    }
+    tx.execute_batch("PRAGMA user_version=5;")
+        .map_err(migration_error)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations(version, description, applied_at) VALUES (5, 'add devices.latency_ms for server-reported heartbeat latency', ?1)",
         [Utc::now().to_rfc3339()],
     )
     .map_err(migration_error)?;

@@ -394,6 +394,8 @@ impl AccountSyncManager {
         let mgr = Arc::clone(self);
         self.runtime_handle.spawn(async move {
             let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
+            // 上一次心跳实测往返延迟，下一次心跳上报；首次为 None 不带。
+            let mut last_latency_ms: Option<u32> = None;
             loop {
                 // 首个 tick 立即触发；地址热更新/绑定后经 Notify 立即再发，不等满 15s。
                 tokio::select! {
@@ -428,13 +430,17 @@ impl AccountSyncManager {
                     os: device_os_to_api(current_device_os()).to_owned(),
                     relay_url: local_addr.as_ref().and_then(|a| a.relay_url.clone()),
                     direct_addrs: local_addr.map(|a| a.direct_addrs).unwrap_or_default(),
+                    latency_ms: last_latency_ms,
                 };
-                if let Err(err) = mgr
+                match mgr
                     .api
                     .unauth_heartbeat(&server_url, local_id.as_str(), &req)
                     .await
                 {
-                    debug!("免登录心跳上报失败（旧服务端可能无此接口）：{err}");
+                    Ok((_, measured_ms)) => last_latency_ms = Some(measured_ms),
+                    Err(err) => {
+                        debug!("免登录心跳上报失败（旧服务端可能无此接口）：{err}");
+                    }
                 }
             }
         });

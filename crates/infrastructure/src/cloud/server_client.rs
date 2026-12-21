@@ -221,6 +221,9 @@ pub struct ServerDeviceView {
     pub direct_addrs: Vec<String>,
     pub last_seen_at: String,
     pub online: bool,
+    /// 设备自测到服务端的最近心跳往返延迟（毫秒）；旧服务端不返回时为 `None`。
+    #[serde(default)]
+    pub latency_ms: Option<u32>,
 }
 
 /// `GET /api/v1/devices` 响应体：
@@ -265,6 +268,9 @@ pub struct UnauthHeartbeatRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
     pub direct_addrs: Vec<String>,
+    /// 上一次心跳自测的往返延迟（毫秒）；首次无测量值时省略不带。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u32>,
 }
 
 /// `POST /api/v1/devices/heartbeat` 请求体。
@@ -274,6 +280,9 @@ pub struct HeartbeatDeviceRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
     pub direct_addrs: Vec<String>,
+    /// 上一次心跳自测的往返延迟（毫秒）；首次无测量值时省略不带。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u32>,
 }
 
 /// `PATCH /api/v1/devices/{endpoint_id}` 请求体（仅序列化需更新的字段）。
@@ -315,6 +324,9 @@ pub struct ResolveAliasResponse {
     pub online: bool,
     pub relay_url: Option<String>,
     pub alias: String,
+    /// 设备自测到服务端的最近心跳往返延迟（毫秒）；旧服务端不返回时为 `None`。
+    #[serde(default)]
+    pub latency_ms: Option<u32>,
 }
 
 #[derive(Serialize)]
@@ -482,21 +494,27 @@ impl ServerApiClient {
         .await
     }
 
-    /// 调用 `POST /api/v1/devices/heartbeat` 续期本机在线态并上报最新可达地址。
+    /// 调用 `POST /api/v1/devices/heartbeat` 续期本机在线态并上报最新可达地址，
+    /// 同时实测本次请求往返毫秒耗时返回，调用方在下一次心跳以 `latency_ms` 上报
+    /// （复用现有心跳，不增加请求数）。
     pub async fn heartbeat_device(
         &self,
         server_url: &str,
         token: &str,
         req: &HeartbeatDeviceRequest,
-    ) -> Result<ServerDeviceView, String> {
+    ) -> Result<(ServerDeviceView, u32), String> {
         let base = Self::normalize_base_url(server_url)?;
-        self.send_json(
-            Method::POST,
-            &format!("{base}/api/v1/devices/heartbeat"),
-            Some(token),
-            Some(req),
-        )
-        .await
+        let started = Instant::now();
+        let view = self
+            .send_json(
+                Method::POST,
+                &format!("{base}/api/v1/devices/heartbeat"),
+                Some(token),
+                Some(req),
+            )
+            .await?;
+        let latency_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+        Ok((view, latency_ms))
     }
 
     /// 调用 `POST /api/v1/devices/{endpoint_id}/heartbeat` 免登录心跳：
@@ -507,15 +525,19 @@ impl ServerApiClient {
         server_url: &str,
         endpoint_id: &str,
         req: &UnauthHeartbeatRequest,
-    ) -> Result<ServerDeviceView, String> {
+    ) -> Result<(ServerDeviceView, u32), String> {
         let base = Self::normalize_base_url(server_url)?;
-        self.send_json(
-            Method::POST,
-            &format!("{base}/api/v1/devices/{endpoint_id}/heartbeat"),
-            None,
-            Some(req),
-        )
-        .await
+        let started = Instant::now();
+        let view = self
+            .send_json(
+                Method::POST,
+                &format!("{base}/api/v1/devices/{endpoint_id}/heartbeat"),
+                None,
+                Some(req),
+            )
+            .await?;
+        let latency_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+        Ok((view, latency_ms))
     }
 
     /// 调用 `GET /api/v1/devices` 拉取当前账号名下受控主机列表（含实时 `online` 标志）与同账号主控白名单。

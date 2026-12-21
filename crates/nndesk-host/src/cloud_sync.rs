@@ -667,6 +667,8 @@ impl HostCloudSyncManager {
         let mgr = Arc::clone(self);
         self.runtime_handle.spawn(async move {
             let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
+            // 上一次心跳实测往返延迟，下一次心跳上报；首次为 None 不带。
+            let mut last_latency_ms: Option<u32> = None;
             loop {
                 // 首个 tick 立即触发；地址热更新经 Notify 立即再发一次，不等满 15s。
                 tokio::select! {
@@ -695,13 +697,17 @@ impl HostCloudSyncManager {
                     os: device_os_to_api(current_device_os()).to_owned(),
                     relay_url: local_addr.as_ref().and_then(|a| a.relay_url.clone()),
                     direct_addrs: local_addr.map(|a| a.direct_addrs).unwrap_or_default(),
+                    latency_ms: last_latency_ms,
                 };
-                if let Err(err) = mgr
+                match mgr
                     .api
                     .unauth_heartbeat(&server_url, local_id.as_str(), &req)
                     .await
                 {
-                    debug!("免登录心跳上报失败（旧服务端可能无此接口）：{err}");
+                    Ok((_, measured_ms)) => last_latency_ms = Some(measured_ms),
+                    Err(err) => {
+                        debug!("免登录心跳上报失败（旧服务端可能无此接口）：{err}");
+                    }
                 }
             }
         });
@@ -722,6 +728,8 @@ impl HostCloudSyncManager {
         let mgr = Arc::clone(self);
         self.runtime_handle.spawn(async move {
             let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
+            // 上一次心跳实测往返延迟，下一次心跳上报；首次为 None 不带。
+            let mut last_latency_ms: Option<u32> = None;
             interval.tick().await;
             loop {
                 tokio::select! {
@@ -745,9 +753,10 @@ impl HostCloudSyncManager {
                             direct_addrs: local_addr
                                 .map(|a| a.direct_addrs)
                                 .unwrap_or_default(),
+                            latency_ms: last_latency_ms,
                         };
                         match mgr.api.heartbeat_device(&sess.server_url, &sess.token, &hb_req).await {
-                            Ok(_) => {}
+                            Ok((_, measured_ms)) => last_latency_ms = Some(measured_ms),
                             Err(err) if err.contains("unauthorized") => {
                                 warn!("服务 15s 心跳检测到账号令牌失效，清理会话：{err}");
                                 if mgr.clear_session_if_generation(expected_gen).await.unwrap_or(false)

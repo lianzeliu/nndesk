@@ -235,6 +235,10 @@ pub struct Device {
     /// 本账号同步设备为 `None`（或其自身 alias），侧栏据此与同步集划分「其他设备」分组。
     #[serde(default)]
     pub custom_alias: Option<String>,
+    /// 该设备自测到自建服务器的最近心跳往返延迟（毫秒），由服务端同步/resolve
+    /// 下发供卡片展示；离线或旧服务端未下发时为 `None`，不参与连接决策。
+    #[serde(default)]
+    pub latency_ms: Option<u32>,
 }
 
 impl Device {
@@ -262,6 +266,7 @@ impl Device {
             default_profile: StreamProfile::balanced(),
             notes: None,
             custom_alias: None,
+            latency_ms: None,
         })
     }
 
@@ -313,6 +318,8 @@ impl Device {
     /// 标记设备离线，保留 `last_seen_at` 供离线 Hero 卡片展示最后在线时间。
     pub fn mark_offline(&mut self, now: DateTime<Utc>) {
         self.status = DeviceStatus::Offline;
+        // 离线后延迟是历史值，清掉避免卡片/详情展示过期数字。
+        self.latency_ms = None;
         self.updated_at = now;
     }
 }
