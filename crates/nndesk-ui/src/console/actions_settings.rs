@@ -49,10 +49,7 @@ impl MainConsoleView {
                 self.node_status = self.bridge.local_node_status();
                 self.share_ticket = self.bridge.local_share_ticket();
                 self.settings_save_error = None;
-                self.settings_status_note = Some(format!(
-                    "已自动保存（修订号 #{}）",
-                    self.settings_committed_revision
-                ));
+                self.settings_status_note = Some("已自动保存".to_owned());
                 true
             }
             Err(err) => {
@@ -83,7 +80,7 @@ impl MainConsoleView {
             Ok(()) => {
                 self.ui_prefs = self.bridge.ui_preferences();
                 self.settings_save_error = None;
-                self.settings_status_note = Some("已自动保存偏好设置".to_owned());
+                self.settings_status_note = Some("已自动保存".to_owned());
                 true
             }
             Err(err) => {

@@ -578,9 +578,18 @@ fn copy_verified_ticket(
     success_message: &'static str,
     cx: &mut Context<MainConsoleView>,
 ) {
-    if !guard_copy_ready(view, cx) {
+    // 票据仅寻址不授权：暂停外部接入时仍可复制，只守卫委派服务就绪度。
+    let latest_host_service = view.bridge.host_service_status();
+    view.host_service_status = latest_host_service.clone();
+    if let Some(reason) = ticket_copy_guard_rejection_notice(&latest_host_service) {
+        view.show_notice(NoticeKind::Info, reason, cx);
         return;
     }
+    let success_message = if view.settings_draft.access_policy.allow_incoming {
+        success_message
+    } else {
+        PAUSED_TICKET_COPY_SUCCESS_NOTICE
+    };
     let latest = view.bridge.local_share_ticket();
     view.share_ticket = latest.clone();
     if !is_valid_share_ticket(&latest) {

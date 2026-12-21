@@ -47,7 +47,7 @@ impl MainConsoleView {
                         view.hardware_codec_status = status.clone();
                         view.settings_save_error = None;
                         view.recover_settings_sync_error_if_converged();
-                        view.settings_status_note = Some("已自动保存偏好设置".to_owned());
+                        view.settings_status_note = Some("已自动保存".to_owned());
                         if enabled {
                             view.show_hardware_codec_outcome_notice(&status, cx);
                         } else {

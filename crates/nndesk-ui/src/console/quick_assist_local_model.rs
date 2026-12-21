@@ -12,7 +12,7 @@ use crate::bridge::{AssistAuthMode, HostServiceStatusSnapshot};
 
 /// 已暂停外部接入时在凭证卡顶部展示的统一安全提示文案。
 const PAUSED_BANNER_TEXT: &str =
-    "已暂停外部设备接入，非同账号设备暂时无法通过票据、验证码或无人值守密码连接本机";
+    "外部临时验证码与无人值守密码已暂停，仅已授权的受信任设备可连接本机；本机票据仅提供直连地址与节点身份，不包含访问授权";
 
 /// 协助凭证尚未生成或仍为占位值时点击复制统一提示文案。
 pub(super) const CREDENTIAL_NOT_READY_NOTICE: &str = "当前协助凭证尚未就绪，请稍候";
@@ -112,6 +112,22 @@ pub fn classify_delegated_host_readiness(
 ///
 /// 约束：点击回调必须用实时桥接状态再次调用本门禁，防止 UI 按钮状态与底层快照存在瞬时窗口差时
 /// 将委派服务离线或端点拒绝前的旧票据/旧 PIN 写入剪贴板。
+/// 暂停外部接入时复制票据的成功提示，明确票据只用于离线寻址而非授权。
+pub const PAUSED_TICKET_COPY_SUCCESS_NOTICE: &str =
+    "已复制本机票据，仅用于已信任/同账号设备寻址；外部接入当前已暂停";
+
+/// 票据复制门禁：只校验委派服务就绪度，不把「暂停外部接入」误判为票据不可离线寻址。
+pub fn ticket_copy_guard_rejection_notice(
+    host_service: &HostServiceStatusSnapshot,
+) -> Option<&'static str> {
+    match classify_delegated_host_readiness(host_service) {
+        DelegatedHostReadiness::NotDelegated | DelegatedHostReadiness::Ready => None,
+        DelegatedHostReadiness::Connecting => Some(HOST_SERVICE_CONNECTING_NOTICE),
+        DelegatedHostReadiness::Offline => Some(HOST_SERVICE_OFFLINE_NOTICE),
+        DelegatedHostReadiness::Disconnected => Some(HOST_SERVICE_DISCONNECTED_NOTICE),
+    }
+}
+
 pub fn copy_guard_rejection_notice(
     allow_incoming: bool,
     host_service: &HostServiceStatusSnapshot,
@@ -226,7 +242,8 @@ pub fn describe_local_assist_card(
         show_credential_initializing_hint,
         primary_button_disabled,
     ) = if !allow_incoming {
-        (true, true, true, false, true)
+        // 票据仅寻址不授权，暂停态仍可复制（服务就绪且票据有效时）。
+        (!host_service_ready || !ticket_ready, true, true, false, true)
     } else if !host_service_ready {
         (true, true, true, false, true)
     } else {

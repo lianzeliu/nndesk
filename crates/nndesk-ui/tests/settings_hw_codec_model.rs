@@ -472,15 +472,14 @@ fn startup_toast_expiration_and_save_vs_sync_banner_are_separated() {
     );
     assert!(!console_notice_should_expire(None, 1));
 
-    let save_banner = describe_settings_status_banner(Some("磁盘只读"), None, None, 3);
+    let save_banner = describe_settings_status_banner(Some("磁盘只读"), None, None);
     assert_eq!(save_banner.tone, SettingsBannerTone::Danger);
     assert_eq!(save_banner.text, "自动保存失败（已保留草稿）：磁盘只读");
 
     let sync_banner = describe_settings_status_banner(
         None,
         Some("已保存本机设置，但同步后台系统服务硬件编解码开关失败：超时"),
-        Some("已自动保存偏好设置"),
-        4,
+        Some("已自动保存"),
     );
     assert_eq!(sync_banner.tone, SettingsBannerTone::Warning);
     assert!(sync_banner.text.starts_with("已保存本机设置，但"));
@@ -490,13 +489,13 @@ fn startup_toast_expiration_and_save_vs_sync_banner_are_separated() {
     );
     assert!(!sync_banner.text.contains("已保留草稿"));
 
-    let note_banner = describe_settings_status_banner(None, None, Some("已自动保存偏好设置"), 5);
+    let note_banner = describe_settings_status_banner(None, None, Some("已自动保存"));
     assert_eq!(note_banner.tone, SettingsBannerTone::Success);
-    assert_eq!(note_banner.text, "已自动保存偏好设置");
+    assert_eq!(note_banner.text, "已自动保存");
 
-    let default_banner = describe_settings_status_banner(None, None, None, 7);
+    let default_banner = describe_settings_status_banner(None, None, None);
     assert_eq!(default_banner.tone, SettingsBannerTone::Subtle);
-    assert!(default_banner.text.contains("#7"));
+    assert_eq!(default_banner.text, "已自动保存");
 }
 
 #[test]

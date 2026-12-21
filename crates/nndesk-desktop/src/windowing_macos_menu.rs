@@ -12,7 +12,7 @@ use std::{
 use gpui_kit::App;
 
 use super::WindowRegistry;
-use crate::single_instance::SingleInstanceShutdownHandle;
+use crate::{single_instance::SingleInstanceShutdownHandle, tray::DesktopTray};
 
 #[cfg(target_os = "macos")]
 mod macos {
@@ -25,7 +25,7 @@ mod macos {
     use gpui_pre::{App, KeyBinding, Menu, MenuItem, OsAction, SystemMenuType};
 
     use super::WindowRegistry;
-    use crate::single_instance::SingleInstanceShutdownHandle;
+    use crate::{single_instance::SingleInstanceShutdownHandle, tray::DesktopTray};
 
     gpui::actions!(
         nndesk_app,
@@ -48,6 +48,7 @@ mod macos {
         registry: Rc<RefCell<WindowRegistry>>,
         quitting: Rc<Cell<bool>>,
         tray_active: bool,
+        tray: Option<Rc<DesktopTray>>,
         single_instance_shutdown: Option<SingleInstanceShutdownHandle>,
         cx: &mut App,
     ) {
@@ -65,6 +66,9 @@ mod macos {
                 h.begin_shutdown();
             }
             quit_flag.set(true);
+            if let Some(tray_handle) = &tray {
+                tray_handle.remove();
+            }
             cx.quit();
         });
 
@@ -140,6 +144,7 @@ pub(super) fn install_platform_app_menus(
     registry: Rc<RefCell<WindowRegistry>>,
     quitting: Rc<Cell<bool>>,
     tray_active: bool,
+    tray: Option<Rc<DesktopTray>>,
     single_instance_shutdown: Option<SingleInstanceShutdownHandle>,
     cx: &mut App,
 ) {
@@ -148,6 +153,7 @@ pub(super) fn install_platform_app_menus(
         registry,
         quitting,
         tray_active,
+        tray,
         single_instance_shutdown,
         cx,
     );
@@ -157,6 +163,7 @@ pub(super) fn install_platform_app_menus(
             registry,
             quitting,
             tray_active,
+            tray,
             single_instance_shutdown,
             cx,
         );

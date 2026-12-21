@@ -3,6 +3,8 @@
 //!
 //! @author kongweiguang
 
+use std::cell::RefCell;
+
 use image::{ImageFormat, imageops::FilterType};
 use tracing::warn;
 use tray_icon::{
@@ -28,9 +30,12 @@ pub enum TrayAction {
     Quit,
 }
 
-/// 进程级系统托盘句柄：持有底层 `TrayIcon` 与菜单项标识，随主事件循环退出自动释放。
+/// 进程级系统托盘句柄：持有底层 `TrayIcon` 与菜单项标识。
+///
+/// 退出时必须显式 `remove`：GPUI `cx.quit()` 直接走平台退出，持有本句柄的
+/// `Rc` 与事件循环闭包不会被析构，靠 Drop 清理会留下托盘幽灵图标。
 pub struct DesktopTray {
-    _tray: TrayIcon,
+    tray: RefCell<Option<TrayIcon>>,
     show_id: MenuId,
     quit_id: MenuId,
 }
@@ -65,7 +70,7 @@ impl DesktopTray {
             .build()
         {
             Ok(tray) => Some(Self {
-                _tray: tray,
+                tray: RefCell::new(Some(tray)),
                 show_id,
                 quit_id,
             }),
@@ -78,8 +83,19 @@ impl DesktopTray {
         }
     }
 
+    /// 主动移除托盘图标（Windows 上触发 `Shell_NotifyIcon(NIM_DELETE)`），幂等。
+    ///
+    /// 必须在进程退出前调用；移除后轮询不再返回动作。
+    pub fn remove(&self) {
+        // 显式 drop 底层 TrayIcon，其析构负责向系统注销图标。
+        drop(self.tray.borrow_mut().take());
+    }
+
     /// 非阻塞轮询一次系统托盘菜单或点击事件，并映射为标准 `TrayAction`。
     pub fn poll_action(&self) -> Option<TrayAction> {
+        if self.tray.borrow().is_none() {
+            return None;
+        }
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             if event.id == self.show_id {
                 return Some(TrayAction::ShowConsole);

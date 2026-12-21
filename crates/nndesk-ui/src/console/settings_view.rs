@@ -211,12 +211,11 @@ pub fn resolve_last_settings_error<'a>(
 
 /// 纯函数：区分本地自动保存失败（带「已保留草稿」）与委派服务同步警告/错误。
 ///
-/// 优先级：本地保存失败 > 委派服务同步异常 > 最近操作成功提示 > 修订号默认占位。
+/// 优先级：本地保存失败 > 委派服务同步异常 > 最近操作成功提示 > 已自动保存默认占位。
 pub fn describe_settings_status_banner(
     save_error: Option<&str>,
     sync_error: Option<&str>,
     status_note: Option<&str>,
-    committed_revision: u64,
 ) -> SettingsStatusBanner {
     if let Some(err) = save_error {
         return SettingsStatusBanner {
@@ -238,17 +237,16 @@ pub fn describe_settings_status_banner(
     }
     SettingsStatusBanner {
         tone: SettingsBannerTone::Subtle,
-        text: format!("修订号 #{committed_revision} · 修改自动保存"),
+        text: "已自动保存".to_owned(),
     }
 }
 
-/// 固定高度自动保存/同步状态提示：失败告警并保留草稿，正常显示修订号。
+/// 固定高度自动保存/同步状态提示：失败告警并保留草稿，正常只显示已自动保存。
 fn render_save_status_banner(view: &MainConsoleView, theme: ThemeTokens) -> AnyElement {
     let banner = describe_settings_status_banner(
         view.settings_save_error.as_deref(),
         view.settings_sync_error.as_deref(),
         view.settings_status_note.as_deref(),
-        view.settings_committed_revision,
     );
     let color = match banner.tone {
         SettingsBannerTone::Danger => theme.danger,

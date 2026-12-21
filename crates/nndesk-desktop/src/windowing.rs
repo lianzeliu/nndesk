@@ -114,10 +114,21 @@ pub fn run_native_windows(
             None
         };
         let tray_active = tray.is_some();
+        // 兜底：任何退出路径（含关最后一个窗口）触发应用退出回调时先注销托盘图标，
+        // 避免进程退出后托盘残留幽灵图标；显式退出路径还会提前 remove，幂等无副作用。
+        if let Some(tray_handle) = &tray {
+            let tray_for_quit = Rc::clone(tray_handle);
+            cx.on_app_quit(move |_cx| {
+                let tray_for_quit = Rc::clone(&tray_for_quit);
+                async move { tray_for_quit.remove() }
+            })
+            .detach();
+        }
         macos_menu::install_platform_app_menus(
             Rc::clone(&registry),
             Rc::clone(&quitting),
             tray_active,
+            tray.clone(),
             single_instance_shutdown.clone(),
             cx,
         );
@@ -129,6 +140,9 @@ pub fn run_native_windows(
             tray_active,
             cx,
         ) {
+            if let Some(tray_handle) = &tray {
+                tray_handle.remove();
+            }
             cx.quit();
             return;
         }
@@ -151,6 +165,7 @@ pub fn run_native_windows(
                         let reg = Rc::clone(&reg_for_loop);
                         let quit_flag = Rc::clone(&quit_for_loop);
                         let si_handle = si_shutdown_for_loop.clone();
+                        let tray_quit = tray_for_loop.clone();
                         app.update(|cx| match action {
                             TrayAction::ShowConsole => {
                                 cx.activate(true);
@@ -167,6 +182,9 @@ pub fn run_native_windows(
                                     h.begin_shutdown();
                                 }
                                 quit_flag.set(true);
+                                if let Some(tray_handle) = &tray_quit {
+                                    tray_handle.remove();
+                                }
                                 cx.quit();
                             }
                         });
@@ -178,6 +196,7 @@ pub fn run_native_windows(
                         let reg = Rc::clone(&reg_for_loop);
                         let quit_flag = Rc::clone(&quit_for_loop);
                         let si_handle = si_shutdown_for_loop.clone();
+                        let tray_cmd = tray_for_loop.clone();
                         app.update(|cx| {
                             handle_window_command(
                                 cmd,
@@ -185,6 +204,7 @@ pub fn run_native_windows(
                                 &reg,
                                 &quit_flag,
                                 tray_active,
+                                tray_cmd.as_ref(),
                                 si_handle.as_ref(),
                                 cx,
                             )
@@ -328,6 +348,7 @@ fn handle_window_command(
     registry: &Rc<RefCell<WindowRegistry>>,
     quitting: &Rc<Cell<bool>>,
     tray_active: bool,
+    tray: Option<&Rc<DesktopTray>>,
     single_instance_shutdown: Option<&SingleInstanceShutdownHandle>,
     cx: &mut App,
 ) {
@@ -557,6 +578,9 @@ fn handle_window_command(
                 h.begin_shutdown();
             }
             quitting.set(true);
+            if let Some(tray_handle) = tray {
+                tray_handle.remove();
+            }
             cx.quit();
         }
     }
