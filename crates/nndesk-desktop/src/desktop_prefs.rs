@@ -250,14 +250,8 @@ impl From<&UiExtraPreferences> for PersistedUiPrefs {
             prevent_sleep: prefs.prevent_sleep,
             clipboard_assist_auto_detect: prefs.clipboard_assist_auto_detect,
             allow_same_account_control: prefs.allow_same_account_control,
-            assist_auth_mode: Some(
-                match prefs.assist_auth_mode {
-                    AssistAuthMode::PinOnly => "pin_only",
-                    AssistAuthMode::UnattendedOnly => "unattended_only",
-                    AssistAuthMode::Both => "both",
-                }
-                .to_owned(),
-            ),
+            // 验证方式固定两者均可，落盘统一写 both（旧 pin_only/unattended_only 读入即忽略）。
+            assist_auth_mode: Some("both".to_owned()),
             allow_assist_file_transfer: prefs.allow_assist_file_transfer,
             mac_win: mac_target_to_str(prefs.mac_key_mapping.win_key).to_owned(),
             mac_alt: mac_target_to_str(prefs.mac_key_mapping.alt_key).to_owned(),
@@ -283,11 +277,8 @@ impl From<PersistedUiPrefs> for UiExtraPreferences {
             prevent_sleep: raw.prevent_sleep,
             clipboard_assist_auto_detect: raw.clipboard_assist_auto_detect,
             allow_same_account_control: raw.allow_same_account_control,
-            assist_auth_mode: match raw.assist_auth_mode.as_deref().map(str::trim) {
-                Some("unattended_only") => AssistAuthMode::UnattendedOnly,
-                Some("both") => AssistAuthMode::Both,
-                _ => AssistAuthMode::PinOnly,
-            },
+            // 旧配置存的 pin_only/unattended_only 一律按 Both 生效。
+            assist_auth_mode: AssistAuthMode::Both,
             allow_assist_file_transfer: raw.allow_assist_file_transfer,
             mac_key_mapping: MacKeyMapping {
                 win_key: str_to_mac_target(&raw.mac_win, MacModifierTarget::Command),
@@ -423,8 +414,8 @@ impl DesktopPrefsManager {
         self.has_explicit_assist_auth_mode.load(Ordering::Acquire)
     }
 
-    /// 冷启动时将推导出的有效远程协助鉴权模式同步至内存偏好快照（不落盘、不改显式标记），保证 UI 展示与实际生效一致。
-    pub fn set_startup_derived_auth_mode(&self, mode: AssistAuthMode) {
+    /// 冷启动时将固定 Both 同步至内存偏好快照（不落盘、不改显式标记），保证 UI 展示与实际生效一致。
+    pub fn set_startup_derived_auth_mode(&self, _mode: AssistAuthMode) {
         let _guard = self
             .prefs_mutation
             .lock()
@@ -432,7 +423,7 @@ impl DesktopPrefsManager {
         self.prefs
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .assist_auth_mode = mode;
+            .assist_auth_mode = AssistAuthMode::Both;
     }
 
     /// 持有专用偏好变更锁时先原子落盘再投影防休眠状态；调用方必须已持有 `prefs_mutation`。
@@ -446,10 +437,10 @@ impl DesktopPrefsManager {
     ) -> Result<(), String> {
         let path = self.root_dir.join(UI_PREFS_FILE);
         let previous_file_bytes = fs::read(&path).ok();
-        let mut persisted = PersistedUiPrefs::from(next);
-        if !mark_explicit_auth_mode && !self.has_explicit_assist_auth_mode.load(Ordering::Acquire) {
-            persisted.assist_auth_mode = None;
-        }
+        // 验证方式固定两者均可：任何旧单模式值落盘与内存投影前一律归一化为 Both。
+        let mut normalized = next.clone();
+        normalized.assist_auth_mode = AssistAuthMode::Both;
+        let persisted = PersistedUiPrefs::from(&normalized);
         write_json_atomic(&path, &persisted)?;
         if let Err(err) = self.apply_prevent_sleep(next.prevent_sleep) {
             let restore = restore_raw_preference_file(&path, previous_file_bytes.as_deref());
@@ -465,7 +456,7 @@ impl DesktopPrefsManager {
             self.has_explicit_assist_auth_mode
                 .store(true, Ordering::Release);
         }
-        *self.prefs.lock().unwrap_or_else(|p| p.into_inner()) = next.clone();
+        *self.prefs.lock().unwrap_or_else(|p| p.into_inner()) = normalized;
         self.prefs_revision.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
@@ -520,13 +511,12 @@ impl DesktopPrefsManager {
             normalize_driver_pref(next.preferred_virtual_display_driver.as_deref());
         next.preferred_virtual_audio_driver =
             normalize_driver_pref(next.preferred_virtual_audio_driver.as_deref());
+        // 验证方式固定两者均可，栅栏事务同样归一化旧单模式值。
+        next.assist_auth_mode = AssistAuthMode::Both;
         let mark_explicit_auth_mode = previous_prefs.assist_auth_mode != next.assist_auth_mode;
         let path = self.root_dir.join(UI_PREFS_FILE);
         let previous_file_bytes = fs::read(&path).ok();
-        let mut persisted = PersistedUiPrefs::from(&next);
-        if !mark_explicit_auth_mode && !previous_has_explicit_assist_auth_mode {
-            persisted.assist_auth_mode = None;
-        }
+        let persisted = PersistedUiPrefs::from(&next);
         write_json_atomic(&path, &persisted)?;
         if let Err(err) = self.apply_prevent_sleep(next.prevent_sleep) {
             let restore = restore_raw_preference_file(&path, previous_file_bytes.as_deref());

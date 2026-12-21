@@ -1082,7 +1082,6 @@ async fn unattended_password_timeout_still_completes_local_checkpoint_restore() 
         bridge.execute_unattended_password_op_with_budget(
             1,
             "new-password-456",
-            false,
             Duration::from_secs(2),
         )
     })

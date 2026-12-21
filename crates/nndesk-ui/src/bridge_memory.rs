@@ -293,19 +293,11 @@ impl UiAppBridge for InMemoryUiBridge {
         })
     }
 
-    /// 在同一状态锁事务中清除无人值守密码，并按需将外部验证方式回退为仅临时验证码。
-    fn clear_unattended_password_with_operation(
-        &self,
-        _operation_id: u64,
-        fallback_to_pin_only: bool,
-    ) -> Result<bool, String> {
+    /// 在同一状态锁事务中清除无人值守密码；验证方式固定两者均可，不做模式回退。
+    fn clear_unattended_password_with_operation(&self, _operation_id: u64) -> Result<bool, String> {
         self.with_mut(|guard| {
             guard.unattended_password_configured = false;
-            if fallback_to_pin_only
-                || guard.ui_prefs.assist_auth_mode == AssistAuthMode::UnattendedOnly
-            {
-                guard.ui_prefs.assist_auth_mode = AssistAuthMode::PinOnly;
-            }
+            guard.ui_prefs.assist_auth_mode = AssistAuthMode::Both;
             Ok(true)
         })
     }

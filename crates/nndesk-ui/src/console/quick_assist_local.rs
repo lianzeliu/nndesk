@@ -12,8 +12,8 @@ mod model;
 pub use model::*;
 
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Div, Focusable as _, FontWeight, Hsla, Pixels,
-    SharedString, Stateful, Window,
+    AnyElement, App, ClickEvent, Context, Div, FontWeight, Hsla, Pixels, SharedString, Stateful,
+    Window,
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _,
@@ -27,13 +27,11 @@ use gpui_kit::{
 
 use crate::{
     console::{
-        ConsoleNav, MainConsoleView, NoticeKind,
+        MainConsoleView, NoticeKind,
         quick_assist::{
             CONNECT_COL_GAP, CONNECT_CREDENTIAL_COL_W, CONNECT_ROW_H, CONNECT_SAVE_COL_W,
             CONNECT_SUBMIT_COL_W, compact_ticket, format_pin,
         },
-        settings_tabs::{SettingStatusTone, setting_status_indicator},
-        settings_view::SettingsTab,
     },
     theme::{
         ThemeTokens,
@@ -183,19 +181,6 @@ pub fn render_local_device_card(
                     .child(render_temp_pin_block(view, &presentation, theme, cx)),
             )
         })
-        .when(presentation.show_unattended_only_slot, |row| {
-            row.child(
-                div()
-                    .w(px(PIN_COL_W))
-                    .flex_shrink_0()
-                    .opacity(if credentials_active { 1.0 } else { 0.52 })
-                    .child(render_unattended_only_slot(
-                        credentials_active,
-                        presentation.unattended_only_ready,
-                        theme,
-                    )),
-            )
-        })
         .child(
             div()
                 .w(px(ACTION_COL_W))
@@ -253,11 +238,7 @@ fn render_card_header(
                 toggle_allow_incoming_assist(v, *checked, w, cx)
             }));
     // 标题改短不截断：轮换说明并入标题，副说明（无人值守支持情况）不再显示。
-    let middle_label = if presentation.show_unattended_only_slot {
-        "验证方式".to_owned()
-    } else {
-        temp_pin_header_note(view.settings_draft.access_policy.pin_rotation)
-    };
+    let middle_label = temp_pin_header_note(view.settings_draft.access_policy.pin_rotation);
     div()
         .flex()
         .flex_row()
@@ -562,87 +543,21 @@ fn render_temp_pin_block(
     )
 }
 
-/// 渲染「仅无人值守密码」模式状态框，与票据框/主按钮同高 48px 单行截断；
-/// 入站暂停或委派服务未就绪时降级为中性说明，避免双告警或误导性绿点。
-fn render_unattended_only_slot(
-    credentials_active: bool,
-    ready: bool,
-    theme: ThemeTokens,
-) -> AnyElement {
-    if !ready && credentials_active {
-        let mut spec = banner_spec(
-            "assist-unattended-only-slot",
-            theme.warning,
-            IconName::CircleAlert,
-            theme.warning,
-            "未设无人值守密码",
-            theme.foreground,
-        );
-        spec.min_h = Some(px(CREDENTIAL_BOX_H));
-        spec.px_pad = 12.0;
-        return render_alert_banner(spec, theme);
-    }
-    let slot = slot_container("assist-unattended-only-slot", 12.0, theme.border, theme)
-        .h(px(CREDENTIAL_BOX_H))
-        .min_h(px(CREDENTIAL_BOX_H))
-        .max_h(px(CREDENTIAL_BOX_H))
-        .flex()
-        .items_center()
-        .overflow_hidden();
-    if ready {
-        slot.child(setting_status_indicator(
-            "无人值守接入",
-            if credentials_active {
-                SettingStatusTone::Success
-            } else {
-                SettingStatusTone::Muted
-            },
-            theme,
-        ))
-        .into_any_element()
-    } else {
-        slot.text_size(theme.text_xs)
-            .text_color(theme.muted)
-            .child("未设无人值守密码")
-            .into_any_element()
-    }
-}
-
-/// 渲染三框行右侧主动作按钮（与票据/临时码框同高 48px、占满按钮列宽），保持稳定 ID `assist-copy-and-share` 并统一收口前往安全设置与凭证复制动作。
+/// 渲染三框行右侧主动作按钮（与票据/临时码框同高 48px、占满按钮列宽），保持稳定 ID `assist-copy-and-share` 并统一收口凭证复制动作。
 fn render_primary_action_button(
     presentation: &LocalAssistCardPresentation,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let action = presentation.primary_action;
-    let icon = match action {
-        LocalAssistPrimaryAction::CopyShareBundle => IconName::Share2,
-        LocalAssistPrimaryAction::CopyTicketOnly => IconName::Copy,
-        LocalAssistPrimaryAction::GoToSecuritySettings => IconName::Settings,
-    };
-    let btn = Button::new("assist-copy-and-share")
+    Button::new("assist-copy-and-share")
         .w_full()
         .h(px(CREDENTIAL_BOX_H))
         .min_h(px(CREDENTIAL_BOX_H))
         .max_h(px(CREDENTIAL_BOX_H))
         .disabled(presentation.primary_button_disabled)
-        .icon(icon)
-        .label(presentation.primary_button_label);
-    let btn = if action == LocalAssistPrimaryAction::GoToSecuritySettings {
-        btn.primary()
-    } else {
-        btn
-    };
-
-    btn.on_click(cx.listener(move |v, _, w, cx| match action {
-        LocalAssistPrimaryAction::CopyShareBundle => copy_verified_share_bundle(v, cx),
-        LocalAssistPrimaryAction::CopyTicketOnly => {
-            copy_verified_ticket(v, "已复制最新本机协助票据，对方可配合无人值守密码连接", cx)
-        }
-        LocalAssistPrimaryAction::GoToSecuritySettings => {
-            open_security_settings_tab(v, true, w, cx)
-        }
-    }))
-    .into_any_element()
+        .icon(IconName::Share2)
+        .label(presentation.primary_button_label)
+        .on_click(cx.listener(move |v, _, _, cx| copy_verified_share_bundle(v, cx)))
+        .into_any_element()
 }
 
 /// 在点击复制或刷新凭证前从桥接读取最新系统服务状态并执行门禁，阻止委派离线/断开/同步期分发陈旧缓存。
@@ -725,24 +640,6 @@ fn open_permission_settings(
             );
         }
         Err(err) => view.show_notice(NoticeKind::Error, err, cx),
-    }
-}
-
-/// 从左卡「本机协助凭证」直达「设置 → 安全」分页，同步安全分页快照并在需要时聚焦无人值守密码输入框。
-fn open_security_settings_tab(
-    view: &mut MainConsoleView,
-    focus_password_input: bool,
-    window: &mut Window,
-    cx: &mut Context<MainConsoleView>,
-) {
-    view.active_modal = None;
-    view.pending_root_focus = !focus_password_input;
-    view.settings_tab = SettingsTab::Security;
-    view.select_nav(ConsoleNav::Settings, cx);
-    view.sync_security_tab_snapshot();
-    if focus_password_input {
-        let input_focus = view.unattended_password_input.read(cx).focus_handle(cx);
-        window.focus(&input_focus, cx);
     }
 }
 

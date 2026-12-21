@@ -110,7 +110,9 @@ pub(super) fn apply_custom_relay(
 }
 
 /// 保存扩展界面偏好，并同步未登录快照中的服务器地址。
-pub(super) fn save_ui_preferences(state: &mut InMemoryBridgeState, prefs: UiExtraPreferences) {
+pub(super) fn save_ui_preferences(state: &mut InMemoryBridgeState, mut prefs: UiExtraPreferences) {
+    // 验证方式固定两者均可，旧值一律归一化为 Both。
+    prefs.assist_auth_mode = crate::bridge::AssistAuthMode::Both;
     state.account.server_url = prefs.server_url.clone();
     state.ui_prefs = prefs;
 }

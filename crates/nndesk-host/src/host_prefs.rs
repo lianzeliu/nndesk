@@ -207,22 +207,14 @@ impl HostRuntimePrefs {
     }
 }
 
-/// 将控制面鉴权模式 DTO 映射为应用层 `AssistAuthMode`。
-pub fn map_dto_auth_mode(mode: HostAssistAuthModeDto) -> AssistAuthMode {
-    match mode {
-        HostAssistAuthModeDto::PinOnly => AssistAuthMode::TempPinOnly,
-        HostAssistAuthModeDto::UnattendedOnly => AssistAuthMode::UnattendedOnly,
-        HostAssistAuthModeDto::Both => AssistAuthMode::Both,
-    }
+/// 将控制面鉴权模式 DTO 映射为应用层 `AssistAuthMode`：固定两者均可，旧值一律按 `Both`。
+pub fn map_dto_auth_mode(_mode: HostAssistAuthModeDto) -> AssistAuthMode {
+    AssistAuthMode::Both
 }
 
-/// 将应用层 `AssistAuthMode` 映射为控制面鉴权模式 DTO，供运行快照回读当前生效鉴权模式。
-pub fn map_app_auth_mode_to_dto(mode: AssistAuthMode) -> HostAssistAuthModeDto {
-    match mode {
-        AssistAuthMode::TempPinOnly => HostAssistAuthModeDto::PinOnly,
-        AssistAuthMode::UnattendedOnly => HostAssistAuthModeDto::UnattendedOnly,
-        AssistAuthMode::Both => HostAssistAuthModeDto::Both,
-    }
+/// 将应用层 `AssistAuthMode` 映射为控制面 DTO：固定回读 `Both`。
+pub fn map_app_auth_mode_to_dto(_mode: AssistAuthMode) -> HostAssistAuthModeDto {
+    HostAssistAuthModeDto::Both
 }
 
 #[cfg(test)]

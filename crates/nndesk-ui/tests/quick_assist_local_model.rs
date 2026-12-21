@@ -41,7 +41,7 @@ fn host_service_snapshot(
 }
 
 /// 验证 `describe_local_assist_card` 在凭证均就绪时 `allow_incoming × AssistAuthMode × unattended_configured`
-/// 全部 12 种组合下的状态标签、暂停横幅、凭证操作禁用态、临时 PIN/无人值守槽位与主按钮投影。
+/// 全部 12 种组合下的投影；验证方式固定两者均可，旧单模式值与 Both 表现一致。
 #[test]
 fn describe_local_assist_card_covers_all_12_combinations() {
     let cases = [
@@ -92,27 +92,27 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 primary_button_disabled: false,
             },
         ),
-        // 3-4: allow_incoming = true, UnattendedOnly (未设密码引导前往安全设置 / 已设密码复制协助票据)
+        // 3-4: allow_incoming = true, 旧 UnattendedOnly 值按 Both 生效（未设/已设密码表现一致）
         (
             true,
             AssistAuthMode::UnattendedOnly,
             false,
             LocalAssistCardPresentation {
-                status_tag: "待设密码",
-                status_tone: LocalAssistStatusTone::Warning,
+                status_tag: "可被接入",
+                status_tone: LocalAssistStatusTone::Ready,
                 host_service_ready: true,
                 host_service_banner_text: None,
                 show_paused_banner: false,
                 paused_banner_text: "",
-                show_temp_pin_block: false,
-                show_unattended_only_slot: true,
+                show_temp_pin_block: true,
+                show_unattended_only_slot: false,
                 unattended_only_ready: false,
                 show_credential_initializing_hint: false,
                 copy_ticket_disabled: false,
-                copy_pin_disabled: true,
-                refresh_pin_disabled: true,
-                primary_action: LocalAssistPrimaryAction::GoToSecuritySettings,
-                primary_button_label: "前往安全设置",
+                copy_pin_disabled: false,
+                refresh_pin_disabled: false,
+                primary_action: LocalAssistPrimaryAction::CopyShareBundle,
+                primary_button_label: "复制口令",
                 primary_button_disabled: false,
             },
         ),
@@ -127,15 +127,15 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 host_service_banner_text: None,
                 show_paused_banner: false,
                 paused_banner_text: "",
-                show_temp_pin_block: false,
-                show_unattended_only_slot: true,
-                unattended_only_ready: true,
+                show_temp_pin_block: true,
+                show_unattended_only_slot: false,
+                unattended_only_ready: false,
                 show_credential_initializing_hint: false,
                 copy_ticket_disabled: false,
-                copy_pin_disabled: true,
-                refresh_pin_disabled: true,
-                primary_action: LocalAssistPrimaryAction::CopyTicketOnly,
-                primary_button_label: "复制票据",
+                copy_pin_disabled: false,
+                refresh_pin_disabled: false,
+                primary_action: LocalAssistPrimaryAction::CopyShareBundle,
+                primary_button_label: "复制口令",
                 primary_button_disabled: false,
             },
         ),
@@ -244,15 +244,15 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 host_service_banner_text: None,
                 show_paused_banner: true,
                 paused_banner_text: EXPECTED_PAUSED_BANNER_TEXT,
-                show_temp_pin_block: false,
-                show_unattended_only_slot: true,
+                show_temp_pin_block: true,
+                show_unattended_only_slot: false,
                 unattended_only_ready: false,
                 show_credential_initializing_hint: false,
                 copy_ticket_disabled: true,
                 copy_pin_disabled: true,
                 refresh_pin_disabled: true,
-                primary_action: LocalAssistPrimaryAction::GoToSecuritySettings,
-                primary_button_label: "前往安全设置",
+                primary_action: LocalAssistPrimaryAction::CopyShareBundle,
+                primary_button_label: "复制口令",
                 primary_button_disabled: true,
             },
         ),
@@ -267,15 +267,15 @@ fn describe_local_assist_card_covers_all_12_combinations() {
                 host_service_banner_text: None,
                 show_paused_banner: true,
                 paused_banner_text: EXPECTED_PAUSED_BANNER_TEXT,
-                show_temp_pin_block: false,
-                show_unattended_only_slot: true,
-                unattended_only_ready: true,
+                show_temp_pin_block: true,
+                show_unattended_only_slot: false,
+                unattended_only_ready: false,
                 show_credential_initializing_hint: false,
                 copy_ticket_disabled: true,
                 copy_pin_disabled: true,
                 refresh_pin_disabled: true,
-                primary_action: LocalAssistPrimaryAction::CopyTicketOnly,
-                primary_button_label: "复制票据",
+                primary_action: LocalAssistPrimaryAction::CopyShareBundle,
+                primary_button_label: "复制口令",
                 primary_button_disabled: true,
             },
         ),
@@ -384,7 +384,7 @@ fn credential_validators_reject_placeholders_and_accept_ready_values() {
     }
 }
 
-/// 验证临时验证码或协助票据未就绪（如占位符 `"------"` / 无效票据）时禁用复制与分享动作，同时保持前往安全设置按钮可用。
+/// 验证临时验证码或协助票据未就绪（如占位符 `"------"` / 无效票据）时禁用复制与分享动作。
 #[test]
 fn unready_credentials_disable_copy_and_share_while_keeping_security_settings_enabled() {
     let pin_ready = is_valid_temporary_pin("------");
@@ -443,8 +443,8 @@ fn unready_credentials_disable_copy_and_share_while_keeping_security_settings_en
     assert!(!both_pending.refresh_pin_disabled);
     assert!(both_pending.primary_button_disabled);
 
-    // UnattendedOnly + 已设密码：不依赖临时 PIN，但票据未就绪时禁用复制票据，票据就绪后立即恢复可用
-    let unattended_waiting_ticket = describe_local_assist_card(
+    // 旧 UnattendedOnly 值按 Both 生效：临时 PIN 未就绪时同样禁用复制 PIN 与分享口令
+    let legacy_unattended = describe_local_assist_card(
         true,
         AssistAuthMode::UnattendedOnly,
         true,
@@ -452,53 +452,20 @@ fn unready_credentials_disable_copy_and_share_while_keeping_security_settings_en
         ticket_ready,
         &local_host,
     );
-    assert!(!unattended_waiting_ticket.show_credential_initializing_hint);
-    assert!(unattended_waiting_ticket.copy_ticket_disabled);
-    assert!(unattended_waiting_ticket.copy_pin_disabled);
-    assert!(unattended_waiting_ticket.refresh_pin_disabled);
+    assert!(legacy_unattended.show_credential_initializing_hint);
+    assert!(legacy_unattended.copy_ticket_disabled);
+    assert!(legacy_unattended.copy_pin_disabled);
+    assert!(!legacy_unattended.refresh_pin_disabled);
     assert_eq!(
-        unattended_waiting_ticket.primary_action,
-        LocalAssistPrimaryAction::CopyTicketOnly
+        legacy_unattended.primary_action,
+        LocalAssistPrimaryAction::CopyShareBundle
     );
-    assert!(unattended_waiting_ticket.primary_button_disabled);
+    assert!(legacy_unattended.primary_button_disabled);
 
-    let unattended_ready_without_pin = describe_local_assist_card(
-        true,
-        AssistAuthMode::UnattendedOnly,
-        true,
-        pin_ready,
-        true,
-        &local_host,
-    );
-    assert!(!unattended_ready_without_pin.copy_ticket_disabled);
-    assert!(!unattended_ready_without_pin.primary_button_disabled);
-
-    // UnattendedOnly + 未设密码：即便票据与 PIN 均未就绪，「前往安全设置」主按钮仍必须保持可点击
-    let goto_settings = describe_local_assist_card(
-        true,
-        AssistAuthMode::UnattendedOnly,
-        false,
-        pin_ready,
-        ticket_ready,
-        &local_host,
-    );
-    assert!(!goto_settings.show_credential_initializing_hint);
-    assert!(goto_settings.copy_ticket_disabled);
-    assert!(goto_settings.copy_pin_disabled);
-    assert!(goto_settings.refresh_pin_disabled);
-    assert_eq!(
-        goto_settings.primary_action,
-        LocalAssistPrimaryAction::GoToSecuritySettings
-    );
-    assert!(
-        !goto_settings.primary_button_disabled,
-        "前往安全设置不受凭证占位态阻塞"
-    );
-
-    // 暂停外部接入时同样禁用「前往安全设置」且不展示初始化提示
+    // 暂停外部接入时禁用主按钮且不展示初始化提示
     let paused_goto = describe_local_assist_card(
         false,
-        AssistAuthMode::UnattendedOnly,
+        AssistAuthMode::Both,
         false,
         pin_ready,
         ticket_ready,
@@ -683,7 +650,7 @@ fn delegated_host_readiness_gates_status_and_copy_actions_honestly() {
         assert!(card.primary_button_disabled);
     }
 
-    // 6. 委派未就绪且尚未设置无人值守密码：严禁复制票据，但保留「前往安全设置」导航入口可用
+    // 6. 委派未就绪且尚未设置无人值守密码：严禁复制票据与分享口令
     let goto_while_offline = describe_local_assist_card(
         true,
         AssistAuthMode::UnattendedOnly,
@@ -696,9 +663,9 @@ fn delegated_host_readiness_gates_status_and_copy_actions_honestly() {
     assert!(goto_while_offline.copy_ticket_disabled);
     assert_eq!(
         goto_while_offline.primary_action,
-        LocalAssistPrimaryAction::GoToSecuritySettings
+        LocalAssistPrimaryAction::CopyShareBundle
     );
-    assert!(!goto_while_offline.primary_button_disabled);
+    assert!(goto_while_offline.primary_button_disabled);
 
     // 7. 入站主动暂停时优先展示「已暂停」，不叠加重复服务横幅
     let paused_while_disconnected = describe_local_assist_card(

@@ -251,12 +251,8 @@ pub trait UiAppBridge: Send + Sync {
     ) -> Result<bool, String> {
         self.set_unattended_password(password).map(|_| true)
     }
-    /// 清除无人值守密码，并在需要时于同一后端事务中将外部验证方式回退为仅临时验证码。
-    fn clear_unattended_password_with_operation(
-        &self,
-        operation_id: u64,
-        _fallback_to_pin_only: bool,
-    ) -> Result<bool, String> {
+    /// 清除无人值守密码；验证方式固定两者均可，清除后临时验证码仍可用。
+    fn clear_unattended_password_with_operation(&self, operation_id: u64) -> Result<bool, String> {
         self.set_unattended_password_with_operation(operation_id, "")
     }
     /// 读取当前全部端口映射规则及其本地监听运行态快照。

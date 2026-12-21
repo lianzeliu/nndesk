@@ -102,7 +102,6 @@ impl MainConsoleView {
         let next_unattended_configured = self.bridge.unattended_password_configured();
         if next_unattended_configured != self.unattended_password_configured {
             self.unattended_password_configured = next_unattended_configured;
-            self.unattended_placeholder_dirty = true;
             ui_changed = true;
         }
         let next_devices = self.bridge.devices();

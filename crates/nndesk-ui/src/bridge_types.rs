@@ -155,12 +155,13 @@ pub struct ServerProbeResult {
     pub relay_quic_port: Option<u16>,
 }
 
-/// 远程协助验证方式策略：仅临时验证码、仅固定无人值守密码或两者均可。
+/// 远程协助验证方式策略：固定为临时验证码与固定无人值守密码两者均可。
+/// 旧配置中的 `PinOnly`/`UnattendedOnly` 仅作兼容保留，读入后一律按 `Both` 生效。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum AssistAuthMode {
-    #[default]
     PinOnly,
     UnattendedOnly,
+    #[default]
     Both,
 }
 
@@ -203,7 +204,7 @@ impl Default for UiExtraPreferences {
             prevent_sleep: false,
             clipboard_assist_auto_detect: true,
             allow_same_account_control: true,
-            assist_auth_mode: AssistAuthMode::PinOnly,
+            assist_auth_mode: AssistAuthMode::Both,
             allow_assist_file_transfer: true,
             mac_key_mapping: nndesk_application::MacKeyMapping::default(),
             server_url: nndesk_application::ports::transport::DEFAULT_SERVER_URL.to_owned(),

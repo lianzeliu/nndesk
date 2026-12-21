@@ -112,23 +112,17 @@ pub async fn load_vault_service_secrets(vault: &dyn SecretVault) -> LoadedVaultS
     }
 }
 
-/// 按是否已显式持久化界面偏好、无人值守策略与密钥就绪态推导启动期有效远程协助鉴权模式。
+/// 启动期有效远程协助鉴权模式固定为两者均可（临时验证码 + 无人值守密码）。
 ///
-/// 设计原因：内嵌冷启动、服务委派冷启动与远程提权补丁构造必须复用同一规则，
-/// 避免仅配置过无人值守密码而尚未保存 `ui_preferences.json` 时服务侧退回 `PinOnly`。
+/// 设计原因：验证方式已取消选择，旧配置的 `pin_only`/`unattended_only` 一律忽略；
+/// 未设无人值守密码时自然只有临时验证码可用。入参保留仅为兼容现有调用点签名。
 pub(crate) fn resolve_startup_assist_auth_mode(
-    has_explicit_assist_auth_mode: bool,
-    ui_mode: nndesk_ui::AssistAuthMode,
-    allow_unattended: bool,
-    has_unattended_secret: bool,
+    _has_explicit_assist_auth_mode: bool,
+    _ui_mode: nndesk_ui::AssistAuthMode,
+    _allow_unattended: bool,
+    _has_unattended_secret: bool,
 ) -> nndesk_ui::AssistAuthMode {
-    if has_explicit_assist_auth_mode {
-        ui_mode
-    } else if allow_unattended && has_unattended_secret {
-        nndesk_ui::AssistAuthMode::Both
-    } else {
-        nndesk_ui::AssistAuthMode::PinOnly
-    }
+    nndesk_ui::AssistAuthMode::Both
 }
 
 /// 冷启动阶段探测并按需移交后台系统服务身份所需的只读输入上下文。

@@ -18,7 +18,6 @@ fn every_console_modal_variant_participates_in_dialog_focus_containment() {
             "ConfirmPowerAction",
             "PortForward",
             "ConfirmDisableHostService",
-            "ConfirmClearUnattendedPassword",
             "ChangeCustomAlias",
             "ForceCustomAlias",
             "ChangeUnattendedPassword",
@@ -93,7 +92,6 @@ fn all_modals_use_unified_ime_guarded_escape_and_tab_routing() {
         "ConfirmDeleteDevice",
         "ConfirmPowerAction",
         "ConfirmDisableHostService",
-        "ConfirmClearUnattendedPassword",
     ] {
         assert!(policy_for(kind).ime_guard_inputs().is_empty(), "{kind}");
     }
@@ -112,7 +110,6 @@ fn confirm_classification_stays_scoped() {
         "ConfirmDeleteDevice",
         "ConfirmPowerAction",
         "ConfirmDisableHostService",
-        "ConfirmClearUnattendedPassword",
     ] {
         assert!(policy_for(kind).is_confirm(), "{kind}");
     }

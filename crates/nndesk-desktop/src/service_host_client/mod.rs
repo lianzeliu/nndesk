@@ -357,13 +357,9 @@ impl ServiceHostClient {
     }
 }
 
-/// 将 UI 层远程协助鉴权模式转换为控制面 DTO 枚举。
-pub fn map_ui_auth_mode_to_dto(mode: UiAssistAuthMode) -> HostAssistAuthModeDto {
-    match mode {
-        UiAssistAuthMode::PinOnly => HostAssistAuthModeDto::PinOnly,
-        UiAssistAuthMode::UnattendedOnly => HostAssistAuthModeDto::UnattendedOnly,
-        UiAssistAuthMode::Both => HostAssistAuthModeDto::Both,
-    }
+/// 将 UI 层远程协助鉴权模式转换为控制面 DTO 枚举：固定两者均可，旧值一律按 `Both`。
+pub fn map_ui_auth_mode_to_dto(_mode: UiAssistAuthMode) -> HostAssistAuthModeDto {
+    HostAssistAuthModeDto::Both
 }
 
 /// 将线缆会话 DTO 转换为 UI 只读会话模型。

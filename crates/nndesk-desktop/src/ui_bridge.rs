@@ -340,12 +340,8 @@ impl UiAppBridge for DesktopUiBridge {
         self.set_unattended_password_tracked_impl(operation_id, password)
     }
 
-    fn clear_unattended_password_with_operation(
-        &self,
-        operation_id: u64,
-        fallback_to_pin_only: bool,
-    ) -> Result<bool, String> {
-        self.clear_unattended_password_tracked_impl(operation_id, fallback_to_pin_only)
+    fn clear_unattended_password_with_operation(&self, operation_id: u64) -> Result<bool, String> {
+        self.clear_unattended_password_tracked_impl(operation_id)
     }
 
     fn unattended_password_configured(&self) -> bool {

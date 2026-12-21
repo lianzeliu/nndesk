@@ -1,6 +1,6 @@
 //! 远程协助左卡「本机协助凭证」纯展示状态模型与权限巡检摘要映射，供视图渲染与外置单测共享。
 //!
-//! 将入站开关、鉴权模式、无人值守密码配置态及临时凭证就绪态收敛为单一不可变展示快照，
+//! 将入站开关、无人值守密码配置态及临时凭证就绪态收敛为单一不可变展示快照，
 //! 避免分支散落导致主按钮、状态标签与提示槽语义撕裂。
 //!
 //! @author kongweiguang
@@ -52,11 +52,9 @@ pub enum DelegatedHostReadiness {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LocalAssistPrimaryAction {
     CopyShareBundle,
-    CopyTicketOnly,
-    GoToSecuritySettings,
 }
 
-/// 左卡「本机协助凭证」完整展示投影，由入站开关、鉴权模式、无人值守密码、凭证就绪态及委派服务就绪度唯一推导。
+/// 左卡「本机协助凭证」完整展示投影，由入站开关、无人值守密码、凭证就绪态及委派服务就绪度唯一推导。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LocalAssistCardPresentation {
     pub status_tag: &'static str,
@@ -144,15 +142,16 @@ pub fn is_valid_share_ticket(ticket: &str) -> bool {
         && (t.contains("nnd") || t.len() >= 8)
 }
 
-/// 依据外部接入开关、鉴权模式、无人值守密码配置、凭证就绪态及委派服务就绪度，推导左卡完整展示语义。
+/// 依据外部接入开关、无人值守密码配置、凭证就绪态及委派服务就绪度，推导左卡完整展示语义。
+/// 验证方式固定两者均可，`auth_mode` 旧值不再影响展示（临时码块始终展示）。
 ///
 /// 权衡：当 `allow_incoming == false` 时优先保留「已暂停」安全态并禁用全部操作；当 `allow_incoming == true`
 /// 但委派后台服务未就绪（离线、断开/端点校验拒绝、启动/连接/同步中）时，状态胶囊如实降级为服务状态、
 /// 展示横幅说明并禁用所有凭证复制与刷新动作，同时保留「前往安全设置」导航入口不被阻塞。
 pub fn describe_local_assist_card(
     allow_incoming: bool,
-    auth_mode: AssistAuthMode,
-    unattended_configured: bool,
+    _auth_mode: AssistAuthMode,
+    _unattended_configured: bool,
     pin_ready: bool,
     ticket_ready: bool,
     host_service: &HostServiceStatusSnapshot,
@@ -171,49 +170,15 @@ pub fn describe_local_assist_card(
         unattended_only_ready,
         primary_action,
         primary_button_label,
-    ) = match auth_mode {
-        AssistAuthMode::PinOnly => (
-            "可被接入",
-            LocalAssistStatusTone::Ready,
-            true,
-            false,
-            false,
-            LocalAssistPrimaryAction::CopyShareBundle,
-            "复制口令",
-        ),
-        AssistAuthMode::Both => (
-            "可被接入",
-            LocalAssistStatusTone::Ready,
-            true,
-            false,
-            false,
-            LocalAssistPrimaryAction::CopyShareBundle,
-            "复制口令",
-        ),
-        AssistAuthMode::UnattendedOnly => {
-            if unattended_configured {
-                (
-                    "可被接入",
-                    LocalAssistStatusTone::Ready,
-                    false,
-                    true,
-                    true,
-                    LocalAssistPrimaryAction::CopyTicketOnly,
-                    "复制票据",
-                )
-            } else {
-                (
-                    "待设密码",
-                    LocalAssistStatusTone::Warning,
-                    false,
-                    true,
-                    false,
-                    LocalAssistPrimaryAction::GoToSecuritySettings,
-                    "前往安全设置",
-                )
-            }
-        }
-    };
+    ) = (
+        "可被接入",
+        LocalAssistStatusTone::Ready,
+        true,
+        false,
+        false,
+        LocalAssistPrimaryAction::CopyShareBundle,
+        "复制口令",
+    );
 
     let (status_tag, status_tone, host_service_banner_text) = if !allow_incoming {
         ("已暂停", LocalAssistStatusTone::Muted, None)
@@ -263,18 +228,10 @@ pub fn describe_local_assist_card(
     ) = if !allow_incoming {
         (true, true, true, false, true)
     } else if !host_service_ready {
-        let primary_disabled = !matches!(
-            primary_action,
-            LocalAssistPrimaryAction::GoToSecuritySettings
-        );
-        (true, true, true, false, primary_disabled)
+        (true, true, true, false, true)
     } else {
         let needs_pin = show_temp_pin_block;
-        let primary_disabled = match primary_action {
-            LocalAssistPrimaryAction::CopyShareBundle => !ticket_ready || !pin_ready,
-            LocalAssistPrimaryAction::CopyTicketOnly => !ticket_ready,
-            LocalAssistPrimaryAction::GoToSecuritySettings => false,
-        };
+        let primary_disabled = !ticket_ready || !pin_ready;
         (
             !ticket_ready,
             !needs_pin || !pin_ready,

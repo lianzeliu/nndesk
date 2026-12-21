@@ -6,13 +6,7 @@
 
 use gpui_kit::{Context, Window};
 
-use crate::{
-    bridge::AssistAuthMode,
-    console::{
-        MainConsoleView, NoticeKind, PendingUnattendedPasswordOp,
-        settings_view::security_tab::sync_unattended_password_placeholder,
-    },
-};
+use crate::console::{MainConsoleView, NoticeKind, PendingUnattendedPasswordOp};
 
 /// 判断回执是否属于当前挂起操作，防止迟到旧结果清空新输入。
 pub fn should_apply_unattended_password_result(
@@ -47,7 +41,7 @@ pub fn unattended_password_result_notice(
     }
 }
 
-/// 应用指定操作的最终回执；回读权威配置快照并据实提示写入、清除或验证方式回退结果。
+/// 应用指定操作的最终回执；回读权威配置快照并据实提示写入或清除结果。
 pub(crate) fn finish_unattended_password_operation(
     view: &mut MainConsoleView,
     operation_id: u64,
@@ -63,15 +57,11 @@ pub(crate) fn finish_unattended_password_operation(
         return;
     }
     view.unattended_password_pending = None;
-    let prev_auth_mode = view.ui_prefs.assist_auth_mode;
-    let (mut kind, mut text) = unattended_password_result_notice(cleared, &result);
+    let (kind, text) = unattended_password_result_notice(cleared, &result);
     if result.is_ok() {
         view.ui_prefs = view.bridge.ui_preferences();
         view.unattended_password_configured = view.bridge.unattended_password_configured();
         if !cleared {
-            view.unattended_password_input.update(cx, |state, cx| {
-                state.set_value(String::new(), window, cx);
-            });
             view.home_unattended_password_input.update(cx, |state, cx| {
                 state.set_value(String::new(), window, cx);
             });
@@ -83,26 +73,6 @@ pub(crate) fn finish_unattended_password_operation(
                 view.close_modal(cx);
             }
         }
-        sync_unattended_password_placeholder(view, window, cx);
-        if cleared {
-            let need_fallback =
-                pending.fallback_to_pin_only || prev_auth_mode == AssistAuthMode::UnattendedOnly;
-            if need_fallback && view.ui_prefs.assist_auth_mode == AssistAuthMode::PinOnly {
-                kind = NoticeKind::Success;
-                text = "无人值守密码已清除，已自动切换为仅临时验证码".to_owned();
-            } else if view.ui_prefs.assist_auth_mode == AssistAuthMode::UnattendedOnly {
-                if view.commit_ui_prefs_change(|p| p.assist_auth_mode = AssistAuthMode::PinOnly, cx)
-                {
-                    kind = NoticeKind::Success;
-                    text = "无人值守密码已清除，已自动切换为仅临时验证码".to_owned();
-                } else {
-                    kind = NoticeKind::Info;
-                    text =
-                        "无人值守密码已清除，但外部验证方式未自动切回「仅临时验证码」，请手动切换"
-                            .to_owned();
-                }
-            }
-        }
     }
     view.show_notice(kind, text, cx);
     cx.notify();
@@ -110,29 +80,7 @@ pub(crate) fn finish_unattended_password_operation(
 
 /// 主控制台无人值守密码操作入口，供回车提交、保存按钮、清除确认弹窗与 `WindowCommand` 回执调用。
 impl MainConsoleView {
-    /// 校验当前密码输入框并在合法时提交写入请求，空输入或不足 6 位时给出明确提示。
-    pub(crate) fn submit_unattended_password_from_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.unattended_password_pending.is_some() {
-            return;
-        }
-        let pwd = self.unattended_password_input.read(cx).value().to_string();
-        let trimmed = pwd.trim();
-        if trimmed.is_empty() {
-            self.show_notice(NoticeKind::Info, "请输入至少 6 位无人值守密码", cx);
-            return;
-        }
-        if trimmed.chars().count() < 6 {
-            self.show_notice(NoticeKind::Error, "无人值守密码长度至少需要 6 位", cx);
-            return;
-        }
-        self.submit_unattended_password_operation(pwd, false, window, cx);
-    }
-
-    /// 主页更改本机密码弹层提交：校验规则与设置页一致（至少 6 位），复用同一保存事务。
+    /// 主页更改本机密码弹层提交：校验至少 6 位，复用同一保存事务。
     pub(crate) fn submit_home_unattended_password(
         &mut self,
         window: &mut Window,
@@ -155,49 +103,40 @@ impl MainConsoleView {
             self.show_notice(NoticeKind::Error, "无人值守密码长度至少需要 6 位", cx);
             return;
         }
-        self.submit_unattended_password_operation(pwd, false, window, cx);
+        self.submit_unattended_password_operation(pwd, window, cx);
     }
 
     /// 分配操作 ID 并提交无人值守密码写入请求（空串改走统一清除事务路径）。
     pub(crate) fn submit_unattended_password_operation(
         &mut self,
         password: String,
-        fallback_to_pin_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if password.trim().is_empty() {
-            self.clear_unattended_password_operation(fallback_to_pin_only, window, cx);
+            self.clear_unattended_password_operation(window, cx);
             return;
         }
-        self.dispatch_unattended_password_op(false, false, window, cx, |bridge, op_id| {
+        self.dispatch_unattended_password_op(false, window, cx, |bridge, op_id| {
             bridge.set_unattended_password_with_operation(op_id, &password)
         });
     }
 
-    /// 在单一后端事务中清除固定无人值守密码，并按需将外部验证方式回退为仅临时验证码。
+    /// 在单一后端事务中清除固定无人值守密码；验证方式固定两者均可，临时验证码仍可用。
     pub(crate) fn clear_unattended_password_operation(
         &mut self,
-        fallback_to_pin_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.dispatch_unattended_password_op(
-            true,
-            fallback_to_pin_only,
-            window,
-            cx,
-            |bridge, op_id| {
-                bridge.clear_unattended_password_with_operation(op_id, fallback_to_pin_only)
-            },
-        );
+        self.dispatch_unattended_password_op(true, window, cx, |bridge, op_id| {
+            bridge.clear_unattended_password_with_operation(op_id)
+        });
     }
 
     /// 统一分配操作 ID、登记挂起态并处理同步/异步或失败结果，避免保存与清除路径重复实现。
     fn dispatch_unattended_password_op(
         &mut self,
         clearing: bool,
-        fallback_to_pin_only: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
         call: impl FnOnce(&dyn crate::bridge::UiAppBridge, u64) -> Result<bool, String>,
@@ -210,7 +149,6 @@ impl MainConsoleView {
         self.unattended_password_pending = Some(PendingUnattendedPasswordOp {
             operation_id,
             clearing,
-            fallback_to_pin_only,
         });
         match call(self.bridge.as_ref(), operation_id) {
             Ok(true) => self.finish_unattended_password_operation(

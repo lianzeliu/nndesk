@@ -576,7 +576,9 @@ async fn apply_config_patch_inner(
             prefs_dirty = true;
         }
     }
-    if let Some(mode) = patch.assist_auth_mode {
+    if patch.assist_auth_mode.is_some() {
+        // 验证方式固定两者均可：旧客户端发来的单模式一律归一化为 Both 后落盘。
+        let mode = nndesk_infrastructure::HostAssistAuthModeDto::Both;
         pending_assist_auth_mode = Some(mode);
         if candidate_prefs.assist_auth_mode != Some(mode) {
             candidate_prefs.assist_auth_mode = Some(mode);

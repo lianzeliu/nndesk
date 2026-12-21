@@ -1,4 +1,4 @@
-//! 无人值守密码异步最终回执、安全页验证区块展示模型及内存桥接校验/清除事务外置回归测试。
+//! 无人值守密码异步最终回执及内存桥接校验/清除事务外置回归测试。
 //!
 //! @author kongweiguang
 
@@ -9,9 +9,7 @@ use nndesk_ui::{
     console::{
         NoticeKind,
         settings_view::security_tab::{
-            SecurityAuthSectionPresentation, describe_security_auth_section,
-            should_apply_unattended_password_result, unattended_password_button_label,
-            unattended_password_placeholder, unattended_password_result_notice,
+            should_apply_unattended_password_result, unattended_password_result_notice,
         },
     },
 };
@@ -57,7 +55,7 @@ fn failed_write_and_clear_preserve_actionable_error_and_retry_copy() {
 }
 
 #[test]
-fn timeout_notice_does_not_duplicate_retry_prompt_and_busy_button_label_tracks_intent() {
+fn timeout_notice_does_not_duplicate_retry_prompt() {
     let (kind, text) = unattended_password_result_notice(
         false,
         &Err("服务确认超时：后台系统服务未在限时内响应".to_owned()),
@@ -68,170 +66,6 @@ fn timeout_notice_does_not_duplicate_retry_prompt_and_busy_button_label_tracks_i
         "保存无人值守密码失败：服务确认超时：后台系统服务未在限时内响应，请保留输入后重试"
     );
     assert_eq!(text.matches("请保留输入后重试").count(), 1);
-
-    assert_eq!(
-        unattended_password_button_label(false, false, false),
-        "保存密码"
-    );
-    assert_eq!(
-        unattended_password_button_label(false, false, true),
-        "更新密码"
-    );
-    assert_eq!(
-        unattended_password_button_label(false, true, false),
-        "保存密码"
-    );
-    assert_eq!(
-        unattended_password_button_label(false, true, true),
-        "更新密码"
-    );
-    assert_eq!(
-        unattended_password_button_label(true, false, false),
-        "保存中…"
-    );
-    assert_eq!(
-        unattended_password_button_label(true, false, true),
-        "保存中…"
-    );
-    assert_eq!(
-        unattended_password_button_label(true, true, false),
-        "清除中…"
-    );
-    assert_eq!(
-        unattended_password_button_label(true, true, true),
-        "清除中…"
-    );
-}
-
-/// 验证「设置 → 安全」外部验证方式与无人值守密码区块在全组合矩阵下的展示模型与占位文案。
-#[test]
-fn describe_security_auth_section_covers_full_policy_and_password_matrix() {
-    assert_eq!(
-        unattended_password_placeholder(false),
-        "请输入至少 6 位无人值守密码"
-    );
-    assert_eq!(
-        unattended_password_placeholder(true),
-        "输入新密码以更新（至少 6 位）"
-    );
-
-    // 1. 关闭允许外部设备接入：禁用策略切换并隐藏密码配置区，已设历史密码时展示紧凑清理行
-    for auth_mode in [
-        AssistAuthMode::PinOnly,
-        AssistAuthMode::UnattendedOnly,
-        AssistAuthMode::Both,
-    ] {
-        for configured in [false, true] {
-            let p = describe_security_auth_section(false, auth_mode, configured);
-            assert_eq!(
-                p,
-                SecurityAuthSectionPresentation {
-                    mode_controls_disabled: true,
-                    subtitle: "开启「允许外部设备接入」后生效",
-                    subtitle_is_warning: false,
-                    show_password_section: false,
-                    password_status_label: if configured {
-                        "已设置无人值守密码"
-                    } else {
-                        "尚未设置密码"
-                    },
-                    password_status_is_warning: false,
-                    show_clear_button: false,
-                    show_inactive_password_manage_row: configured,
-                },
-                "allow_incoming=false auth_mode={auth_mode:?} configured={configured}"
-            );
-            assert_eq!(
-                p.show_inactive_password_manage_row,
-                !p.show_password_section && configured
-            );
-        }
-    }
-
-    // 2. 允许外部接入 + 仅无人值守密码（未设密码）：密码状态呈警告态，不显示清除按钮与紧凑清理行
-    assert_eq!(
-        describe_security_auth_section(true, AssistAuthMode::UnattendedOnly, false),
-        SecurityAuthSectionPresentation {
-            mode_controls_disabled: false,
-            subtitle: "选择仅临时验证码、仅无人值守密码或两者均可验证接入",
-            subtitle_is_warning: false,
-            show_password_section: true,
-            password_status_label: "尚未设置密码，外部设备当前无法验证连接",
-            password_status_is_warning: true,
-            show_clear_button: false,
-            show_inactive_password_manage_row: false,
-        }
-    );
-
-    // 3. 允许外部接入 + 仅无人值守密码（已设密码）：显示常规状态与「清除…」，隐藏紧凑清理行
-    assert_eq!(
-        describe_security_auth_section(true, AssistAuthMode::UnattendedOnly, true),
-        SecurityAuthSectionPresentation {
-            mode_controls_disabled: false,
-            subtitle: "选择仅临时验证码、仅无人值守密码或两者均可验证接入",
-            subtitle_is_warning: false,
-            show_password_section: true,
-            password_status_label: "已设置无人值守密码",
-            password_status_is_warning: false,
-            show_clear_button: true,
-            show_inactive_password_manage_row: false,
-        }
-    );
-
-    // 4. 允许外部接入 + 两者均可（未设 / 已设密码）：始终显示密码区且不标红警告
-    assert_eq!(
-        describe_security_auth_section(true, AssistAuthMode::Both, false),
-        SecurityAuthSectionPresentation {
-            mode_controls_disabled: false,
-            subtitle: "选择仅临时验证码、仅无人值守密码或两者均可验证接入",
-            subtitle_is_warning: false,
-            show_password_section: true,
-            password_status_label: "尚未设置密码",
-            password_status_is_warning: false,
-            show_clear_button: false,
-            show_inactive_password_manage_row: false,
-        }
-    );
-    assert_eq!(
-        describe_security_auth_section(true, AssistAuthMode::Both, true),
-        SecurityAuthSectionPresentation {
-            mode_controls_disabled: false,
-            subtitle: "选择仅临时验证码、仅无人值守密码或两者均可验证接入",
-            subtitle_is_warning: false,
-            show_password_section: true,
-            password_status_label: "已设置无人值守密码",
-            password_status_is_warning: false,
-            show_clear_button: true,
-            show_inactive_password_manage_row: false,
-        }
-    );
-
-    // 5. 允许外部接入 + 仅临时验证码（未设 / 已设密码）：隐藏密码区且不展示密码区内清除按钮，已设密码时展示紧凑清理行
-    for configured in [false, true] {
-        let p = describe_security_auth_section(true, AssistAuthMode::PinOnly, configured);
-        assert_eq!(
-            p,
-            SecurityAuthSectionPresentation {
-                mode_controls_disabled: false,
-                subtitle: "选择仅临时验证码、仅无人值守密码或两者均可验证接入",
-                subtitle_is_warning: false,
-                show_password_section: false,
-                password_status_label: if configured {
-                    "已设置无人值守密码"
-                } else {
-                    "尚未设置密码"
-                },
-                password_status_is_warning: false,
-                show_clear_button: false,
-                show_inactive_password_manage_row: configured,
-            }
-        );
-        assert!(!p.show_clear_button, "PinOnly 不应显示密码区内清除按钮");
-        assert_eq!(
-            p.show_inactive_password_manage_row,
-            !p.show_password_section && configured
-        );
-    }
 }
 
 /// 验证内存桥接写入无人值守密码时先裁剪首尾空白再按 Unicode 字符数校验至少 6 位，且空白输入执行清空。
@@ -276,63 +110,40 @@ fn in_memory_bridge_validates_unattended_password_with_trim_and_char_count() {
     assert!(!bridge.unattended_password_configured());
 }
 
-/// 验证 `clear_unattended_password_with_operation` 清除密码并在 `UnattendedOnly` 或显式要求时回退至 `PinOnly`。
+/// 验证清除无人值守密码后验证方式仍固定两者均可，旧单模式值一律归一化为 Both。
 #[test]
-fn clear_unattended_password_with_operation_clears_secret_and_handles_auth_fallback() {
+fn clear_unattended_password_keeps_both_auth_mode() {
     let bridge = make_bridge();
 
-    // 1. 处于 UnattendedOnly 时即使传入 fallback_to_pin_only=false 也必须自动回退为 PinOnly
-    let mut prefs = bridge.ui_preferences();
-    prefs.assist_auth_mode = AssistAuthMode::UnattendedOnly;
-    bridge.save_ui_preferences(prefs).expect("保存初始验证模式");
-    assert!(
-        bridge
-            .set_unattended_password_with_operation(1, "secret12")
-            .expect("带操作 ID 写入应成功")
-    );
-    assert!(bridge.unattended_password_configured());
-
-    assert!(
-        bridge
-            .clear_unattended_password_with_operation(2, false)
-            .expect("清除事务应同步成功")
-    );
-    assert!(!bridge.unattended_password_configured());
-    assert_eq!(
-        bridge.ui_preferences().assist_auth_mode,
-        AssistAuthMode::PinOnly
-    );
-
-    // 2. 处于 Both 且 fallback_to_pin_only=false 时保留 Both 模式
-    let mut prefs = bridge.ui_preferences();
-    prefs.assist_auth_mode = AssistAuthMode::Both;
-    bridge.save_ui_preferences(prefs).expect("切换至 Both");
-    bridge
-        .set_unattended_password_with_operation(3, "secret12")
-        .expect("写入密码");
-    assert!(
-        bridge
-            .clear_unattended_password_with_operation(4, false)
-            .expect("清除事务应同步成功")
-    );
-    assert!(!bridge.unattended_password_configured());
-    assert_eq!(
-        bridge.ui_preferences().assist_auth_mode,
-        AssistAuthMode::Both
-    );
-
-    // 3. 处于 Both 且显式传入 fallback_to_pin_only=true 时同步回退为 PinOnly
-    bridge
-        .set_unattended_password_with_operation(5, "secret12")
-        .expect("再次写入密码");
-    assert!(
-        bridge
-            .clear_unattended_password_with_operation(6, true)
-            .expect("显式回退清除事务应同步成功")
-    );
-    assert!(!bridge.unattended_password_configured());
-    assert_eq!(
-        bridge.ui_preferences().assist_auth_mode,
-        AssistAuthMode::PinOnly
-    );
+    for legacy_mode in [
+        AssistAuthMode::PinOnly,
+        AssistAuthMode::UnattendedOnly,
+        AssistAuthMode::Both,
+    ] {
+        let mut prefs = bridge.ui_preferences();
+        prefs.assist_auth_mode = legacy_mode;
+        bridge.save_ui_preferences(prefs).expect("保存旧验证模式");
+        assert_eq!(
+            bridge.ui_preferences().assist_auth_mode,
+            AssistAuthMode::Both,
+            "旧模式 {legacy_mode:?} 应归一化为 Both"
+        );
+        assert!(
+            bridge
+                .set_unattended_password_with_operation(1, "secret12")
+                .expect("带操作 ID 写入应成功")
+        );
+        assert!(bridge.unattended_password_configured());
+        assert!(
+            bridge
+                .clear_unattended_password_with_operation(2)
+                .expect("清除事务应同步成功")
+        );
+        assert!(!bridge.unattended_password_configured());
+        assert_eq!(
+            bridge.ui_preferences().assist_auth_mode,
+            AssistAuthMode::Both,
+            "清除密码后不得回退为仅临时验证码"
+        );
+    }
 }

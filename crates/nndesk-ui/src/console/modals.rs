@@ -50,8 +50,6 @@ pub(crate) enum ConsoleModal {
     PortForward { device_id: Option<DeviceId> },
     /// 停用并卸载 Windows 后台系统服务二次确认弹层。
     ConfirmDisableHostService,
-    /// 清除固定无人值守密码二次确认弹层（处于仅无人值守密码模式时提示将自动回退临时验证码）。
-    ConfirmClearUnattendedPassword { fallback_to_pin_only: bool },
     /// 主页更改本机自定义 ID 输入弹层（复用设置页保存逻辑）。
     ChangeCustomAlias,
     /// 自定义 ID 被占用：输入服务器验证码后强制更改。
@@ -75,7 +73,6 @@ pub(crate) fn is_confirm_modal(modal: &ConsoleModal) -> bool {
         ConsoleModal::ConfirmDeleteDevice { .. }
             | ConsoleModal::ConfirmPowerAction { .. }
             | ConsoleModal::ConfirmDisableHostService
-            | ConsoleModal::ConfirmClearUnattendedPassword { .. }
     )
 }
 
@@ -114,8 +111,7 @@ pub(crate) fn modal_input_scope(modal: &ConsoleModal) -> ModalInputScope {
         ConsoleModal::PortForward { .. } => ModalInputScope::PortForward,
         ConsoleModal::ConfirmDeleteDevice { .. }
         | ConsoleModal::ConfirmPowerAction { .. }
-        | ConsoleModal::ConfirmDisableHostService
-        | ConsoleModal::ConfirmClearUnattendedPassword { .. } => ModalInputScope::None,
+        | ConsoleModal::ConfirmDisableHostService => ModalInputScope::None,
         ConsoleModal::ChangeCustomAlias
         | ConsoleModal::ForceCustomAlias { .. }
         | ConsoleModal::ChangeUnattendedPassword => ModalInputScope::Rename,
@@ -192,7 +188,6 @@ fn modal_kind(modal: &ConsoleModal) -> &'static str {
         ConsoleModal::ConfirmPowerAction { .. } => "ConfirmPowerAction",
         ConsoleModal::PortForward { .. } => "PortForward",
         ConsoleModal::ConfirmDisableHostService => "ConfirmDisableHostService",
-        ConsoleModal::ConfirmClearUnattendedPassword { .. } => "ConfirmClearUnattendedPassword",
         ConsoleModal::ChangeCustomAlias => "ChangeCustomAlias",
         ConsoleModal::ForceCustomAlias { .. } => "ForceCustomAlias",
         ConsoleModal::ChangeUnattendedPassword => "ChangeUnattendedPassword",
@@ -315,9 +310,6 @@ impl MainConsoleView {
                 device_id: Some(device_id),
             },
             ConsoleModal::ConfirmDisableHostService,
-            ConsoleModal::ConfirmClearUnattendedPassword {
-                fallback_to_pin_only: false,
-            },
             ConsoleModal::ChangeCustomAlias,
             ConsoleModal::ForceCustomAlias {
                 alias: "home-pc".to_owned(),
@@ -908,33 +900,6 @@ pub fn render_console_modal(
                 cx.listener(|view, _, window, cx| {
                     view.close_modal(cx);
                     view.disable_host_service_async(window, cx);
-                }),
-                cx,
-            )
-        }
-        ConsoleModal::ConfirmClearUnattendedPassword {
-            fallback_to_pin_only,
-        } => {
-            let fallback = *fallback_to_pin_only;
-            let body = if fallback {
-                "当前外部验证方式为「仅无人值守密码」。清除密码后，将自动切换为「仅临时验证码」以防外部设备无法验证连接。"
-            } else {
-                "清除后，外部设备将无法使用固定无人值守密码连接本机。"
-            };
-            render_confirm_modal(
-                theme,
-                px(384.0),
-                theme.warning,
-                "清除无人值守密码？",
-                body,
-                "modal-clear-unattended-close",
-                "modal-clear-unattended-cancel",
-                "modal-clear-unattended-confirm",
-                "清除密码",
-                view.unattended_password_pending.is_some(),
-                cx.listener(move |view, _, window, cx| {
-                    view.close_modal(cx);
-                    view.clear_unattended_password_operation(fallback, window, cx);
                 }),
                 cx,
             )

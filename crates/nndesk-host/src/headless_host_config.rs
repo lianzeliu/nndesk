@@ -114,20 +114,14 @@ pub fn detect_host_platform_capabilities(
     }
 }
 
-/// 根据显式覆盖、访问策略与 Vault 无人值守密钥加载结果推导生效的 `AssistAuthMode`。
+/// 生效的 `AssistAuthMode` 固定为两者均可，旧持久化/显式覆盖的单模式一律忽略。
+/// 未设无人值守密码时自然只有临时验证码可用。入参保留仅为兼容现有调用点签名。
 pub fn resolve_assist_auth_mode(
-    explicit: Option<AssistAuthMode>,
-    allow_unattended: bool,
-    has_unattended_secret: bool,
+    _explicit: Option<AssistAuthMode>,
+    _allow_unattended: bool,
+    _has_unattended_secret: bool,
 ) -> AssistAuthMode {
-    if let Some(mode) = explicit {
-        return mode;
-    }
-    if allow_unattended && has_unattended_secret {
-        AssistAuthMode::Both
-    } else {
-        AssistAuthMode::TempPinOnly
-    }
+    AssistAuthMode::Both
 }
 
 /// 无头被控端运行装配选项。

@@ -11,7 +11,6 @@ use zeroize::Zeroizing;
 
 use super::{DesktopUiBridge, await_off_gui};
 use crate::{
-    desktop_prefs::PreferencesFence,
     runtime::{DesktopRuntime, UNATTENDED_CHALLENGE_SECRET_VAULT_KEY, WindowCommand},
     session_bridge::is_real_gui_thread,
 };
@@ -122,113 +121,6 @@ fn with_restore_result(operation: &str, error: String, restore: Result<(), Strin
     }
 }
 
-/// 将偏好事务取消/回滚未完成的错误附加到持久化错误后，避免把半完成回滚吞掉。
-fn append_pref_cleanup_error(operation: String, cleanup: Result<(), String>) -> String {
-    match cleanup {
-        Ok(()) => operation,
-        Err(err) => format!("{operation}；偏好事务取消或回滚未完成：{err}"),
-    }
-}
-
-/// 在独立阻塞线程上取消偏好事务并等待结果，避免 Tokio Worker 因 `Condvar::wait` 或偏好锁竞争而停顿。
-async fn cancel_preferences_fence_off_thread(
-    runtime: &DesktopRuntime,
-    fence: Arc<PreferencesFence>,
-) -> Result<(), String> {
-    let prefs = Arc::clone(&runtime.prefs);
-    match tokio::task::spawn_blocking(move || prefs.cancel_preferences_fence(&fence)).await {
-        Ok(result) => result,
-        Err(err) => Err(format!("后台取消偏好事务任务异常：{err}")),
-    }
-}
-
-/// 在正向截止时间内用偏好事务栅栏持久化鉴权模式：
-/// - 超时或失败立即取消栅栏，被阻塞的阻塞线程即使稍后再获得锁也不会写盘；
-/// - 若阻塞线程已先完成写盘，取消会在偏好锁内按快照回退旧文件与内存状态；
-/// - 尚未过期前不发起事务，避免过期后产生任何延迟写入。
-async fn persist_auth_mode_fenced(
-    runtime: &DesktopRuntime,
-    forward_deadline: tokio::time::Instant,
-    mode: nndesk_ui::AssistAuthMode,
-) -> Result<(), String> {
-    if tokio::time::Instant::now() >= forward_deadline {
-        return Err("持久化鉴权模式超时".to_owned());
-    }
-    let fence = runtime.prefs.begin_preferences_fence();
-    let prefs_mgr = Arc::clone(&runtime.prefs);
-    let fence_for_task = Arc::clone(&fence);
-    let task = tokio::task::spawn_blocking(move || {
-        prefs_mgr.update_ui_preferences_with_fence(&fence_for_task, |prefs| {
-            prefs.assist_auth_mode = mode;
-        })
-    });
-    match tokio::time::timeout_at(forward_deadline, task).await {
-        Ok(Ok(Ok(_))) => {
-            runtime.prefs.finish_preferences_fence(&fence);
-            Ok(())
-        }
-        Ok(Ok(Err(err))) => {
-            let cleanup = cancel_preferences_fence_off_thread(runtime, Arc::clone(&fence)).await;
-            Err(append_pref_cleanup_error(err, cleanup))
-        }
-        Ok(Err(join_err)) => {
-            let cleanup = cancel_preferences_fence_off_thread(runtime, Arc::clone(&fence)).await;
-            Err(append_pref_cleanup_error(
-                format!("后台持久化鉴权模式任务异常：{join_err}"),
-                cleanup,
-            ))
-        }
-        Err(_) => {
-            let cleanup = cancel_preferences_fence_off_thread(runtime, Arc::clone(&fence)).await;
-            Err(append_pref_cleanup_error(
-                "持久化鉴权模式超时".to_owned(),
-                cleanup,
-            ))
-        }
-    }
-}
-
-/// 在偏好持久化失败后完整回退已强确认的本地凭据与服务配置；两个恢复通道独立尝试并合并错误，
-/// 确保任何半完成回滚都会以显式失败文本返回 UI，而不留下凭据/服务/偏好三方分叉。
-async fn rollback_committed_unattended_state(
-    runtime: &DesktopRuntime,
-    checkpoint: &LocalCredentialCheckpoint,
-    rollback_secret: nndesk_infrastructure::PatchValue<String>,
-    previous_auth_mode: nndesk_ui::AssistAuthMode,
-) -> Result<(), String> {
-    let local_result = restore_local_checkpoint(runtime, checkpoint).await;
-    let service_result = if let Some(ref svc) = runtime.service_host {
-        let rollback_patch = nndesk_infrastructure::HostServiceConfigPatch {
-            unattended_secret_b64: rollback_secret,
-            assist_auth_mode: Some(crate::service_host_client::map_ui_auth_mode_to_dto(
-                previous_auth_mode,
-            )),
-            ..nndesk_infrastructure::HostServiceConfigPatch::default()
-        };
-        match tokio::time::timeout(Duration::from_secs(3), svc.update_config(rollback_patch)).await
-        {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(err)) => Err(format!("服务配置回滚失败：{err}")),
-            Err(_) => Err("服务配置回滚超时".to_owned()),
-        }
-    } else {
-        Ok(())
-    };
-    match (local_result, service_result) {
-        (Ok(()), Ok(())) => Ok(()),
-        (local, service) => {
-            let mut errors = Vec::new();
-            if let Err(err) = local {
-                errors.push(err);
-            }
-            if let Err(err) = service {
-                errors.push(err);
-            }
-            Err(errors.join("；"))
-        }
-    }
-}
-
 impl DesktopUiBridge {
     /// 兼容旧同步调用入口；GUI 场景由带操作 ID 的新入口接收最终回执。
     pub(super) fn set_unattended_password_impl(&self, password: &str) -> Result<(), String> {
@@ -242,48 +134,37 @@ impl DesktopUiBridge {
         operation_id: u64,
         password: &str,
     ) -> Result<bool, String> {
-        self.execute_unattended_password_op(operation_id, password, false)
+        self.execute_unattended_password_op(operation_id, password)
     }
 
-    /// 带操作 ID 清除无人值守密码，并按需在同一次事务中原子回退为仅临时验证码模式。
+    /// 带操作 ID 清除无人值守密码；验证方式固定两者均可，临时验证码仍可用。
     pub(super) fn clear_unattended_password_tracked_impl(
         &self,
         operation_id: u64,
-        fallback_to_pin_only: bool,
     ) -> Result<bool, String> {
-        self.execute_unattended_password_op(operation_id, "", fallback_to_pin_only)
+        self.execute_unattended_password_op(operation_id, "")
     }
 
-    /// 统一执行无人值守密码设置、清除及可选 `PinOnly` 回退：
-    /// 1. 持 `unattended_password_lock` 串行保护全部 Vault、服务 IPC 与偏好读写；
-    /// 2. 本地凭据先可回滚暂存，服务强确认成功后才提交偏好与运行期状态；
-    /// 3. 偏好写入通过事务栅栏与 `prefs_mutation` 锁串行，超时取消后阻塞任务不得再延后落盘；
-    ///    首次设置或清除回退的偏好持久化失败都会完整回退凭据与服务并向上透传错误；
-    /// 4. 本地 Vault 修改由独立 Task 拥有，正向超时必须先等待该 Task settle 再恢复检查点；
-    /// 5. 仅对正向操作施加 `tokio::time::timeout_at` 截止时间，回滚放在截止包裹之外，
+    /// 统一执行无人值守密码设置与清除（验证方式固定两者均可）：
+    /// 1. 持 `unattended_password_lock` 串行保护全部 Vault 与服务 IPC 读写；
+    /// 2. 本地凭据先可回滚暂存，服务强确认成功后才提交运行期状态；
+    /// 3. 本地 Vault 修改由独立 Task 拥有，正向超时必须先等待该 Task settle 再恢复检查点；
+    /// 4. 仅对正向操作施加 `tokio::time::timeout_at` 截止时间，回滚放在截止包裹之外，
     ///    确保任何正向超时或失败时旧状态回滚都能完整执行完毕而不会中途被丢弃。
     fn execute_unattended_password_op(
         &self,
         operation_id: u64,
         password: &str,
-        fallback_to_pin_only: bool,
     ) -> Result<bool, String> {
         const OPERATION_TIMEOUT: Duration = Duration::from_secs(20);
-        self.execute_unattended_password_op_with_budget(
-            operation_id,
-            password,
-            fallback_to_pin_only,
-            OPERATION_TIMEOUT,
-        )
+        self.execute_unattended_password_op_with_budget(operation_id, password, OPERATION_TIMEOUT)
     }
 
     /// 带显式正向操作超时预算的无人值守密码事务执行器（供生产默认 20s 预算与超时回滚回归测试共用）。
-    /// 偏好提交受事务栅栏约束，超时取消不会留下延后写盘；持久化失败会回滚凭据与服务并返回错误。
     pub fn execute_unattended_password_op_with_budget(
         &self,
         operation_id: u64,
         password: &str,
-        fallback_to_pin_only: bool,
         operation_timeout: Duration,
     ) -> Result<bool, String> {
         let trimmed = password.trim().to_owned();
@@ -291,7 +172,6 @@ impl DesktopUiBridge {
             return Err("无人值守密码长度至少需要 6 位".to_owned());
         }
         let cleared = trimmed.is_empty();
-        let fallback_to_pin = cleared && fallback_to_pin_only;
         let rt = Arc::clone(&self.runtime);
         let fut = async move {
             let forward_deadline = tokio::time::Instant::now() + operation_timeout;
@@ -299,8 +179,6 @@ impl DesktopUiBridge {
                 tokio::time::timeout_at(forward_deadline, rt.unattended_password_lock.lock())
                     .await
                     .map_err(|_| "无人值守密码操作超时，请稍后重试".to_owned())?;
-            let auto_both = !cleared && !rt.prefs.has_explicit_assist_auth_mode();
-            let prev_auth_mode = rt.prefs.ui_preferences().assist_auth_mode;
             let checkpoint =
                 tokio::time::timeout_at(forward_deadline, capture_local_checkpoint(&rt))
                     .await
@@ -377,8 +255,7 @@ impl DesktopUiBridge {
                 let patch = if cleared {
                     nndesk_infrastructure::HostServiceConfigPatch {
                         unattended_secret_b64: nndesk_infrastructure::PatchValue::Clear,
-                        assist_auth_mode: fallback_to_pin
-                            .then_some(nndesk_infrastructure::HostAssistAuthModeDto::PinOnly),
+                        assist_auth_mode: Some(nndesk_infrastructure::HostAssistAuthModeDto::Both),
                         ..nndesk_infrastructure::HostServiceConfigPatch::default()
                     }
                 } else {
@@ -386,8 +263,7 @@ impl DesktopUiBridge {
                         unattended_secret_b64: nndesk_infrastructure::PatchValue::Set(
                             nndesk_infrastructure::encode_host_secret_b64(trimmed.as_bytes()),
                         ),
-                        assist_auth_mode: auto_both
-                            .then_some(nndesk_infrastructure::HostAssistAuthModeDto::Both),
+                        assist_auth_mode: Some(nndesk_infrastructure::HostAssistAuthModeDto::Both),
                         ..nndesk_infrastructure::HostServiceConfigPatch::default()
                     }
                 };
@@ -417,63 +293,16 @@ impl DesktopUiBridge {
                 }
             }
 
-            // 只有本地与服务（若存在）均确认后才提交模式偏好与运行期状态；
-            // 偏好落盘失败必须完整回滚凭据与服务配置，绝不留下无密码半态或首设分叉。
+            // 只有本地与服务（若存在）均确认后才提交运行期状态；验证方式固定 Both，
+            // 清除密码后临时验证码仍可用，未设密码时自然只有临时验证码。
             if cleared {
-                if fallback_to_pin {
-                    if let Err(pref_err) = persist_auth_mode_fenced(
-                        &rt,
-                        forward_deadline,
-                        nndesk_ui::AssistAuthMode::PinOnly,
-                    )
-                    .await
-                    {
-                        let rollback = rollback_committed_unattended_state(
-                            &rt,
-                            &checkpoint,
-                            rollback_secret.clone(),
-                            prev_auth_mode,
-                        )
-                        .await;
-                        return Err(with_restore_result(
-                            "回退仅临时验证码模式失败",
-                            pref_err,
-                            rollback,
-                        ));
-                    }
-                    rt.host_orchestrator
-                        .set_assist_auth_mode(nndesk_application::AssistAuthMode::TempPinOnly);
-                }
                 rt.host_orchestrator.set_unattended_secret(None);
             } else {
-                if auto_both
-                    && let Err(pref_err) = persist_auth_mode_fenced(
-                        &rt,
-                        forward_deadline,
-                        nndesk_ui::AssistAuthMode::Both,
-                    )
-                    .await
-                {
-                    let rollback = rollback_committed_unattended_state(
-                        &rt,
-                        &checkpoint,
-                        rollback_secret.clone(),
-                        prev_auth_mode,
-                    )
-                    .await;
-                    return Err(with_restore_result(
-                        "首次设置无人值守密码后持久化 Both 鉴权模式失败",
-                        pref_err,
-                        rollback,
-                    ));
-                }
                 rt.host_orchestrator
                     .set_unattended_secret(Some(trimmed.as_bytes().to_vec()));
-                if auto_both {
-                    rt.host_orchestrator
-                        .set_assist_auth_mode(nndesk_application::AssistAuthMode::Both);
-                }
             }
+            rt.host_orchestrator
+                .set_assist_auth_mode(nndesk_application::AssistAuthMode::Both);
             Ok(())
         };
         if is_real_gui_thread() {

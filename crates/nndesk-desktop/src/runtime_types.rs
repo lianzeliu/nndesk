@@ -138,13 +138,9 @@ pub enum WindowCommand {
     QuitApplication,
 }
 
-/// 将 UI 层远程协助鉴权模式枚举映射为应用层 `HostSessionOrchestrator` 使用的 `AssistAuthMode`。
-pub fn map_ui_assist_auth_mode(mode: UiAssistAuthMode) -> AppAssistAuthMode {
-    match mode {
-        UiAssistAuthMode::PinOnly => AppAssistAuthMode::TempPinOnly,
-        UiAssistAuthMode::UnattendedOnly => AppAssistAuthMode::UnattendedOnly,
-        UiAssistAuthMode::Both => AppAssistAuthMode::Both,
-    }
+/// 将 UI 层远程协助鉴权模式映射为应用层模式：固定两者均可，旧值一律按 `Both`。
+pub fn map_ui_assist_auth_mode(_mode: UiAssistAuthMode) -> AppAssistAuthMode {
+    AppAssistAuthMode::Both
 }
 
 /// 针对启动连接凭据推导首选与备选鉴权方式（6 位数字首选临时 PIN 并配置无人值守密码回退）。

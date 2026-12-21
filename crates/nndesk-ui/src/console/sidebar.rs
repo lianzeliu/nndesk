@@ -275,7 +275,8 @@ pub fn render(
 /// 未设置显示「未设置」）；电脑名称取设置中的本机设备名称，空则回退「本机设备」。
 /// 只在此处展示一处，快速连接卡片内不再重复。本行是纯视觉子行（无 id、无点击
 /// 处理），悬停回显与点击导航由外层整块容器统一承担，点本行任意位置同样进入
-/// 「本机信息-连接」。
+/// 「本机信息-连接」。与下方设备行区分只靠 ID/机名字体加粗，
+/// 背景不变、不描边、不加徽标，避免与选中态底色混淆。
 fn render_local_id_name_line(view: &MainConsoleView, theme: ThemeTokens) -> AnyElement {
     let local_alias = effective_local_custom_alias(view);
     let id_display = if local_alias.trim().is_empty() {
@@ -305,10 +306,16 @@ fn render_local_id_name_line(view: &MainConsoleView, theme: ThemeTokens) -> AnyE
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .child(div().truncate().child(id_display))
+                .child(
+                    div()
+                        .font_weight(FontWeight::BOLD)
+                        .truncate()
+                        .child(id_display),
+                )
                 .child(
                     div()
                         .text_size(px(11.0))
+                        .font_weight(FontWeight::BOLD)
                         .text_color(theme.subtle)
                         .truncate()
                         .child(device_name),
