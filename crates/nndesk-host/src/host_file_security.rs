@@ -9,10 +9,7 @@
 //!
 //! @author kongweiguang
 
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 use nndesk_application::{AuthMethod, ports::system::HostPowerControlPort};
 use nndesk_infrastructure::{
@@ -143,7 +140,7 @@ pub fn build_headless_file_access_guard(
         ));
     }
 
-    let forbidden_roots: Vec<PathBuf> = collect_default_forbidden_roots(&resolved_root)
+    let forbidden_roots: Vec<_> = collect_default_forbidden_roots(&resolved_root)
         .into_iter()
         .filter(|root| {
             !is_path_within_root(root, &resolved_root) || !is_path_within_root(&resolved_root, root)
@@ -151,11 +148,10 @@ pub fn build_headless_file_access_guard(
         .collect();
     // 系统服务模式与桌面端一致：不收敛允许根，全盘可访问，仅 nnDesk 自身目录黑名单生效。
     let _ = is_system_service;
-    let allowed_roots = None;
     Arc::new(
         HostFileAccessGuard::with_policy(HostFileAccessPolicy {
             forbidden_roots,
-            allowed_roots,
+            allowed_roots: None,
             session_trust,
             allow_assist_file_transfer,
         })
