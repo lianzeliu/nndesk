@@ -17,9 +17,10 @@ fn leave_token(update: HoverUpdate) -> (u64, u64) {
     (generation, leave_generation)
 }
 
-/// 从超宽屏两端斜向进入按钮时留足反应和移动时间，旧回调不能提前结束下一次宽限。
+/// 只有顶部中央标识热区（64×5 外扩 4px，宽 72 高 9）唤出，顶边其余位置不唤出；
+/// 离栏宽限内旧回调不能提前结束下一次宽限。
 #[test]
-fn full_width_edge_reveals_and_measured_toolbar_retains_hover() {
+fn center_strip_hot_zone_reveals_and_measured_toolbar_retains_hover() {
     use gpui_kit::{Bounds, point, px, size};
     let width = px(1536.5);
     let bar = Bounds::new(point(px(550.), px(0.)), size(px(436.5), px(36.)));
@@ -28,9 +29,9 @@ fn full_width_edge_reveals_and_measured_toolbar_retains_hover() {
     hud.on_initial_reveal_timeout(generation);
     hud.set_hide_trigger_strip(true);
     assert_eq!(FULLSCREEN_HOVER_LEAVE_GRACE.as_millis(), 800);
-    for x in [0., 768., 1536.25] {
+    for x in [732.25, 768.25, 804.] {
         assert_eq!(
-            hud.pointer_moved(point(px(x), px(3.9)), width, None, false),
+            hud.pointer_moved(point(px(x), px(8.9)), width, None, false),
             HoverUpdate::Reveal
         );
         let gap = point(px(if x < 768. { 220. } else { 1200. }), px(5.));
@@ -53,14 +54,22 @@ fn full_width_edge_reveals_and_measured_toolbar_retains_hover() {
         assert!(hud.on_hover_leave_timeout(second.0, second.1));
         assert!(!hud.is_revealed());
     }
-    for (x, y) in [(-0.5, 0.), (1536.5, 1.), (550., -0.5), (550., 4.)] {
+    // 顶边两端、热区外 1px、热区下方均不唤出
+    for (x, y) in [
+        (0., 1.),
+        (1536.25, 1.),
+        (731.25, 1.),
+        (804.25, 1.),
+        (768.25, -0.5),
+        (768.25, 9.),
+    ] {
         assert_eq!(
             hud.pointer_moved(point(px(x), px(y)), width, None, false),
             HoverUpdate::Unchanged
         );
     }
     assert_eq!(
-        hud.pointer_moved(point(px(700.), px(1.)), width, None, true),
+        hud.pointer_moved(point(px(768.25), px(1.)), width, None, true),
         HoverUpdate::Unchanged
     );
     assert!(!hud.is_revealed());
@@ -168,7 +177,7 @@ fn reset_releases_menu_hover_and_pin_without_exiting_native_fullscreen() {
     assert!(hud.set_hovered(true));
 }
 
-/// 从顶边快速滑向按钮时，两次移动可能共用收起态的帧；只有新布局可以判定指针是否已经离栏。
+/// 从中央标识快速滑向按钮时，两次移动可能共用收起态的帧；只有新布局可以判定指针是否已经离栏。
 #[test]
 fn rapid_edge_to_button_move_survives_until_first_expanded_layout() {
     use gpui_kit::{Bounds, point, px, size};
@@ -183,7 +192,7 @@ fn rapid_edge_to_button_move_survives_until_first_expanded_layout() {
     let token = leave_token(hud.pointer_moved(point(px(800.), px(19.)), width, Some(bar), false));
     assert!(hud.on_hover_leave_timeout(token.0, token.1));
     assert_eq!(
-        hud.pointer_moved(point(px(660.), px(0.)), width, None, false),
+        hud.pointer_moved(point(px(500.), px(0.)), width, None, false),
         HoverUpdate::Reveal
     );
     assert_eq!(

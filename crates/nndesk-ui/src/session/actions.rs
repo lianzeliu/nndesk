@@ -227,7 +227,7 @@ impl RemoteSessionView {
         let hidden = self.fullscreen_hud.toggle_hide_trigger_strip();
         self.show_banner_note(
             if hidden {
-                "已隐藏全屏顶部提示条（移至顶边或按快捷键仍可唤出）"
+                "已隐藏全屏顶部提示条（移至顶部中央标识位置或按快捷键仍可唤出）"
             } else {
                 "已恢复显示全屏顶部提示条"
             },

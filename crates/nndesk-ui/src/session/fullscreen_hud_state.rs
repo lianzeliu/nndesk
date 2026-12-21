@@ -13,7 +13,12 @@ pub const FULLSCREEN_INITIAL_REVEAL_DURATION: Duration = Duration::from_millis(2
 pub const FULLSCREEN_TRANSITION_GUARD_DURATION: Duration = Duration::from_millis(600);
 
 pub const FULLSCREEN_HOVER_LEAVE_GRACE: Duration = Duration::from_millis(800);
-const EDGE_HEIGHT: f32 = 4.0;
+
+/// 折叠态顶部中央标识（触发条）的可见尺寸，渲染与触发热区共用同一真值防漂移。
+pub const FULLSCREEN_TRIGGER_STRIP_WIDTH: f32 = 64.0;
+pub const FULLSCREEN_TRIGGER_STRIP_HEIGHT: f32 = 5.0;
+/// 触发热区在标识四周的外扩量：只比标识略大防难触发，顶部其余位置移动不唤出。
+const TRIGGER_EXPAND: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum HoverState {
@@ -88,10 +93,14 @@ impl FullscreenHudState {
         } else if self.awaiting_bar_layout && self.hover == HoverState::Inside {
             return HoverUpdate::Unchanged;
         }
-        let edge = position.x >= px(0.)
-            && position.x < width
+        // 触发热区只覆盖顶部中央标识（64×5）四周外扩 4px：宽 72px、高 9px，
+        // 顶部其他位置移动不唤出，避免远控操作顶边时工具栏频繁弹出。
+        let center = width / 2.0;
+        let half_trigger = px(FULLSCREEN_TRIGGER_STRIP_WIDTH / 2.0 + TRIGGER_EXPAND);
+        let edge = position.x >= center - half_trigger
+            && position.x < center + half_trigger
             && position.y >= px(0.)
-            && position.y < px(EDGE_HEIGHT);
+            && position.y < px(FULLSCREEN_TRIGGER_STRIP_HEIGHT + TRIGGER_EXPAND);
         if self.pointer_over_bar
             || (self.active && edge && (!dragging || self.hover == HoverState::Inside))
         {
@@ -197,7 +206,7 @@ impl FullscreenHudState {
         self.menu_open = open;
     }
 
-    /// 设置全屏收起时是否隐藏顶部提示细条（仍支持顶部悬停与 `Ctrl+Alt+M` / `Ctrl+Alt+F` 唤醒）。
+    /// 设置全屏收起时是否隐藏顶部提示细条（仍支持悬停顶部中央标识位置与 `Ctrl+Alt+M` / `Ctrl+Alt+F` 唤醒）。
     pub fn set_hide_trigger_strip(&mut self, hide: bool) {
         self.hide_trigger_strip = hide;
     }

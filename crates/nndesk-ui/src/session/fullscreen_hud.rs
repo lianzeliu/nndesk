@@ -3,7 +3,7 @@
 //! 设计约束：
 //! - 每次进入或退出全屏均递增 `generation`，确保迟到的旧定时器回调绝不收起新一轮全屏悬浮栏；
 //! - 窗口报告实际状态后才切换布局；`pending_transition` 只用于合并尚未确认的重复请求；
-//! - 折叠态保留全宽 4px 非阻断感应区，离开时短暂保活以便从顶边两侧移向中央按钮。
+//! - 折叠态只在顶部中央标识（64×5，外扩 4px 热区）处唤出，离开时短暂保活以便移向展开栏体。
 //!
 //! @author kongweiguang
 
@@ -11,7 +11,8 @@
 mod state;
 pub use state::{
     FULLSCREEN_HOVER_LEAVE_GRACE, FULLSCREEN_INITIAL_REVEAL_DURATION,
-    FULLSCREEN_TRANSITION_GUARD_DURATION, FullscreenHudState, HoverUpdate,
+    FULLSCREEN_TRANSITION_GUARD_DURATION, FULLSCREEN_TRIGGER_STRIP_HEIGHT,
+    FULLSCREEN_TRIGGER_STRIP_WIDTH, FullscreenHudState, HoverUpdate,
 };
 
 use gpui_kit::{
@@ -258,23 +259,26 @@ pub fn render(
         hud = hud.child(bar);
     } else {
         let show_strip = view.fullscreen_hud.should_render_trigger_strip();
-        hud = hud.w_full().h(px(5.0)).when(show_strip, |strip_host| {
-            strip_host.child(
-                div()
-                    .w(px(64.0))
-                    .h(px(5.0))
-                    .rounded_b(px(2.5))
-                    .bg(theme.popup_surface.opacity(0.88))
-                    .border_1()
-                    .border_t_0()
-                    .border_color(theme.border_strong)
-                    .shadow_sm()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(div().w(px(24.0)).h(px(2.0)).rounded_full().bg(theme.muted)),
-            )
-        });
+        hud = hud
+            .w_full()
+            .h(px(FULLSCREEN_TRIGGER_STRIP_HEIGHT))
+            .when(show_strip, |strip_host| {
+                strip_host.child(
+                    div()
+                        .w(px(FULLSCREEN_TRIGGER_STRIP_WIDTH))
+                        .h(px(FULLSCREEN_TRIGGER_STRIP_HEIGHT))
+                        .rounded_b(px(2.5))
+                        .bg(theme.popup_surface.opacity(0.88))
+                        .border_1()
+                        .border_t_0()
+                        .border_color(theme.border_strong)
+                        .shadow_sm()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(div().w(px(24.0)).h(px(2.0)).rounded_full().bg(theme.muted)),
+                )
+            });
     }
 
     div()
