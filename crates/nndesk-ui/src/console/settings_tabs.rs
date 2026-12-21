@@ -19,7 +19,7 @@ use nndesk_application::ports::transport::RelayPolicy;
 pub(crate) use keyboard_tab::render_keyboard_tab;
 
 use crate::{
-    console::{MainConsoleView, NoticeKind},
+    console::{MainConsoleView, NoticeKind, quick_assist::CONNECT_ROW_H},
     link_diagnostics_panel::{LinkDiagSectionSpec, render_link_diagnostics_section},
     theme::{ThemeTokens, ui_surface::panel_card},
 };
@@ -52,6 +52,7 @@ pub(crate) fn render_server_relay_section(
                     Button::new("settings-test-server")
                         .outline()
                         .small()
+                        .h(px(CONNECT_ROW_H))
                         .disabled(probe_busy)
                         .label(if probe_busy {
                             "探测中…"
@@ -132,12 +133,14 @@ pub(crate) fn render_server_relay_section(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&view.server_url_input)),
+                        .h(px(CONNECT_ROW_H))
+                        .child(Input::new(&view.server_url_input).h(px(CONNECT_ROW_H))),
                 )
                 .child(
                     Button::new("settings-save-server-url")
                         .small()
                         .w(px(84.0))
+                        .h(px(CONNECT_ROW_H))
                         .flex_shrink_0()
                         .label("保存地址")
                         .on_click(cx.listener(|view, _, window, cx| {
@@ -182,12 +185,14 @@ pub(crate) fn render_server_relay_section(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(Input::new(&view.server_access_key_input)),
+                        .h(px(CONNECT_ROW_H))
+                        .child(Input::new(&view.server_access_key_input).h(px(CONNECT_ROW_H))),
                 )
                 .child(
                     Button::new("settings-save-access-key")
                         .small()
                         .w(px(84.0))
+                        .h(px(CONNECT_ROW_H))
                         .flex_shrink_0()
                         .label("保存密钥")
                         .on_click(cx.listener(|view, _, _, cx| {
