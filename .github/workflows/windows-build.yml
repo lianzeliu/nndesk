@@ -71,8 +71,8 @@ jobs:
       - name: Package and smoke-test Windows Inno Setup installer
         shell: pwsh
         env:
-          VDD_DRIVER_URL: ${{ vars.NNDESK_VDD_DRIVER_URL }}
-          VDD_DRIVER_SHA256: ${{ vars.NNDESK_VDD_DRIVER_SHA256 }}
+          VDD_DRIVER_URL: ${{ vars.NNDESK_VDD_DRIVER_URL || 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23/VirtualDisplayDriver-x86.Driver.Only.zip' }}
+          VDD_DRIVER_SHA256: ${{ vars.NNDESK_VDD_DRIVER_SHA256 || 'e24210692b442b39af763536330ce78b423f19342b7a7792c26de3944e418b3a' }}
         run: |
           $ErrorActionPreference = 'Stop'
           $packageArgs = @(
