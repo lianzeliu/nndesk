@@ -1,4 +1,4 @@
-//! 设置页 6 分页（含独立「驱动」与「关于」分页）、顶栏设置入口、纯扁平侧栏导航与导航切换模态清理回归测试。
+//! 设置页 3 分页（常规含键盘与版本号、网络与驱动合并）、顶栏设置入口、纯扁平侧栏导航与导航切换模态清理回归测试。
 //!
 //! @author kongweiguang
 
@@ -92,11 +92,11 @@ impl SessionCommandBridge for RecordingDropBridge {
     }
 }
 
-/// 验证设置页分页清单精确包含 6 个顺序固定的分页，并将「驱动」与「关于」独立呈现。
+/// 验证设置页分页清单精确包含 3 个顺序固定的分页：常规、安全、网络与驱动。
 #[test]
 fn settings_tabs_include_dedicated_about_tab() {
     let tabs = SettingsTab::all();
-    assert_eq!(tabs.len(), 6);
+    assert_eq!(tabs.len(), 3);
     assert_eq!(
         tabs[0],
         (SettingsTab::General, "settings-tab-general", "常规")
@@ -107,17 +107,12 @@ fn settings_tabs_include_dedicated_about_tab() {
     );
     assert_eq!(
         tabs[2],
-        (SettingsTab::Keyboard, "settings-tab-keyboard", "键盘")
+        (
+            SettingsTab::NetworkDrivers,
+            "settings-tab-network-drivers",
+            "网络与驱动"
+        )
     );
-    assert_eq!(
-        tabs[3],
-        (SettingsTab::Network, "settings-tab-network", "网络")
-    );
-    assert_eq!(
-        tabs[4],
-        (SettingsTab::Drivers, "settings-tab-drivers", "驱动")
-    );
-    assert_eq!(tabs[5], (SettingsTab::About, "settings-tab-about", "关于"));
 }
 
 /// 验证裸 EndpointId 入簿时使用友好默认名称而非裸十六进制短码占位。

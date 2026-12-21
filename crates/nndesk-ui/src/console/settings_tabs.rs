@@ -1,4 +1,4 @@
-//! 设置页「网络」分页实现及复用的设置行与分段按钮构造器（「键盘」分页拆离在 `console/settings_keyboard_tab.rs`）。
+//! 设置页「网络与驱动」分页链路诊断段实现及复用的设置行与分段按钮构造器（键盘段拆离在 `console/settings_keyboard_tab.rs`）。
 //!
 //! @author kongweiguang
 
@@ -215,7 +215,7 @@ pub(crate) fn render_server_relay_section(
         .into_any_element()
 }
 
-/// 渲染「网络」分页：服务器/中继设置已搬到快速连接本机 ID 卡，此处只保留链路诊断。
+/// 渲染「网络与驱动」分页链路诊断段：服务器/中继设置已搬到快速连接本机 ID 卡，此处只保留链路诊断。
 pub(crate) fn render_network_tab(
     view: &MainConsoleView,
     theme: ThemeTokens,

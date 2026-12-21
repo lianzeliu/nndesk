@@ -297,7 +297,7 @@ impl MainConsoleView {
             if self.peripheral_driver_busy.is_none() {
                 self.peripheral_drivers = self.bridge.peripheral_driver_snapshot();
                 self.driver_selects_dirty = true;
-                if self.settings_tab == crate::console::settings_view::SettingsTab::Drivers {
+                if self.settings_tab == crate::console::settings_view::SettingsTab::NetworkDrivers {
                     self.pending_driver_silent_refresh = true;
                 }
             }
@@ -315,11 +315,11 @@ impl MainConsoleView {
         cx.notify();
     }
 
-    /// 供会话控制中心「配置快捷键」跨窗直达主控台「设置 → 键盘」分页，同时收起残留弹窗并归还控制台焦点。
+    /// 供会话控制中心「配置快捷键」跨窗直达主控台「设置 → 常规」分页（键盘段已并入），同时收起残留弹窗并归还控制台焦点。
     pub fn open_keyboard_settings_tab(&mut self, cx: &mut Context<Self>) {
         self.active_modal = None;
         self.pending_root_focus = true;
-        self.settings_tab = crate::console::settings_view::SettingsTab::Keyboard;
+        self.settings_tab = crate::console::settings_view::SettingsTab::General;
         self.select_nav(ConsoleNav::Settings, cx);
     }
 
@@ -337,7 +337,7 @@ impl MainConsoleView {
         self.select_nav(ConsoleNav::BeingControlled, cx);
     }
 
-    /// 顶部标题栏设置入口切换：非设置页时进入 6 分页设置，已在设置页时切回先前页面。
+    /// 顶部标题栏设置入口切换：非设置页时进入 3 分页设置，已在设置页时切回先前页面。
     pub(crate) fn toggle_settings_nav(&mut self, cx: &mut Context<Self>) {
         if self.active_nav == ConsoleNav::Settings {
             let fallback = self.resolve_fallback_nav();

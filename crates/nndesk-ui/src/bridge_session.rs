@@ -267,7 +267,7 @@ pub trait SessionCommandBridge: Send + Sync {
     /// 打开端口映射窗口或管理抽屉。
     fn open_port_forward(&self) -> Result<(), String>;
 
-    /// 打开主控制台「设置 → 键盘」快捷键配置页。
+    /// 打开主控制台「设置 → 常规」（键盘段）快捷键配置页。
     fn open_shortcut_settings(&self) -> Result<(), String> {
         Ok(())
     }

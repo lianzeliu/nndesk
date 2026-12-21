@@ -1,6 +1,7 @@
-//! 设置视图主框架：顶部紧凑 6 分页下划线 Tab（`常规` | `安全` | `键盘` | `网络` | `驱动` | `关于`），
-//! 本文件负责分页导航、自动保存状态条与`常规`分页，`安全`拆离至 `settings_security_tab.rs`，
-//! `键盘`/`网络`拆离至 `settings_tabs.rs`，`驱动`拆离至 `settings_drivers.rs`，`关于`拆离至 `settings_about.rs`。
+//! 设置视图主框架：顶部紧凑 3 分页下划线 Tab（`常规` | `安全` | `网络与驱动`），
+//! 本文件负责分页导航、自动保存状态条与`常规`分页（原键盘并入、底部只留版本号），
+//! `安全`拆离至 `settings_security_tab.rs`，键盘/链路诊断拆离至 `settings_tabs.rs`，
+//! 驱动拆离至 `settings_drivers.rs`（与链路诊断上下两段同页）。
 //!
 //! @author kongweiguang
 
@@ -19,8 +20,7 @@ use nndesk_application::ports::storage::ThemePreference;
 use crate::{
     bridge::HostServiceStatusSnapshot,
     console::{
-        MainConsoleView, settings_about, settings_drivers, settings_drivers_actions,
-        settings_host_service,
+        MainConsoleView, settings_drivers, settings_drivers_actions, settings_host_service,
         settings_hw_codec::render_hardware_codec_row,
         settings_tabs::{choice_button, render_keyboard_tab, render_network_tab, setting_row},
     },
@@ -30,75 +30,54 @@ use crate::{
     },
 };
 
-/// 设置页顶部分页枚举：6 个职责清晰且全部真实可用的分组（`常规`/`安全`/`键盘`/`网络`/`驱动`/`关于`）。
+/// 设置页顶部分页枚举：3 个分组（`常规`含原键盘与版本号/`安全`/`网络与驱动`含链路诊断与驱动）。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SettingsTab {
     #[default]
     General,
     Security,
-    Keyboard,
-    Network,
-    Drivers,
-    About,
+    NetworkDrivers,
 }
 
 impl SettingsTab {
-    /// 按顺序返回当前平台可见的分页定义及其展示名称（非 Windows 平台隐藏仅支持 Windows 虚拟驱动的「驱动」分页）。
+    /// 按顺序返回当前平台可见的分页定义及其展示名称（三分页全平台一致，非 Windows 仅隐藏页内驱动段）。
     pub fn visible_tabs() -> &'static [(Self, &'static str, &'static str)] {
-        #[cfg(windows)]
-        {
-            &[
-                (Self::General, "settings-tab-general", "常规"),
-                (Self::Security, "settings-tab-security", "安全"),
-                (Self::Keyboard, "settings-tab-keyboard", "键盘"),
-                (Self::Network, "settings-tab-network", "网络"),
-                (Self::Drivers, "settings-tab-drivers", "驱动"),
-                (Self::About, "settings-tab-about", "关于"),
-            ]
-        }
-        #[cfg(not(windows))]
-        {
-            &[
-                (Self::General, "settings-tab-general", "常规"),
-                (Self::Security, "settings-tab-security", "安全"),
-                (Self::Keyboard, "settings-tab-keyboard", "键盘"),
-                (Self::Network, "settings-tab-network", "网络"),
-                (Self::About, "settings-tab-about", "关于"),
-            ]
-        }
+        &[
+            (Self::General, "settings-tab-general", "常规"),
+            (Self::Security, "settings-tab-security", "安全"),
+            (
+                Self::NetworkDrivers,
+                "settings-tab-network-drivers",
+                "网络与驱动",
+            ),
+        ]
     }
 
     /// 按顺序返回全部分页定义及其展示名称（供跨平台单元测试枚举全部分页）。
-    pub const fn all() -> [(Self, &'static str, &'static str); 6] {
+    pub const fn all() -> [(Self, &'static str, &'static str); 3] {
         [
             (Self::General, "settings-tab-general", "常规"),
             (Self::Security, "settings-tab-security", "安全"),
-            (Self::Keyboard, "settings-tab-keyboard", "键盘"),
-            (Self::Network, "settings-tab-network", "网络"),
-            (Self::Drivers, "settings-tab-drivers", "驱动"),
-            (Self::About, "settings-tab-about", "关于"),
+            (
+                Self::NetworkDrivers,
+                "settings-tab-network-drivers",
+                "网络与驱动",
+            ),
         ]
     }
 }
 
-/// 渲染 6 分页自动保存设置页，所有配置更改立即生效保存并在固定状态条反馈结果。
+/// 渲染 3 分页自动保存设置页，所有配置更改立即生效保存并在固定状态条反馈结果。
 pub fn render(
     view: &MainConsoleView,
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
 ) -> AnyElement {
-    let effective_tab = if !cfg!(windows) && view.settings_tab == SettingsTab::Drivers {
-        SettingsTab::General
-    } else {
-        view.settings_tab
-    };
+    let effective_tab = view.settings_tab;
     let tab_body = match effective_tab {
-        SettingsTab::General => render_general_tab(view, theme, cx),
+        SettingsTab::General => render_general_page(view, theme, cx),
         SettingsTab::Security => security_tab::render_security_tab(view, theme, cx),
-        SettingsTab::Keyboard => render_keyboard_tab(view, theme, cx),
-        SettingsTab::Network => render_network_tab(view, theme, cx),
-        SettingsTab::Drivers => settings_drivers::render_drivers_tab(view, theme, cx),
-        SettingsTab::About => settings_about::render_about_tab(view, theme, cx),
+        SettingsTab::NetworkDrivers => render_network_drivers_page(view, theme, cx),
     };
 
     div()
@@ -139,7 +118,7 @@ pub fn render(
         .into_any_element()
 }
 
-/// 渲染顶部紧凑下划线分页栏：`常规` | `安全` | `键盘` | `网络` | `驱动` | `关于`。
+/// 渲染顶部紧凑下划线分页栏：`常规` | `安全` | `网络与驱动`。
 fn render_tabs_bar(
     active: SettingsTab,
     theme: ThemeTokens,
@@ -180,7 +159,7 @@ fn render_tabs_bar(
                         view.hardware_codec_status = view.bridge.hardware_codec_status();
                     } else if tab == SettingsTab::Security {
                         view.sync_security_tab_snapshot();
-                    } else if tab == SettingsTab::Drivers {
+                    } else if tab == SettingsTab::NetworkDrivers {
                         settings_drivers_actions::trigger_silent_refresh_peripheral_drivers(
                             view, window, cx,
                         );
@@ -263,14 +242,8 @@ pub fn describe_settings_status_banner(
     }
 }
 
-/// 固定高度自动保存/同步状态提示：失败告警并保留草稿，正常显示修订号，「关于」分页保持同高静默占位防止切换抖动。
+/// 固定高度自动保存/同步状态提示：失败告警并保留草稿，正常显示修订号。
 fn render_save_status_banner(view: &MainConsoleView, theme: ThemeTokens) -> AnyElement {
-    if view.settings_tab == SettingsTab::About
-        && view.settings_save_error.is_none()
-        && view.settings_sync_error.is_none()
-    {
-        return div().h(px(20.0)).into_any_element();
-    }
     let banner = describe_settings_status_banner(
         view.settings_save_error.as_deref(),
         view.settings_sync_error.as_deref(),
@@ -315,7 +288,7 @@ pub fn auto_start_setting_description(host_service: &HostServiceStatusSnapshot) 
     }
 }
 
-/// 渲染「常规」分页：聚焦「常规与系统集成」卡片（外设与驱动已收归独立「驱动」分页）。
+/// 渲染「常规」分页的系统集成卡片（键盘段与版本号由 `render_general_page` 续排其下）。
 fn render_general_tab(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -476,4 +449,57 @@ fn render_general_tab(
     }
 
     card.into_any_element()
+}
+
+/// 渲染「常规」整页：系统集成卡 + 原键盘段 + 底部版本号一行（原关于页只保留版本号）。
+fn render_general_page(
+    view: &MainConsoleView,
+    theme: ThemeTokens,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(16.0))
+        .child(render_general_tab(view, theme, cx))
+        .child(render_keyboard_tab(view, theme, cx))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(4.0))
+                .child(
+                    div()
+                        .text_size(theme.text_sm)
+                        .text_color(theme.muted)
+                        .child("版本"),
+                )
+                .child(
+                    div()
+                        .text_size(theme.text_sm)
+                        .text_color(theme.foreground)
+                        .font_family(ThemeTokens::mono_font_family())
+                        .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                ),
+        )
+        .into_any_element()
+}
+
+/// 渲染「网络与驱动」整页：链路诊断在上、驱动在下（非 Windows 只显示链路诊断段）。
+fn render_network_drivers_page(
+    view: &MainConsoleView,
+    theme: ThemeTokens,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    let page = div()
+        .flex()
+        .flex_col()
+        .gap(px(16.0))
+        .child(render_network_tab(view, theme, cx));
+    // 驱动段仅 Windows 展示；非 Windows 仍构造后丢弃，保持驱动视图代码跨平台参与编译检查。
+    let _drivers_section = settings_drivers::render_drivers_tab(view, theme, cx);
+    #[cfg(windows)]
+    let page = page.child(_drivers_section);
+    page.into_any_element()
 }

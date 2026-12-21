@@ -235,7 +235,7 @@ impl RemoteSessionView {
         );
     }
 
-    /// 从控制中心外设菜单跳转打开主控台「设置 → 键盘」快捷键页；
+    /// 从控制中心外设菜单跳转打开主控台「设置 → 常规」（键盘段）快捷键页；
     /// 成功跳转时释放钩子避免跨窗抢夺光标，桥接失败时恢复画布焦点与键鼠捕获态。
     pub(crate) fn open_shortcut_settings_from_menu(
         &mut self,

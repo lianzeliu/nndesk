@@ -1,4 +1,4 @@
-//! nnDesk 主控制台窗口视图：负责左侧导航、极简设备详情、三段式远程协助、账号同步、6 分页设置与文件传输抽屉编排。
+//! nnDesk 主控制台窗口视图：负责左侧导航、极简设备详情、三段式远程协助、账号同步、3 分页设置与文件传输抽屉编排。
 //!
 //! 默认尺寸 `980 × 640`（最小 `780 × 520`），精确对齐 `design.md` §2.1 布局，所有色值仅取自 `ThemeTokens`。
 //!
@@ -49,7 +49,6 @@ pub mod quick_assist;
 mod quick_assist_lan;
 pub mod quick_assist_local;
 mod render;
-mod settings_about;
 pub mod settings_drivers;
 mod settings_drivers_actions;
 mod settings_drivers_view;
