@@ -190,6 +190,10 @@ impl HookCaptureState {
         is_key_down: bool,
         phys: HookPhysicalModifiers,
     ) -> HookKeyRoute {
+        // 通用修饰 VK（VK_SHIFT/VK_CONTROL/VK_MENU）与左右侧 VK 可能在按下/抬起间不一致
+        // （部分键盘驱动/重映射软件混发），账本键必须先归一到左侧 VK，否则抬起查不到账本、
+        // 释放事件丢失，修饰键在被控端粘滞。
+        let vk_code = normalize_modifier_vk(vk_code);
         let normalized_scan = normalize_hook_scancode(scan_code_raw, extended);
         let resolved_hid =
             hid::win_scancode_to_hid(normalized_scan).or_else(|| vk_code_to_hid_usage(vk_code));
@@ -203,17 +207,24 @@ impl HookCaptureState {
             }
             if let Some(owned) = self.owned_down.remove(&vk_code) {
                 let modifiers = release_modifier_flags(owned.modifiers, owned.hid_usage);
+                let mut deliveries = vec![HookKeyDelivery {
+                    owner: owned.owner,
+                    event: ReliableInputEvent::Key {
+                        scancode: owned.scancode,
+                        hid_usage: Some(owned.hid_usage),
+                        state: KeyState::Released,
+                        modifiers,
+                    },
+                }];
+                // 组合键结束兜底：普通键抬起时若物理采样显示某修饰键已松开、账本却仍持有
+                // （其抬起被吞/错位，如小键盘伪 Shift 序列），合成释放防被控端粘滞。
+                // 真按住的修饰键采样为按下，不会误释。
+                if !owned.is_modifier {
+                    deliveries.extend(self.release_stale_modifiers(phys));
+                }
                 return HookKeyRoute {
                     suppress_local: true,
-                    deliveries: vec![HookKeyDelivery {
-                        owner: owned.owner,
-                        event: ReliableInputEvent::Key {
-                            scancode: owned.scancode,
-                            hid_usage: Some(owned.hid_usage),
-                            state: KeyState::Released,
-                            modifiers,
-                        },
-                    }],
+                    deliveries,
                     local_action: None,
                     local_action_owner: None,
                 };
@@ -523,6 +534,33 @@ impl HookCaptureState {
         deliveries
     }
 
+    /// 合成释放物理采样已松开但账本仍持有的修饰键（抬起丢失兜底）；不登记抑制，
+    /// 迟到的真实抬起查不到账本自然透传，下一次真实按下不受影响。
+    fn release_stale_modifiers(&mut self, phys: HookPhysicalModifiers) -> Vec<HookKeyDelivery> {
+        let stale: Vec<(u32, OwnedPhysicalKey)> = self
+            .owned_down
+            .iter()
+            .filter(|(_, key)| {
+                key.is_modifier && !modifier_side_physically_down(key.hid_usage, phys)
+            })
+            .map(|(vk, key)| (*vk, key.clone()))
+            .collect();
+        let mut deliveries = Vec::with_capacity(stale.len());
+        for (vk, key) in stale {
+            self.owned_down.remove(&vk);
+            deliveries.push(HookKeyDelivery {
+                owner: key.owner,
+                event: ReliableInputEvent::Key {
+                    scancode: key.scancode,
+                    hid_usage: Some(key.hid_usage),
+                    state: KeyState::Released,
+                    modifiers: release_modifier_flags(key.modifiers, key.hid_usage),
+                },
+            });
+        }
+        deliveries
+    }
+
     fn owned_has_hid(&self, hid_usage: u16) -> bool {
         self.owned_down
             .values()
@@ -594,6 +632,31 @@ pub fn normalize_hook_scancode(scan_code: u32, extended: bool) -> u32 {
         0xE000 | low
     } else {
         low
+    }
+}
+
+/// 将通用修饰虚拟键归一到左侧虚拟键，保证账本按下/抬起配对（VK_SHIFT→VK_LSHIFT 等）。
+fn normalize_modifier_vk(vk_code: u32) -> u32 {
+    match vk_code {
+        0x10 => 0xA0,
+        0x11 => 0xA2,
+        0x12 => 0xA4,
+        other => other,
+    }
+}
+
+/// 按物理采样判断单侧修饰键是否仍被按住（Win 键无通用位，只看左右侧）。
+fn modifier_side_physically_down(hid_usage: u16, phys: HookPhysicalModifiers) -> bool {
+    match hid_usage {
+        usage::SHIFT_LEFT => phys.lshift,
+        usage::SHIFT_RIGHT => phys.rshift,
+        usage::CONTROL_LEFT => phys.lctrl,
+        usage::CONTROL_RIGHT => phys.rctrl,
+        usage::ALT_LEFT => phys.lalt,
+        usage::ALT_RIGHT => phys.ralt,
+        usage::META_LEFT => phys.lwin,
+        usage::META_RIGHT => phys.rwin,
+        _ => true,
     }
 }
 
@@ -743,6 +806,12 @@ pub fn classify_captured_key(
                 };
             }
             if ctrl || alt {
+                return HookCaptureDecision::Remote;
+            }
+            // Shift+编辑/导航键必须与 Shift 同走钩子单通道：此前 Shift 被钩子捕获转发、
+            // Del 等键放行 GPUI，双通道竞态下 Shift 释放可被后续事件覆盖造成被控端粘滞。
+            // Shift+字母等文本键仍放行 GPUI 保 IME/大小写字符输入。
+            if shift && matches!(hid_usage, 0x29 | 0x2A | 0x2B | 0x28 | 0x2C | 0x49..=0x52) {
                 return HookCaptureDecision::Remote;
             }
         }

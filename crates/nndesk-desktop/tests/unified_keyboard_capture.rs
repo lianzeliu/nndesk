@@ -1260,3 +1260,109 @@ fn unmodified_numpad_keys_are_captured_by_hook() {
         HookCaptureDecision::PassThrough
     );
 }
+
+/// 验证 Shift+Del 全程走钩子单通道且释放成对，Shift 不粘滞；Shift+字母仍放行 GPUI。
+#[test]
+fn shift_delete_single_channel_and_releases() {
+    let target = desktop_target();
+    let mut phys = HookPhysicalModifiers {
+        shift: true,
+        lshift: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        classify_captured_key(&target, 0x2E, 0x4C, &phys),
+        HookCaptureDecision::Remote,
+        "Shift+Del 必须由钩子捕获，不得放行 GPUI 双通道"
+    );
+    assert_eq!(
+        classify_captured_key(&target, 0x41, 0x04, &phys),
+        HookCaptureDecision::PassThrough,
+        "Shift+字母仍放行 GPUI 保字符输入"
+    );
+    let mut state = HookCaptureState::default();
+    let shift_down = state.route(Some(&target), 0xA0, 0x2A, false, true, phys);
+    let del_down = state.route(Some(&target), 0x2E, 0x53, true, true, phys);
+    let del_up = state.route(Some(&target), 0x2E, 0x53, true, false, phys);
+    phys.shift = false;
+    phys.lshift = false;
+    let shift_up = state.route(Some(&target), 0xA0, 0x2A, false, false, phys);
+    let mut all = Vec::new();
+    for route in [shift_down, del_down, del_up, shift_up] {
+        assert!(route.suppress_local);
+        all.extend(key_events(&route));
+    }
+    assert_eq!(
+        all,
+        vec![
+            (usage::SHIFT_LEFT, KeyState::Pressed),
+            (0x4C, KeyState::Pressed),
+            (0x4C, KeyState::Released),
+            (usage::SHIFT_LEFT, KeyState::Released),
+        ]
+    );
+    assert_eq!(state.owned_count(), 0);
+}
+
+/// 验证修饰键按下/抬起 VK 混发（左侧 vs 通用）仍成对释放，Ctrl/Alt 同理。
+#[test]
+fn modifier_generic_vk_keyup_still_releases() {
+    let target = desktop_target();
+    for (down_vk, up_vk, scan, hid) in [
+        (0xA0u32, 0x10u32, 0x2Au32, usage::SHIFT_LEFT),
+        (0xA2, 0x11, 0x1D, usage::CONTROL_LEFT),
+        (0xA4, 0x12, 0x38, usage::ALT_LEFT),
+    ] {
+        let mut state = HookCaptureState::default();
+        let down = state.route(
+            Some(&target),
+            down_vk,
+            scan,
+            false,
+            true,
+            HookPhysicalModifiers::default(),
+        );
+        let up = state.route(
+            Some(&target),
+            up_vk,
+            scan,
+            false,
+            false,
+            HookPhysicalModifiers::default(),
+        );
+        assert_eq!(key_events(&down), vec![(hid, KeyState::Pressed)]);
+        assert_eq!(key_events(&up), vec![(hid, KeyState::Released)]);
+        assert_eq!(state.owned_count(), 0);
+    }
+}
+
+/// 验证组合键抬起时物理已松开的修饰键被合成释放（抬起丢失兜底），真按住不误释。
+#[test]
+fn combo_keyup_releases_stale_modifier() {
+    let target = desktop_target();
+    let mut state = HookCaptureState::default();
+    let phys_shift = HookPhysicalModifiers {
+        shift: true,
+        lshift: true,
+        ..Default::default()
+    };
+    let _ = state.route(Some(&target), 0xA0, 0x2A, false, true, phys_shift);
+    let _ = state.route(Some(&target), 0x2E, 0x53, true, true, phys_shift);
+    // Shift 抬起丢失：Del 抬起时物理采样 Shift 已松开，必须合成释放 Shift。
+    let del_up = state.route(
+        Some(&target),
+        0x2E,
+        0x53,
+        true,
+        false,
+        HookPhysicalModifiers::default(),
+    );
+    assert_eq!(
+        key_events(&del_up),
+        vec![
+            (0x4C, KeyState::Released),
+            (usage::SHIFT_LEFT, KeyState::Released),
+        ]
+    );
+    assert_eq!(state.owned_count(), 0);
+}
