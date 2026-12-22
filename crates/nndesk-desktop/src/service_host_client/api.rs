@@ -80,6 +80,7 @@ impl ServiceHostClient {
             assist_auth_mode: None,
             allow_same_account: None,
             unattended_password_configured: None,
+            server_access_key_configured: None,
         };
         let client = Self::assemble(ServiceHostClientInit {
             pipe_name: pipe_name.clone(),

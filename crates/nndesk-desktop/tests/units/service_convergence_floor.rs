@@ -32,6 +32,7 @@ fn make_client() -> (tokio::runtime::Runtime, std::sync::Arc<ServiceHostClient>)
         assist_auth_mode: None,
         allow_same_account: None,
         unattended_password_configured: None,
+        server_access_key_configured: None,
     };
     let (tx, _rx) = crossbeam_channel::unbounded();
     let client = ServiceHostClient::from_test_snapshot_with_convergence(

@@ -806,6 +806,7 @@ async fn slow_remote_logout_cannot_clear_newer_login() {
         assist_auth_mode: None,
         allow_same_account: None,
         unattended_password_configured: None,
+        server_access_key_configured: None,
     };
     let (requests, service_join) =
         spawn_service_request_recorder(pipe_name.clone(), snapshot.clone());

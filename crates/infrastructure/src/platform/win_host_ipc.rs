@@ -131,6 +131,9 @@ pub struct HostServiceSnapshot {
     /// 服务侧当前是否已配置固定无人值守密码；旧版服务缺失时保持 `None`。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unattended_password_configured: Option<bool>,
+    /// 服务侧中继 auth_token 是否已配置；旧版服务缺失时为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_access_key_configured: Option<bool>,
 }
 
 /// 配置补丁字段的显式三态模型：

@@ -1133,6 +1133,7 @@ async fn adopt_pending_against_legacy_v0_1_29_host_converts_clear_to_empty_strin
         assist_auth_mode: None,
         allow_same_account: None,
         unattended_password_configured: None,
+        server_access_key_configured: None,
     };
     let mut legacy_adopted = legacy_unadopted.clone();
     legacy_adopted.identity_adopted = true;

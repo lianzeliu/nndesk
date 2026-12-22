@@ -201,6 +201,7 @@ fn host_hardware_codec_dto_roundtrip_covers_all_modes_and_legacy_snapshot_compat
         assist_auth_mode: Some(HostAssistAuthModeDto::Both),
         allow_same_account: Some(true),
         unattended_password_configured: Some(false),
+        server_access_key_configured: None,
     };
     let mut value = serde_json::to_value(&snapshot).expect("serialize snapshot");
     let back: HostServiceSnapshot =
@@ -309,6 +310,7 @@ async fn host_control_named_pipe_roundtrip_succeeds_with_self_client_verificatio
         assist_auth_mode: Some(HostAssistAuthModeDto::PinOnly),
         allow_same_account: Some(true),
         unattended_password_configured: Some(true),
+        server_access_key_configured: None,
     };
     let snap_for_server = expected_snap.clone();
 
@@ -365,6 +367,7 @@ fn legacy_host_service_snapshot_missing_new_auth_fields_decodes_as_none_and_keep
         assist_auth_mode: Some(HostAssistAuthModeDto::UnattendedOnly),
         allow_same_account: Some(false),
         unattended_password_configured: Some(true),
+        server_access_key_configured: None,
     };
 
     // 新版快照经 JSON 与完整 IPC 帧往返后，3 个新增字段必须精准保留

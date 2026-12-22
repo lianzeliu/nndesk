@@ -63,6 +63,7 @@ async fn service_host_client_optimistic_disconnect_and_snapshot_accessors() {
         assist_auth_mode: None,
         allow_same_account: None,
         unattended_password_configured: None,
+        server_access_key_configured: None,
     };
     let (tx, _rx) = unbounded();
     let client = ServiceHostClient::from_test_snapshot(
@@ -116,6 +117,7 @@ async fn service_host_client_routes_rotate_pin_update_config_and_clear_cloud_ove
         assist_auth_mode: None,
         allow_same_account: None,
         unattended_password_configured: None,
+        server_access_key_configured: None,
     };
 
     let pipe_for_srv = pipe_name.clone();
@@ -276,6 +278,7 @@ fn test_codec_snapshot(
         assist_auth_mode: None,
         allow_same_account: None,
         unattended_password_configured: None,
+        server_access_key_configured: None,
     }
 }
 
@@ -691,6 +694,7 @@ fn legacy_snapshot() -> HostServiceSnapshot {
         assist_auth_mode: None,
         allow_same_account: None,
         unattended_password_configured: None,
+        server_access_key_configured: None,
     }
 }
 

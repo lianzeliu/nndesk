@@ -322,6 +322,7 @@ pub fn build_snapshot(host: &HeadlessHostRuntime) -> HostServiceSnapshot {
         )),
         allow_same_account: Some(allow_same_account),
         unattended_password_configured: Some(host.orchestrator.has_unattended_secret()),
+        server_access_key_configured: Some(host.endpoint.custom_relay_hint().auth_token.is_some()),
     }
 }
 

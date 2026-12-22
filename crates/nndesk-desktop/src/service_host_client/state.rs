@@ -402,6 +402,17 @@ pub(super) fn observable_config_matches(
     {
         return false;
     }
+    if let Some(actual_key) = snapshot.server_access_key_configured {
+        match &desired.server_access_key {
+            PatchValue::Set(s) if !s.trim().is_empty() => {
+                if !actual_key { return false; }
+            }
+            PatchValue::Set(_) | PatchValue::Clear => {
+                if actual_key { return false; }
+            }
+            PatchValue::Unchanged => {}
+        }
+    }
     if let Some(actual_cfg) = snapshot.unattended_password_configured {
         match &desired.unattended_secret_b64 {
             PatchValue::Set(s) if !s.trim().is_empty() => {
