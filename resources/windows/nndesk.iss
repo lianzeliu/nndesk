@@ -676,7 +676,9 @@ begin
   end;
 end;
 
-// 幂等配置单条 Windows 防火墙入站放行规则（先按同名清理防升级重复堆叠，仅放行 private,domain）。
+// 幂等配置单条 Windows 防火墙入站放行规则（仅放行 private,domain）。
+// 清理旧规则时精确匹配 name + dir=in + program + protocol，避免误删用户或管理员创建的同名不同程序/方向/协议规则（如显式拦截规则）；
+// 首次安装尚无匹配规则时 netsh delete 会返回非零退出码（No rules match），属预期行为，不阻断安装。
 procedure EnsureInboundFirewallRule(const RuleName, ProgramPath, Protocol: String);
 var
   NetshExe: String;
@@ -690,15 +692,12 @@ begin
   end;
 
   ResultCode := 0;
-  Exec(NetshExe, Format('advfirewall firewall delete rule name="%s"', [RuleName]), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(NetshExe, Format('advfirewall firewall delete rule name="%s" dir=in program="%s" protocol=%s', [RuleName, ProgramPath, Protocol]), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 
   ResultCode := -1;
   if (not Exec(
         NetshExe,
-        Format(
-          'advfirewall firewall add rule name="%s" dir=in action=allow program="%s" protocol=%s profile=private,domain enable=yes',
-          [RuleName, ProgramPath, Protocol]
-        ),
+        Format('advfirewall firewall add rule name="%s" dir=in action=allow program="%s" protocol=%s profile=private,domain enable=yes', [RuleName, ProgramPath, Protocol]),
         '',
         SW_HIDE,
         ewWaitUntilTerminated,
@@ -710,7 +709,9 @@ begin
 end;
 
 // 幂等移除单条由安装包创建的 Windows 防火墙入站放行规则。
-procedure RemoveInboundFirewallRule(const RuleName: String);
+// 精确限定 name + dir=in + program + protocol，防止误删同名但指向其他路径、方向或协议的用户/管理员规则；
+// 规则已不存在时 netsh 返回非零退出码属正常情况。
+procedure RemoveInboundFirewallRule(const RuleName, ProgramPath, Protocol: String);
 var
   NetshExe: String;
   ResultCode: Integer;
@@ -720,7 +721,7 @@ begin
     Exit;
 
   ResultCode := 0;
-  Exec(NetshExe, Format('advfirewall firewall delete rule name="%s"', [RuleName]), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(NetshExe, Format('advfirewall firewall delete rule name="%s" dir=in program="%s" protocol=%s', [RuleName, ProgramPath, Protocol]), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
 end;
 
 // 安装完成后幂等放行 nnDesk.exe 与 nndesk-host.exe 在 Private/Domain 网络下的 TCP/UDP 入站流量，
@@ -745,13 +746,20 @@ begin
   end;
 end;
 
-// 卸载时清理安装包创建的 nnDesk / nndesk-host 防火墙入站放行规则。
+// 卸载时按预期安装路径精确清理安装包创建的 nnDesk / nndesk-host 防火墙入站放行规则，
+// 不依赖 FileExists 判断，确保文件已被部分或提前移除时仍能清理残留规则。
 procedure RemoveAppFirewallRules();
+var
+  AppExe: String;
+  HostExe: String;
 begin
-  RemoveInboundFirewallRule('nnDesk Desktop (TCP-In)');
-  RemoveInboundFirewallRule('nnDesk Desktop (UDP-In)');
-  RemoveInboundFirewallRule('nnDesk Host Service (TCP-In)');
-  RemoveInboundFirewallRule('nnDesk Host Service (UDP-In)');
+  AppExe := ExpandConstant('{app}\{#MyAppExeName}');
+  HostExe := ExpandConstant('{app}\{#MyHostExeName}');
+
+  RemoveInboundFirewallRule('nnDesk Desktop (TCP-In)', AppExe, 'TCP');
+  RemoveInboundFirewallRule('nnDesk Desktop (UDP-In)', AppExe, 'UDP');
+  RemoveInboundFirewallRule('nnDesk Host Service (TCP-In)', HostExe, 'TCP');
+  RemoveInboundFirewallRule('nnDesk Host Service (UDP-In)', HostExe, 'UDP');
 end;
 
 // 安装主生命周期钩子：进入实际安装阶段才记录安装状态、停服、清理旧版并准备宿主二进制，
