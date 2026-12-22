@@ -288,8 +288,11 @@ pub(crate) fn ensure_software_sas_generation_enabled() -> Result<(), InfraError>
 }
 
 /// 服务进程 SAS broker 命名事件：仅 SYSTEM/管理员可触发。
-/// v2：v1 对象可能被旧进程句柄持有且残留信号态，换名彻底隔离。
-const SAS_BROKER_EVENT_NAME: &str = r"Global\NNDeskSendSas-v2";
+/// v3：旧版对象可能被残留进程句柄持有且残留信号态，换名彻底隔离。
+const SAS_BROKER_EVENT_NAME: &str = r"Global\NNDeskSendSas-v3";
+/// 服务启动宽限：期内信号一律排空丢弃，服务启停/安装绝不触发 SendSAS，
+/// 只认宽限后远端明确 PowerAction 的触发。
+const SAS_BROKER_STARTUP_GRACE_MS: u32 = 10_000;
 const SAS_BROKER_EVENT_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)";
 const EVENT_MODIFY_STATE: u32 = 0x0002;
 const WAIT_OBJECT_0: u32 = 0;
@@ -406,9 +409,22 @@ pub fn start_sas_broker_listener() -> Result<(), InfraError> {
     std::thread::Builder::new()
         .name("nndesk-sas-broker".to_owned())
         .spawn(move || {
-            // 启动先清信号：残留信号态绝不触发 SendSAS。
+            // 启动先清信号并宽限排空：残留/启停期信号绝不触发 SendSAS。
             // SAFETY: event 由本线程独占持有，循环退出时 RAII 关闭。
             unsafe { ResetEvent(event.0) };
+            loop {
+                // SAFETY: 同上。
+                let rc = unsafe { WaitForSingleObject(event.0, SAS_BROKER_STARTUP_GRACE_MS) };
+                if rc == WAIT_TIMEOUT {
+                    break;
+                }
+                if rc != WAIT_OBJECT_0 {
+                    return;
+                }
+                // SAFETY: 同上。
+                unsafe { ResetEvent(event.0) };
+                tracing::warn!("SAS broker 启动宽限期内触发已丢弃");
+            }
             loop {
                 // SAFETY: 同上。
                 if unsafe { WaitForSingleObject(event.0, INFINITE) } != WAIT_OBJECT_0 {

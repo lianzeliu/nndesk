@@ -162,6 +162,9 @@ pub struct ManagedVddMarker {
     pub published_oem_inf: Option<String>,
     #[serde(default)]
     pub hardware_id: Option<String>,
+    /// 随包 INF 内容 BLAKE3 哈希：同哈希覆盖安装直接跳过驱动重装，避免 PnP 事务闪屏。
+    #[serde(default)]
+    pub inf_blake3: Option<String>,
     pub installed_at_unix_ms: i64,
 }
 
@@ -995,9 +998,28 @@ mod win_ops {
             "安装虚拟显示器驱动与配置目录权限需要管理员权限",
         )?;
 
-        let inf_text = fs::read_to_string(inf_path).unwrap_or_default();
+        let inf_bytes = fs::read(inf_path).unwrap_or_default();
+        let inf_blake3 = blake3::hash(&inf_bytes).to_hex().to_string();
+        let inf_text = String::from_utf8_lossy(&inf_bytes).into_owned();
         let hardware_id = parse_inf_root_hardware_id(&inf_text)
             .unwrap_or_else(|| MTT_VDD_DEFAULT_HARDWARE_ID.to_owned());
+
+        // 幂等跳过：托管标记 INF 哈希与随包一致且设备节点仍存在时，绝不重装驱动。
+        // 旧版每次覆盖安装都 pnputil /install + 强制 UpdateDriver + 停用，三连 PnP
+        // 拓扑变更造成约 10 秒闪屏；纯应用更新不应触碰显示驱动。
+        let marker_path_early =
+            Path::new(MTT_VDD_CONFIG_DIR).join(NNDESK_MANAGED_VDD_MARKER_FILENAME);
+        if let Ok(marker_bytes) = fs::read(&marker_path_early)
+            && let Ok(marker) = serde_json::from_slice::<ManagedVddMarker>(&marker_bytes)
+            && marker.inf_blake3.as_deref() == Some(inf_blake3.as_str())
+            && marker.hardware_id.as_deref() == Some(hardware_id.as_str())
+            && WindowsMttVddPnpPort
+                .query_state(&hardware_id)
+                .map(|state| state != MttVddPnpState::Missing)
+                .unwrap_or(false)
+        {
+            return Ok("虚拟显示器驱动已是随包版本，跳过重装".to_owned());
+        }
 
         // 1. 先准备 C:\VirtualDisplayDriver、跨语言 Users 写权限与默认 vdd_settings.xml（若尚不存在），
         // 确保 Root\MttVDD 首次加载时立即读到合法配置并启动控制管道，同时绝不覆盖用户既有配置。
@@ -1095,6 +1117,7 @@ mod win_ops {
             source_inf_name: source_inf_name.clone(),
             published_oem_inf: published_oem_inf.clone(),
             hardware_id: Some(hardware_id.clone()),
+            inf_blake3: Some(inf_blake3),
             installed_at_unix_ms: Utc::now().timestamp_millis(),
         };
         let marker_bytes =

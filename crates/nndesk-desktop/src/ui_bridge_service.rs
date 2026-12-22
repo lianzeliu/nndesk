@@ -622,7 +622,8 @@ pub(crate) fn schedule_self_relaunch_and_quit(
             .join("powershell.exe");
 
         let current_pid = std::process::id().to_string();
-        // 显式等待旧 PID 退出后再以可执行文件所在目录为工作目录拉起新实例，彻底消除 1.2s 盲睡导致的单实例竞态双杀。
+        // 循环等待旧 PID 真正退出后再拉起新实例：旧版 12 秒超时后强行启动，
+        // 旧进程优雅退出更慢时新实例被单实例锁挡死并静默退出，主界面消失不回来。
         match Command::new(&ps_exe)
             .args([
                 "-NoProfile",
@@ -630,7 +631,7 @@ pub(crate) fn schedule_self_relaunch_and_quit(
                 "-WindowStyle",
                 "Hidden",
                 "-Command",
-                "Wait-Process -Id ([int]$env:NNDESK_OLD_PID) -Timeout 12 -ErrorAction SilentlyContinue; $wd = Split-Path -Parent $env:NNDESK_RELAUNCH_EXE; Start-Process -FilePath $env:NNDESK_RELAUNCH_EXE -WorkingDirectory $wd",
+                "while (Get-Process -Id ([int]$env:NNDESK_OLD_PID) -ErrorAction SilentlyContinue) { Wait-Process -Id ([int]$env:NNDESK_OLD_PID) -Timeout 30 -ErrorAction SilentlyContinue }; $wd = Split-Path -Parent $env:NNDESK_RELAUNCH_EXE; Start-Process -FilePath $env:NNDESK_RELAUNCH_EXE -WorkingDirectory $wd",
             ])
             .env("NNDESK_OLD_PID", &current_pid)
             .env("NNDESK_RELAUNCH_EXE", &exe_path)
