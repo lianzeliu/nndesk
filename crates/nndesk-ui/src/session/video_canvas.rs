@@ -51,10 +51,8 @@ pub fn render(
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
-    // 渲染前同步桥接最新光标快照，确保裁决读到协调器最新确认状态。
-    view.sync_cursor_snapshot_from_bridge(cx);
     let current_frame = view.frame_store.current_image_with_flag();
-    // 光标由独立实体绘制（见 cursor_overlay_view）：此处只推送最新状态，
+    // 光标由独立实体绘制（见 cursor_overlay_view）：此处只推送最新状态（推送内先同步快照），
     // 鼠标移动时单独推送并只刷新光标实体，不再整视图重渲染。
     push_cursor_overlay(view, current_scale_factor, cx);
     let resolution = view.effective_resolution();
@@ -262,6 +260,9 @@ pub(crate) fn push_cursor_overlay(
     scale_factor: f32,
     cx: &mut Context<RemoteSessionView>,
 ) {
+    // 鼠标移动路径不经整视图渲染，必须先同步桥接光标快照（形状位图/代次），
+    // 否则叠加实体会用陈旧形状甚至上一代位图。
+    view.sync_cursor_snapshot_from_bridge(cx);
     let decision = view.resolve_cursor_render_decision();
     view.last_cursor_decision = decision;
     let state = decision.overlay.and_then(|placement| {

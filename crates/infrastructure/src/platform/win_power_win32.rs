@@ -307,6 +307,27 @@ unsafe extern "system" {
     fn SetEvent(h_event: isize) -> i32;
     fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
     fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    fn GetCurrentProcessId() -> u32;
+    fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
+}
+
+/// 事件句柄 RAII：所有退出路径（含线程启动失败、监听循环异常退出）统一关闭，不泄漏。
+struct OwnedEvent(isize);
+// SAFETY: 事件句柄可跨线程等待/触发，独占所有权随结构体移动。
+unsafe impl Send for OwnedEvent {}
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            let _ = unsafe { CloseHandle(HANDLE(self.0 as *mut c_void)) };
+        }
+    }
+}
+
+/// 本进程是否位于 Session 0（SCM 服务进程所在会话）；查询失败按非服务处理。
+fn current_process_in_session_zero() -> bool {
+    let mut session_id = u32::MAX;
+    // SAFETY: session_id 为栈上有效输出指针。
+    unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id) != 0 && session_id == 0 }
 }
 
 #[link(name = "advapi32")]
@@ -369,23 +390,19 @@ pub fn start_sas_broker_listener() -> Result<(), InfraError> {
     };
     let last = unsafe { GetLastError().0 };
     unsafe { LocalFree(sd) };
-    if event == 0 || last == ERROR_ALREADY_EXISTS_CODE {
-        if event != 0 {
-            let _ = unsafe { CloseHandle(HANDLE(event as *mut c_void)) };
-        }
+    let event = OwnedEvent(event);
+    if event.0 == 0 || last == ERROR_ALREADY_EXISTS_CODE {
         return Err(InfraError::SystemControl {
             action: "send_ctrl_alt_del",
             reason: format!("创建 SAS broker 事件失败或已被占用（OS 错误码 {last}）"),
         });
     }
-    let event_addr = event;
     std::thread::Builder::new()
         .name("nndesk-sas-broker".to_owned())
         .spawn(move || {
-            let event = event_addr;
             loop {
-                // SAFETY: event 由本线程独占持有，进程存活期间不关闭。
-                if unsafe { WaitForSingleObject(event, INFINITE) } != WAIT_OBJECT_0 {
+                // SAFETY: event 由本线程独占持有，循环退出时 RAII 关闭。
+                if unsafe { WaitForSingleObject(event.0, INFINITE) } != WAIT_OBJECT_0 {
                     break;
                 }
                 if let Err(err) = send_sas_direct() {
@@ -400,22 +417,20 @@ pub fn start_sas_broker_listener() -> Result<(), InfraError> {
     Ok(())
 }
 
-/// 触发服务进程 SAS broker 事件；事件不存在（服务未运行/旧版服务）返回 false 走直调兜底。
+/// 触发服务进程 SAS broker 事件；事件不存在（服务未运行/旧版服务）返回 false。
 fn signal_sas_broker() -> bool {
     let name_w = to_wide_null(SAS_BROKER_EVENT_NAME);
-    // SAFETY: name_w 在调用期间存活。
-    let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name_w.as_ptr()) };
-    if event == 0 {
+    // SAFETY: name_w 在调用期间存活；句柄由 RAII 在返回时关闭。
+    let event = OwnedEvent(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name_w.as_ptr()) });
+    if event.0 == 0 {
         return false;
     }
-    // SAFETY: event 为刚打开的有效句柄，用后关闭。
-    let ok = unsafe { SetEvent(event) } != 0;
-    let _ = unsafe { CloseHandle(HANDLE(event as *mut c_void)) };
-    ok
+    // SAFETY: event 为刚打开的有效句柄。
+    unsafe { SetEvent(event.0) != 0 }
 }
 
-/// 发送 Ctrl+Alt+Del：优先经服务进程 broker 执行（Worker 直调会被静默丢弃），
-/// broker 不存在时回退本进程直调（本进程即服务/管理员场景）。
+/// 发送 Ctrl+Alt+Del：优先经服务进程 broker 执行；无 broker 时仅 Session 0
+/// 服务进程可直调，非服务进程直调会被 Windows 静默丢弃，绝不假报成功。
 pub(crate) fn send_sas_ctrl_alt_del() -> Result<(), InfraError> {
     if !is_current_process_elevated()? {
         return Err(InfraError::PermissionDenied {
@@ -425,6 +440,12 @@ pub(crate) fn send_sas_ctrl_alt_del() -> Result<(), InfraError> {
     }
     if signal_sas_broker() {
         return Ok(());
+    }
+    if !current_process_in_session_zero() {
+        return Err(InfraError::SystemControl {
+            action: "send_ctrl_alt_del",
+            reason: "SAS broker 不可用且本进程非系统服务，SendSAS 直调会被系统丢弃；请确认 nnDesk 服务正在运行".to_owned(),
+        });
     }
     send_sas_direct()
 }

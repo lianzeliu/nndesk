@@ -62,6 +62,10 @@ static ANY_ACTIVE_CAPTURE: AtomicBool = AtomicBool::new(false);
 /// 设计原因：失焦后 `ANY_ACTIVE_CAPTURE` 变为 `false`，但账本里可能还有待物理抬起的修饰键；
 /// 若快路直接透传，失焦期间松开的 Ctrl 永远不会被清除，回到 nnDesk 后第一次 Ctrl 被静默吞掉。
 static HAS_PENDING_HOOK_STATE: AtomicBool = AtomicBool::new(false);
+/// 路由+派发串行锁：路由在注册表锁内算出事件、派发在锁外执行，若失焦释放抢先派发、
+/// 先算出的按下后派发，远端会粘滞。所有路由/更新/销毁路径持此锁贯穿派发，
+/// 保证事件派发顺序与账本变更顺序一致；回调仅做非阻塞入队，不会重入。
+static DISPATCH_LOCK: Mutex<()> = Mutex::new(());
 
 /// 获取或初始化进程级钩子注册表。
 fn registry() -> &'static Mutex<HookRegistry> {
@@ -144,6 +148,7 @@ pub fn route_physical_key(
     phys: HookPhysicalModifiers,
     foreground_hwnd: Option<isize>,
 ) -> Option<bool> {
+    let _dispatch_guard = DISPATCH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut reg = lock_registry_bounded()?;
     let target = foreground_hwnd.and_then(|hwnd| {
         reg.sessions
@@ -252,6 +257,7 @@ impl KeyboardHookHandle {
         canvas_active: bool,
         capture_system_combos: bool,
     ) {
+        let _dispatch_guard = DISPATCH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut pending: Vec<PendingHookDispatch> = Vec::new();
         if let Ok(mut reg) = registry().lock() {
             if canvas_active {
@@ -263,23 +269,29 @@ impl KeyboardHookHandle {
                     ));
                 }
             }
-            let release_self = if let Some(entry) = reg.sessions.get_mut(&self.registration_id) {
-                if let Some(hwnd) = foreground_hwnd {
-                    entry.target.foreground_hwnd = hwnd;
-                }
-                if let Some(mode) = mode {
-                    entry.target.mode = mode;
-                }
-                if let Some(generation) = generation {
-                    entry.target.generation = generation;
-                }
-                let was_enabled = entry.target.enabled;
-                entry.target.enabled = canvas_active;
-                entry.target.capture_system_combos = capture_system_combos;
-                !canvas_active && was_enabled
-            } else {
-                false
-            };
+            let (release_self, rearm) =
+                if let Some(entry) = reg.sessions.get_mut(&self.registration_id) {
+                    if let Some(hwnd) = foreground_hwnd {
+                        entry.target.foreground_hwnd = hwnd;
+                    }
+                    if let Some(mode) = mode {
+                        entry.target.mode = mode;
+                    }
+                    if let Some(generation) = generation {
+                        entry.target.generation = generation;
+                    }
+                    let was_enabled = entry.target.enabled;
+                    entry.target.enabled = canvas_active;
+                    entry.target.capture_system_combos = capture_system_combos;
+                    (!canvas_active && was_enabled, canvas_active && !was_enabled)
+                } else {
+                    (false, false)
+                };
+            if rearm {
+                // 失焦期间仍按住的修饰键在回焦后靠自动重复重臂；仅激活跃迁时清抑制，
+                // 避免本地保留快捷键的修饰键抑制被周期性状态同步提前解除。
+                reg.capture.rearm_suppressed_modifiers();
+            }
             if !canvas_active && (release_self || reg.capture.has_owned_for(self.registration_id)) {
                 let drained = reg.capture.release_owner(self.registration_id);
                 if !drained.is_empty() {
@@ -303,6 +315,7 @@ impl Drop for KeyboardHookHandle {
     /// 设计约束：必须**先**释放按键并解析发送器回调、**再**移除会话条目，否则释放事件会因为
     /// 找不到注册而全部被丢弃（异常窗口销毁、实体意外不存在的场景下就再没有保底释放）。
     fn drop(&mut self) {
+        let _dispatch_guard = DISPATCH_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut pending: Vec<PendingHookDispatch> = Vec::new();
         if let Ok(mut reg) = registry().lock() {
             let drained = reg.capture.release_owner(self.registration_id);

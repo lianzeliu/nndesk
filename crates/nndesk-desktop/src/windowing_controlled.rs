@@ -33,7 +33,6 @@ const BANNER_HEIGHT: f32 = BANNER_EXPANDED_HEIGHT;
 const BANNER_TOP_MARGIN: f32 = 48.0;
 #[cfg(not(target_os = "macos"))]
 const BANNER_TOP_MARGIN: f32 = 18.0;
-const BANNER_RIGHT_BIAS: f32 = 0.0;
 const BANNER_EDGE_MARGIN: f32 = 16.0;
 
 /// 同步入站被控状态至主控制台视图与桌面置顶悬浮胶囊窗：非空时打开/刷新胶囊窗，变空时立即关闭。
@@ -76,19 +75,31 @@ pub(super) fn sync_incoming_host_banner(
     // 固定窗口恒为胶囊尺寸，默认收起只画小圆点（其余透明+区域裁剪热区）；
     // 展开/缩回只切换内容不移窗，圆点原地不动。
     let mut bounds = compute_banner_bounds(cx);
-    // 记住上次拖动停留位置（存的是圆点坐标）：反算窗口原点，恢复时
-    // 钳制整窗在主显示器内，展开胶囊顶部不被屏幕边缘裁掉。
+    // 记住上次拖动停留位置（存的是圆点坐标）：反算窗口原点，恢复时按全部显示器
+    // 组成的虚拟屏钳制——选离保存位置最近的显示器整窗钳入，副屏位置不拉回主屏，
+    // 显示器已拔掉时落到现存最近屏，展开胶囊不被屏幕边缘裁掉。
     if let Some((x, y)) = desktop_runtime.prefs.controlled_banner_position() {
         let (wx, wy) = banner_window_origin((x, y));
         bounds.origin = gpui_kit::point(px(wx), px(wy));
-        if let Some(display) = cx.primary_display() {
-            let db = display.bounds();
-            let min_x = db.origin.x;
-            let min_y = db.origin.y;
-            let max_x = (db.origin.x + db.size.width - px(BANNER_EXPANDED_WIDTH)).max(min_x);
-            let max_y = (db.origin.y + db.size.height - px(BANNER_EXPANDED_HEIGHT)).max(min_y);
-            bounds.origin.x = bounds.origin.x.clamp(min_x, max_x);
-            bounds.origin.y = bounds.origin.y.clamp(min_y, max_y);
+        let displays: Vec<(f32, f32, f32, f32)> = cx
+            .displays()
+            .iter()
+            .map(|display| {
+                let db = display.bounds();
+                (
+                    f32::from(db.origin.x),
+                    f32::from(db.origin.y),
+                    f32::from(db.size.width),
+                    f32::from(db.size.height),
+                )
+            })
+            .collect();
+        if let Some((cx0, cy0)) = clamp_origin_to_displays(
+            (wx, wy),
+            (BANNER_EXPANDED_WIDTH, BANNER_EXPANDED_HEIGHT),
+            &displays,
+        ) {
+            bounds.origin = gpui_kit::point(px(cx0), px(cy0));
         }
     }
     let settings = desktop_runtime.cached_settings();
@@ -254,6 +265,29 @@ pub(super) fn sync_incoming_host_banner(
     }
 }
 
+/// 将窗口原点钳制到离其最近的显示器内（虚拟屏多屏布局下不拉回主屏，
+/// 也不落入 L 形布局的无屏死区）；无显示器信息时返回 `None` 保持原位。
+fn clamp_origin_to_displays(
+    origin: (f32, f32),
+    size: (f32, f32),
+    displays: &[(f32, f32, f32, f32)],
+) -> Option<(f32, f32)> {
+    let nearest = displays.iter().min_by(|a, b| {
+        let dist = |d: &(f32, f32, f32, f32)| {
+            let dx = (d.0 - origin.0).max(origin.0 - (d.0 + d.2)).max(0.0);
+            let dy = (d.1 - origin.1).max(origin.1 - (d.1 + d.3)).max(0.0);
+            dx * dx + dy * dy
+        };
+        dist(a).total_cmp(&dist(b))
+    })?;
+    let max_x = (nearest.0 + nearest.2 - size.0).max(nearest.0);
+    let max_y = (nearest.1 + nearest.3 - size.1).max(nearest.1);
+    Some((
+        origin.0.clamp(nearest.0, max_x),
+        origin.1.clamp(nearest.1, max_y),
+    ))
+}
+
 fn compute_banner_bounds(cx: &App) -> Bounds<Pixels> {
     let mut bounds = Bounds::centered(None, size(px(BANNER_WIDTH), px(BANNER_HEIGHT)), cx);
     if let Some(display) = cx.primary_display() {
@@ -262,7 +296,7 @@ fn compute_banner_bounds(cx: &App) -> Bounds<Pixels> {
         let min_x = db.origin.x + px(BANNER_EDGE_MARGIN);
         let max_x =
             (db.origin.x + db.size.width - px(BANNER_WIDTH + BANNER_EDGE_MARGIN)).max(min_x);
-        bounds.origin.x = (bounds.origin.x + px(BANNER_RIGHT_BIAS)).clamp(min_x, max_x);
+        bounds.origin.x = bounds.origin.x.clamp(min_x, max_x);
     } else {
         bounds.origin.y = px(BANNER_TOP_MARGIN);
     }

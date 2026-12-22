@@ -17,6 +17,12 @@ pub trait WindowFitBackend: Send + Sync {
     /// 返回当前前台窗口句柄；无前台窗口或不可读时返回 `Ok(None)`。
     fn foreground_window(&self) -> Result<Option<u64>, InfraError>;
 
+    /// 当前前台是否为桌面 Shell（点桌面/任务栏）：与采样失败（锁屏/UAC/无前台）
+    /// 区分，前者应防抖还原已适配窗口，后者保持目标不动。默认不支持区分。
+    fn foreground_is_shell(&self) -> bool {
+        false
+    }
+
     /// 读取窗口即时状态；窗口不存在返回 `Ok(None)`。
     fn window_state(&self, window_id: u64) -> Result<Option<WindowState>, InfraError>;
 

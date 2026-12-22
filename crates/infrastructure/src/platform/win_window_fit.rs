@@ -234,6 +234,15 @@ impl WindowFitBackend for WindowsWindowFitBackend {
         Ok(Some(hwnd.0 as usize as u64))
     }
 
+    /// 前台为桌面 Shell（Progman/WorkerW/任务栏）时为真；无前台/锁屏为假，
+    /// 供轮询区分「点桌面防抖还原」与「采样失败保持目标」。
+    fn foreground_is_shell(&self) -> bool {
+        Self::sync_input_desktop();
+        // SAFETY: `GetForegroundWindow` 无前置参数，无前台窗口时返回空指针。
+        let hwnd = unsafe { GetForegroundWindow() };
+        !hwnd.0.is_null() && Self::is_shell_window(hwnd)
+    }
+
     /// 读取窗口所属 PID、物理像素矩形及最大化/最小化态；窗口已销毁时返回 `Ok(None)`。
     /// 还原之前即取得正常态边界，保证首次预写不会持久化最大化外框。
     fn window_state(&self, window_id: u64) -> Result<Option<WindowState>, InfraError> {

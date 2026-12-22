@@ -1331,7 +1331,16 @@ fn modifier_generic_vk_keyup_still_releases() {
             HookPhysicalModifiers::default(),
         );
         assert_eq!(key_events(&down), vec![(hid, KeyState::Pressed)]);
-        assert_eq!(key_events(&up), vec![(hid, KeyState::Released)]);
+        // 最后一个右修饰键抬起补发同族幻影左修饰键释放，不发全释放屏障。
+        let left_hid = if hid == usage::CONTROL_RIGHT {
+            usage::CONTROL_LEFT
+        } else {
+            usage::ALT_LEFT
+        };
+        assert_eq!(
+            key_events(&up),
+            vec![(hid, KeyState::Released), (left_hid, KeyState::Released)]
+        );
         assert_eq!(state.owned_count(), 0);
     }
 }
@@ -1415,6 +1424,7 @@ fn right_shift_delete_generic_vk_keyup_releases() {
                 (0x4C, KeyState::Pressed),
                 (0x4C, KeyState::Released),
                 (usage::SHIFT_RIGHT, KeyState::Released),
+                (usage::SHIFT_LEFT, KeyState::Released),
             ],
             "down_vk={down_vk:#x} up_vk={up_vk:#x}"
         );
@@ -1468,7 +1478,10 @@ fn generic_shift_keyup_without_scancode_releases_right_shift() {
     let up = state.route(Some(&target), 0x10, 0, false, false, phys);
     assert_eq!(
         key_events(&up),
-        vec![(usage::SHIFT_RIGHT, KeyState::Released)]
+        vec![
+            (usage::SHIFT_RIGHT, KeyState::Released),
+            (usage::SHIFT_LEFT, KeyState::Released),
+        ]
     );
     assert_eq!(state.owned_count(), 0);
 }
@@ -1485,6 +1498,7 @@ fn fake_left_shift_keyup_keeps_right_shift() {
     let mut state = HookCaptureState::default();
     let _ = state.route(Some(&target), 0xA1, 0x36, false, true, phys);
     let fake_up = state.route(Some(&target), 0xA0, 0x2A, true, false, phys);
+    assert!(fake_up.suppress_local);
     assert!(key_events(&fake_up).is_empty());
     assert_eq!(state.owned_count(), 1);
     let up = state.route(
@@ -1535,7 +1549,7 @@ fn passthrough_keyup_clears_stale_right_shift() {
 }
 
 /// 验证右 Shift+字母时采样误报左 Shift 不造幻影左 Shift：字母放行 GPUI，
-/// 右 Shift 抬起成对释放并追加释放屏障，账本清零不粘滞。
+/// 右 Shift 抬起成对释放并补发幻影左 Shift 释放（不发全释放屏障，防断普通键/拖拽）。
 #[test]
 fn right_shift_letter_phantom_left_sample_no_sticky() {
     let target = desktop_target();
@@ -1569,12 +1583,16 @@ fn right_shift_letter_phantom_left_sample_no_sticky() {
     );
     assert_eq!(
         key_events(&up),
-        vec![(usage::SHIFT_RIGHT, KeyState::Released)]
+        vec![
+            (usage::SHIFT_RIGHT, KeyState::Released),
+            (usage::SHIFT_LEFT, KeyState::Released),
+        ]
     );
-    assert!(matches!(
-        up.deliveries.last().map(|d| &d.event),
-        Some(ReliableInputEvent::ReleaseAllModifiers)
-    ));
+    assert!(
+        !up.deliveries
+            .iter()
+            .any(|d| matches!(d.event, ReliableInputEvent::ReleaseAllModifiers))
+    );
     assert_eq!(state.owned_count(), 0);
 }
 
@@ -1723,11 +1741,11 @@ fn held_shift_survives_repeated_passthrough_keys_with_generic_sample_only() {
             false,
             HookPhysicalModifiers::default(),
         );
-        assert_eq!(
-            key_events(&shift_up),
-            vec![(shift_hid, KeyState::Released)],
-            "shift_vk={shift_vk:#x}"
-        );
+        let mut expected_up = vec![(shift_hid, KeyState::Released)];
+        if shift_hid == usage::SHIFT_RIGHT {
+            expected_up.push((usage::SHIFT_LEFT, KeyState::Released));
+        }
+        assert_eq!(key_events(&shift_up), expected_up, "shift_vk={shift_vk:#x}");
         assert_eq!(state.owned_count(), 0);
     }
 }
@@ -1778,4 +1796,73 @@ fn caps_lock_captured_by_hook_without_repeat_toggle() {
     );
     let _ = state.route(Some(&target), 0x14, 0x3A, false, false, phys);
     assert_eq!(state.owned_count(), 0);
+}
+
+/// 验证小键盘伪左 Shift 按下/抬起（E0 2A/E0 AA）只抑制不动账本：
+/// 真按住的左 Shift 不被伪抬起误释，伪按下不造幻影账本。
+#[test]
+fn fake_left_shift_sequence_never_touches_ledger() {
+    let target = desktop_target();
+    let phys = HookPhysicalModifiers {
+        shift: true,
+        lshift: true,
+        ..Default::default()
+    };
+    let mut state = HookCaptureState::default();
+    let _ = state.route(Some(&target), 0xA0, 0x2A, false, true, phys);
+    assert_eq!(state.owned_count(), 1);
+    for (scan, down) in [(0x2Au32, true), (0xAA, false)] {
+        let fake = state.route(Some(&target), 0xA0, scan, true, down, phys);
+        assert!(fake.suppress_local);
+        assert!(fake.deliveries.is_empty());
+        assert_eq!(state.owned_count(), 1, "伪 Shift 不得动账本");
+    }
+    let up = state.route(
+        Some(&target),
+        0xA0,
+        0x2A,
+        false,
+        false,
+        HookPhysicalModifiers::default(),
+    );
+    assert_eq!(
+        key_events(&up),
+        vec![(usage::SHIFT_LEFT, KeyState::Released)]
+    );
+    assert_eq!(state.owned_count(), 0);
+}
+
+/// 验证空账本 release_owner 不发全释放屏障（防误断远端普通键/鼠标拖拽）。
+#[test]
+fn release_owner_with_empty_ledger_sends_nothing() {
+    let target = desktop_target();
+    let mut state = HookCaptureState::default();
+    assert!(state.release_owner(target.registration_id).is_empty());
+}
+
+/// 验证失焦释放后回焦重臂：仍按住的修饰键自动重复重新补发按下，
+/// 未重臂时重复被抑制（旧行为会一直等到物理松开再按才恢复）。
+#[test]
+fn rearm_suppressed_modifiers_restores_held_modifier_on_repeat() {
+    let target = desktop_target();
+    let phys = HookPhysicalModifiers {
+        ctrl: true,
+        lctrl: true,
+        ..Default::default()
+    };
+    let mut state = HookCaptureState::default();
+    let _ = state.route(Some(&target), 0xA2, 0x1D, false, true, phys);
+    let drained = state.release_owner(target.registration_id);
+    assert!(!drained.is_empty());
+    // 未重臂：自动重复被抑制，远端收不到 Ctrl。
+    let repeat = state.route(Some(&target), 0xA2, 0x1D, false, true, phys);
+    assert!(repeat.suppress_local && repeat.deliveries.is_empty());
+    // 回焦重臂后：下一次自动重复补发 Ctrl 按下进账本。
+    state.rearm_suppressed_modifiers();
+    let rearmed = state.route(Some(&target), 0xA2, 0x1D, false, true, phys);
+    assert_eq!(
+        key_events(&rearmed),
+        vec![(usage::CONTROL_LEFT, KeyState::Pressed)]
+    );
+    assert_eq!(state.owned_count(), 1);
 }

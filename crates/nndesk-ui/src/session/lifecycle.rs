@@ -553,14 +553,6 @@ impl RemoteSessionView {
         self.pending_power_confirm.is_some() || self.port_forward_modal_open
     }
 
-    /// 本地浮栏遮住画布时交还系统光标，即使底层画布尚未收到离开事件。
-    ///
-    /// 已废弃：请改用 `resolve_cursor_render_decision()` 获取完整的单光标渲染决策，
-    /// 该方法仅保留为旧调用方兼容，内部转发到新裁决路径。
-    pub fn should_render_custom_cursor(&self) -> bool {
-        self.resolve_cursor_render_decision().overlay.is_some()
-    }
-
     /// 计算当前帧唯一的权威光标渲染决策：合并本地窗口状态与桥接轮询到的远端光标快照，
     /// 通过领域层 `resolve_viewer_cursor_decision` 输出 `CursorRenderDecision`。
     ///

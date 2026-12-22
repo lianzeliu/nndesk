@@ -142,7 +142,15 @@ impl HookCaptureState {
             || self.pseudo_altgr_ctrl_vk.is_some()
     }
 
-    /// 仅释放指定 owner 仍按住的物理键并发送成对释放 + `ReleaseAllModifiers` 屏障。
+    /// 回焦重臂：清除失焦释放时登记的修饰键抑制，使仍物理按住的修饰键靠自动重复
+    /// 重新走按下路由补发到远端；普通键与本地保留键的抑制保留，避免重复触发本地动作。
+    pub fn rearm_suppressed_modifiers(&mut self) {
+        self.suppressed_until_up
+            .retain(|vk| !matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5));
+    }
+
+    /// 仅释放指定 owner 仍按住的物理键并发送成对释放 + `ReleaseAllModifiers` 屏障；
+    /// 账本为空时不发屏障，避免误断远端普通键与鼠标拖拽。
     pub fn release_owner(&mut self, owner: u64) -> Vec<HookKeyDelivery> {
         let keys: Vec<(u32, OwnedPhysicalKey)> = self
             .owned_down
@@ -150,6 +158,9 @@ impl HookCaptureState {
             .filter(|(_, key)| key.owner == owner)
             .map(|(vk, key)| (*vk, key.clone()))
             .collect();
+        if keys.is_empty() {
+            return Vec::new();
+        }
         for (vk, _) in &keys {
             self.owned_down.remove(vk);
             self.suppressed_until_up.insert(*vk);
@@ -197,6 +208,17 @@ impl HookCaptureState {
         // （部分键盘驱动/重映射软件混发），账本键必须按扫描码/扩展位归一到实际一侧，
         // 否则右 Shift 按下记 VK_RSHIFT、抬起报通用 VK_SHIFT 时查不到账本、释放丢失而粘滞
         // （上一版无条件归一左侧，左 Shift 正常、右 Shift 恰好漏掉）。
+        // 小键盘（NumLock 关）导航键与 PrintScreen 序列注入的伪左 Shift（E0 2A/E0 AA）
+        // 不是物理 Shift：捕获中仅抑制本地投递、绝不动账本，否则伪抬起会误释真按住的
+        // 左 Shift、伪按下会造出幻影；未捕获时原样透传给本地应用。
+        if extended && matches!(scan_code_raw & 0xFF, 0x2A | 0xAA) && matches!(vk_code, 0x10 | 0xA0)
+        {
+            return if target.is_some_and(|target| target.enabled) {
+                HookKeyRoute::suppressed()
+            } else {
+                HookKeyRoute::default()
+            };
+        }
         let raw_vk_code = vk_code;
         let vk_code = normalize_modifier_vk(vk_code, scan_code_raw, extended);
         let normalized_scan = normalize_hook_scancode(scan_code_raw, extended);
@@ -231,14 +253,10 @@ impl HookCaptureState {
                     // 异步采样同时报左 Shift 按下，合成补发会造出永等不到抬起的左 Shift，
                     // 右 Shift 释放后被控端仍粘滞。另一侧真按住时采样为按下，不会误释。
                     deliveries.extend(self.release_stale_family_sibling(owned.hid_usage, phys));
-                    // 账本已无修饰键时追加释放屏障，清掉 GPUI 通道可能重复补发的
-                    // 通用修饰键（左 Shift/Ctrl/Alt），双通道竞态下不留粘滞。
-                    if !self.owned_down.values().any(|key| key.is_modifier) {
-                        deliveries.push(HookKeyDelivery {
-                            owner: owned.owner,
-                            event: ReliableInputEvent::ReleaseAllModifiers,
-                        });
-                    }
+                    // 账本已无修饰键时只补发同族幻影左修饰键释放，清掉 GPUI 通道可能
+                    // 重复补发的通用修饰键；绝不发 ReleaseAllModifiers 屏障——被控端
+                    // 会连带释放全部普通键与鼠标按钮，断掉仍按住的键与拖拽。
+                    self.push_phantom_left_release(&mut deliveries, owned.owner, owned.hid_usage);
                 }
                 return HookKeyRoute {
                     suppress_local: true,
@@ -634,7 +652,7 @@ impl HookCaptureState {
         hid_usage: u16,
         phys: HookPhysicalModifiers,
     ) -> Vec<HookKeyDelivery> {
-        if !matches!(raw_vk_code, 0x10 | 0x11 | 0x12) {
+        if !matches!(raw_vk_code, 0x10..=0x12) {
             return Vec::new();
         }
         let Some(family) = modifier_family(hid_usage) else {
@@ -662,8 +680,10 @@ impl HookCaptureState {
                 .collect()
         };
         let mut deliveries = Vec::with_capacity(targets.len());
+        let mut released = Vec::with_capacity(targets.len());
         for (vk, key) in targets {
             self.owned_down.remove(&vk);
+            released.push((key.owner, key.hid_usage));
             deliveries.push(HookKeyDelivery {
                 owner: key.owner,
                 event: ReliableInputEvent::Key {
@@ -674,7 +694,52 @@ impl HookCaptureState {
                 },
             });
         }
+        for (owner, hid) in released {
+            self.push_phantom_left_release(&mut deliveries, owner, hid);
+        }
         deliveries
+    }
+
+    /// 最后一个修饰键正常抬起后补发同族幻影左修饰键释放：GPUI 通道按通用修饰位
+    /// 可能重复补发左 Shift/Ctrl/Alt/Win 按下，钩子账本里没有它、等不到成对释放；
+    /// 只补同族左侧且不重复已发释放，不触碰普通键与鼠标（与全释放屏障的区别）。
+    fn push_phantom_left_release(
+        &self,
+        deliveries: &mut Vec<HookKeyDelivery>,
+        owner: u64,
+        released_hid: u16,
+    ) {
+        if self.owned_down.values().any(|key| key.is_modifier) {
+            return;
+        }
+        let (left_hid, scancode) = match released_hid {
+            usage::SHIFT_RIGHT => (usage::SHIFT_LEFT, 0x2A),
+            usage::CONTROL_RIGHT => (usage::CONTROL_LEFT, 0x1D),
+            usage::ALT_RIGHT => (usage::ALT_LEFT, 0x38),
+            usage::META_RIGHT => (usage::META_LEFT, 0xE05B),
+            _ => return,
+        };
+        let already = deliveries.iter().any(|delivery| {
+            matches!(
+                delivery.event,
+                ReliableInputEvent::Key {
+                    hid_usage: Some(hid),
+                    state: KeyState::Released,
+                    ..
+                } if hid == left_hid
+            )
+        });
+        if !already {
+            deliveries.push(HookKeyDelivery {
+                owner,
+                event: ReliableInputEvent::Key {
+                    scancode,
+                    hid_usage: Some(left_hid),
+                    state: KeyState::Released,
+                    modifiers: ModifierFlags::default(),
+                },
+            });
+        }
     }
 
     /// 修饰键抬起时合成释放同族另一侧物理已松开的幻影账本（见调用处注释）；

@@ -130,6 +130,19 @@ impl RemoteSessionView {
         scale_factor: f32,
         cx: &mut Context<Self>,
     ) {
+        // 指针本地坐标相对旧画布原点：bounds/DPI 变化时按原点位移平移重算，
+        // 平移后落到新画布外则清空，避免光标叠加与 pointer_in_video 用陈旧坐标。
+        if let (Some(old), Some((x, y))) = (self.canvas_bounds, self.local_pointer_canvas) {
+            let next_x = x + f32::from(old.origin.x - bounds.origin.x);
+            let next_y = y + f32::from(old.origin.y - bounds.origin.y);
+            self.local_pointer_canvas = if (0.0..=f32::from(bounds.size.width)).contains(&next_x)
+                && (0.0..=f32::from(bounds.size.height)).contains(&next_y)
+            {
+                Some((next_x, next_y))
+            } else {
+                None
+            };
+        }
         self.canvas_bounds = Some(bounds);
         self.window_scale_factor = scale_factor;
         let logical_w = f32::from(bounds.size.width);

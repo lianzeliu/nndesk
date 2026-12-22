@@ -217,10 +217,20 @@ fn run_poller_loop(shared: &ControllerShared) {
         }
 
         // 在互斥锁外读取前台窗口，避免 macOS AXUIElement 0.15s IPC 超时阻塞并发请求。
+        // 区分三态：真实前台窗口 / 桌面 Shell（点桌面）/ 采样失败（锁屏/UAC/出错）。
+        enum ForegroundSample {
+            Window(u64),
+            Shell,
+            Unknown,
+        }
         let foreground = if should_sample_fg {
-            shared.backend.foreground_window().ok().flatten()
+            match shared.backend.foreground_window() {
+                Ok(Some(id)) => ForegroundSample::Window(id),
+                Ok(None) if shared.backend.foreground_is_shell() => ForegroundSample::Shell,
+                _ => ForegroundSample::Unknown,
+            }
         } else {
-            None
+            ForegroundSample::Unknown
         };
 
         let now_ms = current_unix_ms();
@@ -233,11 +243,19 @@ fn run_poller_loop(shared: &ControllerShared) {
         if ledger.is_handing_off() {
             return;
         }
-        // 前台采样为 None（锁屏/UAC 安全桌面切换、服务 Worker 线程桌面未跟随等）不等于
-        // 用户切走了窗口：此时 set_active_target(None) 会把已适配窗口排入 1.5s 还原，
-        // 表现为开关刚生效就被还原。采样失败时保持现有目标，仅采到真实前台才更新。
-        if should_sample_fg && !ledger.is_in_disconnect_grace() && foreground.is_some() {
-            ledger.set_active_target(foreground, false, now_ms);
+        // 采样失败（锁屏/UAC 安全桌面切换、服务 Worker 线程桌面未跟随等）不等于
+        // 用户切走了窗口：保持现有目标，避免开关刚生效就被还原。点桌面（Shell 前台）
+        // 是真实切走，set_active_target(None) 走既有 1.5s 防抖还原已适配窗口。
+        if should_sample_fg && !ledger.is_in_disconnect_grace() {
+            match foreground {
+                ForegroundSample::Window(id) => {
+                    ledger.set_active_target(Some(id), false, now_ms);
+                }
+                ForegroundSample::Shell => {
+                    ledger.set_active_target(None, false, now_ms);
+                }
+                ForegroundSample::Unknown => {}
+            }
         }
         if let Err(err) = ledger.poll(shared.backend.as_ref(), now_ms) {
             tracing::warn!(error = %err, "视口账本后台 poll 还原失败");
