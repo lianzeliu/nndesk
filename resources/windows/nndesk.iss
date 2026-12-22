@@ -35,6 +35,15 @@
 #define MyAppExeName "nnDesk.exe"
 #define MyHostExeName "nndesk-host.exe"
 #define MyHostServiceName "NNDeskHostService"
+#define MyFirewallRuleGroup "nnDesk Installer Managed"
+#define MyDesktopTcpRuleId "NNDesk.Installer.Desktop.TCP.In"
+#define MyDesktopTcpRuleName "nnDesk Desktop (TCP-In)"
+#define MyDesktopUdpRuleId "NNDesk.Installer.Desktop.UDP.In"
+#define MyDesktopUdpRuleName "nnDesk Desktop (UDP-In)"
+#define MyHostTcpRuleId "NNDesk.Installer.HostService.TCP.In"
+#define MyHostTcpRuleName "nnDesk Host Service (TCP-In)"
+#define MyHostUdpRuleId "NNDesk.Installer.HostService.UDP.In"
+#define MyHostUdpRuleName "nnDesk Host Service (UDP-In)"
 
 [Setup]
 AppId={#MyAppId}
@@ -676,52 +685,97 @@ begin
   end;
 end;
 
-// 幂等配置单条 Windows 防火墙入站放行规则（仅放行 private,domain）。
-// 清理旧规则时精确匹配 name + dir=in + program + protocol，避免误删用户或管理员创建的同名不同程序/方向/协议规则（如显式拦截规则）；
-// 首次安装尚无匹配规则时 netsh delete 会返回非零退出码（No rules match），属预期行为，不阻断安装。
-procedure EnsureInboundFirewallRule(const RuleName, ProgramPath, Protocol: String);
+// 转义 PowerShell 单引号字符串字面量中的单引号，防止路径或标识包含单引号时破坏命令语法或触发注入；
+// 统一使用单引号字面量也可确保路径中的 $ 不会被 PowerShell 当作变量展开。
+function EscapePowerShellSingleQuoted(const Value: String): String;
+begin
+  Result := Value;
+  StringChangeEx(Result, '''', '''''', True);
+end;
+
+// 幂等配置单条由安装包托管的 Windows 防火墙入站放行规则（仅放行 Private/Domain）。
+// 设计原因：仅按唯一内部 -Name 检索并限定 Direction=Inbound、Action=Allow 与专属 Group，
+// 避免升级或重装时误删管理员手动创建的同名 DisplayName 或同程序显式 Block 规则；
+// 若管理员恰好占用了同一内部 -Name 且非本安装包托管放行规则，New-NetFirewallRule 会因 -ErrorAction Stop
+// 失败并记录日志，不会覆盖或删除管理员规则。真实 CIM/防火墙服务异常会重新抛出并返回非零退出码；
+// 命令内禁止出现未转义双引号，全部字符串字面量统一经 EscapePowerShellSingleQuoted 转义为单引号字面量。
+procedure EnsureInboundFirewallRule(const RuleId, DisplayName, ProgramPath, Protocol: String);
 var
-  NetshExe: String;
+  PowerShellExe: String;
+  EscRuleId: String;
+  EscDisplayName: String;
+  EscGroup: String;
+  EscProgramPath: String;
+  EscProtocol: String;
+  PsCommand: String;
   ResultCode: Integer;
 begin
-  NetshExe := ExpandConstant('{sys}\netsh.exe');
-  if not FileExists(NetshExe) then
+  PowerShellExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  if not FileExists(PowerShellExe) then
   begin
-    Log('netsh.exe not found; skipping firewall rule: ' + RuleName);
+    Log('powershell.exe not found; skipping firewall rule: ' + RuleId);
     Exit;
   end;
 
-  ResultCode := 0;
-  Exec(NetshExe, Format('advfirewall firewall delete rule name="%s" dir=in program="%s" protocol=%s', [RuleName, ProgramPath, Protocol]), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  EscRuleId := EscapePowerShellSingleQuoted(RuleId);
+  EscDisplayName := EscapePowerShellSingleQuoted(DisplayName);
+  EscGroup := EscapePowerShellSingleQuoted('{#MyFirewallRuleGroup}');
+  EscProgramPath := EscapePowerShellSingleQuoted(ProgramPath);
+  EscProtocol := EscapePowerShellSingleQuoted(Protocol);
+
+  PsCommand :=
+    '$ErrorActionPreference = ''Stop''; ' +
+    'try { $rules = @(Get-NetFirewallRule -Name ''' + EscRuleId + ''' -ErrorAction Stop | ' +
+    'Where-Object { $_.Direction -eq ''Inbound'' -and $_.Action -eq ''Allow'' -and $_.Group -eq ''' + EscGroup + ''' }) } ' +
+    'catch { if ($_.CategoryInfo.Category -eq ''ObjectNotFound'' -or $_.FullyQualifiedErrorId -like ''CmdletizationQuery_NotFound*'') ' +
+    '{ $rules = @() } else { throw } }; ' +
+    'if ($rules.Count -gt 0) { $rules | Remove-NetFirewallRule -ErrorAction Stop | Out-Null }; ' +
+    'New-NetFirewallRule -Name ''' + EscRuleId + ''' -DisplayName ''' + EscDisplayName + ''' ' +
+    '-Group ''' + EscGroup + ''' -Direction Inbound -Action Allow -Program ''' + EscProgramPath + ''' ' +
+    '-Protocol ''' + EscProtocol + ''' -Profile Private,Domain -Enabled True -ErrorAction Stop | Out-Null';
 
   ResultCode := -1;
-  if (not Exec(
-        NetshExe,
-        Format('advfirewall firewall add rule name="%s" dir=in action=allow program="%s" protocol=%s profile=private,domain enable=yes', [RuleName, ProgramPath, Protocol]),
-        '',
-        SW_HIDE,
-        ewWaitUntilTerminated,
-        ResultCode
-      )) or (ResultCode <> 0) then
+  if (not Exec(PowerShellExe, '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + PsCommand + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
   begin
-    Log(Format('Failed to add Windows Firewall rule "%s" (exitCode=%d)', [RuleName, ResultCode]));
+    Log(Format('Failed to ensure Windows Firewall rule "%s" (exitCode=%d)', [RuleId, ResultCode]));
   end;
 end;
 
-// 幂等移除单条由安装包创建的 Windows 防火墙入站放行规则。
-// 精确限定 name + dir=in + program + protocol，防止误删同名但指向其他路径、方向或协议的用户/管理员规则；
-// 规则已不存在时 netsh 返回非零退出码属正常情况。
-procedure RemoveInboundFirewallRule(const RuleName, ProgramPath, Protocol: String);
+// 幂等移除单条由安装包托管的 Windows 防火墙入站放行规则。
+// 设计原因：仅按唯一内部 -Name 检索并限定 Direction=Inbound、Action=Allow 与专属 Group，
+// 防止误删管理员手动创建的同名 DisplayName 或同程序显式 Block 规则；
+// 规则不存在（ObjectNotFound / CmdletizationQuery_NotFound*）时以 0 退出，真实异常与执行失败记录日志但不阻断卸载。
+procedure RemoveInboundFirewallRule(const RuleId: String);
 var
-  NetshExe: String;
+  PowerShellExe: String;
+  EscRuleId: String;
+  EscGroup: String;
+  PsCommand: String;
   ResultCode: Integer;
 begin
-  NetshExe := ExpandConstant('{sys}\netsh.exe');
-  if not FileExists(NetshExe) then
+  PowerShellExe := ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe');
+  if not FileExists(PowerShellExe) then
+  begin
+    Log('powershell.exe not found; skipping firewall rule removal: ' + RuleId);
     Exit;
+  end;
 
-  ResultCode := 0;
-  Exec(NetshExe, Format('advfirewall firewall delete rule name="%s" dir=in program="%s" protocol=%s', [RuleName, ProgramPath, Protocol]), '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  EscRuleId := EscapePowerShellSingleQuoted(RuleId);
+  EscGroup := EscapePowerShellSingleQuoted('{#MyFirewallRuleGroup}');
+
+  PsCommand :=
+    '$ErrorActionPreference = ''Stop''; ' +
+    'try { $rules = @(Get-NetFirewallRule -Name ''' + EscRuleId + ''' -ErrorAction Stop | ' +
+    'Where-Object { $_.Direction -eq ''Inbound'' -and $_.Action -eq ''Allow'' -and $_.Group -eq ''' + EscGroup + ''' }) } ' +
+    'catch { if ($_.CategoryInfo.Category -eq ''ObjectNotFound'' -or $_.FullyQualifiedErrorId -like ''CmdletizationQuery_NotFound*'') ' +
+    '{ $rules = @() } else { throw } }; ' +
+    'if ($rules.Count -gt 0) { $rules | Remove-NetFirewallRule -ErrorAction Stop | Out-Null }';
+
+  ResultCode := -1;
+  if (not Exec(PowerShellExe, '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + PsCommand + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
+  begin
+    Log(Format('Failed to remove Windows Firewall rule "%s" (exitCode=%d)', [RuleId, ResultCode]));
+  end;
 end;
 
 // 安装完成后幂等放行 nnDesk.exe 与 nndesk-host.exe 在 Private/Domain 网络下的 TCP/UDP 入站流量，
@@ -736,30 +790,24 @@ begin
 
   if FileExists(AppExe) then
   begin
-    EnsureInboundFirewallRule('nnDesk Desktop (TCP-In)', AppExe, 'TCP');
-    EnsureInboundFirewallRule('nnDesk Desktop (UDP-In)', AppExe, 'UDP');
+    EnsureInboundFirewallRule('{#MyDesktopTcpRuleId}', '{#MyDesktopTcpRuleName}', AppExe, 'TCP');
+    EnsureInboundFirewallRule('{#MyDesktopUdpRuleId}', '{#MyDesktopUdpRuleName}', AppExe, 'UDP');
   end;
   if FileExists(HostExe) then
   begin
-    EnsureInboundFirewallRule('nnDesk Host Service (TCP-In)', HostExe, 'TCP');
-    EnsureInboundFirewallRule('nnDesk Host Service (UDP-In)', HostExe, 'UDP');
+    EnsureInboundFirewallRule('{#MyHostTcpRuleId}', '{#MyHostTcpRuleName}', HostExe, 'TCP');
+    EnsureInboundFirewallRule('{#MyHostUdpRuleId}', '{#MyHostUdpRuleName}', HostExe, 'UDP');
   end;
 end;
 
-// 卸载时按预期安装路径精确清理安装包创建的 nnDesk / nndesk-host 防火墙入站放行规则，
+// 卸载时仅按本安装包托管的唯一规则 ID 清理防火墙入站放行规则，
 // 不依赖 FileExists 判断，确保文件已被部分或提前移除时仍能清理残留规则。
 procedure RemoveAppFirewallRules();
-var
-  AppExe: String;
-  HostExe: String;
 begin
-  AppExe := ExpandConstant('{app}\{#MyAppExeName}');
-  HostExe := ExpandConstant('{app}\{#MyHostExeName}');
-
-  RemoveInboundFirewallRule('nnDesk Desktop (TCP-In)', AppExe, 'TCP');
-  RemoveInboundFirewallRule('nnDesk Desktop (UDP-In)', AppExe, 'UDP');
-  RemoveInboundFirewallRule('nnDesk Host Service (TCP-In)', HostExe, 'TCP');
-  RemoveInboundFirewallRule('nnDesk Host Service (UDP-In)', HostExe, 'UDP');
+  RemoveInboundFirewallRule('{#MyDesktopTcpRuleId}');
+  RemoveInboundFirewallRule('{#MyDesktopUdpRuleId}');
+  RemoveInboundFirewallRule('{#MyHostTcpRuleId}');
+  RemoveInboundFirewallRule('{#MyHostUdpRuleId}');
 end;
 
 // 安装主生命周期钩子：进入实际安装阶段才记录安装状态、停服、清理旧版并准备宿主二进制，
