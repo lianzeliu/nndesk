@@ -69,10 +69,19 @@ pub fn run(connect_target: Option<String>) {
 
     // 在拉起 Tokio、打开 SQLite 与绑定 Iroh 之前最先执行单实例裁决：
     // 若同数据目录已有实例在运行，直接交接前台激活权并唤醒已有主控制台后安静退出，彻底杜绝双进程抢占。
-    let single_instance = match SingleInstanceGuard::acquire_or_activate(
-        layout.root(),
-        connect_target.as_deref(),
-    ) {
+    // 自重启接管实例（启停服务后由旧实例直拉）：旧实例退出回收可能挂死，
+    // 接管等待须远超普通双击的 7 秒，配合旧实例硬退出兜底确保界面回来。
+    let takeover = std::env::var_os("NNDESK_RELAUNCH_TAKEOVER").is_some();
+    if takeover {
+        // SAFETY: 进程刚启动、尚未拉起任何工作线程，移除环境变量无并发风险，
+        // 避免后续子进程误继承接管标记。
+        unsafe { std::env::remove_var("NNDESK_RELAUNCH_TAKEOVER") };
+    }
+    let single_instance = match if takeover {
+        SingleInstanceGuard::acquire_takeover(layout.root(), Duration::from_secs(60))
+    } else {
+        SingleInstanceGuard::acquire_or_activate(layout.root(), connect_target.as_deref())
+    } {
         Ok(SingleInstanceOutcome::Primary(guard)) => guard,
         Ok(SingleInstanceOutcome::ActivatedExisting { primary_pid }) => {
             info!(
@@ -164,6 +173,14 @@ fn run_as_primary(
         .as_ref()
         .map(SingleInstanceGuard::shutdown_handle);
     windowing::run_native_windows(std::sync::Arc::clone(&desktop_runtime), shutdown_handle);
+
+    // 硬退出兜底：界面已关后退出回收若在无界 await 上挂死，进程不退会挡死
+    // 自重启接管实例（主界面消失不回来）。回收预算 6+2 秒，10 秒未退直接强退。
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(10));
+        error!("退出回收超时未完成，强制退出进程以释放单实例锁");
+        std::process::exit(0);
+    });
 
     if let Some(guard) = &single_instance {
         guard.begin_shutdown();

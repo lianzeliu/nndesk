@@ -163,6 +163,29 @@ impl SingleInstanceGuard {
         }
     }
 
+    /// 自重启接管专用裁决：只等旧实例释放单实例锁，绝不唤醒旧实例。
+    /// 旧实例尚未处理退出命令时普通唤醒会误判「已激活」令接管实例退出，
+    /// 随后旧实例也退出，主界面消失不回来。
+    pub fn acquire_takeover(
+        data_root: &Path,
+        timeout: Duration,
+    ) -> io::Result<SingleInstanceOutcome> {
+        fs::create_dir_all(data_root)?;
+        let scope_key = instance_scope_key(data_root);
+        let ipc_path = data_root.join(IPC_FILE_NAME);
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(os_lock) = try_acquire_os_lock(data_root, &scope_key)? {
+                return Self::start_as_primary(os_lock, ipc_path)
+                    .map(SingleInstanceOutcome::Primary);
+            }
+            if Instant::now() >= deadline {
+                return Ok(SingleInstanceOutcome::AlreadyRunningUnreachable);
+            }
+            thread::sleep(SHUTDOWN_RETRY_INTERVAL);
+        }
+    }
+
     /// 绑定 GPUI 窗口命令通道，并立即回放启动阶段尚未就绪时缓冲的早期唤醒请求。
     pub fn attach_window_command_sender(&self, sender: Sender<WindowCommand>) {
         let (should_focus, pending_connect) = {

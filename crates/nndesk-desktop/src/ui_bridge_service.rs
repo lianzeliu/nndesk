@@ -2,8 +2,7 @@
 //! - 0ms 读内存缓存的 `HostServiceStatusSnapshot`（不阻塞 GPUI 渲染线程）；
 //! - 点击「启用系统服务」或「停用服务」经受控 UAC 白名单动作（`DriverSetupAction::InstallHostService` /
 //!   `UninstallHostService`）调用 `nndesk-host.exe` 完成 SCM 注册或卸载，并回读 SCM 真实状态据实反馈；
-//! - 生产环境下切换完成后通过绝对路径 PowerShell + 环境变量传参延迟重启当前 `nnDesk.exe`
-//!   （完美兼容含空格路径且零命令注入风险），随后优雅退出当前实例以走唯一干净初始化路径。
+//! - 生产环境下切换完成后直拉带接管标记的新实例，随后优雅退出当前实例以走唯一干净初始化路径。
 //!
 //! @author kongweiguang
 
@@ -593,57 +592,38 @@ pub(crate) fn is_isolated_runtime() -> bool {
     std::env::var_os(CONFIG_ROOT_ENV_VAR).is_some_and(|v| !v.is_empty())
 }
 
-/// 在 Windows 生产环境通过绝对路径 PowerShell 与环境变量传递目标可执行路径，延迟拉起新实例并请求当前实例优雅退出：
-/// 彻底规避 `cmd.exe /C` 对含空格路径（如 `C:\Program Files\nnDesk\nnDesk.exe`）的引号转义失效及元字符注入风险。
+/// 在 Windows 生产环境直拉带接管标记的新实例并请求当前实例优雅退出：
+/// 新实例在单实例裁决处延长等待旧实例释放锁，旧实例退出回收挂死时由
+/// 硬退出兜底强退释放。旧 PowerShell 中转等待旧 PID 的方式在旧进程
+/// 不退时无限等待、主界面消失不回来，已弃用。
 pub(crate) fn schedule_self_relaunch_and_quit(
     window_cmd_tx: &crossbeam_channel::Sender<WindowCommand>,
 ) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        use std::path::PathBuf;
         use std::process::{Command, Stdio};
         use tracing::{info, warn};
 
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
         let Ok(exe_path) = std::env::current_exe() else {
             return false;
         };
-        let system_root = std::env::var_os("SystemRoot")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-        let ps_exe = system_root
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe");
-
-        let current_pid = std::process::id().to_string();
-        // 循环等待旧 PID 真正退出后再拉起新实例：旧版 12 秒超时后强行启动，
-        // 旧进程优雅退出更慢时新实例被单实例锁挡死并静默退出，主界面消失不回来。
-        match Command::new(&ps_exe)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                "while (Get-Process -Id ([int]$env:NNDESK_OLD_PID) -ErrorAction SilentlyContinue) { Wait-Process -Id ([int]$env:NNDESK_OLD_PID) -Timeout 30 -ErrorAction SilentlyContinue }; $wd = Split-Path -Parent $env:NNDESK_RELAUNCH_EXE; Start-Process -FilePath $env:NNDESK_RELAUNCH_EXE -WorkingDirectory $wd",
-            ])
-            .env("NNDESK_OLD_PID", &current_pid)
-            .env("NNDESK_RELAUNCH_EXE", &exe_path)
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        let working_dir = exe_path.parent().map(|d| d.to_path_buf());
+        let mut cmd = Command::new(&exe_path);
+        cmd.env("NNDESK_RELAUNCH_TAKEOVER", "1")
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
+            .stderr(Stdio::null());
+        if let Some(dir) = working_dir {
+            cmd.current_dir(dir);
+        }
+        match cmd.spawn() {
             Ok(_) => {
                 if window_cmd_tx.send(WindowCommand::QuitApplication).is_ok() {
-                    info!(exe = %exe_path.display(), "已安排桌面端延迟自重启以完成服务托管模式切换");
+                    info!(exe = %exe_path.display(), "已直拉接管实例并安排桌面端退出以完成服务托管模式切换");
                     true
                 } else {
                     warn!("桌面端窗口命令通道已关闭，无法触发自动退出重启，请手动重启 nnDesk");
