@@ -93,7 +93,7 @@ impl DataDirLayout {
     }
 
     /// 旧版 Windows 服务根 `%ProgramData%\nnDesk\host`：仅供识别旧服务注册命令行里的
-    /// 残留 `--config-root` 并清理残留目录，不再作为配置落点。
+    /// 残留 `--config-root` 并改道主程序目录，不再作为配置落点，也不自动删除旧目录。
     pub fn legacy_windows_service_root() -> PathBuf {
         let program_data = env::var_os("ProgramData");
         Self::resolve_windows_service_with_inputs(

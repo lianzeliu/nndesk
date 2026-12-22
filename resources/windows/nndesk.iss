@@ -124,7 +124,7 @@ Filename: "{app}\{#MyHostExeName}"; Parameters: "--setup-vdd"; Components: vdd; 
 #endif
 Filename: "{app}\{#MyHostExeName}"; Parameters: "--setup-steam-audio"; Components: steam_audio; Check: ShouldRunSteamAudioSetup; StatusMsg: "Enabling Steam virtual audio driver..."; Flags: runhidden waituntilterminated
 ; 不传 --config-root：由 nndesk-host 自行解析服务配置根（恒 {app}\.nndesk\host，
-; 不迁移旧 %ProgramData%\nnDesk\host 配置并清理残留），解析结果写入服务注册命令行。
+; 不迁移旧 %ProgramData%\nnDesk\host 配置、不自动删除旧目录），解析结果写入服务注册命令行。
 Filename: "{app}\{#MyHostExeName}"; Parameters: "--install-service"; Check: ShouldSetupHostService; StatusMsg: "Configuring NNDesk background host service..."; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall runasoriginaluser skipifsilent
 Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser skipifnotsilent; Check: HasRelaunchSwitch

@@ -96,7 +96,6 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
             };
             config.config_root = Some(resolved_root);
             install_or_update_windows_service(&config)?;
-            cleanup_legacy_service_dir();
             info!(
                 service = %config.service_name,
                 config_root = ?config.config_root,
@@ -107,7 +106,6 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
         HostRunMode::UninstallService => {
             uninstall_windows_service(&options.service_name)?;
             cleanup_service_state_on_uninstall(&options);
-            cleanup_legacy_service_dir();
             info!(service = %options.service_name, "Windows 宿主服务已卸载");
             Ok(())
         }
@@ -208,25 +206,6 @@ fn cleanup_service_state_on_uninstall(options: &HostCliOptions) {
         }
     };
     rt.block_on(cleanup_service_state_for_layout(&layout));
-}
-
-/// 清理旧版 `%ProgramData%\nnDesk\host` 残留：配置已统一主程序目录 `.nndesk/host`，
-/// 旧目录不迁移、整目录删除（父目录空了顺带删），避免删配置时漏删一处导致身份对不上。
-/// 失败仅记日志不阻断安装/卸载。
-fn cleanup_legacy_service_dir() {
-    let legacy = DataDirLayout::legacy_windows_service_root();
-    if !legacy.is_dir() {
-        return;
-    }
-    match std::fs::remove_dir_all(&legacy) {
-        Ok(()) => {
-            info!(path = %legacy.display(), "已清理旧版 ProgramData 服务配置残留");
-            if let Some(parent) = legacy.parent() {
-                let _ = std::fs::remove_dir(parent);
-            }
-        }
-        Err(err) => warn!(path = %legacy.display(), "清理旧版 ProgramData 服务配置残留失败：{err}"),
-    }
 }
 
 /// 解析本次启动应使用的 `DataDirLayout`（服务/Worker/安装卸载模式在 Windows 下默认落于主程序目录 `.nndesk/host`；
@@ -349,8 +328,6 @@ fn run_headless_until_signal(
 
 fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
     let layout = resolve_layout(&options)?;
-    // 旧注册改道后顺手清掉 ProgramData 残留，免得删配置时漏删一处。
-    cleanup_legacy_service_dir();
     if !options.loopback_only {
         let _ = ensure_service_data_dir_acl(layout.root());
     }
