@@ -157,22 +157,71 @@ impl HostRuntimePrefs {
     }
 
     /// 从配置根目录加载持久化偏好；文件不存在或损坏时安全回退默认值。
+    ///
+    /// 共用配置后服务根目录即 `.nndesk`，旧版 prefs 在 `.nndesk/host/` 下、
+    /// 服务器地址/访问密钥在桌面 `ui_preferences.json` 里。根目录 prefs 缺失
+    /// 或密钥为空时依次回退这两处，否则覆盖安装重启服务后、桌面打开前
+    /// 中继鉴权与心跳都带不上密钥，移动端无法经中继协调直连。
     pub fn load_from_root(root: &Path) -> Self {
         let path = Self::file_path(root);
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return Self::default();
+        let mut prefs = match std::fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<Self>(&raw) {
+                Ok(mut prefs) => {
+                    prefs.server_url = normalize_optional_text(prefs.server_url.as_deref());
+                    prefs.server_access_key =
+                        normalize_optional_text(prefs.server_access_key.as_deref());
+                    prefs
+                }
+                Err(err) => {
+                    warn!(path = %path.display(), "解析服务运行时偏好文件失败，使用默认值：{err}");
+                    Self::default()
+                }
+            },
+            Err(_) => Self::load_legacy_host_prefs(root).unwrap_or_default(),
         };
-        match serde_json::from_str::<Self>(&raw) {
-            Ok(mut prefs) => {
-                prefs.server_url = normalize_optional_text(prefs.server_url.as_deref());
-                prefs.server_access_key =
-                    normalize_optional_text(prefs.server_access_key.as_deref());
-                prefs
+        if prefs.server_access_key.is_none() {
+            let (url, key) = Self::load_ui_prefs_server_config(root);
+            if key.is_some() {
+                // 密钥取自桌面配置时地址一并以桌面为准，避免密钥配错服务器。
+                if url.is_some() {
+                    prefs.server_url = url;
+                }
+                prefs.server_access_key = key;
             }
-            Err(err) => {
-                warn!(path = %path.display(), "解析服务运行时偏好文件失败，使用默认值：{err}");
-                Self::default()
-            }
+        }
+        prefs
+    }
+
+    /// 旧版独立服务目录 `.nndesk/host/host_runtime_prefs.json` 回退读取。
+    fn load_legacy_host_prefs(root: &Path) -> Option<Self> {
+        let raw =
+            std::fs::read_to_string(root.join("host").join(HOST_RUNTIME_PREFS_FILENAME)).ok()?;
+        let mut prefs = serde_json::from_str::<Self>(&raw).ok()?;
+        prefs.server_url = normalize_optional_text(prefs.server_url.as_deref());
+        prefs.server_access_key = normalize_optional_text(prefs.server_access_key.as_deref());
+        // 旧目录修订号不带入共用目录，避免桌面 desired 修订被旧值挡住。
+        prefs.config_revision = 0;
+        Some(prefs)
+    }
+
+    /// 桌面 `ui_preferences.json` 中的服务器地址与访问密钥（共用目录同根）。
+    fn load_ui_prefs_server_config(root: &Path) -> (Option<String>, Option<String>) {
+        #[derive(Deserialize)]
+        struct UiPrefsServerConfig {
+            #[serde(default)]
+            server_url: String,
+            #[serde(default)]
+            server_access_key: String,
+        }
+        let Ok(raw) = std::fs::read_to_string(root.join("ui_preferences.json")) else {
+            return (None, None);
+        };
+        match serde_json::from_str::<UiPrefsServerConfig>(&raw) {
+            Ok(cfg) => (
+                normalize_optional_text(Some(&cfg.server_url)),
+                normalize_optional_text(Some(&cfg.server_access_key)),
+            ),
+            Err(_) => (None, None),
         }
     }
 
