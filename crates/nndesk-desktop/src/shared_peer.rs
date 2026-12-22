@@ -11,8 +11,8 @@ use nndesk_application::{
     ports::{
         media::DisplayInfo,
         transport::{
-            BulkStream, IncomingVideoFrame, PeerAddress, PeerConnectionStats, PeerTransport,
-            TransportEndpoint,
+            BulkStream, IncomingVideoFrame, PeerAddress, PeerConnectionStats, PeerPathIdentity,
+            PeerTransport, TransportEndpoint,
         },
     },
 };
@@ -69,6 +69,11 @@ impl PeerTransport for SharedPeerTransport {
 
     fn stats(&self) -> PeerConnectionStats {
         self.inner.stats()
+    }
+
+    /// 透传底层只读路径身份，避免遥测查询推进统计采样窗口。
+    fn active_path_identity(&self) -> PeerPathIdentity {
+        self.inner.active_path_identity()
     }
 
     async fn send_control(&self, message: &ControlMessage) -> Result<(), AppError> {
@@ -361,6 +366,11 @@ impl PeerTransport for SelfLoopbackPeerTransport {
 
     fn stats(&self) -> PeerConnectionStats {
         self.inner.stats()
+    }
+
+    /// 透传底层只读路径身份，避免遥测查询推进统计采样窗口。
+    fn active_path_identity(&self) -> PeerPathIdentity {
+        self.inner.active_path_identity()
     }
 
     async fn send_control(&self, message: &ControlMessage) -> Result<(), AppError> {
