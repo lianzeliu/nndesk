@@ -32,17 +32,12 @@ impl ServiceHostClient {
         &self,
         snapshot: &HostServiceSnapshot,
     ) -> AdoptFlow {
-        if snapshot.identity_adopted {
-            if snapshot.endpoint_id == self.expected_endpoint_id {
-                self.clear_pending_adopt();
-                return AdoptFlow::NotNeeded;
-            }
-            return AdoptFlow::Failed(format!(
-                "服务 Endpoint {} 与目标 {} 不一致，拒绝身份移交确认",
-                snapshot.endpoint_id.short_label(),
-                self.expected_endpoint_id.short_label()
-            ));
+        if snapshot.identity_adopted && snapshot.endpoint_id == self.expected_endpoint_id {
+            self.clear_pending_adopt();
+            return AdoptFlow::NotNeeded;
         }
+        // 已收养但 Endpoint 不一致（桌面配置删除后新身份）：继续重新移交，
+        // 服务侧 AdoptAndSync 本就支持换种子并重启加载，完整 desired 配置一并下发。
         let pending = lock_unpoison(&self.pending_adopt).clone();
         let Some(mut payload) = pending else {
             return AdoptFlow::NotNeeded;

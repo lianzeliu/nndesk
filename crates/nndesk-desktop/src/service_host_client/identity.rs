@@ -15,7 +15,7 @@ impl ServiceHostClient {
         &self,
         current: &mut HostServiceSnapshot,
     ) -> Result<(), String> {
-        if current.identity_adopted {
+        if current.identity_adopted && current.endpoint_id == self.expected_endpoint_id {
             self.validate_endpoint(current)?;
         } else {
             if !self.has_pending_adopt() {
