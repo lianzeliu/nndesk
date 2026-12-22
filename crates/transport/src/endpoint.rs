@@ -228,7 +228,13 @@ impl IrohTransportEndpoint {
         }
         match token_override {
             Some(token) => effective_hint.auth_token = token,
-            None if effective_hint.auth_token.is_none() => {
+            None if effective_hint
+                .auth_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .is_none() =>
+            {
                 effective_hint.auth_token = self
                     .state
                     .read()

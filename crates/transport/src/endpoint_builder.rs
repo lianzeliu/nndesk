@@ -246,7 +246,13 @@ fn build_endpoint_builder(
         ValidatedRelayMode::Custom(urls) => {
             // 访问密钥优先取端点配置（设置页保存后热切换注入），其次取发现提示携带值。
             let mut effective_hint = hint.clone();
-            if effective_hint.auth_token.is_none() {
+            if effective_hint
+                .auth_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .is_none()
+            {
                 effective_hint.auth_token = config.relay_auth_token.clone();
             }
             let relay_configs: Vec<RelayConfig> = urls
