@@ -290,6 +290,10 @@ pub(crate) fn ensure_software_sas_generation_enabled() -> Result<(), InfraError>
 /// 服务进程 SAS broker 命名事件：仅 SYSTEM/管理员可触发。
 /// v3：旧版对象可能被残留进程句柄持有且残留信号态，换名彻底隔离。
 const SAS_BROKER_EVENT_NAME: &str = r"Global\NNDeskSendSas-v3";
+/// 旧版服务事件名：覆盖安装不重启服务时旧服务进程仍只监听旧名，
+/// Worker 依次回退触发，避免新旧版本错位时 CAD 直接报 broker 不可用。
+const SAS_BROKER_LEGACY_EVENT_NAMES: [&str; 2] =
+    [r"Global\NNDeskSendSas-v2", r"Global\NNDeskSendSas-v1"];
 /// 服务启动宽限：期内信号一律排空丢弃，服务启停/安装绝不触发 SendSAS，
 /// 只认宽限后远端明确 PowerAction 的触发。
 const SAS_BROKER_STARTUP_GRACE_MS: u32 = 10_000;
@@ -354,7 +358,18 @@ unsafe extern "system" {
 /// 用户会话的 SYSTEM Worker（sidecar）直接调用会被 Windows 静默丢弃
 /// （返回 void、无错误码，表现为「已发送但安全桌面不弹」）。
 /// Worker 改为触发本命名事件，由服务进程亲自调用 `SendSAS(FALSE)`。
-pub fn start_sas_broker_listener() -> Result<(), InfraError> {
+/// 创建 SAS broker 事件的单次尝试结果。
+enum SasBrokerCreate {
+    /// 本进程独占创建成功。
+    Unique(OwnedEvent),
+    /// 事件已被旧服务进程持有（启停重叠期），等其退出后重试。
+    AlreadyExists,
+    /// 创建失败，携带 OS 错误码。
+    Failed(u32),
+}
+
+/// 单次尝试创建 SAS broker 命名事件（手动重置、初始无信号、仅 SYSTEM/管理员）。
+fn try_create_sas_broker_event() -> SasBrokerCreate {
     let sddl_w = to_wide_null(SAS_BROKER_EVENT_SDDL);
     let mut sd: *mut c_void = ptr::null_mut();
     // SAFETY: SDDL 为静态字符串，输出安全描述符由 LocalFree 释放。
@@ -367,11 +382,7 @@ pub fn start_sas_broker_listener() -> Result<(), InfraError> {
         )
     } == 0
     {
-        let code = unsafe { GetLastError().0 };
-        return Err(InfraError::SystemControl {
-            action: "send_ctrl_alt_del",
-            reason: format!("构造 SAS broker 事件安全描述符失败（OS 错误码 {code}）"),
-        });
+        return SasBrokerCreate::Failed(unsafe { GetLastError().0 });
     }
     // SECURITY_ATTRIBUTES 布局：nLength(DWORD) + lpSecurityDescriptor + bInheritHandle(BOOL)
     #[repr(C)]
@@ -389,32 +400,62 @@ pub fn start_sas_broker_listener() -> Result<(), InfraError> {
     unsafe { SetLastError(0) };
     // SAFETY: attrs/name_w 在调用期间存活；手动重置事件，初始无信号，
     // 信号清理由监听线程显式 ResetEvent，不依赖自动重置语义。
-    let event = unsafe {
+    let event = OwnedEvent(unsafe {
         CreateEventW(
             (&attrs as *const SecurityAttributes).cast(),
             1,
             0,
             name_w.as_ptr(),
         )
-    };
+    });
     let last = unsafe { GetLastError().0 };
     unsafe { LocalFree(sd) };
-    let event = OwnedEvent(event);
-    if event.0 == 0 || last == ERROR_ALREADY_EXISTS_CODE {
-        return Err(InfraError::SystemControl {
-            action: "send_ctrl_alt_del",
-            reason: format!("创建 SAS broker 事件失败或已被占用（OS 错误码 {last}）"),
-        });
+    if event.0 == 0 {
+        return SasBrokerCreate::Failed(last);
     }
+    if last == ERROR_ALREADY_EXISTS_CODE {
+        // event 在此 drop 关闭句柄，不占用旧进程的事件对象。
+        return SasBrokerCreate::AlreadyExists;
+    }
+    SasBrokerCreate::Unique(event)
+}
+
+pub fn start_sas_broker_listener() -> Result<(), InfraError> {
     std::thread::Builder::new()
         .name("nndesk-sas-broker".to_owned())
         .spawn(move || {
+            // 新旧服务启停重叠时旧进程仍持有事件：等其退出后接管，
+            // 绝不因 ALREADY_EXISTS 放弃监听（否则 CAD 永久报 broker 不可用）。
+            let event = loop {
+                match try_create_sas_broker_event() {
+                    SasBrokerCreate::Unique(event) => break event,
+                    SasBrokerCreate::AlreadyExists => {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
+                    SasBrokerCreate::Failed(code) => {
+                        tracing::warn!(code, "创建 SAS broker 事件失败，Ctrl+Alt+Del 不可用");
+                        return;
+                    }
+                }
+            };
             // 启动先清信号并宽限排空：残留/启停期信号绝不触发 SendSAS。
+            // 宽限按固定截止时刻计，重复信号不延长宽限。
             // SAFETY: event 由本线程独占持有，循环退出时 RAII 关闭。
             unsafe { ResetEvent(event.0) };
+            let grace_deadline = std::time::Instant::now()
+                + std::time::Duration::from_millis(u64::from(SAS_BROKER_STARTUP_GRACE_MS));
             loop {
+                let remaining = grace_deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
                 // SAFETY: 同上。
-                let rc = unsafe { WaitForSingleObject(event.0, SAS_BROKER_STARTUP_GRACE_MS) };
+                let rc = unsafe {
+                    WaitForSingleObject(
+                        event.0,
+                        remaining.as_millis().min(u128::from(u32::MAX)) as u32,
+                    )
+                };
                 if rc == WAIT_TIMEOUT {
                     break;
                 }
@@ -460,16 +501,26 @@ pub fn start_sas_broker_listener() -> Result<(), InfraError> {
     Ok(())
 }
 
-/// 触发服务进程 SAS broker 事件；事件不存在（服务未运行/旧版服务）返回 false。
-fn signal_sas_broker() -> bool {
-    let name_w = to_wide_null(SAS_BROKER_EVENT_NAME);
-    // SAFETY: name_w 在调用期间存活；句柄由 RAII 在返回时关闭。
-    let event = OwnedEvent(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name_w.as_ptr()) });
-    if event.0 == 0 {
-        return false;
+/// 触发服务进程 SAS broker 事件：先当前名，旧服务未重启时回退旧名；
+/// 全部打不开返回最后的 OS 错误码（2=不存在、5=无权限）便于定位。
+fn signal_sas_broker() -> Result<(), u32> {
+    let mut last_error = 0;
+    for name in std::iter::once(SAS_BROKER_EVENT_NAME).chain(SAS_BROKER_LEGACY_EVENT_NAMES) {
+        let name_w = to_wide_null(name);
+        unsafe { SetLastError(0) };
+        // SAFETY: name_w 在调用期间存活；句柄由 RAII 在返回时关闭。
+        let event = OwnedEvent(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name_w.as_ptr()) });
+        if event.0 == 0 {
+            last_error = unsafe { GetLastError().0 };
+            continue;
+        }
+        // SAFETY: event 为刚打开的有效句柄。
+        if unsafe { SetEvent(event.0) } != 0 {
+            return Ok(());
+        }
+        last_error = unsafe { GetLastError().0 };
     }
-    // SAFETY: event 为刚打开的有效句柄。
-    unsafe { SetEvent(event.0) != 0 }
+    Err(last_error)
 }
 
 /// 发送 Ctrl+Alt+Del：优先经服务进程 broker 执行；无 broker 时仅 Session 0
@@ -481,13 +532,16 @@ pub(crate) fn send_sas_ctrl_alt_del() -> Result<(), InfraError> {
             reason: "发送 Ctrl+Alt+Del（SendSAS）需要以系统服务或管理员权限运行".to_owned(),
         });
     }
-    if signal_sas_broker() {
-        return Ok(());
-    }
+    let broker_error = match signal_sas_broker() {
+        Ok(()) => return Ok(()),
+        Err(code) => code,
+    };
     if !current_process_in_session_zero() {
         return Err(InfraError::SystemControl {
             action: "send_ctrl_alt_del",
-            reason: "SAS broker 不可用且本进程非系统服务，SendSAS 直调会被系统丢弃；请确认 nnDesk 服务正在运行".to_owned(),
+            reason: format!(
+                "SAS broker 不可用（OS 错误码 {broker_error}）且本进程非系统服务，SendSAS 直调会被系统丢弃；请确认 nnDesk 服务正在运行"
+            ),
         });
     }
     send_sas_direct()
