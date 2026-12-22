@@ -157,6 +157,18 @@ pub async fn run_external_addr_maintainer_tracked<F: Future<Output = StunTopolog
             published.retain(|candidate| !stale.contains(&candidate.addr));
             changed = true;
         }
+        // 周期重探确认公网 IP 后续期/补回候选（端口取端点绑定端口），
+        // 否则 TTL 到期候选被删后永不恢复，心跳公网直连地址消失。
+        if let (Some(ip), Some(bound_addr)) = (sample_ip, bound) {
+            let addr = SocketAddr::new(ip, bound_addr.port());
+            if let Some(candidate) = published.iter_mut().find(|c| c.addr == addr) {
+                candidate.expires_at = now + ttl;
+            } else {
+                endpoint.add_external_addr(addr).await;
+                published.push(PublishedCandidate { addr, expires_at: now + ttl });
+                changed = true;
+            }
+        }
         if changed {
             let next_generation = generation.borrow().wrapping_add(1);
             let _ = generation.send(next_generation);

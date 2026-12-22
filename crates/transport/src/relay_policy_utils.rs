@@ -106,7 +106,17 @@ pub fn normalize_relay_key(url: &str) -> String {
 
 /// 提取 URL 主机（去方括号、小写），用于判断 QAD 是否与中继同一主机。
 fn normalized_host(host: &str) -> String {
-    host.trim().trim_matches(['[', ']']).to_ascii_lowercase()
+    // 调用方可能传完整 URL（legacy QAD 把 advertised URL 当 host），剥 scheme/端口/路径。
+    let raw = host.trim();
+    let raw = raw.split("://").last().unwrap_or(raw);
+    let raw = raw.split('/').next().unwrap_or(raw);
+    let raw = raw.rsplit('@').next().unwrap_or(raw);
+    let raw = if raw.starts_with('[') {
+        raw.split(']').next().unwrap_or(raw)
+    } else {
+        raw.split(':').next().unwrap_or(raw)
+    };
+    raw.trim_matches(['[', ']']).to_ascii_lowercase()
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
