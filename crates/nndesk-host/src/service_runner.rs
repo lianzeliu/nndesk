@@ -82,12 +82,6 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
         HostRunMode::InstallService => {
             let mut config = WindowsServiceConfig::for_current_exe(&options.service_name)?;
             let resolved_root = match options.config_root {
-                // 旧版注册残留的 ProgramData 路径改道主程序目录，不再往旧位置写配置。
-                Some(root) if DataDirLayout::is_legacy_windows_service_root(&root) => {
-                    DataDirLayout::resolve_windows_service_default()?
-                        .root()
-                        .to_path_buf()
-                }
                 Some(root) => root,
                 None if cfg!(windows) => DataDirLayout::resolve_windows_service_default()?
                     .root()
@@ -208,13 +202,9 @@ fn cleanup_service_state_on_uninstall(options: &HostCliOptions) {
     rt.block_on(cleanup_service_state_for_layout(&layout));
 }
 
-/// 解析本次启动应使用的 `DataDirLayout`（服务/Worker/安装卸载模式在 Windows 下默认落于主程序目录 `.nndesk/host`；
-/// 旧注册命令行残留的 ProgramData `--config-root` 改道主程序目录）。
+/// 解析本次启动应使用的 `DataDirLayout`（服务/Worker/安装卸载模式在 Windows 下默认落于主程序目录 `.nndesk/host`）。
 pub fn resolve_layout(options: &HostCliOptions) -> Result<DataDirLayout, AppError> {
     match &options.config_root {
-        Some(root) if DataDirLayout::is_legacy_windows_service_root(root) => {
-            Ok(DataDirLayout::resolve_windows_service_default()?)
-        }
         Some(root) => Ok(DataDirLayout::from_root(root.clone())?),
         None if cfg!(windows)
             && matches!(

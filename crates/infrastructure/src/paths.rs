@@ -92,29 +92,6 @@ impl DataDirLayout {
         )
     }
 
-    /// 旧版 Windows 服务根 `%ProgramData%\nnDesk\host`：仅供识别旧服务注册命令行里的
-    /// 残留 `--config-root` 并改道主程序目录，不再作为配置落点，也不自动删除旧目录。
-    pub fn legacy_windows_service_root() -> PathBuf {
-        let program_data = env::var_os("ProgramData");
-        Self::resolve_windows_service_with_inputs(
-            None,
-            program_data.as_deref().and_then(|v| v.to_str()),
-        )
-        .map(|layout| layout.root)
-        .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData\nnDesk\host"))
-    }
-
-    /// 判断路径是否为旧版服务根（大小写/分隔符/尾斜杠不敏感），旧注册残留据此改道主程序目录。
-    pub fn is_legacy_windows_service_root(path: &Path) -> bool {
-        fn normalize(p: &Path) -> String {
-            p.to_string_lossy()
-                .replace('/', "\\")
-                .trim_end_matches('\\')
-                .to_lowercase()
-        }
-        normalize(path) == normalize(&Self::legacy_windows_service_root())
-    }
-
     /// 纯函数式旧版 Windows 服务根目录解析，便于跨平台零副作用单测校验。
     pub fn resolve_windows_service_with_inputs(
         env_override: Option<&str>,
