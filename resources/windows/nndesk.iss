@@ -685,12 +685,16 @@ begin
   end;
 end;
 
-// 转义 PowerShell 单引号字符串字面量中的单引号，防止路径或标识包含单引号时破坏命令语法或触发注入；
-// 统一使用单引号字面量也可确保路径中的 $ 不会被 PowerShell 当作变量展开。
-function EscapePowerShellSingleQuoted(const Value: String): String;
+// 将动态字符串编码为纯十六进制 UTF-16 码元序列（仅包含 [0-9a-f]），
+// 彻底将安装路径等动态数据与 PowerShell 5.1 源码语法隔离，避免 ASCII/Unicode 单引号
+// （U+0027 及 U+2018-U+201B）或特殊字符破坏脚本定界符；逐码元编码可原样保留代理对。
+function EncodeUtf16Hex(const Value: String): String;
+var
+  I: Integer;
 begin
-  Result := Value;
-  StringChangeEx(Result, '''', '''''', True);
+  Result := '';
+  for I := 1 to Length(Value) do
+    Result := Result + Lowercase(Format('%.4x', [Ord(Value[I]) and $FFFF]));
 end;
 
 // 幂等配置单条由安装包托管的 Windows 防火墙入站放行规则（仅放行 Private/Domain）。
@@ -698,15 +702,16 @@ end;
 // 避免升级或重装时误删管理员手动创建的同名 DisplayName 或同程序显式 Block 规则；
 // 若管理员恰好占用了同一内部 -Name 且非本安装包托管放行规则，New-NetFirewallRule 会因 -ErrorAction Stop
 // 失败并记录日志，不会覆盖或删除管理员规则。真实 CIM/防火墙服务异常会重新抛出并返回非零退出码；
-// 命令内禁止出现未转义双引号，全部字符串字面量统一经 EscapePowerShellSingleQuoted 转义为单引号字面量。
+// 命令内禁止出现双引号，全部动态字符串经 EncodeUtf16Hex 编码为纯十六进制字面量后再于脚本内解码，
+// 彻底隔离动态数据与 PowerShell 5.1 脚本语法（含 Unicode 单引号 U+2018-U+201B）。
 procedure EnsureInboundFirewallRule(const RuleId, DisplayName, ProgramPath, Protocol: String);
 var
   PowerShellExe: String;
-  EscRuleId: String;
-  EscDisplayName: String;
-  EscGroup: String;
-  EscProgramPath: String;
-  EscProtocol: String;
+  HexRuleId: String;
+  HexDisplayName: String;
+  HexGroup: String;
+  HexProgramPath: String;
+  HexProtocol: String;
   PsCommand: String;
   ResultCode: Integer;
 begin
@@ -717,22 +722,28 @@ begin
     Exit;
   end;
 
-  EscRuleId := EscapePowerShellSingleQuoted(RuleId);
-  EscDisplayName := EscapePowerShellSingleQuoted(DisplayName);
-  EscGroup := EscapePowerShellSingleQuoted('{#MyFirewallRuleGroup}');
-  EscProgramPath := EscapePowerShellSingleQuoted(ProgramPath);
-  EscProtocol := EscapePowerShellSingleQuoted(Protocol);
+  HexRuleId := EncodeUtf16Hex(RuleId);
+  HexDisplayName := EncodeUtf16Hex(DisplayName);
+  HexGroup := EncodeUtf16Hex('{#MyFirewallRuleGroup}');
+  HexProgramPath := EncodeUtf16Hex(ProgramPath);
+  HexProtocol := EncodeUtf16Hex(Protocol);
 
   PsCommand :=
     '$ErrorActionPreference = ''Stop''; ' +
-    'try { $rules = @(Get-NetFirewallRule -Name ''' + EscRuleId + ''' -ErrorAction Stop | ' +
-    'Where-Object { $_.Direction -eq ''Inbound'' -and $_.Action -eq ''Allow'' -and $_.Group -eq ''' + EscGroup + ''' }) } ' +
+    'function D([string]$h){$sb=New-Object System.Text.StringBuilder;for($i=0;$i -lt $h.Length;$i+=4){[void]$sb.Append([char][Convert]::ToUInt16($h.Substring($i,4),16))};$sb.ToString()}; ' +
+    '$ruleId = D ''' + HexRuleId + '''; ' +
+    '$displayName = D ''' + HexDisplayName + '''; ' +
+    '$group = D ''' + HexGroup + '''; ' +
+    '$program = D ''' + HexProgramPath + '''; ' +
+    '$protocol = D ''' + HexProtocol + '''; ' +
+    'try { $rules = @(Get-NetFirewallRule -Name $ruleId -ErrorAction Stop | ' +
+    'Where-Object { $_.Direction -eq ''Inbound'' -and $_.Action -eq ''Allow'' -and $_.Group -eq $group }) } ' +
     'catch { if ($_.CategoryInfo.Category -eq ''ObjectNotFound'' -or $_.FullyQualifiedErrorId -like ''CmdletizationQuery_NotFound*'') ' +
     '{ $rules = @() } else { throw } }; ' +
     'if ($rules.Count -gt 0) { $rules | Remove-NetFirewallRule -ErrorAction Stop | Out-Null }; ' +
-    'New-NetFirewallRule -Name ''' + EscRuleId + ''' -DisplayName ''' + EscDisplayName + ''' ' +
-    '-Group ''' + EscGroup + ''' -Direction Inbound -Action Allow -Program ''' + EscProgramPath + ''' ' +
-    '-Protocol ''' + EscProtocol + ''' -Profile Private,Domain -Enabled True -ErrorAction Stop | Out-Null';
+    'New-NetFirewallRule -Name $ruleId -DisplayName $displayName ' +
+    '-Group $group -Direction Inbound -Action Allow -Program $program ' +
+    '-Protocol $protocol -Profile Private,Domain -Enabled True -ErrorAction Stop | Out-Null';
 
   ResultCode := -1;
   if (not Exec(PowerShellExe, '-NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "' + PsCommand + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or (ResultCode <> 0) then
@@ -744,12 +755,13 @@ end;
 // 幂等移除单条由安装包托管的 Windows 防火墙入站放行规则。
 // 设计原因：仅按唯一内部 -Name 检索并限定 Direction=Inbound、Action=Allow 与专属 Group，
 // 防止误删管理员手动创建的同名 DisplayName 或同程序显式 Block 规则；
-// 规则不存在（ObjectNotFound / CmdletizationQuery_NotFound*）时以 0 退出，真实异常与执行失败记录日志但不阻断卸载。
+// 规则不存在（ObjectNotFound / CmdletizationQuery_NotFound*）时以 0 退出，真实异常与执行失败记录日志但不阻断卸载；
+// 全部动态字符串经 EncodeUtf16Hex 编码并在脚本内解码，避免 PowerShell 5.1 定界符注入。
 procedure RemoveInboundFirewallRule(const RuleId: String);
 var
   PowerShellExe: String;
-  EscRuleId: String;
-  EscGroup: String;
+  HexRuleId: String;
+  HexGroup: String;
   PsCommand: String;
   ResultCode: Integer;
 begin
@@ -760,13 +772,16 @@ begin
     Exit;
   end;
 
-  EscRuleId := EscapePowerShellSingleQuoted(RuleId);
-  EscGroup := EscapePowerShellSingleQuoted('{#MyFirewallRuleGroup}');
+  HexRuleId := EncodeUtf16Hex(RuleId);
+  HexGroup := EncodeUtf16Hex('{#MyFirewallRuleGroup}');
 
   PsCommand :=
     '$ErrorActionPreference = ''Stop''; ' +
-    'try { $rules = @(Get-NetFirewallRule -Name ''' + EscRuleId + ''' -ErrorAction Stop | ' +
-    'Where-Object { $_.Direction -eq ''Inbound'' -and $_.Action -eq ''Allow'' -and $_.Group -eq ''' + EscGroup + ''' }) } ' +
+    'function D([string]$h){$sb=New-Object System.Text.StringBuilder;for($i=0;$i -lt $h.Length;$i+=4){[void]$sb.Append([char][Convert]::ToUInt16($h.Substring($i,4),16))};$sb.ToString()}; ' +
+    '$ruleId = D ''' + HexRuleId + '''; ' +
+    '$group = D ''' + HexGroup + '''; ' +
+    'try { $rules = @(Get-NetFirewallRule -Name $ruleId -ErrorAction Stop | ' +
+    'Where-Object { $_.Direction -eq ''Inbound'' -and $_.Action -eq ''Allow'' -and $_.Group -eq $group }) } ' +
     'catch { if ($_.CategoryInfo.Category -eq ''ObjectNotFound'' -or $_.FullyQualifiedErrorId -like ''CmdletizationQuery_NotFound*'') ' +
     '{ $rules = @() } else { throw } }; ' +
     'if ($rules.Count -gt 0) { $rules | Remove-NetFirewallRule -ErrorAction Stop | Out-Null }';
