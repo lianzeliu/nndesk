@@ -4,7 +4,7 @@
 //!
 //! 设计约束：
 //! - 每次入站连接强制经过 `verify_host_control_pipe_client` 令牌与物理控制台会话校验；
-//! - 首次身份移交（`AdoptAndSync`）将老节点 32 字节 Ed25519 种子与全套配置原子落盘至 `%ProgramData%\nnDesk\host` 后，
+//! - 首次身份移交（`AdoptAndSync`）将老节点 32 字节 Ed25519 种子与全套配置原子落盘至 `主程序目录 `.nndesk/host`` 后，
 //!   先刷出 `AdoptedRestarting` 响应再触发 Worker 优雅退出，由 `Session0Supervisor` 在 ~500ms 内用新种子冷重启，
 //!   彻底规避运行期 Iroh 节点热重启的句柄残留风险。
 //!

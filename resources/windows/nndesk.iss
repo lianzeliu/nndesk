@@ -99,6 +99,11 @@ Source: "{#SourceDir}\README.md"; DestDir: "{app}"; Components: main; Flags: ign
 Source: "{#SourceDir}\drivers\vdd\*"; DestDir: "{app}\drivers\vdd"; Components: vdd; Flags: ignoreversion recursesubdirs createallsubdirs
 #endif
 
+[Dirs]
+; 配置统一主程序目录 {app}\.nndesk：普通用户需可写桌面配置，授 Users 修改权限；
+; {app}\.nndesk\host 服务子目录由程序 ACL 锁定仅 SYSTEM+Administrators，不在此放宽。
+Name: "{app}\.nndesk"; Permissions: users-modify
+
 [Icons]
 #ifndef SmokeBuild
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
@@ -118,9 +123,8 @@ Type: files; Name: "{app}\{#MyHostExeName}.old"
 Filename: "{app}\{#MyHostExeName}"; Parameters: "--setup-vdd"; Components: vdd; Check: ShouldRunVddSetup; StatusMsg: "Installing virtual display driver..."; Flags: runhidden waituntilterminated
 #endif
 Filename: "{app}\{#MyHostExeName}"; Parameters: "--setup-steam-audio"; Components: steam_audio; Check: ShouldRunSteamAudioSetup; StatusMsg: "Enabling Steam virtual audio driver..."; Flags: runhidden waituntilterminated
-; 不传 --config-root：由 nndesk-host 按便携化规则自行解析服务配置根（默认 {app}\.nndesk\host，
-; 不迁移旧 %ProgramData%\nnDesk\host 配置，{app} 不可写时回退旧位置），
-; 解析结果会写入服务注册命令行。安装脚本若写死路径会绕过回退逻辑。
+; 不传 --config-root：由 nndesk-host 自行解析服务配置根（恒 {app}\.nndesk\host，
+; 不迁移旧 %ProgramData%\nnDesk\host 配置并清理残留），解析结果写入服务注册命令行。
 Filename: "{app}\{#MyHostExeName}"; Parameters: "--install-service"; Check: ShouldSetupHostService; StatusMsg: "Configuring NNDesk background host service..."; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall runasoriginaluser skipifsilent
 Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser skipifnotsilent; Check: HasRelaunchSwitch

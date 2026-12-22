@@ -4,7 +4,7 @@
 //! - 使用 `(Mutex<bool>, Condvar)` 作为可瞬时唤醒的停止信号：`Drop` 或 `begin_service_handoff` 停止轮询线程
 //!   在 `< 1ms` 内退出，绝不卡顿退出或交接路径；
 //! - 当账本无活跃记录且无待触发截止时刻，或进入交接冻结态时，后台轮询线程自动优雅退出，空载零线程零 CPU；
-//! - Windows 下优先将账本落盘于用户态与 `LocalSystem` 服务态共享且已配置 ACL 的 `%ProgramData%\nnDesk\host`
+//! - Windows 下优先将账本落盘于用户态与 `LocalSystem` 服务态共享且已配置 ACL 的 `主程序目录 `.nndesk/host``
 //!   （当该目录已存在且当前进程可写时），解决用户态/服务态账本路径分裂导致的 `HostServiceTakeover` 闪回问题。
 //!
 //! @author kongweiguang
@@ -283,7 +283,7 @@ pub(super) fn paths_equivalent(a: &Path, b: &Path) -> bool {
 /// - 若 `explicit_config_root` 非空且不等于默认用户目录或默认服务目录，则视为显式隔离目录（如测试临时目录），
 ///   直接落入 `explicit_config_root/viewport_ledger.json`，绝不污染全局目录；
 /// - 否则在 `prefer_shared_service_dir && service_dir_writable` 成立时，统一解析至共享服务目录
-///   `%ProgramData%\nnDesk\host\viewport_ledger.json`，保障用户态与 `LocalSystem` 服务态读写同一本账本；
+///   `主程序目录 `.nndesk/host`\viewport_ledger.json`，保障用户态与 `LocalSystem` 服务态读写同一本账本；
 /// - 共享目录尚未创建或不可写时，安全回退至 `explicit_config_root` / `env_override` / 默认目录。
 pub fn resolve_shared_viewport_ledger_path_with_inputs(
     explicit_config_root: Option<&Path>,
@@ -336,7 +336,7 @@ pub fn resolve_shared_viewport_ledger_path_with_inputs(
 
 /// 解析用户态与 Windows `HostService` 共享的受控账本落盘路径（P0-8 / `#118` 根因修复）：
 /// - Windows 下若 `explicit_config_root` 为 `None`，或等于默认用户目录/默认服务目录，均视为常规生产态，
-///   在 `%ProgramData%\nnDesk\host` 存在且可写时统一落入该共享路径，否则回退 `viewport_ledger_path(root)`；
+///   在 `主程序目录 `.nndesk/host`` 存在且可写时统一落入该共享路径，否则回退 `viewport_ledger_path(root)`；
 /// - 唯有非默认的显式隔离目录（如单测临时目录或非默认 `NNDESK_CONFIG_ROOT`）才落入各自隔离路径。
 pub fn resolve_shared_viewport_ledger_path(
     explicit_config_root: Option<&Path>,
@@ -345,17 +345,13 @@ pub fn resolve_shared_viewport_ledger_path(
         .map(|raw| raw.to_string_lossy().trim().to_owned())
         .filter(|trimmed| !trimmed.is_empty())
         .map(PathBuf::from);
-    let default_user_root =
-        DataDirLayout::resolve_with_inputs(None, dirs::home_dir(), cfg!(debug_assertions))
-            .ok()
-            .map(|layout| layout.root().to_path_buf());
-    let program_data = std::env::var_os("ProgramData");
-    let default_service_root = DataDirLayout::resolve_windows_service_with_inputs(
-        None,
-        program_data.as_deref().and_then(|v| v.to_str()),
-    )
-    .ok()
-    .map(|layout| layout.root().to_path_buf());
+    // 配置已统一主程序目录：用户根 `.nndesk`、服务根 `.nndesk/host`。
+    let default_user_root = DataDirLayout::resolve_default()
+        .ok()
+        .map(|layout| layout.root().to_path_buf());
+    let default_service_root = DataDirLayout::resolve_windows_service_default()
+        .ok()
+        .map(|layout| layout.root().to_path_buf());
     // 先按路径判断是否需要共享，隔离目录连写权限探针也不应落入真实的服务目录。
     let resolve = |writable| {
         resolve_shared_viewport_ledger_path_with_inputs(

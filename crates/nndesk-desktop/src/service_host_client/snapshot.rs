@@ -46,10 +46,9 @@ impl ServiceHostClient {
                 // Adopt 重启期间的旧 Worker/临时身份不得污染缓存、代次或 Endpoint 拒绝标记。
                 return SnapshotApply::Stale;
             }
-            // 桌面配置被删后生成新身份、服务仍保留旧已收养身份时同样延迟到重新移交，
-            // 否则身份校验永久拒绝、保存的密钥等完整配置永远下发不到服务 endpoint。
-            let defer_first_adopt =
-                fresh.endpoint_id != self.expected_endpoint_id && has_pending_adopt;
+            let defer_first_adopt = fresh.endpoint_id != self.expected_endpoint_id
+                && !fresh.identity_adopted
+                && has_pending_adopt;
             if fresh.endpoint_id != self.expected_endpoint_id && !defer_first_adopt {
                 let before = connection.state;
                 connection.mark_endpoint_rejected();

@@ -1,6 +1,6 @@
-//! NNDesk 本地数据根目录解析与标准文件布局：默认便携化落于 exe 同目录 `.nndesk` 子文件夹，
-//! exe 目录不可写时回退旧位置（桌面 `~/.nndesk`、Windows 服务 `%ProgramData%\nnDesk\host`）；
-//! 不做旧配置迁移；`NNDESK_CONFIG_ROOT` 优先级最高。
+//! NNDesk 本地数据根目录解析与标准文件布局：全部配置统一落于主程序目录 `.nndesk`
+//! （桌面 `.nndesk`、Windows 服务 `.nndesk/host`），删配置一起删、不存在两处对不上；
+//! 不迁移旧位置（`~/.nndesk`、`%ProgramData%\nnDesk\host`）配置；`NNDESK_CONFIG_ROOT` 优先级最高。
 //!
 //! @author kongweiguang
 
@@ -27,9 +27,9 @@ pub struct DataDirLayout {
 }
 
 impl DataDirLayout {
-    /// 解析桌面端默认根目录：`NNDESK_CONFIG_ROOT` 最高优先；其次 exe 同目录 `.nndesk`
-    /// （便携化，不迁移旧 `~/.nndesk` 配置）；exe 目录不可写
-    /// （如装在 Program Files 普通用户运行）回退旧位置 `~/.nndesk`，不阻断启动。
+    /// 解析桌面端默认根目录：`NNDESK_CONFIG_ROOT` 最高优先；其次恒为 exe 同目录 `.nndesk`
+    /// （不迁移旧 `~/.nndesk` 配置、不回退；安装器负责给该目录授普通用户写权限，
+    /// SYSTEM 服务写 `.nndesk/host` 子目录）。仅拿不到 exe 路径时才回退旧位置。
     pub fn resolve_default() -> Result<Self, InfraError> {
         let env_override = env::var_os(CONFIG_ROOT_ENV_VAR);
         if let Some(raw) = env_override.as_deref().and_then(|value| value.to_str())
@@ -37,11 +37,11 @@ impl DataDirLayout {
         {
             return Self::from_root(PathBuf::from(raw.trim()));
         }
-        let legacy = Self::resolve_with_inputs(None, dirs::home_dir(), cfg!(debug_assertions))?;
         if let Some(portable) = Self::portable_root() {
-            return Ok(Self::adopt_portable_root(portable, legacy.root()));
+            let _ = fs::create_dir_all(&portable);
+            return Ok(Self { root: portable });
         }
-        Ok(legacy)
+        Self::resolve_with_inputs(None, dirs::home_dir(), cfg!(debug_assertions))
     }
 
     /// exe 同目录便携根 `<exe_dir>/.nndesk`；拿不到 exe 路径时返回 None 走旧位置。
@@ -62,23 +62,17 @@ impl DataDirLayout {
         Self::adopt_portable_root(portable, legacy_root)
     }
 
-    /// 采用便携根：可写才用（不可写回退旧根）；不把旧位置配置复制迁移到新位置，
+    /// 采用便携根：恒用主程序目录根，不把旧位置配置复制迁移到新位置，
     /// 新位置为空时按全新配置启动。
-    fn adopt_portable_root(portable: PathBuf, legacy_root: &Path) -> Self {
-        if portable == legacy_root {
-            return Self { root: portable };
-        }
-        if !dir_is_writable(&portable) {
-            return Self {
-                root: legacy_root.to_path_buf(),
-            };
-        }
+    fn adopt_portable_root(portable: PathBuf, _legacy_root: &Path) -> Self {
+        let _ = fs::create_dir_all(&portable);
         Self { root: portable }
     }
 
-    /// 解析 Windows 后台系统服务默认数据根目录：`NNDESK_CONFIG_ROOT` 最高优先；其次
-    /// exe 同目录 `.nndesk/host`（与桌面端 `.nndesk` 同树、身份仍分离不分裂，不迁移旧
-    /// `%ProgramData%\nnDesk\host` 配置）；不可写回退旧位置。
+    /// 解析 Windows 后台系统服务默认数据根目录：`NNDESK_CONFIG_ROOT` 最高优先；其次恒为
+    /// exe 同目录 `.nndesk/host`（与桌面端 `.nndesk` 同树一起删、身份仍分离不分裂，
+    /// 不迁移旧 `%ProgramData%\nnDesk\host` 配置、不回退；SYSTEM 对程序目录可写，
+    /// 该子目录另由 ACL 锁定仅 SYSTEM+Administrators）。仅拿不到 exe 路径时才回退旧位置。
     pub fn resolve_windows_service_default() -> Result<Self, InfraError> {
         let env_override = env::var_os(CONFIG_ROOT_ENV_VAR);
         if let Some(raw) = env_override.as_deref().and_then(|v| v.to_str())
@@ -86,21 +80,42 @@ impl DataDirLayout {
         {
             return Self::from_root(PathBuf::from(raw.trim()));
         }
+        if let Some(portable) = Self::portable_root() {
+            let host = portable.join("host");
+            let _ = fs::create_dir_all(&host);
+            return Ok(Self { root: host });
+        }
         let program_data = env::var_os("ProgramData");
-        let legacy = Self::resolve_windows_service_with_inputs(
+        Self::resolve_windows_service_with_inputs(
             None,
             program_data.as_deref().and_then(|v| v.to_str()),
-        )?;
-        if let Some(portable) = Self::portable_root() {
-            return Ok(Self::adopt_portable_root(
-                portable.join("host"),
-                legacy.root(),
-            ));
-        }
-        Ok(legacy)
+        )
     }
 
-    /// 纯函数式 Windows 系统服务默认根目录解析，便于跨平台零副作用单测校验优先级。
+    /// 旧版 Windows 服务根 `%ProgramData%\nnDesk\host`：仅供识别旧服务注册命令行里的
+    /// 残留 `--config-root` 并清理残留目录，不再作为配置落点。
+    pub fn legacy_windows_service_root() -> PathBuf {
+        let program_data = env::var_os("ProgramData");
+        Self::resolve_windows_service_with_inputs(
+            None,
+            program_data.as_deref().and_then(|v| v.to_str()),
+        )
+        .map(|layout| layout.root)
+        .unwrap_or_else(|_| PathBuf::from(r"C:\ProgramData\nnDesk\host"))
+    }
+
+    /// 判断路径是否为旧版服务根（大小写/分隔符/尾斜杠不敏感），旧注册残留据此改道主程序目录。
+    pub fn is_legacy_windows_service_root(path: &Path) -> bool {
+        fn normalize(p: &Path) -> String {
+            p.to_string_lossy()
+                .replace('/', "\\")
+                .trim_end_matches('\\')
+                .to_lowercase()
+        }
+        normalize(path) == normalize(&Self::legacy_windows_service_root())
+    }
+
+    /// 纯函数式旧版 Windows 服务根目录解析，便于跨平台零副作用单测校验。
     pub fn resolve_windows_service_with_inputs(
         env_override: Option<&str>,
         program_data: Option<&str>,
@@ -201,20 +216,5 @@ impl DataDirLayout {
     /// 返回原物理屏活动窗口就地自适应 Write-Ahead 账本文件路径（`viewport_ledger.json`）。
     pub fn viewport_ledger_path(&self) -> PathBuf {
         self.root.join("viewport_ledger.json")
-    }
-}
-
-/// 探测目录可写：创建目录并写删探针文件；任一步失败视为不可写（调用方回退旧位置）。
-fn dir_is_writable(dir: &Path) -> bool {
-    if fs::create_dir_all(dir).is_err() {
-        return false;
-    }
-    let probe = dir.join(".nndesk-write-probe");
-    match fs::write(&probe, b"ok") {
-        Ok(()) => {
-            let _ = fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
     }
 }

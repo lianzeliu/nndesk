@@ -3,7 +3,7 @@
 //! 设计约束：
 //! - `query_windows_service_status` 仅申请 `SC_MANAGER_CONNECT | SERVICE_QUERY_STATUS`，普通标准用户进程可直接只读探测；
 //! - `ensure_service_data_dir_acl` 使用语言无关内置 SID（`*S-1-5-18` `SYSTEM` 与 `*S-1-5-32-544` `Administrators`），
-//!   跨中/英/日文 Windows 一致锁定 `%ProgramData%\nnDesk\host`，杜绝非特权本地用户读取服务 Vault 密钥；
+//!   跨中/英/日文 Windows 一致锁定 `主程序目录 `.nndesk/host``，杜绝非特权本地用户读取服务 Vault 密钥；
 //! - `install_or_update_windows_service` 幂等支持“首次安装”与“升级覆盖路径校准”，并自动配置崩溃后 5s 重启策略并等待进入运行态。
 //!
 //! @author kongweiguang
