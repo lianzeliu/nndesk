@@ -288,12 +288,16 @@ pub(crate) fn ensure_software_sas_generation_enabled() -> Result<(), InfraError>
 }
 
 /// 服务进程 SAS broker 命名事件：仅 SYSTEM/管理员可触发。
-const SAS_BROKER_EVENT_NAME: &str = r"Global\NNDeskSendSas-v1";
+/// v2：v1 对象可能被旧进程句柄持有且残留信号态，换名彻底隔离。
+const SAS_BROKER_EVENT_NAME: &str = r"Global\NNDeskSendSas-v2";
 const SAS_BROKER_EVENT_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)";
 const EVENT_MODIFY_STATE: u32 = 0x0002;
 const WAIT_OBJECT_0: u32 = 0;
+const WAIT_TIMEOUT: u32 = 258;
 const INFINITE: u32 = 0xFFFF_FFFF;
 const ERROR_ALREADY_EXISTS_CODE: u32 = 183;
+/// 两次 SendSAS 最小间隔：冷却期内重复信号一律排空丢弃，防无限 Ctrl+Alt+Del。
+const SAS_BROKER_COOLDOWN_MS: u32 = 5_000;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -305,6 +309,7 @@ unsafe extern "system" {
     ) -> isize;
     fn OpenEventW(dw_desired_access: u32, b_inherit_handle: i32, lp_name: *const u16) -> isize;
     fn SetEvent(h_event: isize) -> i32;
+    fn ResetEvent(h_event: isize) -> i32;
     fn WaitForSingleObject(h_handle: isize, dw_milliseconds: u32) -> u32;
     fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
     fn GetCurrentProcessId() -> u32;
@@ -379,11 +384,12 @@ pub fn start_sas_broker_listener() -> Result<(), InfraError> {
     };
     let name_w = to_wide_null(SAS_BROKER_EVENT_NAME);
     unsafe { SetLastError(0) };
-    // SAFETY: attrs/name_w 在调用期间存活；自动重置事件，初始无信号。
+    // SAFETY: attrs/name_w 在调用期间存活；手动重置事件，初始无信号，
+    // 信号清理由监听线程显式 ResetEvent，不依赖自动重置语义。
     let event = unsafe {
         CreateEventW(
             (&attrs as *const SecurityAttributes).cast(),
-            0,
+            1,
             0,
             name_w.as_ptr(),
         )
@@ -400,13 +406,34 @@ pub fn start_sas_broker_listener() -> Result<(), InfraError> {
     std::thread::Builder::new()
         .name("nndesk-sas-broker".to_owned())
         .spawn(move || {
+            // 启动先清信号：残留信号态绝不触发 SendSAS。
+            // SAFETY: event 由本线程独占持有，循环退出时 RAII 关闭。
+            unsafe { ResetEvent(event.0) };
             loop {
-                // SAFETY: event 由本线程独占持有，循环退出时 RAII 关闭。
+                // SAFETY: 同上。
                 if unsafe { WaitForSingleObject(event.0, INFINITE) } != WAIT_OBJECT_0 {
                     break;
                 }
+                // 唤醒即清信号，再执行；执行后冷却排空重复信号。
+                // SAFETY: 同上。
+                unsafe { ResetEvent(event.0) };
+                tracing::info!("SAS broker 收到触发，执行 SendSAS");
                 if let Err(err) = send_sas_direct() {
                     tracing::warn!(%err, "SAS broker 执行 SendSAS 失败");
+                }
+                // 冷却：期间到达的信号全部丢弃，防重复触发无限 Ctrl+Alt+Del。
+                loop {
+                    // SAFETY: 同上。
+                    let rc = unsafe { WaitForSingleObject(event.0, SAS_BROKER_COOLDOWN_MS) };
+                    if rc == WAIT_TIMEOUT {
+                        break;
+                    }
+                    if rc != WAIT_OBJECT_0 {
+                        return;
+                    }
+                    // SAFETY: 同上。
+                    unsafe { ResetEvent(event.0) };
+                    tracing::warn!("SAS broker 冷却期内重复触发已丢弃");
                 }
             }
         })
