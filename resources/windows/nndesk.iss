@@ -205,13 +205,17 @@ begin
   Result := HasCommandLineSwitch('/SKIPHOSTSERVICE');
 end;
 
+function HostServiceExists(): Boolean; forward;
+
 // 判断本次安装是否应在 [Run] 阶段幂等注册/校准并启动 NNDeskHostService：
 // - 全新安装或从旧版 HKCU 每用户安装迁移升级：默认自动启用后台系统服务，开箱支持息屏/锁屏/UAC；
-// - 已有系统级 HKLM 覆盖升级：仅当升级前服务处于运行态时恢复启用，尊重用户在设置中主动停用服务的意愿；
+// - 覆盖升级：ssInstall 已停旧服务，装完必须启动新服务（已注册即启动），
+//   杜绝旧服务进程驻留、新版 broker/配置永不生效；
 // - 传入 /SKIPHOSTSERVICE 时彻底跳过。
 function ShouldSetupHostService(): Boolean;
 begin
-  Result := (not ShouldSkipHostService()) and ((not HadMachineInstallBefore) or WasHostServiceRunning);
+  Result := (not ShouldSkipHostService()) and
+    ((not HadMachineInstallBefore) or WasHostServiceRunning or HostServiceExists());
 end;
 
 // 检测本机是否已存在 Steam 官方 WHQL 虚拟麦克风驱动 INF 文件（必须检测到 SteamStreamingMicrophone.inf，
@@ -290,7 +294,7 @@ begin
   end;
 end;
 
-// 若 NNDeskHostService 系统服务正在运行，则优雅发送停止信号并最多等待 15s（60×250ms）确认落盘退出。
+// 若 NNDeskHostService 系统服务正在运行，则优雅发送停止信号并最多等待 30s（120×250ms）确认落盘退出。
 // 设计约束：显式检查 ControlService 返回值与 DLLGetLastError（区分已停止与异常），并记录最终是否达到 SERVICE_STOPPED，
 // 防止高负载下过早放弃导致锁文件或升级后立即拉起撞上 STOP_PENDING。
 procedure StopHostServiceIfRunning(var WasRunning: Boolean);
@@ -350,7 +354,7 @@ begin
       end;
 
       Stopped := False;
-      for Attempt := 0 to 59 do
+      for Attempt := 0 to 119 do
       begin
         if not QueryServiceStatus(Svc, Status) then
         begin
@@ -368,7 +372,7 @@ begin
       if Stopped then
         Log('Confirmed {#MyHostServiceName} reached SERVICE_STOPPED.')
       else
-        Log(Format('Timed out waiting 15s for {#MyHostServiceName} to stop (last state=%d); stale fallback may apply.', [Status.dwCurrentState]));
+        Log(Format('Timed out waiting 30s for {#MyHostServiceName} to stop (last state=%d); stale fallback may apply.', [Status.dwCurrentState]));
     finally
       CloseServiceHandle(Svc);
     end;

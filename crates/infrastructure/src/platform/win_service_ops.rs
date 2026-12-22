@@ -196,12 +196,12 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
             GetLastError,
         },
         System::Services::{
-            ChangeServiceConfig2W, ChangeServiceConfigW, CreateServiceW, OpenSCManagerW,
-            OpenServiceW, QueryServiceStatus, SC_ACTION, SC_ACTION_RESTART, SC_MANAGER_CONNECT,
-            SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
-            SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_ERROR_NORMAL, SERVICE_FAILURE_ACTIONSW,
-            SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STOP_PENDING,
-            SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS, StartServiceW,
+            ChangeServiceConfig2W, ChangeServiceConfigW, ControlService, CreateServiceW,
+            OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_ACTION, SC_ACTION_RESTART,
+            SC_MANAGER_CONNECT, SC_MANAGER_CREATE_SERVICE, SERVICE_ALL_ACCESS, SERVICE_AUTO_START,
+            SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_CONTROL_STOP, SERVICE_ERROR_NORMAL,
+            SERVICE_FAILURE_ACTIONSW, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS,
+            SERVICE_STOP_PENDING, SERVICE_STOPPED, SERVICE_WIN32_OWN_PROCESS, StartServiceW,
         },
     };
     use windows::core::{PCWSTR, PWSTR};
@@ -349,34 +349,40 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
         )
     };
 
-    // 若服务恰处于 STOP_PENDING，有界等待至多 12s（48 × 250ms）待其退出停止过渡态后再启动；
-    // 若等待结束后仍停留在 STOP_PENDING，则直接返回超时错误，避免盲目调 StartServiceW。
-    let mut last_stop_poll_state = None;
-    for _ in 0..SERVICE_STOP_POLL_MAX_ATTEMPTS {
+    // 覆盖安装/更新必须停掉旧服务进程再启动新二进制：旧进程还在跑时直接
+    // 返回成功会让旧版服务（含旧 SAS broker）一直驻留，新版永不生效。
+    // 运行/启动中先发 STOP 并有界等待停止；STOP_PENDING 同样等其落停。
+    {
         let mut status = SERVICE_STATUS::default();
-        if unsafe { QueryServiceStatus(service.0, &mut status) }.is_err() {
-            last_stop_poll_state = None;
-            break;
+        if unsafe { QueryServiceStatus(service.0, &mut status) }.is_ok()
+            && (status.dwCurrentState == SERVICE_RUNNING
+                || status.dwCurrentState == SERVICE_START_PENDING)
+        {
+            let mut stop_status = SERVICE_STATUS::default();
+            // SAFETY: service 句柄具备 SERVICE_ALL_ACCESS，stop_status 为有效输出指针。
+            let _ = unsafe { ControlService(service.0, SERVICE_CONTROL_STOP, &mut stop_status) };
         }
-        last_stop_poll_state = Some(status.dwCurrentState);
-        if status.dwCurrentState == SERVICE_RUNNING {
-            return Ok(());
-        }
-        if status.dwCurrentState != SERVICE_STOP_PENDING {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(SERVICE_STOP_POLL_INTERVAL_MS));
-    }
-    if last_stop_poll_state == Some(SERVICE_STOP_PENDING) {
-        let mut status = SERVICE_STATUS::default();
-        if unsafe { QueryServiceStatus(service.0, &mut status) }.is_ok() {
-            if status.dwCurrentState == SERVICE_RUNNING {
-                return Ok(());
+        let mut state = SERVICE_STOPPED;
+        for _ in 0..SERVICE_STOP_POLL_MAX_ATTEMPTS {
+            let mut status = SERVICE_STATUS::default();
+            if unsafe { QueryServiceStatus(service.0, &mut status) }.is_err() {
+                break;
             }
-            if status.dwCurrentState == SERVICE_STOP_PENDING {
+            state = status.dwCurrentState;
+            if state == SERVICE_STOPPED {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(SERVICE_STOP_POLL_INTERVAL_MS));
+        }
+        if state != SERVICE_STOPPED {
+            // 再确认一次，避免轮询间隙刚落停被误判超时。
+            let mut status = SERVICE_STATUS::default();
+            if unsafe { QueryServiceStatus(service.0, &mut status) }.is_err()
+                || status.dwCurrentState != SERVICE_STOPPED
+            {
                 return Err(InfraError::InvalidInput {
                     field: "service_start",
-                    reason: "Windows 服务正在停止中，超时未完成停机，请稍后重试".to_owned(),
+                    reason: "Windows 旧服务停止超时，未能切换到新版服务，请稍后重试".to_owned(),
                 });
             }
         }

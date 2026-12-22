@@ -290,10 +290,6 @@ pub(crate) fn ensure_software_sas_generation_enabled() -> Result<(), InfraError>
 /// 服务进程 SAS broker 命名事件：仅 SYSTEM/管理员可触发。
 /// v3：旧版对象可能被残留进程句柄持有且残留信号态，换名彻底隔离。
 const SAS_BROKER_EVENT_NAME: &str = r"Global\NNDeskSendSas-v3";
-/// 旧版服务事件名：覆盖安装不重启服务时旧服务进程仍只监听旧名，
-/// Worker 依次回退触发，避免新旧版本错位时 CAD 直接报 broker 不可用。
-const SAS_BROKER_LEGACY_EVENT_NAMES: [&str; 2] =
-    [r"Global\NNDeskSendSas-v2", r"Global\NNDeskSendSas-v1"];
 /// 服务启动宽限：期内信号一律排空丢弃，服务启停/安装绝不触发 SendSAS，
 /// 只认宽限后远端明确 PowerAction 的触发。
 const SAS_BROKER_STARTUP_GRACE_MS: u32 = 10_000;
@@ -493,19 +489,18 @@ pub fn start_sas_broker_listener() -> Result<(), InfraError> {
     Ok(())
 }
 
-/// 触发服务进程 SAS broker 事件：先当前名，旧服务未重启时回退旧名。
+/// 触发服务进程 SAS broker 事件。覆盖安装会停旧服务并启动新服务，
+/// 不再回退旧事件名兼容未重启的旧服务。
 fn signal_sas_broker() -> Result<(), ()> {
-    for name in std::iter::once(SAS_BROKER_EVENT_NAME).chain(SAS_BROKER_LEGACY_EVENT_NAMES) {
-        let name_w = to_wide_null(name);
-        // SAFETY: name_w 在调用期间存活；句柄由 RAII 在返回时关闭。
-        let event = OwnedEvent(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name_w.as_ptr()) });
-        if event.0 == 0 {
-            continue;
-        }
-        // SAFETY: event 为刚打开的有效句柄。
-        if unsafe { SetEvent(event.0) } != 0 {
-            return Ok(());
-        }
+    let name_w = to_wide_null(SAS_BROKER_EVENT_NAME);
+    // SAFETY: name_w 在调用期间存活；句柄由 RAII 在返回时关闭。
+    let event = OwnedEvent(unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, name_w.as_ptr()) });
+    if event.0 == 0 {
+        return Err(());
+    }
+    // SAFETY: event 为刚打开的有效句柄。
+    if unsafe { SetEvent(event.0) } != 0 {
+        return Ok(());
     }
     Err(())
 }
