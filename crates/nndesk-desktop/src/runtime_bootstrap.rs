@@ -172,10 +172,13 @@ pub(super) async fn connect_service_host_and_select_seed(
                 server_url: nndesk_infrastructure::PatchValue::from_clearable(
                     Some(args.ui_prefs.server_url.clone()).filter(|url| !url.trim().is_empty()),
                 ),
-                server_access_key: nndesk_infrastructure::PatchValue::from_clearable(
-                    Some(args.ui_prefs.server_access_key.clone())
-                        .filter(|key| !key.trim().is_empty()),
-                ),
+                server_access_key: match Some(args.ui_prefs.server_access_key.clone())
+                    .filter(|key| !key.trim().is_empty())
+                {
+                    // 空密钥不下发 Clear，避免抹掉服务已同步的正确密钥后空连中继刷 denied。
+                    Some(key) => nndesk_infrastructure::PatchValue::Set(key),
+                    None => nndesk_infrastructure::PatchValue::Unchanged,
+                },
                 preferred_virtual_display: nndesk_infrastructure::PatchValue::from_clearable(
                     args.ui_prefs.preferred_virtual_display_driver.clone(),
                 ),
@@ -386,9 +389,12 @@ pub(super) fn build_and_start_host_service(
                 server_url: nndesk_infrastructure::PatchValue::from_clearable(
                     Some(ui_prefs.server_url.clone()).filter(|url| !url.trim().is_empty()),
                 ),
-                server_access_key: nndesk_infrastructure::PatchValue::from_clearable(
-                    Some(ui_prefs.server_access_key.clone()).filter(|key| !key.trim().is_empty()),
-                ),
+                server_access_key: match Some(ui_prefs.server_access_key.clone())
+                    .filter(|key| !key.trim().is_empty())
+                {
+                    Some(key) => nndesk_infrastructure::PatchValue::Set(key),
+                    None => nndesk_infrastructure::PatchValue::Unchanged,
+                },
                 preferred_virtual_display: nndesk_infrastructure::PatchValue::from_clearable(
                     ui_prefs.preferred_virtual_display_driver.clone(),
                 ),

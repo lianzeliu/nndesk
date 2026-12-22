@@ -38,9 +38,12 @@ pub fn build_service_config_patch_for_ui_preferences(
         ),
         keep_virtual_displays_on_disconnect: keep_vdd_changed
             .then_some(applied.keep_virtual_displays_on_disconnect),
-        server_access_key: nndesk_infrastructure::PatchValue::from_clearable(
-            Some(applied.server_access_key.clone()).filter(|key| !key.trim().is_empty()),
-        ),
+        server_access_key: match Some(applied.server_access_key.clone())
+            .filter(|key| !key.trim().is_empty())
+        {
+            Some(key) => nndesk_infrastructure::PatchValue::Set(key),
+            None => nndesk_infrastructure::PatchValue::Unchanged,
+        },
         server_url: nndesk_infrastructure::PatchValue::from_clearable(
             Some(applied.server_url.clone()).filter(|url| !url.trim().is_empty()),
         ),
