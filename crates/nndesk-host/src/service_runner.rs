@@ -5,30 +5,22 @@
 use std::{sync::Arc, time::Duration};
 
 use nndesk_application::{
-    AppError, AudioEndpointPort, ShutdownDeadline,
-    ports::{media::VirtualDisplayPort, storage::SecretVault},
+    AppError, AudioEndpointPort, ShutdownDeadline, ports::media::VirtualDisplayPort,
 };
 use nndesk_infrastructure::{
-    DataDirLayout, EncryptedSecretVault, InfraError, LocalSealedKeyFileProvider,
-    ServiceDispatchHooks, SystemVirtualDisplayPort, WindowsServiceConfig,
-    WindowsSessionSupervisorBackend, create_audio_endpoint_port, ensure_service_data_dir_acl,
-    find_bundled_vdd_dir, install_or_update_windows_service, run_windows_service_dispatcher,
-    setup_bundled_vdd_driver, setup_steam_virtual_audio, uninstall_managed_vdd_driver,
-    uninstall_windows_service, virtual_display_state_path,
+    DataDirLayout, InfraError, LocalSealedKeyFileProvider, ServiceDispatchHooks,
+    SystemVirtualDisplayPort, WindowsServiceConfig, WindowsSessionSupervisorBackend,
+    create_audio_endpoint_port, find_bundled_vdd_dir, install_or_update_windows_service,
+    run_windows_service_dispatcher, setup_bundled_vdd_driver, setup_steam_virtual_audio,
+    uninstall_managed_vdd_driver, uninstall_windows_service, virtual_display_state_path,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
 
 use crate::{
     cli::{HostCliOptions, HostRunMode, format_usage},
-    cloud_sync::HOST_ACCOUNT_SESSION_VAULT_KEY,
-    control_ipc::{
-        IDENTITY_ADOPTED_MARKER_FILENAME, default_control_pipe_name, run_host_control_pipe_server,
-    },
-    headless_host::{
-        HeadlessHostConfig, HeadlessHostRuntime, UNATTENDED_CHALLENGE_SECRET_VAULT_KEY,
-    },
-    host_prefs::HostRuntimePrefs,
+    control_ipc::{default_control_pipe_name, run_host_control_pipe_server},
+    headless_host::{HeadlessHostConfig, HeadlessHostRuntime},
     supervisor::{Session0Supervisor, SupervisorConfig},
 };
 
@@ -83,11 +75,10 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
             let mut config = WindowsServiceConfig::for_current_exe(&options.service_name)?;
             let resolved_root = match options.config_root {
                 Some(root) => root,
-                None if cfg!(windows) => DataDirLayout::resolve_windows_service_default()?
-                    .root()
-                    .to_path_buf(),
+                None if cfg!(windows) => DataDirLayout::resolve_default()?.root().to_path_buf(),
                 None => DataDirLayout::resolve_default()?.root().to_path_buf(),
             };
+            unlock_legacy_host_dir(&resolved_root);
             config.config_root = Some(resolved_root);
             install_or_update_windows_service(&config)?;
             info!(
@@ -99,7 +90,6 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
         }
         HostRunMode::UninstallService => {
             uninstall_windows_service(&options.service_name)?;
-            cleanup_service_state_on_uninstall(&options);
             info!(service = %options.service_name, "Windows 宿主服务已卸载");
             Ok(())
         }
@@ -139,83 +129,45 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
     }
 }
 
-/// 卸载服务后尽力清理服务目录的身份移交标记、配置修订号与敏感 Vault 凭据，
-/// 防止重新启用/重装服务时旧密码、旧账号短暂复活或旧 `config_revision` 拒绝新装首轮 rev 1 移交（Codex M05 / P1-01）。
-///
-/// 设计原因：清理失败仅记录警告日志而不阻断卸载返回成功，避免残留权限异常导致用户无法卸载服务。
-pub async fn cleanup_service_state_for_layout(layout: &DataDirLayout) {
-    let marker_path = layout.root().join(IDENTITY_ADOPTED_MARKER_FILENAME);
-    match std::fs::remove_file(&marker_path) {
-        Ok(()) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            warn!(path = %marker_path.display(), "卸载服务时清理身份移交标记失败：{err}");
-        }
-    }
-    if HostRuntimePrefs::file_path(layout.root()).is_file() {
-        let mut prefs = HostRuntimePrefs::load_from_root(layout.root());
-        if prefs.config_revision != 0 || prefs.server_access_key.is_some() {
-            prefs.config_revision = 0;
-            // 卸载后不得让旧访问密钥在重装服务时复活。
-            prefs.server_access_key = None;
-            if let Err(err) = prefs.save_atomic(layout.root()) {
-                warn!("卸载服务时清理服务配置修订号/访问密钥失败：{err}");
-            }
-        }
-    }
-    let vault = EncryptedSecretVault::new(
-        layout.vault_path(),
-        Arc::new(LocalSealedKeyFileProvider::new(
-            layout.local_vault_key_path(),
-        )),
-    );
-    if let Err(err) = vault
-        .delete_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
-        .await
+/// 解析本次启动应使用的 `DataDirLayout`（桌面与服务共用主程序目录 `.nndesk`）。
+/// 旧版 `.nndesk/host` 独立副本曾被 ACL 锁定仅 SYSTEM+管理员；共用配置后不再使用，
+/// 安装时重置其权限继承，用户可自行删除（不自动清理）。
+fn unlock_legacy_host_dir(shared_root: &std::path::Path) {
+    #[cfg(windows)]
     {
-        warn!("卸载服务时清理 Vault 无人值守密钥失败：{err}");
+        use std::os::windows::process::CommandExt;
+        let legacy = shared_root.join("host");
+        if legacy.is_dir() {
+            let system_root = std::env::var_os("SystemRoot")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+            let _ = std::process::Command::new(system_root.join("System32").join("icacls.exe"))
+                .arg(&legacy)
+                .args(["/reset", "/T", "/C", "/Q"])
+                .creation_flags(0x0800_0000)
+                .output();
+        }
     }
-    if let Err(err) = vault.delete_secret(HOST_ACCOUNT_SESSION_VAULT_KEY).await {
-        warn!("卸载服务时清理 Vault 云端账号会话失败：{err}");
-    }
+    #[cfg(not(windows))]
+    let _ = shared_root;
 }
 
-/// 在同步卸载 CLI 入口创建有界临时运行时并执行服务目录状态清理。
-fn cleanup_service_state_on_uninstall(options: &HostCliOptions) {
-    let layout = match resolve_layout(options) {
-        Ok(layout) => layout,
-        Err(err) => {
-            warn!("卸载服务时解析服务目录失败，跳过状态清理：{err}");
-            return;
-        }
-    };
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-    {
-        Ok(rt) => rt,
-        Err(err) => {
-            warn!("卸载服务时初始化异步运行时清理状态失败：{err}");
-            return;
-        }
-    };
-    rt.block_on(cleanup_service_state_for_layout(&layout));
-}
-
-/// 解析本次启动应使用的 `DataDirLayout`（服务/Worker/安装卸载模式在 Windows 下默认落于主程序目录 `.nndesk/host`）。
 pub fn resolve_layout(options: &HostCliOptions) -> Result<DataDirLayout, AppError> {
     match &options.config_root {
-        Some(root) => Ok(DataDirLayout::from_root(root.clone())?),
-        None if cfg!(windows)
-            && matches!(
-                options.mode,
-                HostRunMode::RunService
-                    | HostRunMode::RunWorker { .. }
-                    | HostRunMode::InstallService
-                    | HostRunMode::UninstallService
-            ) =>
-        {
-            Ok(DataDirLayout::resolve_windows_service_default()?)
+        Some(root) => {
+            // 旧服务注册命令行可能仍指向 `.nndesk/host` 独立副本：归一到共用 `.nndesk`。
+            let shared = if root.file_name().is_some_and(|name| name == "host")
+                && root
+                    .parent()
+                    .and_then(|parent| parent.file_name())
+                    .is_some_and(|name| name == ".nndesk" || name == ".nndesk-dev")
+            {
+                root.parent().expect("已校验父目录存在").to_path_buf()
+            } else {
+                root.clone()
+            };
+            Ok(DataDirLayout::from_root(shared)?)
         }
         None => Ok(DataDirLayout::resolve_default()?),
     }
@@ -318,9 +270,6 @@ fn run_headless_until_signal(
 
 fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
     let layout = resolve_layout(&options)?;
-    if !options.loopback_only {
-        let _ = ensure_service_data_dir_acl(layout.root());
-    }
     let exe_path = std::env::current_exe()
         .map_err(|err| AppError::from(InfraError::storage_io("获取服务可执行路径", err)))?;
     let mut base_worker_args = vec![

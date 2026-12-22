@@ -31,12 +31,6 @@ fn legacy_home_layout_unchanged_for_fallback() {
     let release = DataDirLayout::resolve_with_inputs(None, Some(home.clone()), false)
         .expect("resolve legacy release");
     assert_eq!(release.root(), home.join(".nndesk").as_path());
-    let service = DataDirLayout::resolve_windows_service_with_inputs(None, Some("C:/ProgramData"))
-        .expect("resolve legacy service");
-    assert_eq!(
-        service.root(),
-        PathBuf::from("C:/ProgramData/nnDesk/host").as_path()
-    );
 }
 
 #[test]

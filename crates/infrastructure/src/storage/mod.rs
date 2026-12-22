@@ -3,6 +3,7 @@
 //! @author kongweiguang
 
 pub mod atomic;
+pub(crate) mod file_lock;
 pub(crate) mod settings_dto;
 pub mod settings_store;
 pub(crate) mod sqlite_codec;

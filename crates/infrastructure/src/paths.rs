@@ -1,6 +1,6 @@
-//! NNDesk 本地数据根目录解析与标准文件布局：全部配置统一落于主程序目录 `.nndesk`
-//! （桌面 `.nndesk`、Windows 服务 `.nndesk/host`），删配置一起删、不存在两处对不上；
-//! 不迁移旧位置（`~/.nndesk`、`%ProgramData%\nnDesk\host`）配置；`NNDESK_CONFIG_ROOT` 优先级最高。
+//! NNDesk 本地数据根目录解析与标准文件布局：桌面与 Windows 服务共用主程序目录 `.nndesk`
+//! 一份配置（不锁权限），删配置一起删、不存在两处对不上；
+//! 不迁移旧位置（`~/.nndesk`、`.nndesk/host`、`%ProgramData%\nnDesk\host`）配置；`NNDESK_CONFIG_ROOT` 优先级最高。
 //!
 //! @author kongweiguang
 
@@ -27,9 +27,9 @@ pub struct DataDirLayout {
 }
 
 impl DataDirLayout {
-    /// 解析桌面端默认根目录：`NNDESK_CONFIG_ROOT` 最高优先；其次恒为 exe 同目录 `.nndesk`
-    /// （不迁移旧 `~/.nndesk` 配置、不回退；安装器负责给该目录授普通用户写权限，
-    /// SYSTEM 服务写 `.nndesk/host` 子目录）。仅拿不到 exe 路径时才回退旧位置。
+    /// 解析默认根目录（桌面与 Windows 服务共用）：`NNDESK_CONFIG_ROOT` 最高优先；其次恒为
+    /// exe 同目录 `.nndesk`（不迁移旧配置、不回退；安装器给该目录授普通用户写权限，
+    /// SYSTEM 服务与桌面读写同一份）。仅拿不到 exe 路径时才回退旧位置。
     pub fn resolve_default() -> Result<Self, InfraError> {
         let env_override = env::var_os(CONFIG_ROOT_ENV_VAR);
         if let Some(raw) = env_override.as_deref().and_then(|value| value.to_str())
@@ -67,47 +67,6 @@ impl DataDirLayout {
     fn adopt_portable_root(portable: PathBuf, _legacy_root: &Path) -> Self {
         let _ = fs::create_dir_all(&portable);
         Self { root: portable }
-    }
-
-    /// 解析 Windows 后台系统服务默认数据根目录：`NNDESK_CONFIG_ROOT` 最高优先；其次恒为
-    /// exe 同目录 `.nndesk/host`（与桌面端 `.nndesk` 同树一起删、身份仍分离不分裂，
-    /// 不迁移旧 `%ProgramData%\nnDesk\host` 配置、不回退；SYSTEM 对程序目录可写，
-    /// 该子目录另由 ACL 锁定仅 SYSTEM+Administrators）。仅拿不到 exe 路径时才回退旧位置。
-    pub fn resolve_windows_service_default() -> Result<Self, InfraError> {
-        let env_override = env::var_os(CONFIG_ROOT_ENV_VAR);
-        if let Some(raw) = env_override.as_deref().and_then(|v| v.to_str())
-            && !raw.trim().is_empty()
-        {
-            return Self::from_root(PathBuf::from(raw.trim()));
-        }
-        if let Some(portable) = Self::portable_root() {
-            let host = portable.join("host");
-            let _ = fs::create_dir_all(&host);
-            return Ok(Self { root: host });
-        }
-        let program_data = env::var_os("ProgramData");
-        Self::resolve_windows_service_with_inputs(
-            None,
-            program_data.as_deref().and_then(|v| v.to_str()),
-        )
-    }
-
-    /// 纯函数式旧版 Windows 服务根目录解析，便于跨平台零副作用单测校验。
-    pub fn resolve_windows_service_with_inputs(
-        env_override: Option<&str>,
-        program_data: Option<&str>,
-    ) -> Result<Self, InfraError> {
-        if let Some(raw) = env_override {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return Self::from_root(PathBuf::from(trimmed));
-            }
-        }
-        let base = program_data
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(r"C:\ProgramData");
-        Self::from_root(PathBuf::from(base).join("nnDesk").join("host"))
     }
 
     /// 显式绑定指定根目录，供依赖注入与 `tempfile` 隔离测试使用，绝不触碰用户真实主目录。

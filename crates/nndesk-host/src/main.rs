@@ -46,7 +46,7 @@ fn main() -> ExitCode {
 /// 必须可导出；超过 5MB 启动时轮转一份 `.old`），失败回退控制台。
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let log_path = nndesk_infrastructure::DataDirLayout::resolve_windows_service_default()
+    let log_path = nndesk_infrastructure::DataDirLayout::resolve_default()
         .ok()
         .map(|layout| layout.root().join("logs").join("nndesk-host.log"));
     let file = log_path.as_ref().and_then(|path| {

@@ -306,7 +306,7 @@ impl HostViewportFitController {
 
     /// 发起 `HostServiceTakeover` 跨进程所有权交接（用户态退出让位前调用）：
     /// 立即停止后台轮询并原子落盘交接标记，防止退出清理误触发窗口闪回还原；
-    /// 若 Windows 下共享服务目录（如首次提权刚创建的 `主程序目录 `.nndesk/host``）可写且与当前账本路径不同，
+    /// 若 Windows 下共享服务目录（如首次提权刚创建的 `主程序目录 `.nndesk`（桌面与服务共用）`）可写且与当前账本路径不同，
     /// 同步原子镜像写入一份交接账本文件到该共享路径，返回供服务态接手的目标路径。
     pub fn begin_service_handoff(
         &self,

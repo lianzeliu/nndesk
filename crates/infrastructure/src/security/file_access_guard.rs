@@ -515,7 +515,7 @@ pub fn collect_default_forbidden_roots(config_root: &Path) -> Vec<PathBuf> {
     if let Ok(default_layout) = DataDirLayout::resolve_default() {
         roots.push(default_layout.root().to_path_buf());
     }
-    if let Ok(svc_layout) = DataDirLayout::resolve_windows_service_default() {
+    if let Ok(svc_layout) = DataDirLayout::resolve_default() {
         roots.push(svc_layout.root().to_path_buf());
     }
     if let Some(home) = dirs::home_dir() {

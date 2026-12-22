@@ -159,9 +159,7 @@ impl HeadlessHostRuntime {
                 config.layout.vault_path(),
                 provider,
             )),
-            None => Arc::new(EncryptedSecretVault::with_keyring_and_fallback(
-                &config.layout,
-            )),
+            None => Arc::new(EncryptedSecretVault::with_local_key_file(&config.layout)),
         };
         let vault_port: Arc<dyn SecretVault> = vault.clone();
         let identity_store = NodeIdentityStore::new(Arc::clone(&vault_port));

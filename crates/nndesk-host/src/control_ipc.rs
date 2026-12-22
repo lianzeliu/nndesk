@@ -1,17 +1,15 @@
 //! 系统服务被控端控制面命名管道服务端（`control_ipc`）：
-//! 监听 `\\.\pipe\nndesk-host-ctrl-v1`，处理桌面端查询快照、首次平滑身份移交（`AdoptAndSync`）、
-//! 运行时配置/策略热同步、刷新临时 PIN、踢出当前入站会话、外设驱动能力热广播与云端会话注销。
+//! 监听 `\\.\pipe\nndesk-host-ctrl-v1`，处理桌面端查询快照、运行时配置/策略热应用、
+//! 刷新临时 PIN、踢出当前入站会话、外设驱动能力热广播与云端会话注销。
 //!
 //! 设计约束：
 //! - 每次入站连接强制经过 `verify_host_control_pipe_client` 令牌与物理控制台会话校验；
-//! - 首次身份移交（`AdoptAndSync`）将老节点 32 字节 Ed25519 种子与全套配置原子落盘至 `主程序目录 `.nndesk/host`` 后，
-//!   先刷出 `AdoptedRestarting` 响应再触发 Worker 优雅退出，由 `Session0Supervisor` 在 ~500ms 内用新种子冷重启，
-//!   彻底规避运行期 Iroh 节点热重启的句柄残留风险。
+//! - 桌面与服务共用主程序目录 `.nndesk` 一份配置与同一身份，无身份移交/收养流程；
+//!   `AdoptAndSync` 仅兼容旧桌面端，种子忽略、只热应用配置补丁。
 //!
 //! @author kongweiguang
 
 use std::{
-    path::PathBuf,
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
@@ -28,9 +26,9 @@ use nndesk_application::{
 use nndesk_domain::SessionId;
 use nndesk_infrastructure::{
     EncryptedSecretVault, HOST_CONTROL_PIPE_NAME, HostIncomingControllerDto,
-    HostServiceAdoptPayload, HostServiceConfigPatch, HostServiceRequest, HostServiceResponse,
-    HostServiceSnapshot, NODE_IDENTITY_SEED_KEY, VirtualAudioDriverHealth,
-    VirtualDisplayDriverHealth, decode_host_secret_b64, probe_driver_health, seed_fingerprint,
+    HostServiceConfigPatch, HostServiceRequest, HostServiceResponse, HostServiceSnapshot,
+    VirtualAudioDriverHealth, VirtualDisplayDriverHealth, decode_host_secret_b64,
+    probe_driver_health,
 };
 use nndesk_media::{
     has_audio_capture_endpoint, has_audio_playback_endpoint, has_paired_virtual_mic_endpoint,
@@ -45,9 +43,6 @@ use crate::{
     host_prefs::{map_app_auth_mode_to_dto, map_dto_auth_mode, normalize_optional_text},
     shared_peer::{current_device_os, generate_pin_entropy, resolve_effective_device_name},
 };
-
-/// 标记服务目录已完成桌面端老节点身份移交的状态文件名。
-pub const IDENTITY_ADOPTED_MARKER_FILENAME: &str = ".identity_adopted";
 
 /// 默认控制面管道名称再导出，便于服务运行器与测试统一引用。
 pub fn default_control_pipe_name() -> &'static str {
@@ -155,7 +150,16 @@ pub async fn execute_control_request(
             HostServiceResponse::Snapshot(Box::new(build_snapshot(host))),
             false,
         ),
-        HostServiceRequest::AdoptAndSync(payload) => handle_adopt_and_sync(host, payload).await,
+        // 共用配置后身份本就一致：旧桌面端的移交请求只热应用配置，种子忽略。
+        HostServiceRequest::AdoptAndSync(payload) => {
+            match apply_config_patch(host, payload.config).await {
+                Ok(()) => (
+                    HostServiceResponse::Snapshot(Box::new(build_snapshot(host))),
+                    false,
+                ),
+                Err(message) => (HostServiceResponse::Error { message }, false),
+            }
+        }
         HostServiceRequest::UpdateConfig(patch) => match apply_config_patch(host, patch).await {
             Ok(()) => (HostServiceResponse::Ok, false),
             Err(message) => (HostServiceResponse::Error { message }, false),
@@ -313,7 +317,7 @@ pub fn build_snapshot(host: &HeadlessHostRuntime) -> HostServiceSnapshot {
         current_pin,
         allow_incoming: host.orchestrator.access_policy().allow_incoming,
         allow_file_transfer: host.allow_file_transfer.load(Ordering::Relaxed),
-        identity_adopted: identity_adopted_marker_path(host).is_file(),
+        identity_adopted: true, // 共用 .nndesk 一份配置，身份天然一致，无收养标记。
         incoming_controllers,
         hardware_codec: Some(hardware_codec),
         config_revision: Some(config_revision),
@@ -324,86 +328,6 @@ pub fn build_snapshot(host: &HeadlessHostRuntime) -> HostServiceSnapshot {
         unattended_password_configured: Some(host.orchestrator.has_unattended_secret()),
         server_access_key_configured: Some(host.endpoint.custom_relay_hint().auth_token.is_some()),
     }
-}
-
-async fn handle_adopt_and_sync(
-    host: &Arc<HeadlessHostRuntime>,
-    payload: HostServiceAdoptPayload,
-) -> (HostServiceResponse, bool) {
-    let raw_seed = match decode_host_secret_b64(&payload.node_seed_b64) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            return (
-                HostServiceResponse::Error {
-                    message: format!("解码节点身份种子失败：{err}"),
-                },
-                false,
-            );
-        }
-    };
-    let Ok(target_seed): Result<[u8; 32], _> = raw_seed.try_into() else {
-        return (
-            HostServiceResponse::Error {
-                message: "节点身份种子长度必须严格为 32 字节".to_owned(),
-            },
-            false,
-        );
-    };
-
-    if let Err(message) = apply_config_patch(host, payload.config).await {
-        return (HostServiceResponse::Error { message }, false);
-    }
-
-    let existing_seed = host.identity_store.load_seed().await.ok().flatten();
-    let marker_path = identity_adopted_marker_path(host);
-    let fp = seed_fingerprint(&target_seed);
-
-    if existing_seed.as_deref() == Some(&target_seed) {
-        let target_endpoint =
-            match nndesk_infrastructure::endpoint_id_from_ed25519_seed(&target_seed) {
-                Ok(ep) => ep,
-                Err(err) => {
-                    return (
-                        HostServiceResponse::Error {
-                            message: err.to_string(),
-                        },
-                        false,
-                    );
-                }
-            };
-        if let Err(err) = std::fs::write(&marker_path, fp.as_bytes()) {
-            return (
-                HostServiceResponse::Error {
-                    message: format!("写入身份移交状态标记失败：{err}"),
-                },
-                false,
-            );
-        }
-        if host.endpoint.local_endpoint_id() != target_endpoint {
-            return (HostServiceResponse::AdoptedRestarting, true);
-        }
-        return (
-            HostServiceResponse::Snapshot(Box::new(build_snapshot(host))),
-            false,
-        );
-    }
-
-    if let Err(err) = host
-        .vault
-        .store_secret(NODE_IDENTITY_SEED_KEY, &target_seed)
-        .await
-    {
-        return (
-            HostServiceResponse::Error {
-                message: format!("写入服务 Vault 节点身份种子失败：{err}"),
-            },
-            false,
-        );
-    }
-    if let Err(err) = std::fs::write(&marker_path, fp.as_bytes()) {
-        warn!("写入身份移交状态标记失败（仍继续重启加载新种子）：{err}");
-    }
-    (HostServiceResponse::AdoptedRestarting, true)
 }
 
 /// 预先解码并校验的无人值守密码补丁，确保非法 Base64 在任何状态落盘前失败。
@@ -1131,8 +1055,4 @@ async fn refresh_drivers_and_broadcast(host: &HeadlessHostRuntime) {
     for peer in peers {
         let _ = tokio::time::timeout(Duration::from_secs(2), peer.send_control(&msg)).await;
     }
-}
-
-fn identity_adopted_marker_path(host: &HeadlessHostRuntime) -> PathBuf {
-    host.layout.root().join(IDENTITY_ADOPTED_MARKER_FILENAME)
 }

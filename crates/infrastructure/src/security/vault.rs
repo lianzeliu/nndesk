@@ -1,5 +1,5 @@
 //! 生产级加密凭据保险库（`SecretVault`）：使用 XChaCha20-Poly1305 与键绑定 AAD 加密落盘，
-//! 配合可插拔 `MasterKeyProvider`（系统密钥环优先 + 本地加密降级）与 `Zeroizing` 内存保护。
+//! 配合可插拔 `MasterKeyProvider`（桌面与服务共用配置，统一本地密钥文件）与 `Zeroizing` 内存保护。
 //!
 //! @author kongweiguang
 
@@ -25,14 +25,15 @@ use zeroize::Zeroizing;
 use crate::{
     error::InfraError,
     security::key_provider::{MASTER_KEY_BYTES, MasterKeyProvider},
-    storage::atomic::{atomic_write_secret_file, ensure_regular_or_missing},
+    storage::{
+        atomic::{atomic_write_secret_file, ensure_regular_or_missing},
+        file_lock::lock_sibling,
+    },
 };
 #[cfg(feature = "desktop")]
 use crate::{
     paths::DataDirLayout,
-    security::key_provider::{
-        HybridMasterKeyProvider, LocalSealedKeyFileProvider, SystemKeyringMasterKeyProvider,
-    },
+    security::key_provider::{LocalSealedKeyFileProvider, SystemKeyringMasterKeyProvider},
 };
 
 /// 当前本地加密 Vault 文件 schema 版本号。
@@ -74,22 +75,26 @@ pub struct EncryptedSecretVault {
 }
 
 impl EncryptedSecretVault {
-    /// 按默认数据目录构造桌面生产级 Vault：优先使用系统密钥环保存主密钥，密钥环不可用时降级至本地受限密钥文件。
+    /// 按默认数据目录构造生产级 Vault：桌面与服务共用一份配置，主密钥统一存本地文件。
     #[cfg(feature = "desktop")]
     pub fn open_default() -> Result<Self, InfraError> {
         let layout = DataDirLayout::resolve_default()?;
-        Ok(Self::with_keyring_and_fallback(&layout))
+        Ok(Self::with_local_key_file(&layout))
     }
 
-    /// 绑定指定数据目录，采用“系统密钥环优先 + 本地受限密钥文件降级”的桌面混合主密钥策略。
+    /// 绑定指定数据目录，主密钥统一存 `vault.key` 文件（SYSTEM 服务读不到用户密钥环，
+    /// 共用配置必须同钥）。存量桌面若主密钥只在系统密钥环、尚无 `vault.key`，
+    /// 首次构造时一次性导出落文件，之后只用文件。
     #[cfg(feature = "desktop")]
-    pub fn with_keyring_and_fallback(layout: &DataDirLayout) -> Self {
-        let primary = Arc::new(SystemKeyringMasterKeyProvider::default_nndesk());
-        let fallback = Arc::new(LocalSealedKeyFileProvider::new(
-            layout.local_vault_key_path(),
-        ));
-        let provider = Arc::new(HybridMasterKeyProvider::new(primary, fallback));
-        Self::new(layout.vault_path(), provider)
+    pub fn with_local_key_file(layout: &DataDirLayout) -> Self {
+        let file_provider = LocalSealedKeyFileProvider::new(layout.local_vault_key_path());
+        if matches!(file_provider.load_master_key(), Ok(None))
+            && let Ok(Some(key)) =
+                SystemKeyringMasterKeyProvider::default_nndesk().load_master_key()
+        {
+            let _ = file_provider.store_master_key(&key);
+        }
+        Self::new(layout.vault_path(), Arc::new(file_provider))
     }
 
     /// 使用显式指定路径与主密钥提供者构造加密保险库（适用于口令封装文件或测试隔离后端）。
@@ -135,6 +140,7 @@ impl EncryptedSecretVault {
         }
 
         let _guard = self.lock_io()?;
+        let _cross = lock_sibling(&self.vault_path)?;
         let mut doc = self.read_document_sync()?;
         let master_key = self.load_or_init_master_key(&doc)?;
 
@@ -174,6 +180,7 @@ impl EncryptedSecretVault {
     fn delete_secret_sync(&self, key: &str) -> Result<(), InfraError> {
         validate_secret_key(key)?;
         let _guard = self.lock_io()?;
+        let _cross = lock_sibling(&self.vault_path)?;
         let mut doc = self.read_document_sync()?;
         let before = doc.entries.len();
         doc.entries.retain(|entry| entry.key != key);

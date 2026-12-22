@@ -429,7 +429,7 @@ impl Drop for HeadlessHostRuntime {
 
 /// 在生产运行态动态解析文件接收默认目录：
 /// - Windows `LocalSystem` 服务模式下通过 `WTSQueryUserToken` 优先落入当前真实登录用户的桌面或下载目录，
-///   无登录用户时安全回退至 `C:\Users\Public\Downloads`，绝不写入仅 `SYSTEM` 可读的 `主程序目录 `.nndesk/host``；
+///   无登录用户时安全回退至 `C:\Users\Public\Downloads`，绝不写入 `主程序目录 `.nndesk`（桌面与服务共用）`；
 /// - 非 Windows 或普通用户态优先系统默认桌面/下载目录。
 fn resolve_runtime_download_dir(fallback: &std::path::Path) -> std::path::PathBuf {
     #[cfg(windows)]

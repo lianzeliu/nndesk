@@ -11,8 +11,7 @@
 mod ops;
 
 pub use ops::{
-    HostServiceRuntimeState, ensure_service_data_dir_acl, install_or_update_windows_service,
-    query_windows_service_status,
+    HostServiceRuntimeState, install_or_update_windows_service, query_windows_service_status,
 };
 
 #[cfg(windows)]

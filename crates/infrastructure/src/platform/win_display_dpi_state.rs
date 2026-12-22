@@ -109,10 +109,9 @@ pub fn physical_display_dpi_state_path(config_root: &Path) -> PathBuf {
 }
 
 /// 解析默认物理屏 DPI 恢复状态路径：优先遵循 `DataDirLayout::resolve_default()`（含 `NNDESK_CONFIG_ROOT`），
-/// 在无用户主目录的 Windows `LocalSystem` 服务态自动回落至 `主程序目录 `.nndesk/host``。
+/// 在无用户主目录的 Windows `LocalSystem` 服务态自动回落至 `主程序目录 `.nndesk`（桌面与服务共用）`。
 pub fn resolve_default_physical_dpi_state_path() -> Result<PathBuf, InfraError> {
-    let layout = DataDirLayout::resolve_default()
-        .or_else(|_| DataDirLayout::resolve_windows_service_default())?;
+    let layout = DataDirLayout::resolve_default().or_else(|_| DataDirLayout::resolve_default())?;
     Ok(layout.physical_display_dpi_state_path())
 }
 

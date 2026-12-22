@@ -25,6 +25,7 @@ use crate::{
     paths::DataDirLayout,
     storage::{
         atomic::{atomic_write_file, ensure_regular_or_missing},
+        file_lock::lock_sibling,
         settings_dto::{
             CURRENT_SETTINGS_SCHEMA_VERSION, encode_settings_toml, parse_settings_toml,
             validate_app_settings,
@@ -142,6 +143,7 @@ impl TomlSettingsStore {
     ) -> Result<AppSettings, InfraError> {
         validate_app_settings(settings)?;
         let _guard = self.lock_write_gate()?;
+        let _cross = lock_sibling(&self.settings_path)?;
 
         // 先尝试读取并校验磁盘现状：若原文件已损坏或属于未知未来版本，必须拒绝覆盖以保护用户数据。
         let current_revision = match self.read_existing_settings_sync()? {

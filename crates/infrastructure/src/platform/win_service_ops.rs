@@ -1,14 +1,11 @@
-//! Windows SCM 服务运行态只读查询、幂等安装/路径校准、崩溃自动重启配置与机器级数据目录 ACL 保护子模块。
+//! Windows SCM 服务运行态只读查询、幂等安装/路径校准与崩溃自动重启配置子模块。
 //!
 //! 设计约束：
 //! - `query_windows_service_status` 仅申请 `SC_MANAGER_CONNECT | SERVICE_QUERY_STATUS`，普通标准用户进程可直接只读探测；
-//! - `ensure_service_data_dir_acl` 使用语言无关内置 SID（`*S-1-5-18` `SYSTEM` 与 `*S-1-5-32-544` `Administrators`），
-//!   跨中/英/日文 Windows 一致锁定 `主程序目录 `.nndesk/host``，杜绝非特权本地用户读取服务 Vault 密钥；
+//! - 配置与桌面共用主程序目录 `.nndesk` 一份、不锁权限（安装器授普通用户写权限）；
 //! - `install_or_update_windows_service` 幂等支持“首次安装”与“升级覆盖路径校准”，并自动配置崩溃后 5s 重启策略并等待进入运行态。
 //!
 //! @author kongweiguang
-
-use std::path::Path;
 
 use crate::error::InfraError;
 
@@ -112,59 +109,6 @@ pub fn query_windows_service_status(
     Ok(HostServiceRuntimeState::Unsupported)
 }
 
-/// 创建机器级系统服务数据目录并施加仅限 `SYSTEM` + `Administrators` 访问的 NTFS ACL（防止标准用户读取服务 Vault）。
-#[cfg(windows)]
-pub fn ensure_service_data_dir_acl(dir: &Path) -> Result<(), InfraError> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const SYSTEM_SID_ACL: &str = "*S-1-5-18:(OI)(CI)F";
-    const ADMINS_SID_ACL: &str = "*S-1-5-32-544:(OI)(CI)F";
-
-    std::fs::create_dir_all(dir)
-        .map_err(|err| InfraError::storage_io("创建系统服务数据目录", err))?;
-
-    let system_root = std::env::var_os("SystemRoot")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
-    let icacls_path = system_root.join("System32").join("icacls.exe");
-    let output = Command::new(&icacls_path)
-        .arg(dir)
-        .args(["/inheritance:r", "/grant:r", SYSTEM_SID_ACL, ADMINS_SID_ACL])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .map_err(|err| InfraError::SystemControl {
-            action: "service_dir_acl",
-            reason: format!(
-                "调用 {} 锁定服务数据目录权限失败：{err}",
-                icacls_path.display()
-            ),
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        return Err(InfraError::SystemControl {
-            action: "service_dir_acl",
-            reason: format!(
-                "配置服务数据目录 {} ACL 失败（exit={:?}）：{} {}",
-                dir.display(),
-                output.status.code(),
-                stdout.trim(),
-                stderr.trim()
-            ),
-        });
-    }
-    Ok(())
-}
-
-/// 非 Windows 平台按常规目录创建处理。
-#[cfg(not(windows))]
-pub fn ensure_service_data_dir_acl(dir: &Path) -> Result<(), InfraError> {
-    std::fs::create_dir_all(dir).map_err(|err| InfraError::storage_io("创建系统服务数据目录", err))
-}
-
 /// 等待 Windows 服务退出过渡态的轮询步长（250ms）。
 #[cfg(windows)]
 const SERVICE_STOP_POLL_INTERVAL_MS: u64 = 250;
@@ -209,7 +153,8 @@ pub fn install_or_update_windows_service(config: &WindowsServiceConfig) -> Resul
     use super::{ScHandleGuard, to_wide_null};
 
     if let Some(root) = &config.config_root {
-        ensure_service_data_dir_acl(root)?;
+        std::fs::create_dir_all(root)
+            .map_err(|err| InfraError::storage_io("创建共用配置目录", err))?;
     }
 
     // 幂等启用 SoftwareSASGeneration（位 0），确保 Windows Server 锁屏下 SendSAS(FALSE) 可直接弹出密码框；

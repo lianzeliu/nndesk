@@ -11,10 +11,7 @@ use std::{
 };
 
 use nndesk_application::{AssistAuthMode, ShutdownDeadline};
-use nndesk_host::{
-    HeadlessHostConfig, HeadlessHostRuntime,
-    control_ipc::{IDENTITY_ADOPTED_MARKER_FILENAME, execute_control_request},
-};
+use nndesk_host::{HeadlessHostConfig, HeadlessHostRuntime, control_ipc::execute_control_request};
 use nndesk_infrastructure::{
     DataDirLayout, HostAssistAuthModeDto, HostHardwareCodecModeDto, HostServiceAdoptPayload,
     HostServiceConfigPatch, HostServiceRequest, HostServiceResponse, LocalSealedKeyFileProvider,
@@ -66,7 +63,7 @@ fn reset_codec_guard() {
 static CONTROL_IPC_TEST_LOCK: LazyLock<ControlIpcTestLock> = LazyLock::new(ControlIpcTestLock::new);
 
 #[tokio::test]
-async fn control_ipc_handles_snapshot_rotate_pin_update_config_and_adopt_restart() {
+async fn control_ipc_handles_snapshot_rotate_pin_update_config_and_legacy_adopt() {
     let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
     let dir = tempdir().expect("tempdir");
     let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
@@ -88,9 +85,9 @@ async fn control_ipc_handles_snapshot_rotate_pin_update_config_and_adopt_restart
         other => panic!("expected Snapshot, got {other:?}"),
     };
     assert_eq!(snap.endpoint_id, orig_ep);
-    assert!(!snap.identity_adopted);
+    assert!(snap.identity_adopted);
     assert_eq!(snap.current_pin.len(), 6);
-    assert_eq!(snap.assist_auth_mode, Some(HostAssistAuthModeDto::PinOnly));
+    assert_eq!(snap.assist_auth_mode, Some(HostAssistAuthModeDto::Both));
     assert_eq!(snap.allow_same_account, Some(true));
     assert_eq!(snap.unattended_password_configured, Some(false));
 
@@ -131,12 +128,18 @@ async fn control_ipc_handles_snapshot_rotate_pin_update_config_and_adopt_restart
     assert_eq!(snap2.allow_same_account, Some(true));
     assert_eq!(snap2.unattended_password_configured, Some(true));
 
-    // 首次身份移交新 32 字节种子 -> 写入 Vault + 标记文件并请求 Worker 优雅重启
-    let adopted_seed = [0x42u8; 32];
+    // 共用配置后无身份移交：旧桌面端的 AdoptAndSync 种子被忽略、只热应用配置，
+    // Endpoint 不变、不重启、Vault 种子不被覆盖。
+    let seed_before = host
+        .identity_store()
+        .load_seed()
+        .await
+        .expect("load seed")
+        .expect("seed present");
     let (adopt_resp, should_restart) = execute_control_request(
         &host,
         HostServiceRequest::AdoptAndSync(HostServiceAdoptPayload {
-            node_seed_b64: encode_host_secret_b64(&adopted_seed),
+            node_seed_b64: encode_host_secret_b64(&[0x42u8; 32]),
             config: HostServiceConfigPatch {
                 device_name: Some("Adopted-Final".to_owned()),
                 ..HostServiceConfigPatch::default()
@@ -144,68 +147,26 @@ async fn control_ipc_handles_snapshot_rotate_pin_update_config_and_adopt_restart
         }),
     )
     .await;
-    assert_eq!(adopt_resp, HostServiceResponse::AdoptedRestarting);
-    assert!(should_restart);
-    assert!(dir.path().join(IDENTITY_ADOPTED_MARKER_FILENAME).is_file());
-    let stored = host
-        .identity_store()
-        .load_seed()
-        .await
-        .expect("load adopted seed")
-        .expect("seed present");
-    assert_eq!(*stored, adopted_seed);
-
-    // 未冷重启的旧 Worker 尽管已在 Vault 保存目标种子，其运行期 Endpoint 仍未切换，
-    // 此时重复 AdoptAndSync 不得假冒 Snapshot（否则桌面端会在 validate_endpoint 直接被拒）。
-    let (adopt_before_restart, should_restart_before_reboot) = execute_control_request(
-        &host,
-        HostServiceRequest::AdoptAndSync(HostServiceAdoptPayload {
-            node_seed_b64: encode_host_secret_b64(&adopted_seed),
-            config: HostServiceConfigPatch::default(),
-        }),
-    )
-    .await;
-    assert_eq!(adopt_before_restart, HostServiceResponse::AdoptedRestarting);
-    assert!(should_restart_before_reboot);
-
-    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
-        .await
-        .expect("shutdown host before adopt restart");
-
-    // 模拟 Session0Supervisor 用已落盘种子冷重启 Worker 后，幂等重复 AdoptAndSync 不再触发重启。
-    let expected_ep =
-        nndesk_infrastructure::endpoint_id_from_ed25519_seed(&adopted_seed).expect("expected ep");
-    let mut restarted_cfg = HeadlessHostConfig::production(layout.clone(), true);
-    restarted_cfg.master_key_provider = Some(Arc::new(LocalSealedKeyFileProvider::new(
-        layout.local_vault_key_path(),
-    )));
-    restarted_cfg.displays_override = Some(Vec::new());
-    let restarted = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), restarted_cfg)
-        .await
-        .expect("start restarted headless host");
-    assert_eq!(restarted.local_endpoint_id(), expected_ep);
-
-    let (adopt_again, should_restart_again) = execute_control_request(
-        &restarted,
-        HostServiceRequest::AdoptAndSync(HostServiceAdoptPayload {
-            node_seed_b64: encode_host_secret_b64(&adopted_seed),
-            config: HostServiceConfigPatch::default(),
-        }),
-    )
-    .await;
-    assert!(!should_restart_again);
-    match adopt_again {
+    assert!(!should_restart);
+    match adopt_resp {
         HostServiceResponse::Snapshot(snap) => {
-            assert_eq!(snap.endpoint_id, expected_ep);
+            assert_eq!(snap.endpoint_id, orig_ep);
             assert!(snap.identity_adopted);
+            assert_eq!(snap.host_name, "Adopted-Final");
         }
         other => panic!("expected Snapshot, got {other:?}"),
     }
-
-    restarted
-        .shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
+    let seed_after = host
+        .identity_store()
+        .load_seed()
         .await
-        .expect("shutdown restarted host");
+        .expect("load seed after")
+        .expect("seed present after");
+    assert_eq!(*seed_after, *seed_before);
+
+    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
+        .await
+        .expect("shutdown host");
 }
 
 #[tokio::test]
@@ -1370,126 +1331,6 @@ async fn host_cloud_sync_restore_saved_session_does_not_resurrect_session_after_
 
 /// P1-01 回归测试：服务卸载清理必须同时重置 `host_runtime_prefs.json` 中的 `config_revision`，
 /// 防止后续重装启动时从 rev 1 发起的 `AdoptAndSync` 被残留的高修订号拒绝。
-#[tokio::test]
-async fn uninstall_cleanup_resets_persisted_config_revision_so_reinstall_rev1_adopt_succeeds() {
-    let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
-    use nndesk_application::ports::storage::SecretVault;
-    use nndesk_domain::AccessPolicy;
-    use nndesk_host::{
-        UNATTENDED_CHALLENGE_SECRET_VAULT_KEY, cloud_sync::HOST_ACCOUNT_SESSION_VAULT_KEY,
-        host_prefs::HostRuntimePrefs, service_runner::cleanup_service_state_for_layout,
-    };
-
-    let dir = tempdir().expect("tempdir");
-    let layout = DataDirLayout::from_root(dir.path().to_path_buf()).expect("layout");
-    let mut cfg = HeadlessHostConfig::production(layout.clone(), true);
-    cfg.master_key_provider = Some(Arc::new(LocalSealedKeyFileProvider::new(
-        layout.local_vault_key_path(),
-    )));
-    cfg.displays_override = Some(Vec::new());
-
-    let host = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg)
-        .await
-        .expect("start host #1");
-
-    let build_full = |rev: u64| HostServiceConfigPatch {
-        device_name: Some("Reinstall-Test".to_owned()),
-        relay_policy: Some(nndesk_application::ports::transport::RelayPolicy::Disabled),
-        access_policy: Some(AccessPolicy::default()),
-        assist_auth_mode: Some(HostAssistAuthModeDto::Both),
-        allow_file_transfer: Some(true),
-        allow_same_account: Some(true),
-        unattended_secret_b64: nndesk_infrastructure::PatchValue::Set(encode_host_secret_b64(
-            b"secret-before-uninstall",
-        )),
-        account_session_json: nndesk_infrastructure::PatchValue::Clear,
-        server_access_key: nndesk_infrastructure::PatchValue::Clear,
-        server_url: nndesk_infrastructure::PatchValue::Clear,
-        preferred_virtual_display: nndesk_infrastructure::PatchValue::Clear,
-        preferred_virtual_audio: nndesk_infrastructure::PatchValue::Clear,
-        hardware_codec_enabled: Some(true),
-        keep_virtual_displays_on_disconnect: Some(false),
-        config_revision: Some(rev),
-    };
-
-    let (adopt_resp, _) = execute_control_request(
-        &host,
-        HostServiceRequest::AdoptAndSync(HostServiceAdoptPayload {
-            node_seed_b64: encode_host_secret_b64(&[0x31u8; 32]),
-            config: build_full(5),
-        }),
-    )
-    .await;
-    assert_eq!(adopt_resp, HostServiceResponse::AdoptedRestarting);
-    assert!(dir.path().join(IDENTITY_ADOPTED_MARKER_FILENAME).is_file());
-    assert_eq!(
-        HostRuntimePrefs::load_from_root(dir.path()).config_revision,
-        5
-    );
-
-    host.shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
-        .await
-        .expect("shutdown host #1");
-
-    cleanup_service_state_for_layout(&layout).await;
-
-    assert!(
-        !dir.path().join(IDENTITY_ADOPTED_MARKER_FILENAME).exists(),
-        "卸载清理必须移除 .identity_adopted 标记"
-    );
-    assert_eq!(
-        HostRuntimePrefs::load_from_root(dir.path()).config_revision,
-        0,
-        "卸载清理必须重置持久化 config_revision 为 0"
-    );
-
-    // 模拟重装启动并由新桌面端以 rev = 1 发起 AdoptAndSync，绝不能被旧 rev 5 拒绝。
-    let mut cfg2 = HeadlessHostConfig::production(layout.clone(), true);
-    cfg2.master_key_provider = Some(Arc::new(LocalSealedKeyFileProvider::new(
-        layout.local_vault_key_path(),
-    )));
-    cfg2.displays_override = Some(Vec::new());
-    let host2 = HeadlessHostRuntime::start(&tokio::runtime::Handle::current(), cfg2)
-        .await
-        .expect("start reinstalled host #2");
-
-    assert!(
-        host2
-            .vault()
-            .load_secret(UNATTENDED_CHALLENGE_SECRET_VAULT_KEY)
-            .await
-            .expect("load secret")
-            .is_none()
-    );
-    assert!(
-        host2
-            .vault()
-            .load_secret(HOST_ACCOUNT_SESSION_VAULT_KEY)
-            .await
-            .expect("load session")
-            .is_none()
-    );
-
-    let (reinstall_adopt, should_restart) = execute_control_request(
-        &host2,
-        HostServiceRequest::AdoptAndSync(HostServiceAdoptPayload {
-            node_seed_b64: encode_host_secret_b64(&[0x32u8; 32]),
-            config: build_full(1),
-        }),
-    )
-    .await;
-    assert_eq!(reinstall_adopt, HostServiceResponse::AdoptedRestarting);
-    assert!(should_restart);
-    assert_eq!(receive_snapshot(&host2).await.config_revision, Some(1));
-
-    host2
-        .shutdown(ShutdownDeadline::from_timeout(Duration::from_secs(4)))
-        .await
-        .expect("shutdown host #2");
-}
-
-/// P1-04 回归测试：`UpdateConfig` 携带非法 `RelayPolicy`（如 `ftp://` 或空 `Custom` 列表）时，
-/// 必须在落盘或提交修订前被预校验拦截并返回错误，绝不污染 `settings.toml` 或推进 `config_revision`。
 #[tokio::test]
 async fn update_config_rejects_invalid_relay_policy_before_persisting_or_bumping_revision() {
     let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
