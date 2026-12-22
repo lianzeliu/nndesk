@@ -186,6 +186,34 @@ impl SingleThreadClipboardDriver for ArboardSingleThreadDriver {
         let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
         system_clipboard_privacy_marked()
     }
+
+    /// 在剪贴板专用线程（已附着活动输入桌面）上读取 `CF_HDROP` 本地文件列表。
+    fn read_files(&mut self) -> Result<Vec<PathBuf>, InfraError> {
+        match read_system_clipboard_files() {
+            Ok(files) => Ok(files),
+            Err(first_err) => {
+                if self.sync_desktop_and_reopen() {
+                    read_system_clipboard_files()
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
+    }
+
+    /// 在剪贴板专用线程（已附着活动输入桌面）上写入 `CF_HDROP` 本地文件列表。
+    fn write_files(&mut self, paths: &[PathBuf]) -> Result<(), InfraError> {
+        match write_system_clipboard_files(paths) {
+            Ok(()) => Ok(()),
+            Err(first_err) => {
+                if self.sync_desktop_and_reopen() {
+                    write_system_clipboard_files(paths)
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
+    }
 }
 
 /// 基于 `arboard` 与系统文件剪贴板（`CF_HDROP`）的真实操作系统剪贴板后端。
@@ -225,14 +253,14 @@ impl ClipboardBackend for ArboardClipboardBackend {
         system_clipboard_change_sequence()
     }
 
-    /// 读取宿主系统剪贴板中的本地文件列表（自动跳过远端虚拟文件挂载标记）。
+    /// 经持久单线程工作器（已附着活动输入桌面）读取宿主系统剪贴板中的本地文件列表。
     fn read_files_raw(&self) -> Result<Vec<PathBuf>, InfraError> {
-        read_system_clipboard_files()
+        self.worker.read_files_raw()
     }
 
-    /// 将本地文件路径列表写入宿主系统剪贴板。
+    /// 经持久单线程工作器（已附着活动输入桌面）将本地文件路径列表写入宿主系统剪贴板。
     fn write_files_raw(&self, paths: &[PathBuf]) -> Result<(), InfraError> {
-        write_system_clipboard_files(paths)
+        self.worker.write_files_raw(paths)
     }
 
     /// 经专用剪贴板线程探测密码管理器隐私豁免标记。

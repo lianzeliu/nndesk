@@ -89,6 +89,19 @@ pub trait SingleThreadClipboardDriver {
     fn is_privacy_marked(&mut self) -> bool {
         false
     }
+
+    /// 在持有剪贴板的同一线程/桌面上读取本地文件列表；默认返回空。
+    fn read_files(&mut self) -> Result<Vec<PathBuf>, InfraError> {
+        Ok(Vec::new())
+    }
+
+    /// 在持有剪贴板的同一线程/桌面上写入本地文件列表；默认返回不支持。
+    fn write_files(&mut self, _paths: &[PathBuf]) -> Result<(), InfraError> {
+        Err(InfraError::Unsupported {
+            feature: "clipboard_file_list",
+            reason: "当前剪贴板驱动未启用文件列表写入".to_owned(),
+        })
+    }
 }
 
 /// 进程内确定性内存剪贴板后端（支持文本、图像、文件列表、序列号与虚拟文件自回环标记模拟）。
@@ -339,6 +352,17 @@ fn percent_decode_utf8(input: &str) -> Result<String, InfraError> {
     String::from_utf8(out).map_err(|err| InfraError::Clipboard {
         reason: format!("剪贴板文件 URI 含非法 UTF-8 序列：{err}"),
     })
+}
+
+/// 若当前进程以 `--read-clipboard-files` 探针参数启动，在用户主令牌下读取 `CF_HDROP` 并输出 JSON 后立即退出。
+pub fn maybe_run_clipboard_files_probe_from_args() -> Option<std::process::ExitCode> {
+    #[cfg(windows)]
+    {
+        if std::env::args().nth(1).as_deref() == Some(win_hdrop::CLIPBOARD_FILES_PROBE_ARG) {
+            return Some(win_hdrop::run_clipboard_files_probe_child());
+        }
+    }
+    None
 }
 
 /// 读取当前宿主系统剪贴板中的本地文件列表；若检测到 `NNDeskVirtualClipboardOrigin` 或自有序号则直接跳过防回环。

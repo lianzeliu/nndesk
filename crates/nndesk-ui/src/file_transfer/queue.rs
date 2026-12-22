@@ -241,6 +241,45 @@ fn render_queue_table_header(theme: ThemeTokens) -> AnyElement {
         .into_any_element()
 }
 
+/// 判断路径字符串是否为内部协议占位标记（而非可直接复制使用的真实磁盘路径）。
+pub fn is_internal_transfer_marker(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with("/@drop/")
+        || trimmed == "/incoming"
+        || trimmed.starts_with("/incoming/")
+        || trimmed.starts_with("\\incoming\\")
+}
+
+/// 将内部传输路径标记（如 `/@drop/0/32604/15659` 或 `/incoming/`）格式化为可读文案，
+/// 避免直接向用户暴露原始坐标占位符；被控端回传的真实绝对路径保持原样返回。
+pub fn format_display_transfer_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("/@drop/") {
+        if let Some((_, rel)) = trimmed.split_once("/@rel/")
+            && !rel.is_empty()
+        {
+            return format!("远端落点目录/{rel}（对端未回传路径）");
+        }
+        return "远端落点目录（对端未回传路径）".to_owned();
+    }
+    if trimmed == "/incoming" || trimmed == "/incoming/" || trimmed == "\\incoming\\" {
+        return "远端默认下载目录".to_owned();
+    }
+    if let Some((_, rel)) = trimmed.split_once("/@rel/")
+        && trimmed.starts_with("/incoming/")
+        && !rel.is_empty()
+    {
+        return format!("远端默认下载目录/{rel}");
+    }
+    if let Some(unc) = trimmed.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    if let Some(stripped) = trimmed.strip_prefix(r"\\?\") {
+        return stripped.to_owned();
+    }
+    trimmed.to_owned()
+}
+
 /// 渲染单条文件传输任务表格行：方向图标、流式进度条、实时吞吐/ETA/BLAKE3 校验与行内二次取消确认。
 fn render_transfer_row(
     item: &TransferProgressItem,
@@ -255,18 +294,24 @@ fn render_transfer_row(
     let pct = (ratio * 100.0).round() as u32;
     let remaining = task.total_bytes.saturating_sub(task.transferred_bytes);
 
-    let (dir_icon, src_path, dst_path) = match task.direction {
+    let (dir_icon, src_raw, dst_raw) = match task.direction {
         TransferDirection::Upload => (
             IconName::Upload,
-            task.local_path.clone(),
-            task.remote_path.clone(),
+            task.local_path.as_str(),
+            task.remote_path.as_str(),
         ),
         TransferDirection::Download => (
             IconName::Download,
-            task.remote_path.clone(),
-            task.local_path.clone(),
+            task.remote_path.as_str(),
+            task.local_path.as_str(),
         ),
     };
+    let src_path = format_display_transfer_path(src_raw);
+    let dst_path = format_display_transfer_path(dst_raw);
+    let src_copyable = (!src_raw.trim().is_empty() && !is_internal_transfer_marker(src_raw))
+        .then(|| src_path.clone());
+    let dst_copyable = (!dst_raw.trim().is_empty() && !is_internal_transfer_marker(dst_raw))
+        .then(|| dst_path.clone());
 
     let (status_text, bar_color, status_color) = match state {
         TransferState::Queued => ("排队等待中".to_owned(), theme.accent, theme.muted),
@@ -396,21 +441,59 @@ fn render_transfer_row(
             div()
                 .flex_1()
                 .min_w_0()
-                .font_family(ThemeTokens::mono_font_family())
-                .text_size(px(11.5))
-                .text_color(theme.muted)
-                .truncate()
-                .child(src_path),
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(ThemeTokens::mono_font_family())
+                        .text_size(px(11.5))
+                        .text_color(theme.muted)
+                        .truncate()
+                        .child(src_path),
+                )
+                .when_some(src_copyable, |cell, copy_path| {
+                    cell.child(
+                        Button::new(SharedString::from(format!("ft-row-copy-src-{transfer_id}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Copy)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.copy_transfer_path(&copy_path, cx);
+                            })),
+                    )
+                }),
         )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .font_family(ThemeTokens::mono_font_family())
-                .text_size(px(11.5))
-                .text_color(theme.muted)
-                .truncate()
-                .child(dst_path),
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .font_family(ThemeTokens::mono_font_family())
+                        .text_size(px(11.5))
+                        .text_color(theme.muted)
+                        .truncate()
+                        .child(dst_path),
+                )
+                .when_some(dst_copyable, |cell, copy_path| {
+                    cell.child(
+                        Button::new(SharedString::from(format!("ft-row-copy-dst-{transfer_id}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Copy)
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.copy_transfer_path(&copy_path, cx);
+                            })),
+                    )
+                }),
         )
         .child(
             div()
@@ -501,4 +584,51 @@ fn render_transfer_row(
                 }),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{format_display_transfer_path, is_internal_transfer_marker};
+
+    #[test]
+    fn formats_internal_drop_and_incoming_markers() {
+        assert!(is_internal_transfer_marker("/@drop/0/32604/15659"));
+        assert!(is_internal_transfer_marker("/incoming/"));
+        assert!(!is_internal_transfer_marker(
+            "C:\\Users\\demo\\Desktop\\a.zip"
+        ));
+
+        assert_eq!(
+            format_display_transfer_path("/@drop/0/32604/15659"),
+            "远端落点目录（对端未回传路径）"
+        );
+        assert_eq!(
+            format_display_transfer_path("/@drop/0/32604/15659/@rel/a/b"),
+            "远端落点目录/a/b（对端未回传路径）"
+        );
+        assert_eq!(
+            format_display_transfer_path("/incoming/"),
+            "远端默认下载目录"
+        );
+        assert_eq!(
+            format_display_transfer_path("/incoming"),
+            "远端默认下载目录"
+        );
+        assert_eq!(
+            format_display_transfer_path("/incoming/@rel/sub/dir"),
+            "远端默认下载目录/sub/dir"
+        );
+        assert_eq!(
+            format_display_transfer_path("C:\\Users\\demo\\Desktop"),
+            "C:\\Users\\demo\\Desktop"
+        );
+        assert_eq!(
+            format_display_transfer_path(r"\\?\C:\Users\demo\Desktop\a.exe"),
+            r"C:\Users\demo\Desktop\a.exe"
+        );
+        assert_eq!(
+            format_display_transfer_path(r"\\?\UNC\server\share\a.exe"),
+            r"\\server\share\a.exe"
+        );
+    }
 }

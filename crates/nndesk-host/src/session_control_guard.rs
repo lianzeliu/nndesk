@@ -272,22 +272,33 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             let fg = Arc::clone(&args.file_guard);
                             let shelf = Arc::clone(&args.virtual_clip_shelf);
                             let caps = peer_caps.clone();
-                            if let Ok(Some(offer_msg)) = tokio::task::spawn_blocking(move || {
-                                crate::session_vclip_bridge::collect_virtual_clipboard_tree_offer(&sc, &fg, &shelf, &caps)
+                            match tokio::task::spawn_blocking(move || {
+                                crate::session_vclip_bridge::collect_virtual_clipboard_tree_offer_outcome(
+                                    &sc, &fg, &shelf, &caps,
+                                )
                             })
                             .await
                             {
-                                if args
-                                    .webrtc_slot
-                                    .send_control_prefer_p2p(&args.peer, &offer_msg)
-                                    .await
-                                    .is_err()
-                                {
-                                    // 瞬时拥塞/超时不得让剪贴板同步永久停摆。
-                                    tracing::warn!("发送被控端剪贴板文件供给失败，保留轮询等待下一拍重试");
+                                Ok(crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Offer(offer_msg)) => {
+                                    if args
+                                        .webrtc_slot
+                                        .send_control_prefer_p2p(&args.peer, &offer_msg)
+                                        .await
+                                        .is_err()
+                                    {
+                                        // 瞬时拥塞/超时不得让剪贴板同步永久停摆。
+                                        tracing::warn!("发送被控端剪贴板文件供给失败，保留轮询等待下一拍重试");
+                                        continue;
+                                    }
+                                    last_sent = None;
+                                    last_polled_seq = seq_before;
+                                    continue;
                                 }
-                                last_polled_seq = seq_before;
-                                continue;
+                                Ok(crate::session_vclip_bridge::VirtualClipboardCollectOutcome::RetryLater) => {
+                                    // 瞬时剪贴板锁冲突：不推进 `last_polled_seq`，下一拍自动重试。
+                                    continue;
+                                }
+                                Ok(crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Empty) | Err(_) => {}
                             }
                         } else if peer_caps.supports(nndesk_protocol::FEAT_REMOTE_FILE_OFFER) {
                             let sc = Arc::clone(&args.clipboard);

@@ -20,7 +20,8 @@ use super::{
     ole_async_cap::{DualVtableDataObjectBox, VirtualFileFormatEnumerator},
     ole_medium::{
         build_file_group_descriptor_medium, build_origin_marker_medium,
-        clipboard_format_file_contents, clipboard_format_file_descriptor_w,
+        build_preferred_drop_effect_copy_medium, clipboard_format_file_contents,
+        clipboard_format_file_descriptor_w, clipboard_format_preferred_drop_effect,
     },
     ole_stream::create_virtual_file_stream_with_cancel,
 };
@@ -56,6 +57,7 @@ pub(crate) struct VirtualFileDataObject {
     source: Arc<dyn VirtualFileChunkSource>,
     cf_descriptor: u16,
     cf_contents: u16,
+    cf_preferred_drop_effect: u16,
     cf_origin: u16,
     include_origin_in_enum: bool,
     async_mode: AtomicBool,
@@ -82,6 +84,7 @@ impl VirtualFileDataObject {
             source,
             cf_descriptor: clipboard_format_file_descriptor_w()?,
             cf_contents: clipboard_format_file_contents()?,
+            cf_preferred_drop_effect: clipboard_format_preferred_drop_effect()?,
             cf_origin: clipboard_format_virtual_origin()?,
             include_origin_in_enum,
             async_mode: AtomicBool::new(true),
@@ -156,6 +159,13 @@ impl VirtualFileDataObject {
         ];
         if self.include_origin_in_enum {
             list.push(FORMATETC {
+                cfFormat: self.cf_preferred_drop_effect,
+                ptd: ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            });
+            list.push(FORMATETC {
                 cfFormat: self.cf_origin,
                 ptd: ptr::null_mut(),
                 dwAspect: DVASPECT_CONTENT.0,
@@ -187,6 +197,16 @@ impl IDataObject_Impl for DualVtableDataObjectBox<VirtualFileDataObject> {
                 return Err(DV_E_TYMED.into());
             }
             return build_file_group_descriptor_medium(&self.files);
+        }
+
+        if fmt.cfFormat == self.cf_preferred_drop_effect {
+            if fmt.lindex != -1 && fmt.lindex != 0 {
+                return Err(DV_E_LINDEX.into());
+            }
+            if (fmt.tymed & (TYMED_HGLOBAL.0 as u32)) == 0 {
+                return Err(DV_E_TYMED.into());
+            }
+            return build_preferred_drop_effect_copy_medium();
         }
 
         if fmt.cfFormat == self.cf_origin {
@@ -250,6 +270,16 @@ impl IDataObject_Impl for DualVtableDataObjectBox<VirtualFileDataObject> {
 
         if fmt.cfFormat == self.cf_descriptor || fmt.cfFormat == self.cf_origin {
             if fmt.lindex != -1 {
+                return DV_E_LINDEX;
+            }
+            if (fmt.tymed & (TYMED_HGLOBAL.0 as u32)) == 0 {
+                return DV_E_TYMED;
+            }
+            return S_OK;
+        }
+
+        if fmt.cfFormat == self.cf_preferred_drop_effect {
+            if fmt.lindex != -1 && fmt.lindex != 0 {
                 return DV_E_LINDEX;
             }
             if (fmt.tymed & (TYMED_HGLOBAL.0 as u32)) == 0 {

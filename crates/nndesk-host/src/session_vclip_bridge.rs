@@ -70,25 +70,60 @@ pub fn build_tree_virtual_descriptors(
     (descriptors, valid_entries)
 }
 
-/// 在阻塞线程中采集被控端本机复制的文件/文件夹路径，经 `HostFileAccessGuard` 剔除敏感黑名单并登记旧路径兼容白名单，
+/// 无头被控端采集剪贴板文件目录树供给的结果。
+pub enum VirtualClipboardCollectOutcome {
+    /// 成功采集并编码为控制消息。
+    Offer(ControlMessage),
+    /// 当前剪贴板不含可供给的本地文件（或已全部被安全策略过滤）。
+    Empty,
+    /// 瞬时无法打开系统剪贴板（例如资源管理器刚执行 `Ctrl+C` 尚未释放锁），调用方不得推进轮询序号，应下一拍重试。
+    RetryLater,
+}
+
+/// 在阻塞线程中采集被控端本机复制的文件/文件夹路径（含 `RetryLater` 瞬时锁冲突识别），
+/// 经 `HostFileAccessGuard` 剔除敏感黑名单并登记旧路径兼容白名单，
 /// 再按 `1.5s` 预算登记至会话 `VirtualClipboardShelf` 并按对端能力编码为 `ControlMessage`。
+pub fn collect_virtual_clipboard_tree_offer_outcome(
+    clipboard: &SystemClipboardPort,
+    file_guard: &HostFileAccessGuard,
+    shelf: &VirtualClipboardShelf,
+    peer_caps: &PeerCapabilitiesExtInfo,
+) -> VirtualClipboardCollectOutcome {
+    let raw_paths: Vec<PathBuf> = match clipboard.poll_changed_files() {
+        Ok(Some(paths)) if !paths.is_empty() => paths,
+        Ok(_) => return VirtualClipboardCollectOutcome::Empty,
+        Err(err) => {
+            tracing::warn!(%err, "无头被控端读取剪贴板文件列表失败，等待下一拍重试");
+            return VirtualClipboardCollectOutcome::RetryLater;
+        }
+    };
+    // 同步调用 `replace_clipboard_offered_files`：既过滤敏感黑名单，又确保顶层普通文件兼容旧版 `DownloadRequest` 拉流路径。
+    let safe_paths = file_guard.replace_clipboard_offered_files(&raw_paths);
+    if safe_paths.is_empty() {
+        tracing::warn!(
+            raw_count = raw_paths.len(),
+            "无头被控端剪贴板文件全部被安全策略过滤或无法规范化"
+        );
+        return VirtualClipboardCollectOutcome::Empty;
+    }
+    let snapshot = shelf.offer_paths(&safe_paths);
+    match snapshot.to_control_message_for_peer(peer_caps, true) {
+        Some(msg) => VirtualClipboardCollectOutcome::Offer(msg),
+        None => VirtualClipboardCollectOutcome::Empty,
+    }
+}
+
+/// 在阻塞线程中采集被控端本机复制的文件/文件夹路径（兼容旧签名）。
 pub fn collect_virtual_clipboard_tree_offer(
     clipboard: &SystemClipboardPort,
     file_guard: &HostFileAccessGuard,
     shelf: &VirtualClipboardShelf,
     peer_caps: &PeerCapabilitiesExtInfo,
 ) -> Option<ControlMessage> {
-    let raw_paths: Vec<PathBuf> = clipboard.poll_changed_files().ok().flatten()?;
-    if raw_paths.is_empty() {
-        return None;
+    match collect_virtual_clipboard_tree_offer_outcome(clipboard, file_guard, shelf, peer_caps) {
+        VirtualClipboardCollectOutcome::Offer(msg) => Some(msg),
+        VirtualClipboardCollectOutcome::Empty | VirtualClipboardCollectOutcome::RetryLater => None,
     }
-    // 同步调用 `replace_clipboard_offered_files`：既过滤敏感黑名单，又确保顶层普通文件兼容旧版 `DownloadRequest` 拉流路径。
-    let safe_paths = file_guard.replace_clipboard_offered_files(&raw_paths);
-    if safe_paths.is_empty() {
-        return None;
-    }
-    let snapshot = shelf.offer_paths(&safe_paths);
-    snapshot.to_control_message_for_peer(peer_caps, true)
 }
 
 /// 将 `FileTransferFrame::StreamRangeRequest` 路由至应用层 `FileTransferService::serve_shelf_stream_range_request`，

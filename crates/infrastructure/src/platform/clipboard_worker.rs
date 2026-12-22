@@ -6,6 +6,7 @@
 //! @author kongweiguang
 
 use std::{
+    path::PathBuf,
     sync::{Mutex, mpsc},
     thread::{self, JoinHandle},
 };
@@ -27,6 +28,13 @@ enum WorkerCommand {
     },
     ProbePrivacy {
         reply: mpsc::Sender<Result<bool, InfraError>>,
+    },
+    ReadFiles {
+        reply: mpsc::Sender<Result<Vec<PathBuf>, InfraError>>,
+    },
+    WriteFiles {
+        paths: Vec<PathBuf>,
+        reply: mpsc::Sender<Result<(), InfraError>>,
     },
     Shutdown,
 }
@@ -151,6 +159,18 @@ impl ClipboardBackend for PersistentClipboardWorkerBackend {
     fn is_privacy_marked(&self) -> bool {
         self.probe_privacy_marked()
     }
+
+    fn read_files_raw(&self) -> Result<Vec<PathBuf>, InfraError> {
+        self.dispatch(|reply| WorkerCommand::ReadFiles { reply })
+    }
+
+    fn write_files_raw(&self, paths: &[PathBuf]) -> Result<(), InfraError> {
+        let cloned = paths.to_vec();
+        self.dispatch(|reply| WorkerCommand::WriteFiles {
+            paths: cloned,
+            reply,
+        })
+    }
 }
 
 impl Drop for PersistentClipboardWorkerBackend {
@@ -191,6 +211,16 @@ where
                     WorkerCommand::ProbePrivacy { reply } => {
                         let result =
                             ensure_driver(&mut driver, &mut factory).map(|d| d.is_privacy_marked());
+                        let _ = reply.send(result);
+                    }
+                    WorkerCommand::ReadFiles { reply } => {
+                        let result =
+                            ensure_driver(&mut driver, &mut factory).and_then(|d| d.read_files());
+                        let _ = reply.send(result);
+                    }
+                    WorkerCommand::WriteFiles { paths, reply } => {
+                        let result = ensure_driver(&mut driver, &mut factory)
+                            .and_then(|d| d.write_files(&paths));
                         let _ = reply.send(result);
                     }
                     WorkerCommand::Shutdown => break,

@@ -132,6 +132,13 @@ pub enum FileTransferFrame {
         offset: u64,
         max_bytes: u64,
     },
+    /// 带被控端真实落盘路径的上传确认（`FEAT_TRANSFER_RESOLVED_PATH` 协商后启用）：
+    /// 末尾追加保持既有 `postcard` 变体序号不变，将 `/@drop/...` 或 `/incoming/` 解析后的实际绝对路径回传给主控端。
+    AcceptWithPath {
+        transfer_id: TransferId,
+        resume_offset: u64,
+        resolved_path: String,
+    },
 }
 
 /// 端口映射隧道多路复用帧。

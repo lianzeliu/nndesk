@@ -147,6 +147,7 @@ pub mod wol;
 pub use clipboard::*;
 #[cfg(feature = "desktop")]
 pub use installer_mutex::{WindowsAppMutexGuard, acquire_windows_installer_app_mutex};
+pub use clipboard_files::maybe_run_clipboard_files_probe_from_args;
 #[cfg(feature = "desktop")]
 pub use linux_power::{
     AlsaMuteBaseline, DualLayerInhibitStatus, LinuxAudioBackend, LinuxAudioBaseline,
@@ -296,8 +297,8 @@ pub use win_user_process::*;
 #[cfg(feature = "desktop")]
 pub use win_virtual_file_drop::{
     DragOutCompleteCallback, VirtualFileClipboardSession, VirtualFileDragHandle,
-    VirtualFileDragOutcome, begin_virtual_file_drag_out, current_os_thread_id,
-    encode_file_descriptor_utf16, map_virtual_file_error_to_hresult_code,
+    VirtualFileDragOutcome, begin_virtual_file_drag_out, configure_service_worker_com_security,
+    current_os_thread_id, encode_file_descriptor_utf16, map_virtual_file_error_to_hresult_code,
     place_virtual_files_on_clipboard, spawn_virtual_file_drag_out,
     spawn_virtual_file_drag_with_runner, unix_secs_to_win32_filetime,
 };

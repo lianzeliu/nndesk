@@ -283,6 +283,16 @@ impl FileTransferService {
                 transfer_id,
                 resume_offset,
             })) if transfer_id == task_id => resume_offset.min(data.len() as u64),
+            Some(BulkFrame::FileTransfer(FileTransferFrame::AcceptWithPath {
+                transfer_id,
+                resume_offset,
+                resolved_path,
+            })) if transfer_id == task_id => {
+                if !resolved_path.trim().is_empty() {
+                    task.remote_path = resolved_path;
+                }
+                resume_offset.min(data.len() as u64)
+            }
             Some(BulkFrame::FileTransfer(FileTransferFrame::Reject { reason, .. })) => {
                 return Err(AppError::PermissionDenied(format!(
                     "对端拒绝接收文件：{reason}"

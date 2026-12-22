@@ -52,6 +52,7 @@ pub struct BulkRxDeps {
     pub virtual_clip_shelf: Option<Arc<VirtualClipboardShelf>>,
     pub granted_mode: AccessMode,
     pub allow_file_transfer: bool,
+    pub peer_supports_resolved_path: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub cancel: CancellationToken,
 }
 
@@ -147,11 +148,16 @@ pub(crate) async fn handle_bulk_stream(
                 .virtual_clip_shelf
                 .as_deref()
                 .map(|shelf| (deps.file_transfer.as_ref(), shelf));
+            let report_resolved_path = deps
+                .peer_supports_resolved_path
+                .as_ref()
+                .is_some_and(|check| check());
             if let Err(err) = dispatch_file_transfer_stream_with_shelf(
                 &*stream,
                 &deps.download_dir,
                 deps.file_guard.as_deref(),
                 shelf_ctx,
+                report_resolved_path,
                 deps.cancel,
             )
             .await
@@ -204,6 +210,7 @@ pub async fn dispatch_file_transfer_with_shelf(
         download_dir,
         file_guard,
         Some((file_transfer, shelf)),
+        false,
         cancel,
     )
     .await

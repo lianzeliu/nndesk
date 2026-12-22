@@ -135,7 +135,17 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
         HostRunMode::RunWorker {
             session_id,
             desktop,
-        } => run_headless_until_signal(options, session_id, desktop, true),
+        } => {
+            let _com_sec_guard =
+                match nndesk_infrastructure::platform::configure_service_worker_com_security() {
+                    Ok(guard) => Some(guard),
+                    Err(err) => {
+                        warn!("初始化 Worker 交互式 COM 安全策略失败（不影响主流程）：{err}");
+                        None
+                    }
+                };
+            run_headless_until_signal(options, session_id, desktop, true)
+        }
         HostRunMode::RunService => run_windows_service_mode(options),
     }
 }

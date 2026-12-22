@@ -213,6 +213,12 @@ mod win_dual_vtable_and_async_cancel_tests {
     use crate::ole_async_support::{CountingMemorySource, GateBlockedSource, SendComAddr, fmt_etc};
 
     #[test]
+    fn worker_com_security_accepts_absolute_sd_without_invalid_arg() {
+        nndesk_infrastructure::platform::configure_service_worker_com_security()
+            .expect("CoInitializeSecurity 应接受经 MakeAbsoluteSD 转换后的绝对安全描述符");
+    }
+
+    #[test]
     fn dual_vtable_com_enforces_offset_minus_one_iunknown_identity_and_cross_thread_refcount() {
         let src = CountingMemorySource::new(vec![b"hello-com".to_vec()]);
         let data_obj = create_virtual_file_data_object(
@@ -308,10 +314,13 @@ mod win_dual_vtable_and_async_cancel_tests {
         )
         .expect("clipboard data object");
 
-        // SAFETY: 验证剪贴板模式 `EnumFormatEtc` 暴露 3 种格式（含 NNDeskVirtualClipboardOrigin）及空目录属性。
+        // SAFETY: 验证剪贴板模式 `EnumFormatEtc` 暴露 4 种格式（含 Preferred DropEffect 与 NNDeskVirtualClipboardOrigin）及空目录属性。
         unsafe {
             let cf_desc = RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) as u16;
             let cf_cont = RegisterClipboardFormatW(CFSTR_FILECONTENTS) as u16;
+            let cf_drop_effect =
+                RegisterClipboardFormatW(windows::Win32::UI::Shell::CFSTR_PREFERREDDROPEFFECT)
+                    as u16;
             let cf_orig = clipboard_format_virtual_origin().expect("cf_orig");
 
             let mut canonical_out = FORMATETC::default();
@@ -320,17 +329,29 @@ mod win_dual_vtable_and_async_cancel_tests {
                 E_INVALIDARG
             );
             let enumerator = obj.EnumFormatEtc(DATADIR_GET.0 as u32).expect("enum");
-            let (mut fmts, mut fetched) = ([FORMATETC::default(); 4], 0u32);
+            let (mut fmts, mut fetched) = ([FORMATETC::default(); 5], 0u32);
             assert_eq!(enumerator.Next(&mut fmts, Some(&mut fetched)), S_FALSE);
             assert_eq!(
                 (
                     fetched,
                     fmts[0].cfFormat,
                     fmts[1].cfFormat,
-                    fmts[2].cfFormat
+                    fmts[2].cfFormat,
+                    fmts[3].cfFormat
                 ),
-                (3, cf_desc, cf_cont, cf_orig)
+                (4, cf_desc, cf_cont, cf_drop_effect, cf_orig)
             );
+
+            let mut effect_med = obj
+                .GetData(&fmt_etc(cf_drop_effect, -1, TYMED_HGLOBAL.0))
+                .expect("GetData preferred drop effect");
+            let effect_ptr = GlobalLock(effect_med.u.hGlobal).cast::<u32>();
+            assert_eq!(
+                ptr::read_unaligned(effect_ptr),
+                windows::Win32::System::Ole::DROPEFFECT_COPY.0
+            );
+            let _ = GlobalUnlock(effect_med.u.hGlobal);
+            ReleaseStgMedium(&mut effect_med);
 
             let mut orig_med = obj
                 .GetData(&fmt_etc(cf_orig, -1, TYMED_HGLOBAL.0))

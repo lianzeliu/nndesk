@@ -21,10 +21,11 @@ use windows::{
             Com::{STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL},
             DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW},
             Memory::{GHND, GlobalAlloc, GlobalLock, GlobalUnlock},
+            Ole::DROPEFFECT_COPY,
         },
         UI::Shell::{
-            CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, FD_ATTRIBUTES, FD_FILESIZE, FD_PROGRESSUI,
-            FD_UNICODE, FD_WRITESTIME, FILEDESCRIPTORW,
+            CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, CFSTR_PREFERREDDROPEFFECT, FD_ATTRIBUTES,
+            FD_FILESIZE, FD_PROGRESSUI, FD_UNICODE, FD_WRITESTIME, FILEDESCRIPTORW,
         },
     },
     core::{PCWSTR, Result as WinResult},
@@ -40,6 +41,7 @@ const ORIGIN_MARKER_MAGIC: &[u8; 8] = b"NNDKVCLP";
 
 static CF_FILE_DESCRIPTOR_W: OnceLock<u16> = OnceLock::new();
 static CF_FILE_CONTENTS: OnceLock<u16> = OnceLock::new();
+static CF_PREFERRED_DROP_EFFECT: OnceLock<u16> = OnceLock::new();
 static CF_VIRTUAL_ORIGIN: OnceLock<u16> = OnceLock::new();
 
 /// 注册并获取 `CFSTR_FILEDESCRIPTORW` 的 Win32 剪贴板格式编号。
@@ -60,6 +62,41 @@ pub(crate) fn clipboard_format_file_contents() -> Result<u16, InfraError> {
     // SAFETY: `CFSTR_FILECONTENTS` 为静态 NUL 结尾 UTF-16 常量字符串指针。
     let id = unsafe { RegisterClipboardFormatW(CFSTR_FILECONTENTS) };
     cache_registered_format(id, &CF_FILE_CONTENTS, "CFSTR_FILECONTENTS")
+}
+
+/// 注册并获取 `CFSTR_PREFERREDDROPEFFECT` 的 Win32 剪贴板格式编号。
+pub(crate) fn clipboard_format_preferred_drop_effect() -> Result<u16, InfraError> {
+    if let Some(&cached) = CF_PREFERRED_DROP_EFFECT.get() {
+        return Ok(cached);
+    }
+    // SAFETY: `CFSTR_PREFERREDDROPEFFECT` 为静态 NUL 结尾 UTF-16 常量字符串指针。
+    let id = unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) };
+    cache_registered_format(id, &CF_PREFERRED_DROP_EFFECT, "CFSTR_PREFERREDDROPEFFECT")
+}
+
+/// 构造 `CFSTR_PREFERREDDROPEFFECT` 对应的 4 字节 `DROPEFFECT_COPY` `HGLOBAL` 媒介，
+/// 让 Windows 资源管理器在 `OleSetClipboard` 剪贴板直粘场景下稳定启用「粘贴」菜单与 `Ctrl+V`。
+pub(crate) fn build_preferred_drop_effect_copy_medium() -> WinResult<STGMEDIUM> {
+    // SAFETY: 分配 4 字节零初始化全局内存块并写入 `DROPEFFECT_COPY`。
+    let hglobal = unsafe { GlobalAlloc(GHND, size_of::<u32>()) }
+        .map_err(|_| windows::core::Error::from(E_OUTOFMEMORY))?;
+    // SAFETY: 锁定刚分配的 `hglobal` 并写入 4 字节小端 `u32`。
+    let locked = unsafe { GlobalLock(hglobal) }.cast::<u32>();
+    if locked.is_null() {
+        // SAFETY: 锁定失败时释放 `hglobal`。
+        let _ = unsafe { GlobalFree(Some(hglobal)) };
+        return Err(E_OUTOFMEMORY.into());
+    }
+    // SAFETY: 目标缓冲精确为 4 字节，写入 `DROPEFFECT_COPY.0`。
+    unsafe {
+        ptr::write_unaligned(locked, DROPEFFECT_COPY.0);
+        let _ = GlobalUnlock(hglobal);
+    }
+    Ok(STGMEDIUM {
+        tymed: TYMED_HGLOBAL.0 as u32,
+        u: STGMEDIUM_0 { hGlobal: hglobal },
+        pUnkForRelease: ManuallyDrop::new(None),
+    })
 }
 
 /// 注册并获取 `NNDeskVirtualClipboardOrigin` 私有自回环标记剪贴板格式编号。

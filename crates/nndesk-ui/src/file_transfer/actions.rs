@@ -497,6 +497,14 @@ impl FileTransferView {
         }
     }
 
+    /// 复制传输路径到系统剪贴板并弹出结果提示。
+    pub(crate) fn copy_transfer_path(&mut self, path: &str, cx: &mut Context<Self>) {
+        match self.bridge.copy_to_clipboard(path) {
+            Ok(()) => self.show_notice(NoticeKind::Success, format!("已复制路径：{path}"), cx),
+            Err(err) => self.show_notice(NoticeKind::Error, format!("复制路径失败：{err}"), cx),
+        }
+    }
+
     /// 返回指定侧文件窗格只读引用。
     fn pane(&self, side: FilePaneSide) -> &FilePaneState {
         match side {

@@ -404,6 +404,12 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                     entries,
                     ..
                 } => {
+                    tracing::debug!(
+                        offer_id,
+                        withdrawn,
+                        entry_count = entries.len(),
+                        "主控端收到远端 ClipboardVirtualFilesOffer"
+                    );
                     if args.session.clipboard_sync.load(Ordering::Relaxed) {
                         if withdrawn || entries.is_empty() {
                             crate::viewer_virtual_files::clear_offered_remote_files(&args.session);

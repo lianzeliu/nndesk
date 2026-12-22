@@ -271,6 +271,185 @@ impl Drop for VirtualFileClipboardSession {
     }
 }
 
+/// Windows 服务 `--worker` 进程生命周期级 COM 安全守卫：
+/// 保持一次 `CoInitializeEx(COINIT_MULTITHREADED)` 存活直至进程退出，防止进程内 COM 引用计数归零导致
+/// `CoInitializeSecurity` 策略被 Windows 重置。
+pub struct WorkerComSecurityGuard {
+    #[cfg(windows)]
+    should_uninit: bool,
+}
+
+impl Drop for WorkerComSecurityGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.should_uninit {
+            // SAFETY: 与 `configure_service_worker_com_security` 中成功的 `CoInitializeEx` 严格 1:1 配对。
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+/// 为 Windows 服务拉起的交互式 `--worker` 进程初始化最小权限本地 COM 安全描述符：
+/// 允许 `LocalSystem`（`SY`）、管理员（`BA`）与交互式登录用户（`IU`）进行本地 COM 调用（`COM_RIGHTS_EXECUTE | COM_RIGHTS_EXECUTE_LOCAL = 0x3`），
+/// 解决 `SYSTEM` 权限 `--worker` 调用 `OleSetClipboard` 后普通用户权限的 `explorer.exe` 粘贴被 COM 拦截（`E_ACCESSDENIED`）的问题。
+pub fn configure_service_worker_com_security() -> Result<WorkerComSecurityGuard, InfraError> {
+    #[cfg(windows)]
+    {
+        use windows::{
+            Win32::{
+                Foundation::{ERROR_INSUFFICIENT_BUFFER, HLOCAL, LocalFree, RPC_E_TOO_LATE},
+                Security::{
+                    ACL,
+                    Authorization::{
+                        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+                    },
+                    MakeAbsoluteSD, PSECURITY_DESCRIPTOR, PSID, SECURITY_DESCRIPTOR,
+                },
+                System::Com::{
+                    COINIT_MULTITHREADED, CoInitializeEx, CoInitializeSecurity, CoUninitialize,
+                    EOAC_NONE, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IDENTIFY,
+                },
+            },
+            core::PCWSTR,
+        };
+
+        // 仅授予本地 COM 执行权限（0x3 = COM_RIGHTS_EXECUTE | COM_RIGHTS_EXECUTE_LOCAL），严禁开放远程 COM。
+        const WORKER_COM_SDDL: &str = "O:SYG:SYD:(A;;0x3;;;SY)(A;;0x3;;;BA)(A;;0x3;;;IU)\0";
+        let wide: Vec<u16> = WORKER_COM_SDDL.encode_utf16().collect();
+        let mut self_rel_sd = PSECURITY_DESCRIPTOR::default();
+
+        // SAFETY: `wide` 为合法 NUL 结尾 UTF-16 SDDL 字符串，`self_rel_sd` 经 `LocalFree` 释放。
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(wide.as_ptr()),
+                SDDL_REVISION_1,
+                &mut self_rel_sd,
+                None,
+            )
+        }
+        .map_err(|err| InfraError::Clipboard {
+            reason: format!("构造 Worker COM 安全描述符失败：{err}"),
+        })?;
+
+        // `CoInitializeSecurity` 严禁传入自相对安全描述符（会报 E_INVALIDARG），必须先经 `MakeAbsoluteSD` 转换。
+        let mut abs_sd_size = 0u32;
+        let mut dacl_size = 0u32;
+        let mut sacl_size = 0u32;
+        let mut owner_size = 0u32;
+        let mut group_size = 0u32;
+        // SAFETY: 首次探测各缓冲区所需字节数，期望返回 `ERROR_INSUFFICIENT_BUFFER`。
+        let probe_res = unsafe {
+            MakeAbsoluteSD(
+                self_rel_sd,
+                None,
+                &mut abs_sd_size,
+                None,
+                &mut dacl_size,
+                None,
+                &mut sacl_size,
+                None,
+                &mut owner_size,
+                None,
+                &mut group_size,
+            )
+        };
+        if let Err(err) = probe_res
+            && err.code() != ERROR_INSUFFICIENT_BUFFER.to_hresult()
+        {
+            // SAFETY: 释放自相对安全描述符。
+            unsafe {
+                let _ = LocalFree(Some(HLOCAL(self_rel_sd.0)));
+            }
+            return Err(InfraError::Clipboard {
+                reason: format!("探测绝对 COM 安全描述符缓冲区失败：{err}"),
+            });
+        }
+
+        let mut abs_sd_buf =
+            vec![0u8; abs_sd_size.max(std::mem::size_of::<SECURITY_DESCRIPTOR>() as u32) as usize];
+        let mut dacl_buf = vec![0u8; dacl_size as usize];
+        let mut sacl_buf = vec![0u8; sacl_size as usize];
+        let mut owner_buf = vec![0u8; owner_size as usize];
+        let mut group_buf = vec![0u8; group_size as usize];
+
+        let abs_sd_ptr = PSECURITY_DESCRIPTOR(abs_sd_buf.as_mut_ptr().cast());
+        let dacl_ptr = (!dacl_buf.is_empty()).then(|| dacl_buf.as_mut_ptr().cast::<ACL>());
+        let sacl_ptr = (!sacl_buf.is_empty()).then(|| sacl_buf.as_mut_ptr().cast::<ACL>());
+        let owner_ptr = (!owner_buf.is_empty()).then(|| PSID(owner_buf.as_mut_ptr().cast()));
+        let group_ptr = (!group_buf.is_empty()).then(|| PSID(group_buf.as_mut_ptr().cast()));
+
+        // SAFETY: 所有缓冲区按首次探测长度精确分配并在 `CoInitializeSecurity` 完成前保持存活。
+        let make_res = unsafe {
+            MakeAbsoluteSD(
+                self_rel_sd,
+                Some(abs_sd_ptr),
+                &mut abs_sd_size,
+                dacl_ptr,
+                &mut dacl_size,
+                sacl_ptr,
+                &mut sacl_size,
+                owner_ptr,
+                &mut owner_size,
+                group_ptr,
+                &mut group_size,
+            )
+        };
+        // SAFETY: `ConvertStringSecurityDescriptorToSecurityDescriptorW` 分配的自相对描述符已转换完毕，立即释放。
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(self_rel_sd.0)));
+        }
+        make_res.map_err(|err| InfraError::Clipboard {
+            reason: format!("转换绝对 COM 安全描述符失败：{err}"),
+        })?;
+
+        // SAFETY: `CoInitializeSecurity` 要求当前线程已初始化 COM；由返回的 `WorkerComSecurityGuard` 持有直至退出，
+        // 避免立即 `CoUninitialize()` 令 COM 引用计数归零而重置安全描述符。
+        let com_init_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+
+        // SAFETY: `abs_sd_ptr` 为有效绝对安全描述符，进程内仅首次初始化生效，重复调用返回 `RPC_E_TOO_LATE` 视为幂等成功。
+        let init_res = unsafe {
+            CoInitializeSecurity(
+                Some(abs_sd_ptr),
+                -1,
+                None,
+                None,
+                RPC_C_AUTHN_LEVEL_DEFAULT,
+                RPC_C_IMP_LEVEL_IDENTIFY,
+                None,
+                EOAC_NONE,
+                None,
+            )
+        };
+
+        match init_res {
+            Ok(()) => Ok(WorkerComSecurityGuard {
+                should_uninit: com_init_ok,
+            }),
+            Err(err) if err.code() == RPC_E_TOO_LATE => Ok(WorkerComSecurityGuard {
+                should_uninit: com_init_ok,
+            }),
+            Err(err) => {
+                if com_init_ok {
+                    // SAFETY: 失败路径立即释放刚初始化的 COM 引用。
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+                Err(InfraError::Clipboard {
+                    reason: format!("初始化 Worker COM 安全策略失败：{err}"),
+                })
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        Ok(WorkerComSecurityGuard {})
+    }
+}
+
 /// 将虚拟文件/文件夹清单以双虚表延迟渲染 OLE `IDataObject` 放入 Windows 系统剪贴板，
 /// 同步附带 `NNDeskVirtualClipboardOrigin` 标记与序列号登记防自回环。
 pub fn place_virtual_files_on_clipboard(

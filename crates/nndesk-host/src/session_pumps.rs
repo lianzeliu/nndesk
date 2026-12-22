@@ -443,6 +443,8 @@ pub async fn spawn_session_pumps(
             cancel: session_cancel.clone(),
         }));
 
+        let orch_bulk = Arc::clone(&deps.orchestrator);
+        let sid_bulk = record.session_id;
         tasks.push(spawn_bulk_rx_task(BulkRxDeps {
             peer: Arc::clone(&peer),
             file_transfer: Arc::clone(&deps.file_transfer),
@@ -451,6 +453,11 @@ pub async fn spawn_session_pumps(
             virtual_clip_shelf: Some(Arc::clone(&virtual_clip_shelf)),
             granted_mode: record.granted_mode,
             allow_file_transfer: deps.allow_file_transfer,
+            peer_supports_resolved_path: Some(Arc::new(move || {
+                orch_bulk
+                    .peer_capabilities_ext(sid_bulk)
+                    .is_some_and(|c| c.supports(nndesk_protocol::FEAT_TRANSFER_RESOLVED_PATH))
+            })),
             cancel: session_cancel.clone(),
         }));
     }

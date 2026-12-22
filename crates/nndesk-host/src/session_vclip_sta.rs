@@ -102,6 +102,8 @@ mod win_sta {
                 let spawned = std::thread::Builder::new()
                     .name("nndesk-host-vfile-ole-sta".to_owned())
                     .spawn(move || {
+                        // 在建立 Win32 消息队列前先附着至当前活动输入桌面，确保 `--worker` 的 OLE 剪贴板落在用户桌面上。
+                        let _ = nndesk_infrastructure::platform::win_session::sync_current_thread_to_active_input_desktop();
                         // SAFETY: 首次 `PeekMessageW` 为当前线程创建 Win32 消息队列，保障后续 `PostThreadMessageW` 可靠唤醒。
                         unsafe {
                             let mut init_msg: MSG = std::mem::zeroed();
