@@ -44,10 +44,10 @@ pub fn is_windows_interactive_desktop_session() -> bool {
     ok != 0 && session_id != 0
 }
 
-/// 非 Windows 平台占位：始终返回 `true`（仅 Windows 存在 Session 0 非交互服务隔离边界）。
+/// 非 Windows 平台严格返回 `false`，避免跨平台语义与函数名漂移。
 #[cfg(not(windows))]
 pub fn is_windows_interactive_desktop_session() -> bool {
-    true
+    false
 }
 
 #[cfg(windows)]

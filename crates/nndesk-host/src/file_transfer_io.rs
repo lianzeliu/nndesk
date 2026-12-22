@@ -256,7 +256,8 @@ pub(crate) async fn receive_file_from_offer(
     };
     let effective_download_dir = match parse_drop_target_remote_path(&offer.remote_path) {
         Some((display_id, x_norm, y_norm))
-            if crate::session_vclip_bridge::is_windows_interactive_desktop_session() =>
+            if !cfg!(windows)
+                || crate::session_vclip_bridge::is_windows_interactive_desktop_session() =>
         {
             let fallback = download_dir.to_path_buf();
             tokio::task::spawn_blocking(move || {
@@ -281,6 +282,24 @@ pub(crate) async fn receive_file_from_offer(
         }
         _ => download_dir.to_path_buf(),
     };
+    // 鉴权前置：对非内部标记的显式绝对路径，先经 `HostFileAccessGuard` 校验边界，再调用 `is_dir()` 探测文件系统。
+    let trimmed_remote = offer.remote_path.trim();
+    if let Some(guard) = file_guard
+        && !trimmed_remote.is_empty()
+        && !trimmed_remote.starts_with("/incoming/")
+        && !trimmed_remote.starts_with("\\incoming\\")
+        && trimmed_remote != "/incoming"
+        && !trimmed_remote.starts_with("/@drop/")
+    {
+        let raw_candidate = Path::new(trimmed_remote);
+        if raw_candidate.is_absolute()
+            && let Err(err) = guard.authorize(raw_candidate, FileAccessOperation::WriteUpload)
+        {
+            let app_err = AppError::from(err);
+            send_file_reject(stream, transfer_id, app_err.to_string()).await;
+            return Err(app_err);
+        }
+    }
     let (mut dest_dir, mut dest_path) =
         match resolve_upload_target_path(&offer.remote_path, &safe_name, &effective_download_dir) {
             Ok(resolved) => resolved,

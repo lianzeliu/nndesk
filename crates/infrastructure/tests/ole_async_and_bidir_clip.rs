@@ -214,7 +214,9 @@ mod win_dual_vtable_and_async_cancel_tests {
 
     #[test]
     fn worker_com_security_accepts_absolute_sd_without_invalid_arg() {
-        nndesk_infrastructure::platform::configure_service_worker_com_security()
+        nndesk_infrastructure::platform::win_virtual_file_drop::validate_worker_com_absolute_security_descriptor()
+            .expect("MakeAbsoluteSD 转换结果必须通过 IsValidSecurityDescriptor 校验");
+        let _guard = nndesk_infrastructure::platform::configure_service_worker_com_security()
             .expect("CoInitializeSecurity 应接受经 MakeAbsoluteSD 转换后的绝对安全描述符");
     }
 

@@ -122,13 +122,13 @@ fn read_cf_hdrop_inner(allow_user_token_probe: bool) -> Result<Vec<PathBuf>, Inf
     }
 
     let mut opened = false;
-    for attempt in 0..5 {
+    for attempt in 0..3 {
         if unsafe { OpenClipboard(0) } != 0 {
             opened = true;
             break;
         }
-        if attempt < 4 {
-            std::thread::sleep(std::time::Duration::from_millis(10));
+        if attempt < 2 {
+            std::thread::yield_now();
         }
     }
     if !opened {
@@ -190,9 +190,10 @@ fn ole_data_object_format_id() -> u32 {
     })
 }
 
-/// 在 `LocalSystem` 服务模式下，使用已验证的 `win_user_process::spawn_process_with_primary_token`
-/// 以当前活跃交互登录用户主令牌派生无窗口短命探针 `<current_exe> --read-clipboard-files <pipe>`，
-/// 通过受保护的 `SY/IU` 命名管道安全读取 `explorer.exe` 延迟渲染的 `CF_HDROP`。
+/// 在 `LocalSystem` 服务模式下，复用 `win_user_process::InteractiveUserContext`（含锁屏态复核、
+/// 拆分管理员受限关联令牌降权、`TokenUIAccess=0` 与独立用户环境块）派生无窗口短命探针
+/// `<current_exe> --read-clipboard-files <pipe>`，通过绑定精确用户 SID 且校验客户端 PID 的
+/// 一次性本地命名管道安全读取 `explorer.exe` 延迟渲染的 `CF_HDROP`。
 fn read_cf_hdrop_via_user_token_probe() -> Result<Vec<PathBuf>, InfraError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     use windows::{
@@ -205,23 +206,22 @@ fn read_cf_hdrop_via_user_token_probe() -> Result<Vec<PathBuf>, InfraError> {
                 Authorization::{
                     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
                 },
-                DuplicateTokenEx, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
-                SecurityIdentification, TOKEN_ALL_ACCESS, TokenPrimary,
+                PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
             },
             Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_INBOUND, ReadFile},
             System::{
                 IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
                 Pipes::{
-                    ConnectNamedPipe, CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
-                    PIPE_WAIT,
+                    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
+                    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
                 },
-                RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken},
                 Threading::{CreateEventW, TerminateProcess, WaitForSingleObject},
             },
         },
         core::PCWSTR,
     };
 
+    const MAX_PROBE_RESPONSE_BYTES: usize = 256 * 1024;
     static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
 
     struct OwnedHandle(HANDLE);
@@ -236,43 +236,35 @@ fn read_cf_hdrop_via_user_token_probe() -> Result<Vec<PathBuf>, InfraError> {
         }
     }
 
-    let session_id = unsafe { WTSGetActiveConsoleSessionId() };
-    if session_id == u32::MAX {
-        return Ok(Vec::new());
+    /// 取消挂起的异步 Overlapped I/O 并等待内核彻底排空，杜绝栈上 `OVERLAPPED` / 缓冲区被提前释放触发 UAF。
+    unsafe fn cancel_and_drain_overlapped(pipe: HANDLE, ov: &OVERLAPPED) {
+        // SAFETY: `pipe` 与 `ov` 在等待完成返回前保持有效。
+        unsafe {
+            let _ = CancelIoEx(pipe, Some(ov));
+            let mut drained = 0u32;
+            let _ = GetOverlappedResult(pipe, ov, &mut drained, true);
+        }
     }
-    let mut raw_user_token = HANDLE::default();
-    // SAFETY: 仅在 `LocalSystem` 服务下成功；普通用户进程调用失败即直接返回空。
-    if unsafe { WTSQueryUserToken(session_id, &mut raw_user_token) }.is_err()
-        || raw_user_token.is_invalid()
-    {
-        return Ok(Vec::new());
-    }
-    let user_token = OwnedHandle(raw_user_token);
 
-    let mut raw_primary = HANDLE::default();
-    if unsafe {
-        DuplicateTokenEx(
-            user_token.0,
-            TOKEN_ALL_ACCESS,
-            None,
-            SecurityIdentification,
-            TokenPrimary,
-            &mut raw_primary,
-        )
-    }
-    .is_err()
-        || raw_primary.is_invalid()
-    {
+    // 复用仓库既有交互用户上下文解析器：自动执行锁屏检查、非 SYSTEM SID 校验与拆分管理员降权。
+    let Ok(user_ctx) =
+        crate::platform::win_user_process::InteractiveUserContext::resolve(None, None)
+    else {
+        return Ok(Vec::new());
+    };
+    let user_sid = user_ctx.user_sid();
+    if !crate::platform::win_user_process::is_interactive_user_sid(user_sid) {
         return Ok(Vec::new());
     }
-    let primary_token = OwnedHandle(raw_primary);
 
     let exe_path = std::env::current_exe().map_err(|err| InfraError::Clipboard {
         reason: format!("获取当前可执行文件路径失败：{err}"),
     })?;
 
-    // 仅允许 SYSTEM 与当前交互登录用户访问本一次性命名管道。
-    let sddl_wide: Vec<u16> = "D:P(A;;GA;;;SY)(A;;GA;;;IU)\0".encode_utf16().collect();
+    // 仅允许 SYSTEM 与当前已校验交互用户 SID 访问本一次性本地命名管道，并拒绝任何远程客户端。
+    let sddl_wide: Vec<u16> = format!("D:P(A;;GA;;;SY)(A;;GA;;;{user_sid})\0")
+        .encode_utf16()
+        .collect();
     let mut sd = PSECURITY_DESCRIPTOR::default();
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -298,7 +290,7 @@ fn read_cf_hdrop_via_user_token_probe() -> Result<Vec<PathBuf>, InfraError> {
         CreateNamedPipeW(
             PCWSTR(pipe_wide.as_ptr()),
             PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
             0,
             64 * 1024,
@@ -331,39 +323,47 @@ fn read_cf_hdrop_via_user_token_probe() -> Result<Vec<PathBuf>, InfraError> {
     };
 
     let args = vec![CLIPBOARD_FILES_PROBE_ARG.to_owned(), pipe_name];
-    let launched = match crate::platform::win_user_process::spawn_process_with_primary_token(
-        primary_token.0.0,
-        &exe_path,
-        &args,
-        None,
-        true,
-        false,
-    ) {
+    let launched = match user_ctx.launch(&exe_path, &args, None, true, false) {
         Ok(l) => l,
         Err(_) => {
-            let _ = unsafe { CancelIoEx(pipe_guard.0, Some(&overlapped)) };
+            if need_wait_connect {
+                // SAFETY: 必须等待已取消的 `ConnectNamedPipe` 排空后再离开作用域释放 `overlapped`。
+                unsafe { cancel_and_drain_overlapped(pipe_guard.0, &overlapped) };
+            }
             return Ok(Vec::new());
         }
     };
-    let (_child_pid, proc_raw, thread_raw) = launched.into_raw_handles();
+    let (child_pid, proc_raw, thread_raw) = launched.into_raw_handles();
     let proc_guard = OwnedHandle(HANDLE(proc_raw));
     let _thread_guard = OwnedHandle(HANDLE(thread_raw));
 
     if need_wait_connect {
         let wait = unsafe { WaitForSingleObject(ev_guard.0, 2500) };
         if wait != WAIT_OBJECT_0 {
-            let _ = unsafe { CancelIoEx(pipe_guard.0, Some(&overlapped)) };
             let _ = unsafe { TerminateProcess(proc_guard.0, 1) };
+            // SAFETY: 必须排空挂起的 `ConnectNamedPipe` 后再释放栈上 `overlapped`。
+            unsafe { cancel_and_drain_overlapped(pipe_guard.0, &overlapped) };
             return Ok(Vec::new());
         }
         let mut ignored = 0u32;
         if unsafe { GetOverlappedResult(pipe_guard.0, &overlapped, &mut ignored, false) }.is_err() {
+            let _ = unsafe { TerminateProcess(proc_guard.0, 1) };
             return Ok(Vec::new());
         }
     }
 
+    // 严格核验连入管道的客户端进程 PID 必须是刚派生的探针子进程，阻断本机同用户其他进程抢连投毒。
+    let mut client_pid = 0u32;
+    if unsafe { GetNamedPipeClientProcessId(pipe_guard.0, &mut client_pid) }.is_err()
+        || client_pid != child_pid
+    {
+        let _ = unsafe { TerminateProcess(proc_guard.0, 1) };
+        return Ok(Vec::new());
+    }
+
     let mut out = Vec::new();
     let mut chunk = [0u8; 4096];
+    let mut overflowed = false;
     loop {
         let mut read_ov = OVERLAPPED {
             hEvent: ev_guard.0,
@@ -381,7 +381,8 @@ fn read_cf_hdrop_via_user_token_probe() -> Result<Vec<PathBuf>, InfraError> {
             }
             Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
                 if unsafe { WaitForSingleObject(ev_guard.0, 1500) } != WAIT_OBJECT_0 {
-                    let _ = unsafe { CancelIoEx(pipe_guard.0, Some(&read_ov)) };
+                    // SAFETY: 必须等待已取消的 `ReadFile` 排空后再离开循环释放栈上 `read_ov` 与 `chunk`。
+                    unsafe { cancel_and_drain_overlapped(pipe_guard.0, &read_ov) };
                     break;
                 }
                 if unsafe { GetOverlappedResult(pipe_guard.0, &read_ov, &mut bytes_read, false) }
@@ -395,13 +396,15 @@ fn read_cf_hdrop_via_user_token_probe() -> Result<Vec<PathBuf>, InfraError> {
         if bytes_read == 0 {
             break;
         }
-        out.extend_from_slice(&chunk[..bytes_read as usize]);
-        if out.len() > 256 * 1024 {
+        let n = bytes_read as usize;
+        if out.len().saturating_add(n) > MAX_PROBE_RESPONSE_BYTES {
+            overflowed = true;
             break;
         }
+        out.extend_from_slice(&chunk[..n]);
     }
     let _ = unsafe { WaitForSingleObject(proc_guard.0, 500) };
-    if out.is_empty() {
+    if overflowed || out.is_empty() {
         return Ok(Vec::new());
     }
     Ok(serde_json::from_slice::<Vec<PathBuf>>(&out).unwrap_or_default())
