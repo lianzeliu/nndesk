@@ -13,7 +13,8 @@ use gpui_kit::{
     point, prelude::*, px, size,
 };
 use nndesk_application::{KeyState, NormalizedCoord};
-use nndesk_domain::CursorOverlayPlacement;
+
+use crate::session::cursor_overlay_view::CursorOverlayState;
 
 #[path = "video_canvas_geometry.rs"]
 mod geometry;
@@ -53,17 +54,9 @@ pub fn render(
     // 渲染前同步桥接最新光标快照，确保裁决读到协调器最新确认状态。
     view.sync_cursor_snapshot_from_bridge(cx);
     let current_frame = view.frame_store.current_image_with_flag();
-    let decision = view.resolve_cursor_render_decision();
-    view.last_cursor_decision = decision;
-    let cursor_overlay = if decision.overlay.is_some() {
-        view.cursor_overlay
-            .current_image_with_flag()
-            .map(|(img, flag)| (img, flag, view.cursor_overlay.metrics()))
-    } else {
-        None
-    };
-    let overlay_placement = decision.overlay;
-    let pointer_local = view.local_pointer_canvas;
+    // 光标由独立实体绘制（见 cursor_overlay_view）：此处只推送最新状态，
+    // 鼠标移动时单独推送并只刷新光标实体，不再整视图重渲染。
+    push_cursor_overlay(view, current_scale_factor, cx);
     let resolution = view.effective_resolution();
     let scale_mode = view.scale_mode;
     let native_scroll = view.native_scroll;
@@ -126,48 +119,6 @@ pub fn render(
             {
                 painted_flag.store(true, Ordering::Release);
             }
-
-            if let Some((cursor_image, cursor_painted, (cw, ch, hx, hy))) = cursor_overlay {
-                // 按决策中的叠加位置来源绘制：RemoteNormalized 使用宿主权威归一化坐标，
-                // LocalPointer 使用本地指针位置；两者都必须先隐藏本地原生光标。
-                let overlay_origin = match overlay_placement {
-                    Some(CursorOverlayPlacement::RemoteNormalized { x_norm, y_norm }) => {
-                        // 将归一化坐标（0..=65535）映射到画布局部逻辑像素坐标。
-                        let (img_x, img_y, img_w, img_h) = geometry.image_bounds();
-                        if img_w <= 0.0 || img_h <= 0.0 {
-                            None
-                        } else {
-                            let rel_x = f32::from(x_norm) / 65535.0;
-                            let rel_y = f32::from(y_norm) / 65535.0;
-                            Some((img_x + rel_x * img_w, img_y + rel_y * img_h))
-                        }
-                    }
-                    Some(CursorOverlayPlacement::LocalPointer) => pointer_local,
-                    None => None,
-                };
-                if let Some((px_x, px_y)) = overlay_origin
-                    && let Some((cx_px, cy_px, draw_w, draw_h)) =
-                        compute_cursor_overlay_bounds_at(&geometry, (px_x, px_y), cw, ch, hx, hy)
-                {
-                    let cursor_bounds = Bounds::new(
-                        point(bounds.origin.x + px(cx_px), bounds.origin.y + px(cy_px)),
-                        size(px(draw_w), px(draw_h)),
-                    );
-                    if window
-                        .paint_image(
-                            bounds,
-                            cursor_bounds,
-                            Corners::default(),
-                            cursor_image,
-                            0,
-                            false,
-                        )
-                        .is_ok()
-                    {
-                        cursor_painted.store(true, Ordering::Release);
-                    }
-                }
-            }
         },
     )
     .absolute()
@@ -221,6 +172,7 @@ pub fn render(
             view.handle_canvas_hover(*hovered, cx);
         }))
         .child(drawing)
+        .child(view.cursor_view.clone())
         .when(view.file_drag_hover && cx.has_active_drag(), |el| {
             el.child(
                 div()
@@ -298,6 +250,37 @@ pub fn render(
     }
 
     area.into_any_element()
+}
+
+/// 将当前光标裁决与位图推送给独立光标实体；实体内部去重，仅变化时重绘。
+///
+/// 调用点：会话渲染（形状/裁决/几何变化）与鼠标移动（仅位置变化）。
+/// 鼠标移动路径只走这里、不再 `cx.notify()` 会话视图，光标位置因此
+/// 不等视频帧与整视图重渲染，形状仍为远端位图。
+pub(crate) fn push_cursor_overlay(
+    view: &mut RemoteSessionView,
+    scale_factor: f32,
+    cx: &mut Context<RemoteSessionView>,
+) {
+    let decision = view.resolve_cursor_render_decision();
+    view.last_cursor_decision = decision;
+    let state = decision.overlay.and_then(|placement| {
+        view.cursor_overlay
+            .current_image_with_flag()
+            .map(|(image, painted_flag)| CursorOverlayState {
+                image,
+                painted_flag,
+                metrics: view.cursor_overlay.metrics(),
+                placement,
+                pointer_local: view.local_pointer_canvas,
+                resolution: view.effective_resolution(),
+                scale_mode: view.scale_mode,
+                native_scroll: view.native_scroll,
+                scale_factor,
+            })
+    });
+    let cursor_view = view.cursor_view.clone();
+    cursor_view.update(cx, |overlay, cx| overlay.set_state(state, cx));
 }
 
 /// 处理滚轮事件：阻断弹层打开时严格隔离不透传；1:1 溢出模式下按住 `Alt` 平移本地视口，其余情况透传可靠滚轮事件。

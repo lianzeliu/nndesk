@@ -28,6 +28,7 @@ use crate::{
         capabilities::{BannerTone, SystemControlAckTracker},
         control_center::ControlCenterState,
         control_center_quality::resolve_bitrate_slider_event,
+        cursor_overlay_view::CursorOverlayView,
         fullscreen_hud::FullscreenHudState,
         input_bridge::InputBridge,
         lifecycle::resolve_window_local_display_spec,
@@ -51,6 +52,7 @@ mod control_center_kit;
 pub mod control_center_quality;
 mod control_center_security;
 mod control_center_tools;
+mod cursor_overlay_view;
 pub mod cursor_presentation;
 pub mod display_resolution_model;
 pub mod fullscreen_hud;
@@ -163,6 +165,8 @@ pub struct RemoteSessionView {
     pub(crate) snapshot: ViewerSessionSnapshot,
     pub(crate) frame_store: VideoFrameStore,
     pub(crate) cursor_overlay: CursorOverlayStore,
+    /// 独立光标叠加实体：鼠标移动只刷新它，不触发整视图重渲染（见 cursor_overlay_view）。
+    pub(crate) cursor_view: Entity<CursorOverlayView>,
     pub(crate) local_pointer_canvas: Option<(f32, f32)>,
     /// 外部文件拖拽悬停画布中（显示投放提示）。
     pub(crate) file_drag_hover: bool,
@@ -336,6 +340,7 @@ impl RemoteSessionView {
                 .scale(SliderScale::Linear)
                 .default_value(initial_bitrate_choice.display_mbps() as f32)
         });
+        let cursor_view = cx.new(|_| CursorOverlayView::default());
         let volume_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -478,6 +483,7 @@ impl RemoteSessionView {
             snapshot,
             frame_store: VideoFrameStore::default(),
             cursor_overlay: CursorOverlayStore::default(),
+            cursor_view,
             local_pointer_canvas: None,
             file_drag_hover: false,
             local_cursor_hidden_claimed: false,

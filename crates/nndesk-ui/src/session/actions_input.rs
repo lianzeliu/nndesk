@@ -42,9 +42,9 @@ impl RemoteSessionView {
             ));
         }
         self.sync_local_cursor_visibility();
-        if self.should_render_custom_cursor() {
-            cx.notify();
-        }
+        // 光标位置即时推送独立叠加实体，只刷新光标本身，
+        // 不再 notify 整会话视图重绘视频帧（移动端式光标）。
+        crate::session::video_canvas::push_cursor_overlay(self, self.window_scale_factor, cx);
 
         if !should_forward_remote_pointer_or_modifiers(
             self.is_streaming(),
