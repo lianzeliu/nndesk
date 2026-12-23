@@ -654,6 +654,56 @@ fn scheduler_never_expands_lan_ipv6_or_loopback_without_opt_in() {
     assert!(expanded.len() <= 320);
 }
 
+/// 双困难生日调度：池内每个套接字先建映射，主套接字再完整覆盖猜测端口。
+#[test]
+fn dual_difficult_schedule_builds_pool_mappings_then_guesses() {
+    let public_ip = Ipv4Addr::new(61, 183, 115, 203);
+    let observed = SocketAddr::new(IpAddr::V4(public_ip), 4002);
+    let config = OobPunchConfig {
+        session_nonce: 11,
+        local_id: "a".into(),
+        remote_id: "b".into(),
+        local_cert_sha256: [1; 32],
+        remote_cert_sha256: [2; 32],
+        mode: PunchMode::BirthdaySpray,
+        remote_candidates: vec![observed],
+        remote_public_ipv4: vec![public_ip],
+        plan: Some(TraversalPlan {
+            strategy: TraversalStrategy::AsymmetricBirthday,
+            initiator_role: PunchRole::Difficult,
+            responder_role: PunchRole::Difficult,
+            stable_guess_count: 192,
+            difficult_socket_count: 64,
+            max_packets_per_sec: 80,
+            duration_ms: 4000,
+            max_predicted_targets: 0,
+        }),
+        role: Some(PunchRole::Difficult),
+        ..Default::default()
+    };
+    let sockets = vec![false; 64];
+    let schedule = PunchSchedule::new(&config, &sockets);
+    let sequence = schedule.sequence();
+    // 直连候选后紧跟 64 个池套接字各向观测端点建映射。
+    let mapping_segment = &sequence[1..65];
+    let mut mapped_sockets: Vec<usize> = mapping_segment.iter().map(|(s, _)| *s).collect();
+    mapped_sockets.sort_unstable();
+    mapped_sockets.dedup();
+    assert_eq!(mapped_sockets.len(), 64, "每个池套接字都必须先建映射");
+    assert!(mapping_segment.iter().all(|(_, addr)| *addr == observed));
+    // 猜测段由主套接字发出，覆盖全部 192 个互异猜测端口且只打对端公网 IP。
+    let guesses: Vec<_> = sequence
+        .iter()
+        .filter(|(socket, addr)| *socket == 0 && *addr != observed)
+        .collect();
+    assert_eq!(guesses.len(), 192);
+    assert!(
+        guesses
+            .iter()
+            .all(|(_, addr)| addr.ip() == IpAddr::V4(public_ip))
+    );
+}
+
 /// 配置默认行为：低 TTL 预热关闭，速率与超时处于生产安全范围。
 #[test]
 fn punch_defaults_disable_unconditional_prewarm_and_bound_rate() {

@@ -276,7 +276,20 @@ impl PunchSchedule {
                         .filter_map(|(index, v6)| (!*v6).then_some(index))
                         .collect();
                     let targets = stable_peer_targets(config, &expansion_ips);
-                    append_pool_sequence(&mut sequence, &direct_pairs, &pool, &targets);
+                    if is_dual_difficult(config) {
+                        // 双困难：本端既要开池建映射，也要猜对端映射端口，
+                        // 两件事缺一不可（只建映射等不到猜测，只猜没有映射可中）。
+                        let guesses = birthday_targets(config, &expansion_ips);
+                        append_dual_birthday_sequence(
+                            &mut sequence,
+                            &direct_pairs,
+                            &pool,
+                            &targets,
+                            &guesses,
+                        );
+                    } else {
+                        append_pool_sequence(&mut sequence, &direct_pairs, &pool, &targets);
+                    }
                 } else if let Some(socket) = v4_socket {
                     let guesses = birthday_targets(config, &expansion_ips);
                     append_single_socket_sequence(&mut sequence, &direct_pairs, socket, &guesses);
@@ -577,6 +590,52 @@ fn append_pool_sequence(
     if let (Some(&socket), Some(&target)) = (pool.first(), stable_targets.first())
         && !sequence.contains(&(socket, target))
     {
+        sequence.push((socket, target));
+    }
+}
+
+/// 计划是否为双困难生日打洞（双方都开池建映射并互猜端口）。
+fn is_dual_difficult(config: &OobPunchConfig) -> bool {
+    config.plan.as_ref().is_some_and(|plan| {
+        plan.strategy == TraversalStrategy::AsymmetricBirthday
+            && plan.initiator_role == PunchRole::Difficult
+            && plan.responder_role == PunchRole::Difficult
+    })
+}
+
+/// 双困难调度：先让池内每个套接字向对端观测端点发一包建映射，
+/// 再由主套接字完整覆盖猜测端口，期间周期性刷新池映射防过期。
+/// 顺序约束：映射必须先于对端猜测到达而存在，故建映射段排在猜测段之前；
+/// 猜测段完整发完优先于池的重复刷新，序列总量与速率×时长预算对齐。
+fn append_dual_birthday_sequence(
+    sequence: &mut Vec<(usize, SocketAddr)>,
+    direct_pairs: &[(usize, SocketAddr)],
+    pool: &[usize],
+    stable_targets: &[SocketAddr],
+    guesses: &[SocketAddr],
+) {
+    for &pair in direct_pairs {
+        sequence.push(pair);
+    }
+    let (Some(&primary), Some(&target)) = (pool.first(), stable_targets.first()) else {
+        return;
+    };
+    for &socket in pool {
+        sequence.push((socket, target));
+    }
+    for (index, addr) in guesses.iter().enumerate() {
+        sequence.push((primary, *addr));
+        if (index + 1) % 32 == 0 {
+            // 刷新一个池映射并顺带直探，防 NAT 映射在长轮次中过期。
+            let socket = pool[(index / 32) % pool.len()];
+            sequence.push((socket, target));
+            if !direct_pairs.is_empty() {
+                sequence.push(direct_pairs[(index / 32) % direct_pairs.len()]);
+            }
+        }
+    }
+    // 猜测走完后池再整体刷新一轮，覆盖对端猜测段后半程到达的包。
+    for &socket in pool {
         sequence.push((socket, target));
     }
 }

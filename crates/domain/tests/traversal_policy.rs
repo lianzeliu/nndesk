@@ -58,7 +58,7 @@ fn asymmetric_birthday_roles_and_budgets_are_bounded() {
     assert_eq!(plan.role_for(false), PunchRole::Stable);
 }
 
-/// 双端可预测使用 <1.5s 快路径；双随机只做有界维护直探，绝不猜测或扩张。
+/// 双端可预测使用 <1.5s 快路径；双随机走双侧生日打洞（双方开池互猜），不再只维持中继。
 #[test]
 fn predictable_and_dual_random_plans_keep_fast_and_conservative_branches() {
     let first_observations: Vec<SocketAddr> = vec!["61.183.115.203:40000".parse().unwrap()];
@@ -99,11 +99,19 @@ fn predictable_and_dual_random_plans_keep_fast_and_conservative_branches() {
         ),
         0,
     );
-    assert_eq!(simulated.strategy, TraversalStrategy::RelayMaintenance);
-    assert_eq!(simulated.stable_guess_count, 0);
-    assert_eq!(simulated.initiator_role, PunchRole::Stable);
-    assert_eq!(simulated.responder_role, PunchRole::Stable);
-    assert!(simulated.duration_ms < 1500);
+    assert_eq!(simulated.strategy, TraversalStrategy::AsymmetricBirthday);
+    assert_eq!(simulated.initiator_role, PunchRole::Difficult);
+    assert_eq!(simulated.responder_role, PunchRole::Difficult);
+    assert!(simulated.stable_guess_count >= 192);
+    assert!(simulated.difficult_socket_count >= 64);
+    // 一轮预算内必须能发完建映射+猜测：速率×时长 ≥ 套接字数+猜测数。
+    let packet_budget =
+        u32::from(simulated.max_packets_per_sec) * u32::from(simulated.duration_ms) / 1000;
+    assert!(
+        packet_budget
+            >= u32::from(simulated.difficult_socket_count)
+                + u32::from(simulated.stable_guess_count)
+    );
     simulated.validate().unwrap();
 }
 

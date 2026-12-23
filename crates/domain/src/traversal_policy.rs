@@ -121,8 +121,12 @@ impl TraversalPlan {
                 }
             }
             TraversalStrategy::AsymmetricBirthday => {
-                if self.initiator_role == self.responder_role {
-                    return Err("非对称生日策略必须区分稳定端与困难端");
+                // 双困难（双随机对称）复用生日策略：双方都开套接字池并互猜端口；
+                // 其余情形仍必须一稳一难，禁止双稳定端无意义扩张。
+                if self.initiator_role == PunchRole::Stable
+                    && self.responder_role == PunchRole::Stable
+                {
+                    return Err("生日策略至少一端必须是困难端");
                 }
                 if self.stable_guess_count == 0
                     || self.difficult_socket_count < MIN_DIFFICULT_SOCKETS
@@ -249,24 +253,26 @@ pub fn plan_traversal(
         };
     }
     if initiator.is_difficult() || responder.is_difficult() {
-        // 双方都没有已证实的稳定端或可预测步长；只做有界直探，等待后台维护复查或网络变化。
-        return relay_maintenance_plan();
+        // 双困难（典型：手机蜂窝 CGNAT × 宽带对称 NAT，双方端口都随机）：
+        // 旧策略只做直探维持中继，成功率只靠偶然碰撞。改双侧生日打洞——
+        // 双方都开套接字池在对端公网 IP 上建立一批映射，同时用主套接字
+        // 有界猜测对端映射端口；任一方向猜中且过滤放行即直连。
+        // 全程在中继会话已建立后的后台升级轮次执行，不拖慢连接建立。
+        let budget = birthday_budget(attempt);
+        return TraversalPlan {
+            strategy: TraversalStrategy::AsymmetricBirthday,
+            initiator_role: PunchRole::Difficult,
+            responder_role: PunchRole::Difficult,
+            stable_guess_count: budget.stable_guesses,
+            difficult_socket_count: budget.difficult_sockets,
+            // 双侧每轮要同时完成建映射与猜测，速率与时长取预算上限，
+            // 保证一轮内猜测序列能完整发完（80pps × 4s = 320 包）。
+            max_packets_per_sec: 80,
+            duration_ms: budget.duration_ms.max(4_000),
+            max_predicted_targets: 0,
+        };
     }
     direct_plan(1200)
-}
-
-/// 双方都缺少可预测/稳定证据时的保守计划：零端口扩张、零猜测，仅保留直连候选探测。
-fn relay_maintenance_plan() -> TraversalPlan {
-    TraversalPlan {
-        strategy: TraversalStrategy::RelayMaintenance,
-        initiator_role: PunchRole::Stable,
-        responder_role: PunchRole::Stable,
-        stable_guess_count: 0,
-        difficult_socket_count: 1,
-        max_packets_per_sec: 40,
-        duration_ms: 1200,
-        max_predicted_targets: 0,
-    }
 }
 
 /// 构造普通快速直探计划。
