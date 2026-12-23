@@ -121,13 +121,13 @@ incremental = false
 opt-level = "s"
 
 [profile.release.package.gpui-kit]
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package.nndesk-ui]
-opt-level = "s"
+opt-level = "z"
 
 [profile.release.package.nndesk-desktop]
-opt-level = "s"
+opt-level = "z"
 
 # 开发期对热路径渲染与色彩编解码包开启高级优化，保障调试期帧率与交互流畅
 [profile.dev.package.gpui-pre]

@@ -45,6 +45,40 @@ use crate::{
     tray::{DesktopTray, TrayAction},
 };
 
+// 图标子集化：默认组件图标（Assets，约106个）+ 本应用额外用到的图标，
+// 不再嵌入 AllAssets 全量 1831 个 Lucide 图标（约7MB）。
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [
+        Columns2, Download, Film, FolderPlus, Image, Link, Link2, Lock, LogOut, Maximize2,
+        MicOff, Minimize2, Monitor, MonitorPlay, Music, Pencil, Pin, PinOff, Power, Share2,
+        Shield, ShieldAlert, ShieldCheck, ShieldKeyhole, SlidersHorizontal, Sparkles,
+        SquareArrowOutUpRight, Trash, Upload, Volume2, VolumeX, Wifi, Wrench, X
+    ]
+);
+
+/// 组合资产源：先查应用额外图标，未命中再查默认组件图标。
+#[derive(Clone, Copy, Debug, Default)]
+struct AppAssets;
+
+impl gpui_kit::AssetSource for AppAssets {
+    fn load(
+        &self,
+        path: &str,
+    ) -> gpui_kit::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(bytes) = ExtraIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> gpui_kit::Result<Vec<gpui_kit::SharedString>> {
+        let mut names = ExtraIcons.list(path)?;
+        names.extend(gpui_kit::assets::Assets.list(path)?);
+        Ok(names)
+    }
+}
+
 const CONSOLE_WIDTH: f32 = 1120.0;
 const CONSOLE_HEIGHT: f32 = 720.0;
 const CONSOLE_MIN_WIDTH: f32 = 900.0;
@@ -81,7 +115,7 @@ pub fn run_native_windows(
 
     let enable_tray = true;
     let reopen_cmd_tx = desktop_runtime.window_command_sender();
-    let application = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    let application = gpui_kit::application().with_assets(AppAssets);
     application.on_reopen(move |_cx| {
         let _ = reopen_cmd_tx.send(WindowCommand::FocusConsoleWindow);
     });
