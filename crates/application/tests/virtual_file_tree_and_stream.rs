@@ -580,6 +580,88 @@ fn revoke_offer_removes_only_target_candidate_and_preserves_historical_offer() {
     }
 }
 
+/// 校验双区货架在 4 个已确认槽位满载时：
+/// 1. 失败/撤销候选 E 不淘汰历史 A；
+/// 2. 在途候选 E2 在 `confirm_offer` 前即可授权拉流，确认后才淘汰 A；
+/// 3. `clear_and_withdraw` 之后的晚到 `confirm_offer(F)` 返回 `false` 且不复活任何条目；
+/// 4. 未确认 `PendingOfferGuard` 丢弃时自动回收在途候选。
+#[test]
+fn shelf_pending_zone_preserves_full_committed_slots_and_blocks_resurrection() {
+    let tmp = ScopedTempDir::new("dual_zone");
+    let make_file = |name: &str| {
+        let path = tmp.path().join(name);
+        fs::write(&path, format!("data-{name}")).expect("write test file");
+        path
+    };
+    let [a, b, c, d, e, e2, f, g] = [
+        make_file("a.bin"),
+        make_file("b.bin"),
+        make_file("c.bin"),
+        make_file("d.bin"),
+        make_file("e.bin"),
+        make_file("e2.bin"),
+        make_file("f.bin"),
+        make_file("g.bin"),
+    ];
+    let shelf = VirtualClipboardShelf::new();
+    for path in [&a, &b, &c, &d] {
+        let _ = shelf.offer_paths(std::slice::from_ref(path));
+    }
+    let assert_all_ok = |paths: &[&Path], label: &str| {
+        for p in paths {
+            assert!(
+                shelf.authorize_stream_source(&p.to_string_lossy()).is_ok(),
+                "{label}: 期望 {} 仍可授权拉流",
+                p.display()
+            );
+        }
+    };
+    assert_all_ok(&[&a, &b, &c, &d], "初始满载 4 槽");
+
+    // 1. 暂存候选 E → revoke_offer(E)：[A, B, C, D] 全部保持可授权，E 被拒。
+    let snap_e = shelf.commit_prepared_offer(shelf.prepare_offer_paths(std::slice::from_ref(&e)));
+    assert!(shelf.revoke_offer(snap_e.offer_id));
+    assert!(!shelf.confirm_offer(snap_e.offer_id));
+    assert!(shelf.authorize_stream_source(&e.to_string_lossy()).is_err());
+    assert_all_ok(&[&a, &b, &c, &d], "撤销候选 E 后");
+
+    // 1b. RAII guard 提前丢弃（模拟发送被 abort）同样回收在途候选 G，不影响 [A, B, C, D]。
+    let snap_g = shelf.commit_prepared_offer(shelf.prepare_offer_paths(std::slice::from_ref(&g)));
+    {
+        let _guard = shelf.guard_pending_offer(snap_g.offer_id);
+        assert!(shelf.authorize_stream_source(&g.to_string_lossy()).is_ok());
+    }
+    assert!(shelf.authorize_stream_source(&g.to_string_lossy()).is_err());
+    assert_all_ok(&[&a, &b, &c, &d], "RAII 丢弃候选 G 后");
+
+    // 2. 暂存候选 E2 → confirm 前即可授权拉流 → confirm 后仅淘汰 A，[B, C, D, E2] 均可授权。
+    let snap_e2 = shelf.commit_prepared_offer(shelf.prepare_offer_paths(std::slice::from_ref(&e2)));
+    assert!(
+        shelf.authorize_stream_source(&e2.to_string_lossy()).is_ok(),
+        "极速对端在 confirm_offer 完成前必须能拉取 pending 区中的 E2"
+    );
+    assert_all_ok(&[&a, &b, &c, &d], "E2 尚在 pending 区时");
+    assert!(shelf.confirm_offer(snap_e2.offer_id));
+    assert!(
+        shelf.authorize_stream_source(&a.to_string_lossy()).is_err(),
+        "E2 确认后最旧槽位 A 应被淘汰"
+    );
+    assert_all_ok(&[&b, &c, &d, &e2], "E2 确认后");
+
+    // 3. 暂存候选 F → clear_and_withdraw() → 晚到 confirm_offer(F) 返回 false 且不复活任何条目。
+    let snap_f = shelf.commit_prepared_offer(shelf.prepare_offer_paths(std::slice::from_ref(&f)));
+    let withdraw_id = shelf.clear_and_withdraw();
+    assert!(withdraw_id > snap_f.offer_id);
+    assert!(!shelf.confirm_offer(snap_f.offer_id));
+    for p in [&a, &b, &c, &d, &e, &e2, &f, &g] {
+        assert!(
+            shelf.authorize_stream_source(&p.to_string_lossy()).is_err(),
+            "清空撤回后 {} 不得复活",
+            p.display()
+        );
+    }
+}
+
 /// 在测试目录下构造目录符号链接（Unix）或无需管理员权限的 NTFS 目录联接（Windows `mklink /J`）。
 fn create_dir_link_or_junction(target_dir: &Path, link_path: &Path) -> bool {
     #[cfg(unix)]

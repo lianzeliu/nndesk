@@ -46,10 +46,55 @@ impl PreparedVirtualClipboardOffer {
     }
 }
 
-/// 发送端本地虚拟剪贴板授权货架：记录最近 4 次复制快照，防止对端伪造未供给路径越权读取本地文件。
+/// 货架内部双区状态：已确认快照与在途候选快照共享同一把锁，保证淘汰、确认、撤销与撤回严格全序。
+struct ShelfEntries {
+    committed: VecDeque<(Vec<PathBuf>, VirtualClipboardTreeSnapshot)>,
+    pending: Vec<(Vec<PathBuf>, VirtualClipboardTreeSnapshot)>,
+}
+
+/// 绑定单条 `pending` 候选快照的 RAII 自动撤销守卫。
+///
+/// 设计原因：异步路径在等待发送仲裁锁或投递控制帧期间可能被 `tokio::select!` 取消或任务 `abort`，
+/// 若未显式确认或撤销，候选快照会滞留于 `pending` 区；本守卫在 `Drop` 时幂等调用 `revoke_offer`。
+pub struct PendingOfferGuard<'a> {
+    shelf: &'a VirtualClipboardShelf,
+    offer_id: u64,
+    active: bool,
+}
+
+impl PendingOfferGuard<'_> {
+    /// 确认控制帧已成功发送并解除守卫；返回是否成功从 `pending` 晋升至 `committed`。
+    pub fn confirm(mut self) -> bool {
+        self.active = false;
+        self.shelf.confirm_offer(self.offer_id)
+    }
+
+    /// 显式撤销本批候选快照并解除守卫。
+    pub fn revoke(mut self) -> bool {
+        self.active = false;
+        self.shelf.revoke_offer(self.offer_id)
+    }
+
+    /// 在调用方已执行 `clear_and_withdraw()` 等全量清空操作后解除守卫，避免多余加锁。
+    pub fn disarm(mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for PendingOfferGuard<'_> {
+    /// 未显式确认或解除时自动撤销在途候选，防止 `pending` 区泄漏。
+    fn drop(&mut self) {
+        if self.active {
+            let _ = self.shelf.revoke_offer(self.offer_id);
+        }
+    }
+}
+
+/// 发送端本地虚拟剪贴板授权货架：记录最近 4 次已确认复制快照，防止对端伪造未供给路径越权读取本地文件，
+/// 并将尚未确认送达的在途候选隔离在 `pending` 区，杜绝失败/漂移候选提前淘汰历史有效快照。
 pub struct VirtualClipboardShelf {
     next_offer_id: AtomicU64,
-    snapshots: StdMutex<VecDeque<(Vec<PathBuf>, VirtualClipboardTreeSnapshot)>>,
+    snapshots: StdMutex<ShelfEntries>,
 }
 
 impl Default for VirtualClipboardShelf {
@@ -64,7 +109,10 @@ impl VirtualClipboardShelf {
     pub fn new() -> Self {
         Self {
             next_offer_id: AtomicU64::new(1),
-            snapshots: StdMutex::new(VecDeque::with_capacity(MAX_VIRTUAL_CLIP_SHELF_SLOTS)),
+            snapshots: StdMutex::new(ShelfEntries {
+                committed: VecDeque::with_capacity(MAX_VIRTUAL_CLIP_SHELF_SLOTS),
+                pending: Vec::new(),
+            }),
         }
     }
 
@@ -87,10 +135,11 @@ impl VirtualClipboardShelf {
         }
     }
 
-    /// 在纯内存短临界区内为已准备快照分配单调唯一 `offer_id` 并写入活跃货架。
+    /// 在纯内存短临界区内为已准备快照分配单调唯一 `offer_id` 并暂存至 `pending` 区。
     ///
-    /// 并发约束：与 `clear_and_withdraw` 共享同一把 `snapshots` 互斥锁分配编号，确保提交编号与
-    /// 撤回编号构成严格全序，避免锁外准备完成较晚时把旧编号压在撤回事件之后。
+    /// 并发约束：
+    /// - 与 `clear_and_withdraw` 共享同一把 `snapshots` 互斥锁分配编号，确保提交编号与撤回编号构成严格全序；
+    /// - 绝不在此阶段淘汰 `committed` 区中的历史快照，仅在 `confirm_offer` 确认送达后才受 4 槽上限约束。
     pub fn commit_prepared_offer(
         &self,
         mut prepared: PreparedVirtualClipboardOffer,
@@ -98,11 +147,39 @@ impl VirtualClipboardShelf {
         let mut guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
         let offer_id = self.next_offer_id.fetch_add(1, Ordering::Relaxed);
         prepared.snapshot.offer_id = offer_id;
-        guard.push_back((prepared.paths, prepared.snapshot.clone()));
-        while guard.len() > MAX_VIRTUAL_CLIP_SHELF_SLOTS {
-            guard.pop_front();
-        }
+        guard
+            .pending
+            .push((prepared.paths, prepared.snapshot.clone()));
         prepared.snapshot
+    }
+
+    /// 将指定在途候选快照从 `pending` 晋升至 `committed`，仅此时按 4 槽上限淘汰最旧已确认条目。
+    ///
+    /// 设计约束：若该候选已被 `revoke_offer` 或 `clear_and_withdraw` 移除，返回 `false` 且绝不复活旧快照。
+    pub fn confirm_offer(&self, offer_id: u64) -> bool {
+        let mut guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(pos) = guard
+            .pending
+            .iter()
+            .position(|(_, snap)| snap.offer_id == offer_id)
+        else {
+            return false;
+        };
+        let entry = guard.pending.remove(pos);
+        guard.committed.push_back(entry);
+        while guard.committed.len() > MAX_VIRTUAL_CLIP_SHELF_SLOTS {
+            guard.committed.pop_front();
+        }
+        true
+    }
+
+    /// 为已暂存至 `pending` 区的候选 `offer_id` 构造 RAII 自动撤销守卫。
+    pub fn guard_pending_offer(&self, offer_id: u64) -> PendingOfferGuard<'_> {
+        PendingOfferGuard {
+            shelf: self,
+            offer_id,
+            active: true,
+        }
     }
 
     /// 按默认 `1.5s` 时间预算枚举并登记一批本地复制路径，返回可供广播的目录树快照。
@@ -110,38 +187,48 @@ impl VirtualClipboardShelf {
         self.offer_paths_with_budget(paths, VIRTUAL_CLIP_ENUM_BUDGET)
     }
 
-    /// 使用指定时间预算枚举并登记本地复制路径（复用两阶段准备与提交实现）。
+    /// 使用指定时间预算枚举并登记本地复制路径（一次性同步辅助：准备 → 暂存 → 立即确认）。
     pub fn offer_paths_with_budget(
         &self,
         paths: &[PathBuf],
         budget: Duration,
     ) -> VirtualClipboardTreeSnapshot {
         let prepared = self.prepare_offer_paths_with_budget(paths, budget);
-        self.commit_prepared_offer(prepared)
+        let snapshot = self.commit_prepared_offer(prepared);
+        let _ = self.confirm_offer(snapshot.offer_id);
+        snapshot
     }
 
     /// 仅按 `offer_id` 精确撤销单条未发出或已失效的候选快照，保留货架中仍被远端分段读取的历史快照。
     ///
     /// 设计约束：
-    /// - 仅在 `snapshots` 短锁内按 `snap.offer_id == offer_id` 移除对应条目，不递增也不回退 `next_offer_id`；
-    /// - 避免候选批次因序列号漂移或发送失败而误清历史有效快照，或重试重复占位挤出 4 槽货架中的有效条目。
+    /// - 仅在 `snapshots` 短锁内从 `pending`（或 `committed`）按 `snap.offer_id == offer_id` 移除对应条目；
+    /// - 不递增也不回退 `next_offer_id`，确保 `[A, B, C, D]` 历史已确认条目不被候选失败或漂移波及。
     pub fn revoke_offer(&self, offer_id: u64) -> bool {
         let mut guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
-        let before = guard.len();
-        guard.retain(|(_, snap)| snap.offer_id != offer_id);
-        guard.len() != before
+        let pending_before = guard.pending.len();
+        guard.pending.retain(|(_, snap)| snap.offer_id != offer_id);
+        let committed_before = guard.committed.len();
+        guard
+            .committed
+            .retain(|(_, snap)| snap.offer_id != offer_id);
+        guard.pending.len() != pending_before || guard.committed.len() != committed_before
     }
 
-    /// 清空本地货架并返回新一代撤回 `offer_id`（用于发送 `withdrawn = true` 控制消息）。
+    /// 清空本地货架（含 `pending` 与 `committed`）并返回新一代撤回 `offer_id`（用于发送 `withdrawn = true` 控制消息）。
     ///
     /// 并发约束：与 `commit_prepared_offer` 在同一把 `snapshots` 锁内递增编号，保证撤回与新供给全序一致。
     pub fn clear_and_withdraw(&self) -> u64 {
         let mut guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
-        guard.clear();
+        guard.pending.clear();
+        guard.committed.clear();
         self.next_offer_id.fetch_add(1, Ordering::Relaxed)
     }
 
     /// 校验对端请求拉流的 `remote_path` 确属已供给的普通文件，且打开前再次核验非符号链接（防 TOCTOU 替换）。
+    ///
+    /// 查找顺序：先查 `pending.iter().rev()` 再查 `committed.iter().rev()`，保证极速对端在控制帧刚离网、
+    /// `confirm_offer` 尚未完成前即可拉流。
     pub fn authorize_stream_source(
         &self,
         requested_remote_path: &str,
@@ -154,12 +241,24 @@ impl VirtualClipboardShelf {
         }
         let matched = {
             let guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
-            guard.iter().rev().find_map(|(_, snap)| {
+            let find_in = |snap: &VirtualClipboardTreeSnapshot| {
                 snap.entries
                     .iter()
                     .find(|e| !e.is_dir && e.remote_path == trimmed)
                     .map(|e| PathBuf::from(&e.remote_path))
-            })
+            };
+            guard
+                .pending
+                .iter()
+                .rev()
+                .find_map(|(_, snap)| find_in(snap))
+                .or_else(|| {
+                    guard
+                        .committed
+                        .iter()
+                        .rev()
+                        .find_map(|(_, snap)| find_in(snap))
+                })
         }
         .ok_or_else(|| {
             AppError::PermissionDenied(format!("请求的文件不在当前已供给的剪贴板范围内：{trimmed}"))

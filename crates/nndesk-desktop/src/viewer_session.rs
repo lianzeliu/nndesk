@@ -186,6 +186,9 @@ pub struct LiveViewerSession {
     /// 当前会话最近一次成功向对端供给文件时的剪贴板序列号（`0` 表示无活跃文件供给序列）。
     /// 用于拦截混合格式剪贴板在粘贴前抢同步时重发同序列文本并撤回对端挂载。
     pub(crate) last_offered_file_seq: AtomicU64,
+    /// 粘贴前抢同步与剪贴板文件供给发送的会话级异步仲裁锁。
+    /// 防止抢同步通过前置判断后的异步读取期间，同序列文件供给已完成下发而抢同步仍发送 `ClipboardUpdate` 撤销挂载。
+    pub(crate) clipboard_send_arbiter: Arc<AsyncMutex<()>>,
     /// 出站剪贴板摘要去重代次：远端覆写本机剪贴板后必须作废旧摘要，否则 `A → B → A` 的第二次 `A` 会被误判为已发送。
     pub(crate) clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard,
     pub(crate) offered_remote_files: Mutex<Option<(u64, Vec<OfferedRemoteFile>)>>,
@@ -342,6 +345,7 @@ impl LiveViewerSession {
             diag_router: DiagProbeRouter::new(),
             last_synced_clipboard_seq: AtomicU64::new(0),
             last_offered_file_seq: AtomicU64::new(0),
+            clipboard_send_arbiter: Arc::new(AsyncMutex::new(())),
             clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard::new(),
             offered_remote_files: Mutex::new(None),
             uac_warning: AtomicBool::new(false),

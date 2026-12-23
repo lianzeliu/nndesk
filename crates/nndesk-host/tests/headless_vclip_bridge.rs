@@ -700,3 +700,152 @@ fn vclip_collect_drift_and_send_failure_revoke_only_candidate_b() {
         );
     }
 }
+
+/// 校验宿主侧 4 槽货架满载 `[A, B, C, D]` 时，候选 E 因漂移/发送失败撤销或守卫丢弃绝不挤出 A；
+/// 仅当候选 E 真正发送成功并 `confirm_offer` 后才按 FIFO 淘汰 A。
+#[test]
+fn host_four_slot_shelf_keeps_a_when_candidate_e_fails_or_drifts() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cfg_root = temp.path().join("cfg");
+    let downloads = cfg_root.join("downloads");
+    let work = temp.path().join("work");
+    std::fs::create_dir_all(&downloads).expect("mkdir downloads");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    let make_file = |name: &str| {
+        let p = work.join(name);
+        std::fs::write(&p, format!("host-{name}")).expect("write host file");
+        p
+    };
+    let files = [
+        make_file("slot_a.bin"),
+        make_file("slot_b.bin"),
+        make_file("slot_c.bin"),
+        make_file("slot_d.bin"),
+        make_file("slot_e.bin"),
+    ];
+    let canonical: Vec<std::path::PathBuf> = files
+        .iter()
+        .map(|p| std::fs::canonicalize(p).expect("canonical file"))
+        .collect();
+    let backend = Arc::new(ConfigurableFilesBackend::new(1, vec![files[0].clone()]));
+    let clipboard = SystemClipboardPort::with_backend(backend.clone());
+    let file_guard = build_headless_file_access_guard(
+        Some(&cfg_root),
+        &downloads,
+        false,
+        AuthMethod::TemporaryPin,
+        false,
+    );
+    let shelf = VirtualClipboardShelf::new();
+    let peer_caps = PeerCapabilitiesExtInfo {
+        feature_bits: FEAT_BIDIR_VIRTUAL_FILE_TREE,
+        hw_encode: false,
+        capture_backend: String::new(),
+    };
+
+    // 先填满 4 个已确认槽位 [A, B, C, D]。
+    let mut cursor = None;
+    for (idx, file) in files[..4].iter().enumerate() {
+        let seq = (idx + 1) as u64;
+        backend.set_files(vec![file.clone()]);
+        backend.set_seq(seq);
+        let ctx = VirtualClipboardCollectContext {
+            clipboard: &clipboard,
+            file_guard: &file_guard,
+            shelf: &shelf,
+            peer_caps: &peer_caps,
+            expected_seq: Some(seq),
+        };
+        let (outcome, offer_id, _rb) = collect_virtual_clipboard_tree_offer_since_with_rollback(
+            &ctx,
+            &mut cursor,
+            || true,
+            |op| Some(op()),
+        );
+        assert!(matches!(outcome, VirtualClipboardCollectOutcome::Offer(_)));
+        let id = offer_id.expect("offer id");
+        assert!(shelf.confirm_offer(id));
+    }
+
+    // 候选 E 连续 3 次漂移/发送失败并撤销（含一次 RAII 守卫提前 drop）：A–D 全部仍可授权拉流。
+    backend.set_files(vec![files[4].clone()]);
+    for round in 5..8_u64 {
+        backend.set_seq(round);
+        let mut candidate_cursor = cursor;
+        let ctx_e = VirtualClipboardCollectContext {
+            clipboard: &clipboard,
+            file_guard: &file_guard,
+            shelf: &shelf,
+            peer_caps: &peer_caps,
+            expected_seq: Some(round),
+        };
+        let (outcome_e, offer_e, rb_e) = collect_virtual_clipboard_tree_offer_since_with_rollback(
+            &ctx_e,
+            &mut candidate_cursor,
+            || true,
+            |op| Some(op()),
+        );
+        assert!(matches!(
+            outcome_e,
+            VirtualClipboardCollectOutcome::Offer(_)
+        ));
+        let offer_id_e = offer_e.expect("offer id for E");
+        let rollback_e = rb_e.expect("rollback token for E");
+        if round == 7 {
+            let _guard = shelf.guard_pending_offer(offer_id_e);
+        } else {
+            assert!(shelf.revoke_offer(offer_id_e));
+        }
+        assert!(file_guard.rollback_clipboard_offered_files(rollback_e));
+        assert!(
+            shelf
+                .authorize_stream_source(&canonical[4].to_string_lossy())
+                .is_err(),
+            "失败候选 E 不得留在货架中"
+        );
+        for (slot_idx, path) in canonical[..4].iter().enumerate() {
+            assert!(
+                shelf
+                    .authorize_stream_source(&path.to_string_lossy())
+                    .is_ok(),
+                "第 {round} 轮失败候选 E 不得挤出已确认槽位 {slot_idx}"
+            );
+        }
+    }
+
+    // 候选 E 真正发送成功并 confirm 后，A 才被淘汰，[B, C, D, E] 均可授权。
+    backend.set_seq(8);
+    let ctx_e_ok = VirtualClipboardCollectContext {
+        clipboard: &clipboard,
+        file_guard: &file_guard,
+        shelf: &shelf,
+        peer_caps: &peer_caps,
+        expected_seq: Some(8),
+    };
+    let (outcome_e_ok, offer_e_ok, _rb_ok) =
+        collect_virtual_clipboard_tree_offer_since_with_rollback(
+            &ctx_e_ok,
+            &mut cursor,
+            || true,
+            |op| Some(op()),
+        );
+    assert!(matches!(
+        outcome_e_ok,
+        VirtualClipboardCollectOutcome::Offer(_)
+    ));
+    let id_ok = offer_e_ok.expect("offer id for confirmed E");
+    assert!(shelf.confirm_offer(id_ok));
+    assert!(
+        shelf
+            .authorize_stream_source(&canonical[0].to_string_lossy())
+            .is_err(),
+        "候选 E 确认后最旧槽位 A 应被淘汰"
+    );
+    for path in &canonical[1..5] {
+        assert!(
+            shelf
+                .authorize_stream_source(&path.to_string_lossy())
+                .is_ok()
+        );
+    }
+}

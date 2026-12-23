@@ -235,13 +235,18 @@ pub fn collect_virtual_clipboard_tree_offer_since(
         &mut dyn FnMut() -> VirtualClipboardCollectOutcome,
     ) -> Option<VirtualClipboardCollectOutcome>,
 ) -> VirtualClipboardCollectOutcome {
-    collect_virtual_clipboard_tree_offer_since_with_rollback(
+    let (outcome, offer_id, _) = collect_virtual_clipboard_tree_offer_since_with_rollback(
         ctx,
         cursor,
         can_commit,
         in_commit_lock,
-    )
-    .0
+    );
+    if matches!(outcome, VirtualClipboardCollectOutcome::Offer(_))
+        && let Some(offer_id) = offer_id
+    {
+        let _ = ctx.shelf.confirm_offer(offer_id);
+    }
+    outcome
 }
 
 /// 在阻塞线程中采集被控端本机复制的文件/文件夹路径（兼容旧签名：以临时游标薄包装 `collect_virtual_clipboard_tree_offer_since`）。

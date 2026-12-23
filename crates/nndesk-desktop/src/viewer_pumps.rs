@@ -578,10 +578,20 @@ pub(crate) async fn start_viewer_pipelines(
                                 continue;
                             }
                             if let Some((offer_id, offer_msg)) = message {
+                                let offer_guard = local_clip_shelf.guard_pending_offer(offer_id);
+                                let _send_guard = tokio::select! {
+                                    biased;
+                                    _ = c_clip.cancelled() => {
+                                        offer_guard.revoke();
+                                        break;
+                                    }
+                                    guard = sess_clip.clipboard_send_arbiter.lock() => guard,
+                                };
                                 if c_clip.is_cancelled()
                                     || !sess_clip.clipboard_sync.load(Ordering::Acquire)
                                     || sess_clip.closed_by_user.load(Ordering::Acquire)
                                 {
+                                    offer_guard.disarm();
                                     local_clip_shelf.clear_and_withdraw();
                                     sess_clip.last_offered_file_seq.store(0, Ordering::Release);
                                     continue;
@@ -590,13 +600,14 @@ pub(crate) async fn start_viewer_pipelines(
                                     || clipboard.change_sequence() != seq_before
                                 {
                                     // 仅候选失效：精确撤销本批候选快照，保留货架中仍在拉流的历史快照。
-                                    local_clip_shelf.revoke_offer(offer_id);
+                                    offer_guard.revoke();
                                     continue;
                                 }
                                 tracing::debug!("主控端检测到本地剪贴板文件，正在下发 ClipboardVirtualFilesOffer");
                                 match send_clipboard_control(&t_clip, &c_clip, "clipboard_offer", &offer_msg).await {
                                     nndesk_application::ClipboardDelivery::Sent => {
-                                        // 仅在真正发送成功后才提交文件游标与作废旧文本/图像出站去重缓存，发送失败保留旧游标自动重试。
+                                        // 仅在真正发送成功后才确认货架快照、提交文件游标与作废旧文本/图像出站去重缓存，发送失败保留旧游标自动重试。
+                                        let _ = offer_guard.confirm();
                                         last_files_seq = cursor;
                                         last_sent = None;
                                         last_polled_seq = seq_before;
@@ -613,11 +624,11 @@ pub(crate) async fn start_viewer_pipelines(
                                         continue;
                                     }
                                     nndesk_application::ClipboardDelivery::Failed => {
-                                        local_clip_shelf.revoke_offer(offer_id);
+                                        offer_guard.revoke();
                                         continue;
                                     }
                                     nndesk_application::ClipboardDelivery::Cancelled => {
-                                        local_clip_shelf.revoke_offer(offer_id);
+                                        offer_guard.revoke();
                                         break;
                                     }
                                 }

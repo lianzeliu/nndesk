@@ -281,20 +281,20 @@ impl crate::session_bridge::DesktopSessionBridge {
             return;
         };
         let deadline = tokio::time::Instant::now() + PRE_PASTE_SYNC_BUDGET;
-        let current_seq = sys_clip
+        let seq_before_read = sys_clip
             .as_ref()
             .and_then(|sc| sc.peek_change_sequence())
-            .or_else(|| self.session.clipboard.as_ref()?.change_sequence());
+            .or_else(|| trait_clip.change_sequence());
         let offered_file_seq = self.session.last_offered_file_seq.load(Ordering::Acquire);
         if crate::net_diag::should_skip_pre_paste_for_offered_files(
-            current_seq,
+            seq_before_read,
             offered_file_seq,
         ) {
             return;
         }
 
         // 统一绝对截止时间：读取超限就不发送任何内容，且不会再有任何后台任务补发。
-        let maybe_payload = match sys_clip {
+        let maybe_payload = match sys_clip.as_ref() {
             Some(sc) => {
                 let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
                 tokio::time::timeout(budget, sc.sync_before_paste(None, budget))
@@ -322,6 +322,31 @@ impl crate::session_bridge::DesktopSessionBridge {
             );
             return;
         }
+        // 在发送前获取会话级异步仲裁锁（受同一绝对截止时间约束），阻止并发完成的文件供给被误撤销。
+        let Ok(_send_guard) =
+            tokio::time::timeout_at(deadline, self.session.clipboard_send_arbiter.lock()).await
+        else {
+            tracing::warn!("粘贴前剪贴板同步等待发送仲裁超时，本轮按键继续转发");
+            return;
+        };
+        if !self.session.clipboard_sync.load(Ordering::Acquire)
+            || self.session.closed_by_user.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let current_seq = sys_clip
+            .as_ref()
+            .and_then(|sc| sc.peek_change_sequence())
+            .or_else(|| trait_clip.change_sequence());
+        let current_offered_file_seq = self.session.last_offered_file_seq.load(Ordering::Acquire);
+        if current_seq != seq_before_read
+            || crate::host_net_diag::should_skip_pre_paste_for_offered_files(
+                current_seq,
+                current_offered_file_seq,
+            )
+        {
+            return;
+        }
         let msg = ControlMessage::ClipboardUpdate(payload);
         let mut sent = self
             .session
@@ -336,10 +361,10 @@ impl crate::session_bridge::DesktopSessionBridge {
             self.session
                 .last_synced_clipboard_seq
                 .store(seq, Ordering::Release);
-            // 仅用 CAS 清零已观察到的旧文件供给序列号，避免并发新文件供给的序列号被覆盖。
-            if offered_file_seq != 0 && offered_file_seq != seq {
+            // 仅用 CAS 清零仲裁锁内观察到的旧文件供给序列号，避免并发新文件供给的序列号被覆盖。
+            if current_offered_file_seq != 0 && current_offered_file_seq != seq {
                 let _ = self.session.last_offered_file_seq.compare_exchange(
-                    offered_file_seq,
+                    current_offered_file_seq,
                     0,
                     Ordering::AcqRel,
                     Ordering::Acquire,

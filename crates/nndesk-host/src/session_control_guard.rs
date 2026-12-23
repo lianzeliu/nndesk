@@ -366,14 +366,19 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     offer_id,
                                     rollback,
                                 )) => {
+                                    let offer_guard = offer_id
+                                        .map(|id| args.virtual_clip_shelf.guard_pending_offer(id));
                                     if !host_clipboard_live(&args, epoch.as_ref(), true) {
+                                        if let Some(guard) = offer_guard {
+                                            guard.disarm();
+                                        }
                                         args.virtual_clip_shelf.clear_and_withdraw();
                                         args.file_guard.clear_clipboard_offered_files();
                                         continue;
                                     }
                                     if args.clipboard.change_sequence() != seq_before {
-                                        if let Some(offer_id) = offer_id {
-                                            args.virtual_clip_shelf.revoke_offer(offer_id);
+                                        if let Some(guard) = offer_guard {
+                                            guard.revoke();
                                         }
                                         rollback_file_guard_if_live(
                                             &args.file_guard,
@@ -390,8 +395,8 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         .is_err()
                                     {
                                         // 发送失败仅撤销本次候选，避免重试占用 4 槽货架挤出历史有效快照。
-                                        if let Some(offer_id) = offer_id {
-                                            args.virtual_clip_shelf.revoke_offer(offer_id);
+                                        if let Some(guard) = offer_guard {
+                                            guard.revoke();
                                         }
                                         rollback_file_guard_if_live(
                                             &args.file_guard,
@@ -401,6 +406,10 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         );
                                         tracing::warn!("发送被控端剪贴板文件供给失败，已撤销候选快照并保留轮询等待下一拍重试");
                                         continue;
+                                    }
+                                    // 仅在控制帧成功发出后才将候选快照从 pending 晋升至 committed，避免失败候选挤出历史快照。
+                                    if let Some(guard) = offer_guard {
+                                        let _ = guard.confirm();
                                     }
                                     crate::session_vclip_bridge::commit_file_offer_sent(
                                         &mut last_files_seq,
