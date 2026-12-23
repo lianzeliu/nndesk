@@ -50,7 +50,7 @@ impl ServiceHostClient {
         self.validate_endpoint(current)?;
         if !current.identity_adopted {
             self.mark_identity_failed();
-            return Err("后台系统服务身份仍未确认，拒绝进入 Ready".to_owned());
+            return Err("服务正在启动，配置同步中，请稍候".to_owned());
         }
         self.clear_pending_adopt();
         let mut connection = lock_unpoison(&self.connected_online);

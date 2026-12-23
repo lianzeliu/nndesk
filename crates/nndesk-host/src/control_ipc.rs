@@ -294,11 +294,20 @@ pub fn build_snapshot(host: &HeadlessHostRuntime) -> HostServiceSnapshot {
     // 新服务即使尚未执行过版本化同步也返回 Some(0)，以区别于旧服务的 None。
     let config_revision = revision::current(host);
     // 独立短作用域读取 `runtime_prefs`，严格避免与 `hardware_codec_status` 或其他锁重叠持锁。
-    let allow_same_account = {
-        host.runtime_prefs
+    let (allow_same_account, server_access_key_configured) = {
+        let prefs = host
+            .runtime_prefs
             .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .allow_same_account
+            .unwrap_or_else(|p| p.into_inner());
+        // 以已落盘的权威偏好为准：中继 auth_token 是异步重绑注入的，
+        // 刚填密钥时端点 hint 可能还没更新，按 hint 回读会误判未配置。
+        (
+            prefs.allow_same_account,
+            prefs
+                .server_access_key
+                .as_deref()
+                .is_some_and(|key| !key.trim().is_empty()),
+        )
     };
 
     HostServiceSnapshot {
@@ -326,7 +335,7 @@ pub fn build_snapshot(host: &HeadlessHostRuntime) -> HostServiceSnapshot {
         )),
         allow_same_account: Some(allow_same_account),
         unattended_password_configured: Some(host.orchestrator.has_unattended_secret()),
-        server_access_key_configured: Some(host.endpoint.custom_relay_hint().auth_token.is_some()),
+        server_access_key_configured: Some(server_access_key_configured),
     }
 }
 

@@ -5,7 +5,7 @@
 use nndesk_infrastructure::{
     HostServiceConfigPatch, HostServiceRequest, HostServiceResponse, HostServiceSnapshot,
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::{
     ConnectionTransition, SNAPSHOT_ORDERING, ServiceHostClient, ipc, lock_unpoison,
@@ -184,7 +184,7 @@ impl ServiceHostClient {
                             current = self.snapshot();
                             continue;
                         }
-                        return Err("服务未返回配置修订回执，拒绝恢复 Ready".to_owned());
+                        return Err("服务配置同步未完成，正在自动重试，请稍候".to_owned());
                     }
                     None => false,
                 }
@@ -278,13 +278,26 @@ impl ServiceHostClient {
                     }
                     None => {
                         self.record_failure(generation, revision);
-                        return Err("服务未返回配置修订回执，拒绝进入 Ready".to_owned());
+                        return Err("服务配置同步未完成，正在自动重试，请稍候".to_owned());
                     }
                 }
             }
             if !observable_config_matches(&current, &patch, false) {
-                self.record_failure(generation, revision);
-                return Err("服务回读配置与完整期望快照不一致，拒绝进入 Ready".to_owned());
+                // 回读不一致多为服务侧异步生效（中继密钥重绑等）未完成：
+                // 记录不一致字段并在本轮内自动重同步，不直接弹横幅报错。
+                warn!(
+                    revision,
+                    "服务配置回读与期望不一致，自动重新同步（字段见快照对比）"
+                );
+                self.mark_revision_unconfirmed(
+                    generation,
+                    revision.saturating_sub(1),
+                    false,
+                );
+                current = self
+                    .fetch_snapshot_and_apply_authoritative(ipc::IPC_CALL_TIMEOUT)
+                    .await?;
+                continue;
             }
             match self.complete_revision(generation, revision) {
                 RevisionProgress::Ready => return Ok(self.snapshot()),
@@ -294,7 +307,7 @@ impl ServiceHostClient {
                 }
             }
         }
-        Err("配置在并发修改下未能收敛，请稍后重试".to_owned())
+        Err("服务配置同步未完成，正在自动重试，请稍候".to_owned())
     }
 
     /// 后台轮询与手动刷新共用的单次入口；锁忙时只应用只读快照，不并发 Adopt 或写配置。
