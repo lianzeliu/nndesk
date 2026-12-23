@@ -110,7 +110,7 @@ pub fn resolve_upload_target_path(
         )));
     }
 
-    if candidate.is_dir() {
+    if candidate.is_absolute() && candidate.is_dir() {
         let dest_dir = candidate.to_path_buf();
         let dest_path = dest_dir.join(safe_name);
         if dest_path.parent() != Some(dest_dir.as_path()) {
@@ -282,7 +282,7 @@ pub(crate) async fn receive_file_from_offer(
         }
         _ => download_dir.to_path_buf(),
     };
-    // 鉴权前置：对非内部标记的显式绝对路径，先经 `HostFileAccessGuard` 校验边界，再调用 `is_dir()` 探测文件系统。
+    // 鉴权前置：对非内部标记的显式绝对路径或 UNC/双斜杠路径，先经 `HostFileAccessGuard` 校验边界，再调用 `is_dir()` 探测文件系统。
     let trimmed_remote = offer.remote_path.trim();
     if let Some(guard) = file_guard
         && !trimmed_remote.is_empty()
@@ -292,7 +292,9 @@ pub(crate) async fn receive_file_from_offer(
         && !trimmed_remote.starts_with("/@drop/")
     {
         let raw_candidate = Path::new(trimmed_remote);
-        if raw_candidate.is_absolute()
+        if (raw_candidate.is_absolute()
+            || trimmed_remote.starts_with(r"\\")
+            || trimmed_remote.starts_with("//"))
             && let Err(err) = guard.authorize(raw_candidate, FileAccessOperation::WriteUpload)
         {
             let app_err = AppError::from(err);

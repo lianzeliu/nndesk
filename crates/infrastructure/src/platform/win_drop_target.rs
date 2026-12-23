@@ -41,7 +41,24 @@ pub fn normalized_drop_to_screen_point(
 
 /// 解析当前操作系统的友好默认文件接收目录：优先用户真实桌面（拖入文件立即可见），
 /// 其次系统「下载」目录，最后兜底至调用方提供的 `fallback_dir`。
+///
+/// Windows `LocalSystem` 服务模式下优先通过 `resolve_active_console_user_known_dirs()` 解析
+/// 当前活动控制台用户的真实桌面与下载目录，避免 `dirs::desktop_dir()` 指向 `systemprofile\Desktop`。
 pub fn resolve_system_default_drop_dir(fallback_dir: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(user_dirs) = crate::platform::win_session::resolve_active_console_user_known_dirs()
+    {
+        if let Some(desktop) = user_dirs.desktop
+            && desktop.is_dir()
+        {
+            return desktop;
+        }
+        if let Some(downloads) = user_dirs.downloads
+            && downloads.is_dir()
+        {
+            return downloads;
+        }
+    }
     if let Some(desktop) = dirs::desktop_dir()
         && desktop.is_dir()
     {
@@ -113,11 +130,19 @@ mod win_impl {
     }
 
     impl ComStaGuard {
-        fn enter() -> Self {
+        fn enter() -> Option<Self> {
+            use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
             // SAFETY: 当前函数在独立阻塞工作线程调用，仅在 `CoInitializeEx` 成功时负责配对 `CoUninitialize`。
             let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-            Self {
-                should_uninit: hr.is_ok(),
+            if hr.is_ok() {
+                Some(Self {
+                    should_uninit: true,
+                })
+            } else if hr == RPC_E_CHANGED_MODE {
+                // 线程已在其他套件初始化，无法按 STA 使用但不应错误调用 `CoUninitialize`。
+                None
+            } else {
+                None
             }
         }
     }
@@ -133,6 +158,8 @@ mod win_impl {
 
     /// 探测指定屏幕像素坐标下的 Windows 窗口：命中桌面返回真实桌面路径，命中资源管理器返回其当前打开目录。
     pub(super) fn detect_windows_drop_dir(screen_x: i32, screen_y: i32) -> Option<PathBuf> {
+        // 服务 `--worker` 线程可能尚未附着活动输入桌面，`WindowFromPoint` 前必须同步桌面句柄。
+        let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
         let pt = POINT {
             x: screen_x,
             y: screen_y,
@@ -153,17 +180,31 @@ mod win_impl {
         let class_name = read_window_class_name(target_hwnd);
         if class_name.eq_ignore_ascii_case("Progman") || class_name.eq_ignore_ascii_case("WorkerW")
         {
+            if let Some(desktop) =
+                crate::platform::win_session::resolve_active_console_user_known_dirs()
+                    .and_then(|d| d.desktop)
+                    .filter(|p| p.is_dir())
+            {
+                return Some(desktop);
+            }
             return dirs::desktop_dir().filter(|p| p.is_dir());
         }
         if class_name.eq_ignore_ascii_case("CabinetWClass") {
-            // 在独立全新 OS 线程中执行 STA COM 查询：Tokio 阻塞线程池可能已被媒体/音频模块初始化为 MTA，
-            // 直接复用线程池线程调用 `CoInitializeEx(COINIT_APARTMENTTHREADED)` 会触发 `RPC_E_CHANGED_MODE`。
+            // 在独立全新 OS 线程中执行 STA COM 查询，并通过有界通道超时防卡死，
+            // 避免 Tokio 阻塞线程池 MTA 冲突（`RPC_E_CHANGED_MODE`）或 COM 调用无限期挂起。
             let raw_hwnd = target_hwnd.0 as usize;
-            return std::thread::Builder::new()
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            let _ = std::thread::Builder::new()
                 .name("nndesk-win-drop-sta".to_owned())
-                .spawn(move || query_explorer_window_folder(HWND(raw_hwnd as *mut _)))
+                .spawn(move || {
+                    let _ =
+                        crate::platform::win_session::sync_current_thread_to_active_input_desktop();
+                    let _ = tx.send(query_explorer_window_folder(HWND(raw_hwnd as *mut _)));
+                })
+                .ok()?;
+            return rx
+                .recv_timeout(std::time::Duration::from_millis(800))
                 .ok()
-                .and_then(|handle| handle.join().ok())
                 .flatten();
         }
         None
@@ -207,7 +248,7 @@ mod win_impl {
 
     /// 通过 `IShellWindows` 查询指定资源管理器顶层窗口当前活动标签页对应的本地文件系统目录。
     fn query_explorer_window_folder(explorer_hwnd: HWND) -> Option<PathBuf> {
-        let _com = ComStaGuard::enter();
+        let _com = ComStaGuard::enter()?;
         let active_tab = find_active_explorer_tab_hwnd(explorer_hwnd);
 
         // SAFETY: 已在 STA 套件中初始化，实例化系统 `ShellWindows` COM 集合对象。
@@ -260,7 +301,7 @@ mod win_impl {
             if tab_matches {
                 return Some(path);
             }
-            if fallback_same_window.is_none() {
+            if active_tab.is_none() && fallback_same_window.is_none() {
                 fallback_same_window = Some(path);
             }
         }

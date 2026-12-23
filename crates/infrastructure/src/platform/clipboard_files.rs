@@ -354,6 +354,15 @@ fn percent_decode_utf8(input: &str) -> Result<String, InfraError> {
     })
 }
 
+/// 仅由 Windows 系统服务 `--worker` 在启动时显式开启跨会话用户令牌剪贴板文件探针；
+/// 普通桌面客户端绝不调用，防止普通用户进程误自派生探针子进程。
+pub fn enable_windows_service_clipboard_probe() {
+    #[cfg(windows)]
+    {
+        win_hdrop::enable_windows_service_clipboard_probe();
+    }
+}
+
 /// 若当前进程以 `--read-clipboard-files` 探针参数启动，在用户主令牌下读取 `CF_HDROP` 并输出 JSON 后立即退出。
 pub fn maybe_run_clipboard_files_probe_from_args() -> Option<std::process::ExitCode> {
     #[cfg(windows)]

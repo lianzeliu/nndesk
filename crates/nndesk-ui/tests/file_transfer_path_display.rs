@@ -1,4 +1,6 @@
 //! 文件传输队列接收/发送路径展示格式化与内部标记判定回归测试。
+//!
+//! @author kongweiguang
 
 use nndesk_ui::file_transfer::queue::{format_display_transfer_path, is_internal_transfer_marker};
 
@@ -29,6 +31,10 @@ fn formats_internal_drop_and_incoming_markers() {
     assert_eq!(
         format_display_transfer_path("/incoming/@rel/sub/dir"),
         "远端默认下载目录/sub/dir"
+    );
+    assert_eq!(
+        format_display_transfer_path("/incoming/file.zip"),
+        "远端默认下载目录/file.zip"
     );
     assert_eq!(
         format_display_transfer_path("C:\\Users\\demo\\Desktop"),

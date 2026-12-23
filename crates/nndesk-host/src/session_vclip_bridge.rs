@@ -78,6 +78,8 @@ pub enum VirtualClipboardCollectOutcome {
     Empty,
     /// 瞬时无法打开系统剪贴板（例如资源管理器刚执行 `Ctrl+C` 尚未释放锁），调用方不得推进轮询序号，应下一拍重试。
     RetryLater,
+    /// 本轮剪贴板代次已取消/切换，调用方不得回落到文本分支推进外层序号。
+    Cancelled,
 }
 
 /// 在阻塞线程中采集被控端本机复制的文件/文件夹路径（含 `RetryLater` 瞬时锁冲突识别），
@@ -122,7 +124,9 @@ pub fn collect_virtual_clipboard_tree_offer(
 ) -> Option<ControlMessage> {
     match collect_virtual_clipboard_tree_offer_outcome(clipboard, file_guard, shelf, peer_caps) {
         VirtualClipboardCollectOutcome::Offer(msg) => Some(msg),
-        VirtualClipboardCollectOutcome::Empty | VirtualClipboardCollectOutcome::RetryLater => None,
+        VirtualClipboardCollectOutcome::Empty
+        | VirtualClipboardCollectOutcome::RetryLater
+        | VirtualClipboardCollectOutcome::Cancelled => None,
     }
 }
 

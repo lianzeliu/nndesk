@@ -39,7 +39,9 @@ pub const FEAT_SYSTEM_CONTROL_TRACKED_ACK: u64 = 1 << 12;
 pub const FEAT_STANDALONE_INPUT_EPOCH: u64 = 1 << 13;
 /// 光标呈现协商与按流状态同步能力；暂不并入 `KNOWN_FEATURE_BITS`，由组合根接线后显式宣告。
 pub const FEAT_CURSOR_PRESENTATION: u64 = 1 << 14;
-/// 特性位：上传握手支持 `FileTransferFrame::AcceptWithPath`，由被控端回传真实落盘路径。
+/// 特性位：上传握手支持 `FileTransferFrame::AcceptWithPath`，由被控端回传真实落盘路径；
+/// 参考 `FEAT_CURSOR_PRESENTATION` 先例，暂不并入 `KNOWN_FEATURE_BITS`，由已适配的组合根显式宣告，
+/// 避免尚未适配的跨仓端（`nndesk-web` / `nndesk-mobile`）收到 `AcceptWithPath` 中止上传。
 pub const FEAT_TRANSFER_RESOLVED_PATH: u64 = 1 << 15;
 /// 当前版本已定义的全部特性位（未来新增位只许追加更高位）。
 pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE

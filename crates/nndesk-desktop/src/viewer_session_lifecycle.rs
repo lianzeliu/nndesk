@@ -20,11 +20,12 @@ use crate::{
 };
 
 /// 构造桌面主控端建链/重连握手完成后向被控端声明的扩展能力集合。
-/// 显式宣告 `FEAT_CURSOR_PRESENTATION`，使被控端向本端发送现代光标呈现迁移与按流状态消息。
+/// 显式宣告 `FEAT_CURSOR_PRESENTATION` 与 `FEAT_TRANSFER_RESOLVED_PATH`，使被控端支持现代光标呈现与回传上传真实落盘路径。
 fn viewer_capabilities_ext() -> PeerCapabilitiesExtInfo {
     PeerCapabilitiesExtInfo {
         feature_bits: nndesk_protocol::KNOWN_FEATURE_BITS
-            | nndesk_protocol::FEAT_CURSOR_PRESENTATION,
+            | nndesk_protocol::FEAT_CURSOR_PRESENTATION
+            | nndesk_protocol::FEAT_TRANSFER_RESOLVED_PATH,
         hw_encode: false,
         capture_backend: String::new(),
     }

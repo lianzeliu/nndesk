@@ -274,9 +274,12 @@ impl Drop for VirtualFileClipboardSession {
 /// Windows 服务 `--worker` 进程生命周期级 COM 安全守卫：
 /// 保持一次 `CoInitializeEx(COINIT_MULTITHREADED)` 存活直至进程退出，防止进程内 COM 引用计数归零导致
 /// `CoInitializeSecurity` 策略被 Windows 重置。
+///
+/// 通过 `PhantomData<*mut ()>` 显式禁止跨线程 `Send`/`Sync`，保证 `CoUninitialize` 严格在初始化线程配对释放。
 pub struct WorkerComSecurityGuard {
     #[cfg(windows)]
     should_uninit: bool,
+    _not_send_sync: std::marker::PhantomData<*mut ()>,
 }
 
 impl Drop for WorkerComSecurityGuard {
@@ -326,9 +329,14 @@ fn build_worker_com_absolute_sd() -> Result<OwnedAbsoluteSecurityDescriptor, Inf
         core::PCWSTR,
     };
 
-    // 仅授予本地 COM 执行权限（0x3 = COM_RIGHTS_EXECUTE | COM_RIGHTS_EXECUTE_LOCAL），严禁开放远程 COM。
-    const WORKER_COM_SDDL: &str = "O:SYG:SYD:(A;;0x3;;;SY)(A;;0x3;;;BA)(A;;0x3;;;IU)\0";
-    let wide: Vec<u16> = WORKER_COM_SDDL.encode_utf16().collect();
+    // 仅授予本地 COM 执行权限（0x3 = COM_RIGHTS_EXECUTE | COM_RIGHTS_EXECUTE_LOCAL），严禁开放远程 COM；
+    // 优先绑定当前已验证交互会话用户 SID，若服务启动时尚无登录用户则回落 `IU`。
+    let user_ace = crate::platform::win_session::resolve_active_console_user_identity()
+        .map(|(_, sid)| sid)
+        .filter(|sid| crate::platform::win_user_process::is_interactive_user_sid(sid))
+        .unwrap_or_else(|| "IU".to_owned());
+    let sddl = format!("O:SYG:SYD:(A;;0x3;;;SY)(A;;0x3;;;BA)(A;;0x3;;;{user_ace})\0");
+    let wide: Vec<u16> = sddl.encode_utf16().collect();
     let mut self_rel_sd = PSECURITY_DESCRIPTOR::default();
 
     // SAFETY: `wide` 为合法 NUL 结尾 UTF-16 SDDL 字符串，`self_rel_sd` 经 `LocalFree` 释放。
@@ -447,7 +455,7 @@ pub fn configure_service_worker_com_security() -> Result<WorkerComSecurityGuard,
     #[cfg(windows)]
     {
         use windows::Win32::{
-            Foundation::RPC_E_TOO_LATE,
+            Foundation::{RPC_E_CHANGED_MODE, RPC_E_TOO_LATE},
             System::Com::{
                 COINIT_MULTITHREADED, CoInitializeEx, CoInitializeSecurity, CoUninitialize,
                 EOAC_NONE, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IDENTIFY,
@@ -457,9 +465,18 @@ pub fn configure_service_worker_com_security() -> Result<WorkerComSecurityGuard,
         let mut abs_sd = build_worker_com_absolute_sd()?;
         let abs_sd_ptr = abs_sd.as_ptr();
 
-        // SAFETY: `CoInitializeSecurity` 要求当前线程已初始化 COM；由返回的 `WorkerComSecurityGuard` 持有直至退出，
-        // 避免立即 `CoUninitialize()` 令 COM 引用计数归零而重置安全描述符。
-        let com_init_ok = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+        // SAFETY: `CoInitializeSecurity` 要求当前线程已初始化 COM；显式区分成功、`RPC_E_CHANGED_MODE` 与真实错误，
+        // 仅在 `CoInitializeEx` 成功时由 `WorkerComSecurityGuard` 负责配对 `CoUninitialize`。
+        let com_hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let com_init_ok = if com_hr.is_ok() {
+            true
+        } else if com_hr == RPC_E_CHANGED_MODE {
+            false
+        } else {
+            return Err(InfraError::Clipboard {
+                reason: format!("初始化 Worker COM 套件失败：{com_hr:?}"),
+            });
+        };
 
         // SAFETY: `abs_sd` 在 `CoInitializeSecurity` 完成前保持存活，重复调用返回 `RPC_E_TOO_LATE` 视为幂等成功。
         let init_res = unsafe {
@@ -479,9 +496,11 @@ pub fn configure_service_worker_com_security() -> Result<WorkerComSecurityGuard,
         match init_res {
             Ok(()) => Ok(WorkerComSecurityGuard {
                 should_uninit: com_init_ok,
+                _not_send_sync: std::marker::PhantomData,
             }),
             Err(err) if err.code() == RPC_E_TOO_LATE => Ok(WorkerComSecurityGuard {
                 should_uninit: com_init_ok,
+                _not_send_sync: std::marker::PhantomData,
             }),
             Err(err) => {
                 if com_init_ok {
@@ -499,7 +518,9 @@ pub fn configure_service_worker_com_security() -> Result<WorkerComSecurityGuard,
 
     #[cfg(not(windows))]
     {
-        Ok(WorkerComSecurityGuard {})
+        Ok(WorkerComSecurityGuard {
+            _not_send_sync: std::marker::PhantomData,
+        })
     }
 }
 

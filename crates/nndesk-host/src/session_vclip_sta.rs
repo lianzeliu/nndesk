@@ -141,6 +141,8 @@ mod win_sta {
                         if let Some((_, mut prev)) = active.take() {
                             let _ = prev.clear();
                         }
+                        // 锁屏/解锁/UAC 切换后重新附着当前活动输入桌面，避免 STA 线程停留在旧桌面句柄。
+                        let _ = nndesk_infrastructure::platform::win_session::sync_current_thread_to_active_input_desktop();
                         match place_virtual_files_on_clipboard(descriptors, source) {
                             Ok(session) => {
                                 let seq = session.clipboard_sequence_after_place();

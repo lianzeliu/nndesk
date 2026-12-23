@@ -271,6 +271,13 @@ pub fn format_display_transfer_path(raw: &str) -> String {
     {
         return format!("远端默认下载目录/{rel}");
     }
+    if let Some(rest) = trimmed
+        .strip_prefix("/incoming/")
+        .or_else(|| trimmed.strip_prefix("\\incoming\\"))
+        && !rest.is_empty()
+    {
+        return format!("远端默认下载目录/{rest}");
+    }
     if let Some(unc) = trimmed.strip_prefix(r"\\?\UNC\") {
         return format!(r"\\{unc}");
     }

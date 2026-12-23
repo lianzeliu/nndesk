@@ -136,6 +136,7 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
             session_id,
             desktop,
         } => {
+            nndesk_infrastructure::platform::clipboard_files::enable_windows_service_clipboard_probe();
             let _com_sec_guard =
                 match nndesk_infrastructure::platform::configure_service_worker_com_security() {
                     Ok(guard) => Some(guard),

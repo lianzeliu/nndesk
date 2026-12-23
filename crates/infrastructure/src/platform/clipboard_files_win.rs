@@ -63,25 +63,71 @@ impl Drop for ClipboardOpenGuard {
     }
 }
 
+/// 供 Windows `NNDeskHostService --worker` 显式开启跨会话用户令牌剪贴板文件探针。
+/// 桌面客户端 `nnDesk.exe` 绝不调用本函数，从根源阻断普通用户进程误自派生新实例。
+pub(super) fn enable_windows_service_clipboard_probe() {
+    SERVICE_CLIPBOARD_PROBE_ENABLED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+static SERVICE_CLIPBOARD_PROBE_ENABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 正向核验当前进程是否同时满足：
+/// 1. 显式处于 Windows 服务 `--worker` 模式（已调用 `enable_windows_service_clipboard_probe()`）；
+/// 2. 当前进程主令牌用户 SID 严格为 `LocalSystem`（`S-1-5-18`）。
+fn is_eligible_for_user_token_probe() -> bool {
+    use windows::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        Security::TOKEN_QUERY,
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    if !SERVICE_CLIPBOARD_PROBE_ENABLED.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let mut raw_token = HANDLE::default();
+    // SAFETY: 只读打开当前进程令牌以核验 SID，随后立即关闭。
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) }.is_err()
+        || raw_token.is_invalid()
+    {
+        return false;
+    }
+    let sid = crate::platform::win_user_process::token_user_sid_string_raw(raw_token.0);
+    // SAFETY: 关闭合法令牌句柄。
+    unsafe {
+        let _ = CloseHandle(raw_token);
+    }
+    sid.as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("S-1-5-18"))
+}
+
 /// 读取 Windows 系统剪贴板中的 `CF_HDROP` 本地文件路径列表（至多 `MAX_CLIPBOARD_FILES_COUNT` 项）。
 pub(super) fn read_cf_hdrop() -> Result<Vec<PathBuf>, InfraError> {
     read_cf_hdrop_inner(true)
 }
 
 /// 供 `--read-clipboard-files [pipe_name]` 登录用户主令牌子进程调用：
-/// 直接在用户主令牌下读取 `CF_HDROP`；若传入命名管道路径则写入管道，否则输出至 stdout。
+/// 直接在用户主令牌下读取 `CF_HDROP`；读取或写入失败时以非零退出码退出且不输出 `[]`，
+/// 避免将瞬时 `OpenClipboard` 锁冲突静默吞成空列表。
 pub(super) fn run_clipboard_files_probe_child() -> std::process::ExitCode {
-    let paths = read_cf_hdrop_inner(false).unwrap_or_default();
-    if let Ok(json) = serde_json::to_vec(&paths) {
-        if let Some(pipe_name) = std::env::args().nth(2) {
-            use std::io::Write;
-            if let Ok(mut pipe) = std::fs::OpenOptions::new().write(true).open(&pipe_name) {
-                let _ = pipe.write_all(&json);
-                let _ = pipe.flush();
-            }
-        } else if let Ok(text) = String::from_utf8(json) {
-            print!("{text}");
+    let Ok(paths) = read_cf_hdrop_inner(false) else {
+        return std::process::ExitCode::FAILURE;
+    };
+    let Ok(json) = serde_json::to_vec(&paths) else {
+        return std::process::ExitCode::FAILURE;
+    };
+    if let Some(pipe_name) = std::env::args().nth(2) {
+        use std::io::Write;
+        let Ok(mut pipe) = std::fs::OpenOptions::new().write(true).open(&pipe_name) else {
+            return std::process::ExitCode::FAILURE;
+        };
+        if pipe.write_all(&json).is_err() || pipe.flush().is_err() {
+            return std::process::ExitCode::FAILURE;
         }
+    } else if let Ok(text) = String::from_utf8(json) {
+        print!("{text}");
+    } else {
+        return std::process::ExitCode::FAILURE;
     }
     std::process::ExitCode::SUCCESS
 }
@@ -109,17 +155,18 @@ fn extract_paths_from_hdrop(hdrop: HDROP) -> Vec<PathBuf> {
     files
 }
 
-/// 核心 `CF_HDROP` 读取逻辑：`allow_user_token_probe` 为 `true` 时，在 `LocalSystem` 服务下若仅观测到
-/// OLE `DataObject` 而原始 `GetClipboardData(CF_HDROP)` 为空，则通过当前登录用户主令牌拉起短命无窗口探针读取。
+/// 核心 `CF_HDROP` 读取逻辑：
+/// - 先尝试直接 `GetClipboardData(CF_HDROP)`；
+/// - 若未直接命中，再在 `OpenClipboard` 内枚举是否含 OLE `DataObject`：
+///   - `allow_user_token_probe == true` 且当前进程满足 `LocalSystem + Worker` 资格时，
+///     拉起登录用户主令牌短命探针读取，并将错误向上传播以触发 `RetryLater`；
+///   - 其余情形（含子进程自身或普通桌面进程）在检测到 `CF_HDROP` 或 OLE `DataObject` 时直接走本地 `OleGetClipboard()` 兜底。
 fn read_cf_hdrop_inner(allow_user_token_probe: bool) -> Result<Vec<PathBuf>, InfraError> {
     use windows::Win32::System::DataExchange::EnumClipboardFormats;
 
     // Windows 服务 `--worker` 的线程可能未附着至当前活动输入桌面；先同步桌面句柄再读剪贴板。
     let _ = crate::platform::win_session::sync_current_thread_to_active_input_desktop();
     let avail = unsafe { IsClipboardFormatAvailable(CF_HDROP_FORMAT) };
-    if avail == 0 && !allow_user_token_probe {
-        return Ok(Vec::new());
-    }
 
     let mut opened = false;
     for attempt in 0..3 {
@@ -152,7 +199,7 @@ fn read_cf_hdrop_inner(allow_user_token_probe: bool) -> Result<Vec<PathBuf>, Inf
         if cur == 0 {
             break;
         }
-        if cur == data_object_fmt || cur == 0xC009 {
+        if data_object_fmt != 0 && cur == data_object_fmt {
             has_data_object = true;
         }
         if cur == 13 {
@@ -161,17 +208,14 @@ fn read_cf_hdrop_inner(allow_user_token_probe: bool) -> Result<Vec<PathBuf>, Inf
     }
     drop(_guard);
 
-    if !allow_user_token_probe {
-        return read_cf_hdrop_via_ole();
-    }
-    if has_data_object
+    if allow_user_token_probe
+        && has_data_object
         && !has_unicode_text
-        && let Ok(files) = read_cf_hdrop_via_user_token_probe()
-        && !files.is_empty()
+        && is_eligible_for_user_token_probe()
     {
-        return Ok(files);
+        return read_cf_hdrop_via_user_token_probe();
     }
-    if avail != 0 {
+    if avail != 0 || (has_data_object && !has_unicode_text) {
         return read_cf_hdrop_via_ole();
     }
     Ok(Vec::new())
@@ -192,15 +236,15 @@ fn ole_data_object_format_id() -> u32 {
 
 /// 在 `LocalSystem` 服务模式下，复用 `win_user_process::InteractiveUserContext`（含锁屏态复核、
 /// 拆分管理员受限关联令牌降权、`TokenUIAccess=0` 与独立用户环境块）派生无窗口短命探针
-/// `<current_exe> --read-clipboard-files <pipe>`，通过绑定精确用户 SID 且校验客户端 PID 的
-/// 一次性本地命名管道安全读取 `explorer.exe` 延迟渲染的 `CF_HDROP`。
+/// `<current_exe> --read-clipboard-files <pipe>`，通过不可预测随机 UUID、独占首实例且绑定精确用户 SID 与
+/// 客户端 PID 的一次性本地命名管道安全读取 `explorer.exe` 延迟渲染的 `CF_HDROP`。
 fn read_cf_hdrop_via_user_token_probe() -> Result<Vec<PathBuf>, InfraError> {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
     use windows::{
         Win32::{
             Foundation::{
-                CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE, HLOCAL, LocalFree,
-                WAIT_OBJECT_0,
+                CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE,
+                HLOCAL, LocalFree, WAIT_OBJECT_0,
             },
             Security::{
                 Authorization::{
@@ -208,21 +252,25 @@ fn read_cf_hdrop_via_user_token_probe() -> Result<Vec<PathBuf>, InfraError> {
                 },
                 PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
             },
-            Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_INBOUND, ReadFile},
+            Storage::FileSystem::{
+                FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_INBOUND, ReadFile,
+            },
             System::{
                 IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
                 Pipes::{
                     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
                     PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
                 },
-                Threading::{CreateEventW, TerminateProcess, WaitForSingleObject},
+                Threading::{
+                    CreateEventW, GetExitCodeProcess, TerminateProcess, WaitForSingleObject,
+                },
             },
         },
         core::PCWSTR,
     };
 
     const MAX_PROBE_RESPONSE_BYTES: usize = 256 * 1024;
-    static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
+    const PROBE_TOTAL_TIMEOUT: Duration = Duration::from_millis(2500);
 
     struct OwnedHandle(HANDLE);
     impl Drop for OwnedHandle {
@@ -246,12 +294,34 @@ fn read_cf_hdrop_via_user_token_probe() -> Result<Vec<PathBuf>, InfraError> {
         }
     }
 
+    /// 计算距探针整体截止时间的剩余毫秒预算（最少返回 1ms 或已超时返回 0）。
+    fn remaining_budget_ms(deadline: Instant) -> u32 {
+        let now = Instant::now();
+        if now >= deadline {
+            0
+        } else {
+            u32::try_from(deadline.saturating_duration_since(now).as_millis())
+                .unwrap_or(u32::MAX)
+                .max(1)
+        }
+    }
+
+    /// 异常终止探针子进程并做有界回收，避免孤儿探针残留。
+    fn terminate_and_reap(proc_handle: HANDLE) {
+        // SAFETY: `proc_handle` 为有效子进程句柄。
+        unsafe {
+            let _ = TerminateProcess(proc_handle, 1);
+            let _ = WaitForSingleObject(proc_handle, 500);
+        }
+    }
+
     // 复用仓库既有交互用户上下文解析器：自动执行锁屏检查、非 SYSTEM SID 校验与拆分管理员降权。
-    let Ok(user_ctx) =
-        crate::platform::win_user_process::InteractiveUserContext::resolve(None, None)
-    else {
-        return Ok(Vec::new());
-    };
+    let user_ctx =
+        match crate::platform::win_user_process::InteractiveUserContext::resolve(None, None) {
+            Ok(ctx) => ctx,
+            // 锁屏/无登录用户属于正常无交互态，不触发高频重试。
+            Err(_) => return Ok(Vec::new()),
+        };
     let user_sid = user_ctx.user_sid();
     if !crate::platform::win_user_process::is_interactive_user_sid(user_sid) {
         return Ok(Vec::new());
@@ -278,8 +348,11 @@ fn read_cf_hdrop_via_user_token_probe() -> Result<Vec<PathBuf>, InfraError> {
         reason: format!("构造剪贴板探针管道安全描述符失败：{err}"),
     })?;
 
-    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pipe_name = format!(r"\\.\pipe\nndesk-vclip-probe-{}-{seq}", std::process::id());
+    // 使用不可预测的随机 UUID + `FILE_FLAG_FIRST_PIPE_INSTANCE` 阻断本机预创建管道名抢占。
+    let pipe_name = format!(
+        r"\\.\pipe\nndesk-vclip-probe-{}",
+        uuid::Uuid::new_v4().simple()
+    );
     let pipe_wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
     let sa = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
@@ -289,7 +362,7 @@ fn read_cf_hdrop_via_user_token_probe() -> Result<Vec<PathBuf>, InfraError> {
     let pipe_handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(pipe_wide.as_ptr()),
-            PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED,
+            PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
             0,
@@ -302,13 +375,17 @@ fn read_cf_hdrop_via_user_token_probe() -> Result<Vec<PathBuf>, InfraError> {
         let _ = LocalFree(Some(HLOCAL(sd.0)));
     }
     if pipe_handle.is_invalid() {
-        return Ok(Vec::new());
+        return Err(InfraError::Clipboard {
+            reason: "创建独占剪贴板探针命名管道失败".to_owned(),
+        });
     }
     let pipe_guard = OwnedHandle(pipe_handle);
 
-    let Ok(ev_handle) = (unsafe { CreateEventW(None, true, false, PCWSTR::null()) }) else {
-        return Ok(Vec::new());
-    };
+    let ev_handle = unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.map_err(|err| {
+        InfraError::Clipboard {
+            reason: format!("创建剪贴板探针等待事件失败：{err}"),
+        }
+    })?;
     let ev_guard = OwnedHandle(ev_handle);
     let mut overlapped = OVERLAPPED {
         hEvent: ev_guard.0,
@@ -319,18 +396,25 @@ fn read_cf_hdrop_via_user_token_probe() -> Result<Vec<PathBuf>, InfraError> {
         Ok(()) => false,
         Err(err) if err.code() == ERROR_PIPE_CONNECTED.to_hresult() => false,
         Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => true,
-        Err(_) => return Ok(Vec::new()),
+        Err(err) => {
+            return Err(InfraError::Clipboard {
+                reason: format!("监听剪贴板探针命名管道失败：{err}"),
+            });
+        }
     };
 
+    let deadline = Instant::now() + PROBE_TOTAL_TIMEOUT;
     let args = vec![CLIPBOARD_FILES_PROBE_ARG.to_owned(), pipe_name];
     let launched = match user_ctx.launch(&exe_path, &args, None, true, false) {
         Ok(l) => l,
-        Err(_) => {
+        Err(err) => {
             if need_wait_connect {
                 // SAFETY: 必须等待已取消的 `ConnectNamedPipe` 排空后再离开作用域释放 `overlapped`。
                 unsafe { cancel_and_drain_overlapped(pipe_guard.0, &overlapped) };
             }
-            return Ok(Vec::new());
+            return Err(InfraError::Clipboard {
+                reason: format!("派生登录用户剪贴板探针进程失败：{err}"),
+            });
         }
     };
     let (child_pid, proc_raw, thread_raw) = launched.into_raw_handles();
@@ -338,17 +422,24 @@ fn read_cf_hdrop_via_user_token_probe() -> Result<Vec<PathBuf>, InfraError> {
     let _thread_guard = OwnedHandle(HANDLE(thread_raw));
 
     if need_wait_connect {
-        let wait = unsafe { WaitForSingleObject(ev_guard.0, 2500) };
+        let wait_ms = remaining_budget_ms(deadline);
+        let wait = unsafe { WaitForSingleObject(ev_guard.0, wait_ms) };
         if wait != WAIT_OBJECT_0 {
-            let _ = unsafe { TerminateProcess(proc_guard.0, 1) };
+            terminate_and_reap(proc_guard.0);
             // SAFETY: 必须排空挂起的 `ConnectNamedPipe` 后再释放栈上 `overlapped`。
             unsafe { cancel_and_drain_overlapped(pipe_guard.0, &overlapped) };
-            return Ok(Vec::new());
+            return Err(InfraError::Clipboard {
+                reason: "等待登录用户剪贴板探针连接管道超时".to_owned(),
+            });
         }
         let mut ignored = 0u32;
-        if unsafe { GetOverlappedResult(pipe_guard.0, &overlapped, &mut ignored, false) }.is_err() {
-            let _ = unsafe { TerminateProcess(proc_guard.0, 1) };
-            return Ok(Vec::new());
+        if let Err(err) =
+            unsafe { GetOverlappedResult(pipe_guard.0, &overlapped, &mut ignored, false) }
+        {
+            terminate_and_reap(proc_guard.0);
+            return Err(InfraError::Clipboard {
+                reason: format!("完成剪贴板探针管道连接失败：{err}"),
+            });
         }
     }
 
@@ -357,14 +448,24 @@ fn read_cf_hdrop_via_user_token_probe() -> Result<Vec<PathBuf>, InfraError> {
     if unsafe { GetNamedPipeClientProcessId(pipe_guard.0, &mut client_pid) }.is_err()
         || client_pid != child_pid
     {
-        let _ = unsafe { TerminateProcess(proc_guard.0, 1) };
-        return Ok(Vec::new());
+        terminate_and_reap(proc_guard.0);
+        return Err(InfraError::Clipboard {
+            reason: format!(
+                "剪贴板探针管道客户端 PID 校验失败（期望 {child_pid}，实际 {client_pid}）"
+            ),
+        });
     }
 
     let mut out = Vec::new();
     let mut chunk = [0u8; 4096];
-    let mut overflowed = false;
     loop {
+        let wait_ms = remaining_budget_ms(deadline);
+        if wait_ms == 0 {
+            terminate_and_reap(proc_guard.0);
+            return Err(InfraError::Clipboard {
+                reason: "读取登录用户剪贴板探针响应超出总截止时间".to_owned(),
+            });
+        }
         let mut read_ov = OVERLAPPED {
             hEvent: ev_guard.0,
             ..Default::default()
@@ -373,41 +474,81 @@ fn read_cf_hdrop_via_user_token_probe() -> Result<Vec<PathBuf>, InfraError> {
         let r = unsafe { ReadFile(pipe_guard.0, Some(&mut chunk), None, Some(&mut read_ov)) };
         match r {
             Ok(()) => {
-                if unsafe { GetOverlappedResult(pipe_guard.0, &read_ov, &mut bytes_read, false) }
-                    .is_err()
+                if let Err(err) =
+                    unsafe { GetOverlappedResult(pipe_guard.0, &read_ov, &mut bytes_read, false) }
                 {
-                    break;
+                    if err.code() == ERROR_BROKEN_PIPE.to_hresult() {
+                        break;
+                    }
+                    terminate_and_reap(proc_guard.0);
+                    return Err(InfraError::Clipboard {
+                        reason: format!("读取剪贴板探针管道同步结果失败：{err}"),
+                    });
                 }
             }
+            Err(err) if err.code() == ERROR_BROKEN_PIPE.to_hresult() => break,
             Err(err) if err.code() == ERROR_IO_PENDING.to_hresult() => {
-                if unsafe { WaitForSingleObject(ev_guard.0, 1500) } != WAIT_OBJECT_0 {
+                if unsafe { WaitForSingleObject(ev_guard.0, wait_ms) } != WAIT_OBJECT_0 {
+                    terminate_and_reap(proc_guard.0);
                     // SAFETY: 必须等待已取消的 `ReadFile` 排空后再离开循环释放栈上 `read_ov` 与 `chunk`。
                     unsafe { cancel_and_drain_overlapped(pipe_guard.0, &read_ov) };
-                    break;
+                    return Err(InfraError::Clipboard {
+                        reason: "等待登录用户剪贴板探针管道读取超时".to_owned(),
+                    });
                 }
-                if unsafe { GetOverlappedResult(pipe_guard.0, &read_ov, &mut bytes_read, false) }
-                    .is_err()
+                if let Err(err) =
+                    unsafe { GetOverlappedResult(pipe_guard.0, &read_ov, &mut bytes_read, false) }
                 {
-                    break;
+                    if err.code() == ERROR_BROKEN_PIPE.to_hresult() {
+                        break;
+                    }
+                    terminate_and_reap(proc_guard.0);
+                    return Err(InfraError::Clipboard {
+                        reason: format!("读取剪贴板探针管道异步结果失败：{err}"),
+                    });
                 }
             }
-            Err(_) => break,
+            Err(err) => {
+                terminate_and_reap(proc_guard.0);
+                return Err(InfraError::Clipboard {
+                    reason: format!("读取剪贴板探针管道失败：{err}"),
+                });
+            }
         }
         if bytes_read == 0 {
             break;
         }
         let n = bytes_read as usize;
         if out.len().saturating_add(n) > MAX_PROBE_RESPONSE_BYTES {
-            overflowed = true;
-            break;
+            terminate_and_reap(proc_guard.0);
+            return Err(InfraError::Clipboard {
+                reason: "剪贴板探针响应超过 256 KiB 安全上限".to_owned(),
+            });
         }
         out.extend_from_slice(&chunk[..n]);
     }
-    let _ = unsafe { WaitForSingleObject(proc_guard.0, 500) };
-    if overflowed || out.is_empty() {
-        return Ok(Vec::new());
+
+    let exit_wait_ms = remaining_budget_ms(deadline).max(200);
+    if unsafe { WaitForSingleObject(proc_guard.0, exit_wait_ms) } != WAIT_OBJECT_0 {
+        terminate_and_reap(proc_guard.0);
+        return Err(InfraError::Clipboard {
+            reason: "剪贴板探针子进程未在截止时间内正常退出".to_owned(),
+        });
     }
-    Ok(serde_json::from_slice::<Vec<PathBuf>>(&out).unwrap_or_default())
+    let mut exit_code = u32::MAX;
+    if unsafe { GetExitCodeProcess(proc_guard.0, &mut exit_code) }.is_err() || exit_code != 0 {
+        return Err(InfraError::Clipboard {
+            reason: format!("剪贴板探针子进程异常退出（退出码 {exit_code}）"),
+        });
+    }
+    if out.is_empty() {
+        return Err(InfraError::Clipboard {
+            reason: "剪贴板探针子进程未返回有效载荷".to_owned(),
+        });
+    }
+    serde_json::from_slice::<Vec<PathBuf>>(&out).map_err(|err| InfraError::Clipboard {
+        reason: format!("解析剪贴板探针 JSON 响应失败：{err}"),
+    })
 }
 
 /// 经 `OleGetClipboard()` → `IDataObject::GetData(CF_HDROP)` 提取当前进程可访问的本地文件列表。

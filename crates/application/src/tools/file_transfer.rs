@@ -288,8 +288,12 @@ impl FileTransferService {
                 resume_offset,
                 resolved_path,
             })) if transfer_id == task_id => {
-                if !resolved_path.trim().is_empty() {
-                    task.remote_path = resolved_path;
+                let trimmed = resolved_path.trim();
+                if !trimmed.is_empty()
+                    && trimmed.len() <= nndesk_protocol::MAX_APP_PATH_BYTES
+                    && !trimmed.chars().any(char::is_control)
+                {
+                    task.remote_path = trimmed.to_owned();
                 }
                 resume_offset.min(data.len() as u64)
             }

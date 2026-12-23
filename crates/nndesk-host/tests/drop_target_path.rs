@@ -1,4 +1,6 @@
 //! 无头被控端拖拽落点标记解析与 Windows 扩展路径前缀剥离回归测试。
+//!
+//! @author kongweiguang
 
 use std::path::Path;
 
