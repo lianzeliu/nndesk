@@ -251,22 +251,10 @@ enum LegacyOfferStep {
 /// 在当前启用代次内按修订号回滚失败/漂移候选的白名单提交；若代次已取消则放弃回滚，绝不复活旧授权。
 fn rollback_file_guard_if_live(
     file_guard: &nndesk_infrastructure::HostFileAccessGuard,
-    gate: Option<&Arc<crate::session_pumps::clip_bulk::ClipGate>>,
-    epoch: Option<&CancellationToken>,
     rollback: Option<nndesk_infrastructure::ClipboardOfferRollback>,
 ) {
-    let Some(rollback) = rollback else {
-        return;
-    };
-    match (gate, epoch) {
-        (Some(gate), Some(token)) => {
-            let _ = gate.with_epoch(token, || {
-                file_guard.rollback_clipboard_offered_files(rollback)
-            });
-        }
-        _ => {
-            let _ = file_guard.rollback_clipboard_offered_files(rollback);
-        }
+    if let Some(rollback) = rollback {
+        let _ = file_guard.rollback_clipboard_offered_files(rollback);
     }
 }
 
@@ -382,8 +370,6 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         }
                                         rollback_file_guard_if_live(
                                             &args.file_guard,
-                                            args.clip_gate.as_ref(),
-                                            epoch.as_ref(),
                                             rollback,
                                         );
                                         continue;
@@ -400,8 +386,6 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         }
                                         rollback_file_guard_if_live(
                                             &args.file_guard,
-                                            args.clip_gate.as_ref(),
-                                            epoch.as_ref(),
                                             rollback,
                                         );
                                         tracing::warn!("发送被控端剪贴板文件供给失败，已撤销候选快照并保留轮询等待下一拍重试");
@@ -412,8 +396,6 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     if !offer_guard.is_some_and(|guard| guard.confirm()) {
                                         rollback_file_guard_if_live(
                                             &args.file_guard,
-                                            args.clip_gate.as_ref(),
-                                            epoch.as_ref(),
                                             rollback,
                                         );
                                         continue;
@@ -523,8 +505,6 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     if args.clipboard.change_sequence() != seq_before {
                                         rollback_file_guard_if_live(
                                             &args.file_guard,
-                                            args.clip_gate.as_ref(),
-                                            epoch.as_ref(),
                                             rollback,
                                         );
                                         continue;
@@ -542,8 +522,6 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     {
                                         rollback_file_guard_if_live(
                                             &args.file_guard,
-                                            args.clip_gate.as_ref(),
-                                            epoch.as_ref(),
                                             rollback,
                                         );
                                         tracing::warn!("发送被控端普通文件供给失败，已回滚候选白名单并保留轮询等待下一拍重试");

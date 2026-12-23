@@ -203,3 +203,26 @@ pub fn should_skip_pre_paste_for_offered_files(
 ) -> bool {
     matches!(current_seq, Some(seq) if seq != 0 && last_offered_file_seq == seq)
 }
+
+/// 慢读取后提交裁决。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClipboardPostReadGate {
+    Proceed,
+    RetryLater,
+    Cancelled,
+}
+
+/// 统一复核慢读取结束后的实时状态与剪贴板序列号。
+pub fn evaluate_clipboard_slow_read_gate(
+    live_ok: bool,
+    seq_before: Option<u64>,
+    seq_after: Option<u64>,
+) -> ClipboardPostReadGate {
+    if !live_ok {
+        ClipboardPostReadGate::Cancelled
+    } else if seq_after != seq_before {
+        ClipboardPostReadGate::RetryLater
+    } else {
+        ClipboardPostReadGate::Proceed
+    }
+}
