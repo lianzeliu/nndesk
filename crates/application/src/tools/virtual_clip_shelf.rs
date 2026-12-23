@@ -64,6 +64,7 @@ pub struct PendingOfferGuard<'a> {
 
 impl PendingOfferGuard<'_> {
     /// 确认控制帧已成功发送并解除守卫；返回是否成功从 `pending` 晋升至 `committed`。
+    #[must_use = "仅在 confirm 返回 true 时才可提交游标与 last_offered_file_seq"]
     pub fn confirm(mut self) -> bool {
         self.active = false;
         self.shelf.confirm_offer(self.offer_id)
@@ -156,6 +157,7 @@ impl VirtualClipboardShelf {
     /// 将指定在途候选快照从 `pending` 晋升至 `committed`，仅此时按 4 槽上限淘汰最旧已确认条目。
     ///
     /// 设计约束：若该候选已被 `revoke_offer` 或 `clear_and_withdraw` 移除，返回 `false` 且绝不复活旧快照。
+    #[must_use = "必须检查 confirm_offer 返回值，失败时不得提交游标或将候选视为已生效"]
     pub fn confirm_offer(&self, offer_id: u64) -> bool {
         let mut guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
         let Some(pos) = guard

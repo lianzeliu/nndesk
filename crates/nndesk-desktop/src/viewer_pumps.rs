@@ -606,8 +606,10 @@ pub(crate) async fn start_viewer_pipelines(
                                 tracing::debug!("主控端检测到本地剪贴板文件，正在下发 ClipboardVirtualFilesOffer");
                                 match send_clipboard_control(&t_clip, &c_clip, "clipboard_offer", &offer_msg).await {
                                     nndesk_application::ClipboardDelivery::Sent => {
-                                        // 仅在真正发送成功后才确认货架快照、提交文件游标与作废旧文本/图像出站去重缓存，发送失败保留旧游标自动重试。
-                                        let _ = offer_guard.confirm();
+                                        // 仅在真正发送成功且候选仍未被撤回时才确认货架快照、提交文件游标与作废旧文本/图像出站去重缓存，失败或撤回保留旧游标等待重试。
+                                        if !offer_guard.confirm() {
+                                            continue;
+                                        }
                                         last_files_seq = cursor;
                                         last_sent = None;
                                         last_polled_seq = seq_before;

@@ -340,7 +340,7 @@ impl crate::session_bridge::DesktopSessionBridge {
             .or_else(|| trait_clip.change_sequence());
         let current_offered_file_seq = self.session.last_offered_file_seq.load(Ordering::Acquire);
         if current_seq != seq_before_read
-            || crate::host_net_diag::should_skip_pre_paste_for_offered_files(
+            || crate::net_diag::should_skip_pre_paste_for_offered_files(
                 current_seq,
                 current_offered_file_seq,
             )

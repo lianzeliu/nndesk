@@ -407,9 +407,16 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         tracing::warn!("发送被控端剪贴板文件供给失败，已撤销候选快照并保留轮询等待下一拍重试");
                                         continue;
                                     }
-                                    // 仅在控制帧成功发出后才将候选快照从 pending 晋升至 committed，避免失败候选挤出历史快照。
-                                    if let Some(guard) = offer_guard {
-                                        let _ = guard.confirm();
+                                    // 仅在控制帧成功发出且候选仍有效时才晋升至 committed 并提交游标；
+                                    // 若在途发送期间被撤回/清空导致 confirm 返回 false，则放弃提交游标并按修订号回滚白名单。
+                                    if !offer_guard.is_some_and(|guard| guard.confirm()) {
+                                        rollback_file_guard_if_live(
+                                            &args.file_guard,
+                                            args.clip_gate.as_ref(),
+                                            epoch.as_ref(),
+                                            rollback,
+                                        );
+                                        continue;
                                     }
                                     crate::session_vclip_bridge::commit_file_offer_sent(
                                         &mut last_files_seq,
