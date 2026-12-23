@@ -79,6 +79,7 @@ fn account_http_sync_vault_restore_and_same_account_pinless_handshake() {
         wol_broadcast: None,
         relay_url: None,
         direct_addrs: Vec::new(),
+        machine_fingerprint: None,
     })
     .expect("serialize RegisterDeviceRequest");
     assert!(

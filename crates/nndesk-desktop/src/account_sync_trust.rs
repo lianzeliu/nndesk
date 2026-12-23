@@ -71,6 +71,14 @@ impl AccountSyncManager {
             controller_endpoints.push(ep);
         }
 
+        // 上一轮账号同步集：本轮云端已消失的条目要连本地副本一起清掉，
+        // 否则删配置重生成后旧本机会残留在「其他设备」里。手动保存的其他设备
+        // 从未进过同步集，不受影响。
+        let previous_synced: Vec<EndpointIdentity> = {
+            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.synced_endpoints.clone()
+        };
+        let local_fingerprint = nndesk_infrastructure::current_machine_fingerprint_hex();
         let mut peer_hints = HashMap::new();
         let mut local_custom_alias: Option<String> = None;
         let mut synced_endpoints = Vec::new();
@@ -98,6 +106,17 @@ impl AccountSyncManager {
                     if !is_placeholder_device_name(&local_name) {
                         self.spawn_cloud_name_repair(ep.as_str().to_owned(), local_name);
                     }
+                }
+                continue;
+            }
+            // 同主板指纹、非本机、已离线 = 删配置前的旧身份：不进列表并清本地残留，
+            // 只剩新本机；同指纹还在线（克隆 UUID）则保留，避免误删正在用的机器。
+            if local_fingerprint.is_some()
+                && item.machine_fingerprint.as_deref() == local_fingerprint.as_deref()
+                && !item.online
+            {
+                if let Some(stale) = by_ep.remove(ep.as_str()) {
+                    let _ = self.device_repo.delete_device(stale.id).await;
                 }
                 continue;
             }
@@ -199,6 +218,17 @@ impl AccountSyncManager {
             }
             if let Some(accidental) = by_ep.remove(ctrl_ep.as_str()) {
                 let _ = self.device_repo.delete_device(accidental.id).await;
+            }
+        }
+
+        // 清理上一轮同步集里本轮已消失的本地副本（服务端已删旧身份/解绑等），
+        // 防止它们掉进「其他设备」残留。
+        for prev_ep in &previous_synced {
+            if synced_endpoints.contains(prev_ep) || self.is_self_endpoint(prev_ep) {
+                continue;
+            }
+            if let Some(stale) = by_ep.remove(prev_ep.as_str()) {
+                let _ = self.device_repo.delete_device(stale.id).await;
             }
         }
 

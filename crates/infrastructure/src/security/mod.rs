@@ -14,7 +14,7 @@ pub use file_access_guard::{
 };
 pub use identity::{
     Argon2Params, MACHINE_FINGERPRINT_KEY, NODE_IDENTITY_SEED_KEY, NodeIdentityStore,
-    UNATTENDED_PASSWORD_HASH_KEY, UnattendedPasswordStore, current_machine_fingerprint,
+    UNATTENDED_PASSWORD_HASH_KEY, UnattendedPasswordStore, current_machine_fingerprint, current_machine_fingerprint_hex,
     hash_password_argon2id, parse_smbios_uuid, seed_fingerprint, verify_password_argon2id,
 };
 #[cfg(feature = "desktop")]

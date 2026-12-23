@@ -224,6 +224,9 @@ pub struct ServerDeviceView {
     /// 设备自测到服务端的最近心跳往返延迟（毫秒）；旧服务端不返回时为 `None`。
     #[serde(default)]
     pub latency_ms: Option<u32>,
+    /// 主板指纹哈希；旧服务端不返回时为 `None`。
+    #[serde(default)]
+    pub machine_fingerprint: Option<String>,
 }
 
 /// `GET /api/v1/devices` 响应体：
@@ -257,6 +260,9 @@ pub struct RegisterDeviceRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
     pub direct_addrs: Vec<String>,
+    /// 主板指纹哈希；服务端据此清理同机离线旧身份。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_fingerprint: Option<String>,
 }
 
 /// `POST /api/v1/devices/{endpoint_id}/heartbeat` 免登录心跳请求体：
@@ -271,6 +277,8 @@ pub struct UnauthHeartbeatRequest {
     /// 上一次心跳自测的往返延迟（毫秒）；首次无测量值时省略不带。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_fingerprint: Option<String>,
 }
 
 /// `POST /api/v1/devices/heartbeat` 请求体。
@@ -283,6 +291,8 @@ pub struct HeartbeatDeviceRequest {
     /// 上一次心跳自测的往返延迟（毫秒）；首次无测量值时省略不带。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_fingerprint: Option<String>,
 }
 
 /// `PATCH /api/v1/devices/{endpoint_id}` 请求体（仅序列化需更新的字段）。
@@ -379,6 +389,11 @@ impl ServerApiClient {
         if let Ok(mut guard) = self.access_key.write() {
             *guard = normalized;
         }
+    }
+
+    /// 是否已配置访问密钥；未配置时调用方应跳过心跳/注册重试，避免空密钥刷服务端日志。
+    pub fn has_access_key(&self) -> bool {
+        self.access_key_snapshot().is_some()
     }
 
     /// 读取当前访问密钥快照（仅供请求组装，不落日志）。
@@ -650,6 +665,8 @@ impl ServerApiClient {
             os: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             force_access_key: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            machine_fingerprint: Option<String>,
         }
         self.send_json_checked(
             Method::POST,
@@ -660,6 +677,7 @@ impl ServerApiClient {
                 name,
                 os,
                 force_access_key,
+                machine_fingerprint: crate::current_machine_fingerprint_hex(),
             }),
         )
         .await

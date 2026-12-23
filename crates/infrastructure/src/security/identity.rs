@@ -540,3 +540,9 @@ fn constant_time_eq(lhs: &[u8], rhs: &[u8]) -> bool {
     }
     diff == 0
 }
+
+/// 主板指纹哈希的十六进制形式，供上报服务端识别同机旧身份；只报哈希不报原始 UUID。
+pub fn current_machine_fingerprint_hex() -> Option<String> {
+    current_machine_fingerprint()
+        .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
+}

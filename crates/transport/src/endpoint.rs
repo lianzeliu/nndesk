@@ -74,7 +74,10 @@ impl IrohTransportEndpoint {
             config.custom_relay_hint.auth_token = config.relay_auth_token.clone();
         }
         config.custom_relay_hint.resolve_stun_host().await;
-        let validated_mode = validate_relay_policy(&config.relay_policy)?;
+        let validated_mode = effective_relay_mode(
+            &config.relay_policy,
+            config.custom_relay_hint.auth_token.as_deref(),
+        )?;
         let secret_key = match config.secret_key {
             Some(bytes) => SecretKey::from_bytes(&bytes),
             None => SecretKey::generate(),
@@ -208,7 +211,6 @@ impl IrohTransportEndpoint {
         hint: CustomRelayHint,
         token_override: Option<Option<String>>,
     ) -> Result<(), AppError> {
-        let validated_mode = validate_relay_policy(&policy)?;
         let _swap_guard = self.policy_swap_lock.lock().await;
         if self.is_closed() {
             return Err(AppError::InvalidState(
@@ -246,6 +248,7 @@ impl IrohTransportEndpoint {
             None => {}
         }
         effective_hint.resolve_stun_host().await;
+        let validated_mode = effective_relay_mode(&policy, effective_hint.auth_token.as_deref())?;
 
         {
             let guard = self
@@ -561,4 +564,21 @@ impl IrohTransportEndpoint {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         Ok((guard.endpoint.clone(), guard.relay_policy.clone()))
     }
+}
+
+/// 自定义中继但未配置访问密钥时不连中继：删配置重生成后密钥未填，
+/// 拿空 token 反复连会被服务端拒刷屏（token_len=0）。存储策略仍为 Custom，
+/// 密钥保存后 `set_relay_auth_token` 重绑即恢复中继；直连/STUN 不受影响。
+fn effective_relay_mode(
+    policy: &RelayPolicy,
+    auth_token: Option<&str>,
+) -> Result<ValidatedRelayMode, AppError> {
+    let has_token = auth_token
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_some();
+    if matches!(policy, RelayPolicy::Custom(_)) && !has_token {
+        return Ok(ValidatedRelayMode::Disabled);
+    }
+    validate_relay_policy(policy)
 }

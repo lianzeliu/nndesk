@@ -626,7 +626,11 @@ impl HostCloudSyncManager {
             wol_broadcast: None,
             relay_url,
             direct_addrs,
+            machine_fingerprint: nndesk_infrastructure::current_machine_fingerprint_hex(),
         };
+        if !self.api.has_access_key() {
+            return Err("未配置访问密钥，已跳过设备注册".to_owned());
+        }
         if let Err(err) = self
             .api
             .register_device(&sess.server_url, &sess.token, &reg_req)
@@ -675,7 +679,8 @@ impl HostCloudSyncManager {
                     _ = interval.tick() => {}
                     _ = mgr.unauth_heartbeat_notify.notified() => {}
                 }
-                if mgr.has_session() {
+                if mgr.has_session() || !mgr.api.has_access_key() {
+                    // 未填访问密钥不发免登录心跳，避免 token_len=0 刷服务端日志；填好后自动恢复。
                     continue;
                 }
                 let Some(server_url) = mgr
@@ -698,6 +703,7 @@ impl HostCloudSyncManager {
                     relay_url: local_addr.as_ref().and_then(|a| a.relay_url.clone()),
                     direct_addrs: local_addr.map(|a| a.direct_addrs).unwrap_or_default(),
                     latency_ms: last_latency_ms,
+                    machine_fingerprint: nndesk_infrastructure::current_machine_fingerprint_hex(),
                 };
                 match mgr
                     .api
@@ -742,6 +748,9 @@ impl HostCloudSyncManager {
                             };
                             (mgr.session_generation.load(Ordering::SeqCst), sess)
                         };
+                        if !mgr.api.has_access_key() {
+                            continue;
+                        }
                         let local_id = mgr.endpoint.local_endpoint_id();
                         let local_addr = mgr.endpoint.local_peer_address().ok();
                         let hb_req = HeartbeatDeviceRequest {
@@ -754,6 +763,7 @@ impl HostCloudSyncManager {
                                 .map(|a| a.direct_addrs)
                                 .unwrap_or_default(),
                             latency_ms: last_latency_ms,
+                            machine_fingerprint: nndesk_infrastructure::current_machine_fingerprint_hex(),
                         };
                         match mgr.api.heartbeat_device(&sess.server_url, &sess.token, &hb_req).await {
                             Ok((_, measured_ms)) => last_latency_ms = Some(measured_ms),

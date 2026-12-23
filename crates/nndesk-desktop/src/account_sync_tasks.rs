@@ -116,7 +116,11 @@ impl AccountSyncManager {
             wol_broadcast: None,
             relay_url,
             direct_addrs,
+            machine_fingerprint: nndesk_infrastructure::current_machine_fingerprint_hex(),
         };
+        if !self.api.has_access_key() {
+            return Err("未配置访问密钥，已跳过设备注册（填好密钥后自动同步）".to_owned());
+        }
         self.api
             .register_device(&sess.server_url, &sess.token, &reg_req)
             .await?;
@@ -164,6 +168,10 @@ impl AccountSyncManager {
                             };
                             (sess, mgr.session_generation.load(Ordering::SeqCst))
                         };
+                        if !mgr.api.has_access_key() {
+                            // 未填访问密钥：不发心跳，避免空密钥被服务端拒刷屏；填好后下一周期自动恢复。
+                            continue;
+                        }
                         let local_id = mgr.endpoint.local_endpoint_id();
                         let local_addr = mgr.endpoint.local_peer_address().ok();
                         let hb_req = HeartbeatDeviceRequest {
@@ -176,6 +184,7 @@ impl AccountSyncManager {
                                 .map(|a| a.direct_addrs)
                                 .unwrap_or_default(),
                             latency_ms: last_latency_ms,
+                            machine_fingerprint: nndesk_infrastructure::current_machine_fingerprint_hex(),
                         };
                         let heartbeat_result = mgr
                             .api

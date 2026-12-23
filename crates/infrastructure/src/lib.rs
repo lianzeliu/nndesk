@@ -38,7 +38,7 @@ pub use security::{
     MACHINE_FINGERPRINT_KEY, MAX_OFFERED_CLIPBOARD_FILES, MasterKeyProvider,
     MemoryMasterKeyProvider, NODE_IDENTITY_SEED_KEY, NodeIdentityStore, PassphraseKeyFileProvider,
     UNATTENDED_PASSWORD_HASH_KEY, UnattendedPasswordStore, VAULT_SCHEMA_VERSION,
-    collect_default_forbidden_roots, current_machine_fingerprint, hash_password_argon2id,
+    collect_default_forbidden_roots, current_machine_fingerprint, current_machine_fingerprint_hex, hash_password_argon2id,
     is_path_within_root, parse_smbios_uuid, seed_fingerprint, verify_password_argon2id,
 };
 pub use storage::{

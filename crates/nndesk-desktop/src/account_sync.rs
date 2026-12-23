@@ -408,7 +408,8 @@ impl AccountSyncManager {
                     .unwrap_or_else(|p| p.into_inner())
                     .session
                     .is_some();
-                if signed_in {
+                if signed_in || !mgr.api.has_access_key() {
+                    // 未填访问密钥不发免登录心跳，避免 token_len=0 刷服务端日志。
                     continue;
                 }
                 let server_url = mgr
@@ -431,6 +432,7 @@ impl AccountSyncManager {
                     relay_url: local_addr.as_ref().and_then(|a| a.relay_url.clone()),
                     direct_addrs: local_addr.map(|a| a.direct_addrs).unwrap_or_default(),
                     latency_ms: last_latency_ms,
+                    machine_fingerprint: nndesk_infrastructure::current_machine_fingerprint_hex(),
                 };
                 match mgr
                     .api
