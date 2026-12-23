@@ -301,6 +301,22 @@ impl SqliteDeviceRepository {
                     return Uuid::parse_str(&saved).map(DeviceId).map_err(|err| InfraError::database("解析节点主键", err.to_string()));
                 }
             }
+            // custom_alias 全局唯一：新主机接管旧 ID 时，旧本地记录还挂着同一别名。
+            // 同事务先清掉其他持有者再写本条，否则 INSERT 撞唯一索引、整次同步失败
+            // （移动端登录同步报 UNIQUE constraint failed: devices.custom_alias）。
+            if let Some(alias) = device
+                .custom_alias
+                .as_deref()
+                .map(str::trim)
+                .filter(|a| !a.is_empty())
+            {
+                tx.execute(
+                    "UPDATE devices SET custom_alias = NULL
+                     WHERE lower(custom_alias) = lower(?1) AND id != ?2",
+                    params![alias, device.id.to_string()],
+                )
+                .map_err(|err| map_sqlite_write_error("释放旧设备自定义 ID", err))?;
+            }
             let upsert_result = tx.execute(
                 "INSERT INTO devices (
                     id, name, endpoint_id, os, status, discovery_source, favorite,

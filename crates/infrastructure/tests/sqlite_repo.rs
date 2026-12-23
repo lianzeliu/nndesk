@@ -313,3 +313,27 @@ async fn sqlite_cloud_sync_clears_alias_but_details_save_preserves_it() -> TestR
     assert_eq!(loaded.custom_alias.as_deref(), Some("jiali3"));
     Ok(())
 }
+
+/// 回归：删配置重生成后新主机接管旧 ID，移动端/桌面同步写入新记录时
+/// 旧本地记录还挂着同一 custom_alias，不得撞唯一索引；旧记录别名被释放。
+#[tokio::test]
+async fn sqlite_alias_takeover_releases_old_holder() -> TestResult {
+    let dir = tempdir()?;
+    let repo = SqliteDeviceRepository::open(dir.path().join("devices.sqlite"))?;
+    let now = Utc::now().trunc_subsecs(3);
+
+    let mut old = Device::new("A006", endpoint("old-host-001122334455")?, DeviceOs::Windows, now)?;
+    old.custom_alias = Some("111".to_owned());
+    repo.save_cloud_synced_device_details(&old).await?;
+
+    // 新身份同 ID 同步进来：旧记录未删时也不能冲突。
+    let mut new = Device::new("A006", endpoint("new-host-667788990011")?, DeviceOs::Windows, now)?;
+    new.custom_alias = Some("111".to_owned());
+    repo.save_cloud_synced_device_details(&new).await?;
+
+    let loaded_new = repo.get_device(new.id).await?.ok_or("新主机应可读取")?;
+    assert_eq!(loaded_new.custom_alias.as_deref(), Some("111"));
+    let loaded_old = repo.get_device(old.id).await?.ok_or("旧记录应可读取")?;
+    assert_eq!(loaded_old.custom_alias, None);
+    Ok(())
+}
