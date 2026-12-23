@@ -58,7 +58,7 @@ impl Default for AbrConfig {
             max_fps: 120,
             lan_cap_bitrate_kbps: 500_000,
             wan_cap_bitrate_kbps: 50_000,
-            relay_cap_bitrate_kbps: 4_000,
+            relay_cap_bitrate_kbps: 10_000,
             mild_queue_delay_ms: 35.0,
             severe_queue_delay_ms: 80.0,
             instant_severe_queue_delay_ms: 120.0,
@@ -100,7 +100,7 @@ impl AbrConfig {
     /// 计算给定传输路径的标称码率上限（仅受 `max_bitrate_kbps` 封顶，不按 `min_bitrate_kbps` 抬升）。
     ///
     /// 设计原因：Relay/Connecting 在高码率画质档位（如 4K/游戏档 `min_bitrate_kbps = 8~10 Mbps`）下
-    /// 仍必须遵守中继 4 Mbps / 2.5 Mbps 的标称上限；真正的码率下限由 `effective_path_bitrate_bounds`
+    /// 仍必须遵守中继 10 Mbps / 2.5 Mbps 的标称上限；真正的码率下限由 `effective_path_bitrate_bounds`
     /// 结合路径与 RTT 统一给出，避免两个方法各自钳位造成下限反向抬高上限。
     pub fn path_bitrate_cap(&self, path: TransportPathKind) -> u32 {
         let raw_cap = match path {
@@ -115,7 +115,7 @@ impl AbrConfig {
     /// 统一计算指定路径与 RTT 下的有效码率边界 `(floor_kbps, cap_kbps)`。
     ///
     /// 设计取舍：
-    /// - Relay / Connecting 全 RTT 区间统一使用 350 kbps 紧急保活下限，使 4K/游戏档也能在慢速中继上
+    /// - Relay / Connecting 在 RTT < 500ms 时地板为 1 Mbps 防马赛克，>=500ms 使用 350 kbps 紧急保活下限，使 4K/游戏档也能在慢速中继上
     ///   突破 `min_bitrate_kbps` 排空缓冲；上限严格按标称 RTT 阶梯封顶并按 `[floor, max]` 钳位，
     ///   绝不被 `min_bitrate_kbps` 反向抬高（修复高画质档位中继上限被抬到 8~10 Mbps 的根因）；
     /// - DirectLan / DirectWan 保留 `min_bitrate_kbps` 下限与既有上限策略（DirectWan >= 250ms 封顶 8 Mbps）。
@@ -128,21 +128,25 @@ impl AbrConfig {
         let max_kbps = self.max_bitrate_kbps;
         match path {
             TransportPathKind::Relay | TransportPathKind::Connecting => {
-                let floor_kbps = self
-                    .min_bitrate_kbps
-                    .min(RELAY_EMERGENCY_MIN_BITRATE_KBPS)
-                    .min(max_kbps);
+                // 非极端 RTT 下地板抬到 1 Mbps，避免蜂窝中转一次拥塞就跌到 350 kbps 马赛克；
+                // >=500ms 仍允许紧急保活下限排空缓冲。
+                let floor_cap = if path == TransportPathKind::Relay && rtt_ms < 500 {
+                    1_000
+                } else {
+                    RELAY_EMERGENCY_MIN_BITRATE_KBPS
+                };
+                let floor_kbps = self.min_bitrate_kbps.min(floor_cap).min(max_kbps);
                 let nominal = self.relay_cap_bitrate_kbps.min(max_kbps);
                 let raw_cap = match path {
                     TransportPathKind::Relay => {
                         if rtt_ms >= 1_000 {
                             nominal.min(500)
                         } else if rtt_ms >= 500 {
-                            nominal.min(1_000)
-                        } else if rtt_ms >= 250 {
                             nominal.min(2_000)
+                        } else if rtt_ms >= 250 {
+                            nominal.min(5_000)
                         } else if rtt_ms >= 150 {
-                            nominal.min(3_000)
+                            nominal.min(8_000)
                         } else {
                             nominal
                         }
@@ -204,12 +208,11 @@ impl AbrConfig {
                     self.max_fps.min(15)
                 } else if rtt_ms >= 500 {
                     self.max_fps.min(20)
-                } else if rtt_ms >= 250 || self.relay_cap_bitrate_kbps < 8_000 {
-                    self.max_fps.min(30)
                 } else if rtt_ms >= 150 {
-                    self.max_fps.min(45)
+                    // 中转优先保单帧清晰度：码率预算先给画质，帧率封顶 30。
+                    self.max_fps.min(30)
                 } else {
-                    self.max_fps.min(60)
+                    self.max_fps.min(45)
                 }
             }
             TransportPathKind::DirectLan | TransportPathKind::DirectWan => self.max_fps,
@@ -236,7 +239,7 @@ impl AbrConfig {
 
 /// 根据画质档位、初始连接路径与实时 RTT 计算宿主首帧编码初始码率（kbps）。
 ///
-/// 在 Relay / Connecting 路径下主动收敛初始码率至 `2_500–3_000 kbps` 区间（高 RTT 进一步收窄至 `2_000 kbps`）
+/// 在 Relay 路径下初始码率取 `5_000–6_000 kbps`（Connecting 仍收敛至 `2_500 kbps`，极端 RTT 由有效边界进一步收窄）
 /// 并严格受 `profile` 上下限钳位，防止跨网首帧 IDR 过大撑爆中继缓冲区。
 pub fn initial_bitrate_for_path(
     profile: &StreamProfile,
@@ -248,9 +251,9 @@ pub fn initial_bitrate_for_path(
     let preferred = match path {
         TransportPathKind::Relay => {
             if rtt_ms >= 150 {
-                2_500
+                5_000
             } else {
-                3_000
+                6_000
             }
         }
         TransportPathKind::Connecting => 2_500,

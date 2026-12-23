@@ -339,7 +339,17 @@ impl AbrController {
                         false,
                     );
                 }
-                if self.smoothed_jitter_ms >= self.config.jitter_hold_threshold_ms {
+                // 蜂窝中转抖动常态 >25ms，按直连门限会让码率跌下去后永不回升（持续马赛克）；
+                // 中转路径抖动保持门限放宽到 60ms，真实拥塞仍由排队延迟/丢包判定。
+                let jitter_hold_ms = if matches!(
+                    self.last_path,
+                    TransportPathKind::Relay | TransportPathKind::Connecting
+                ) {
+                    self.config.jitter_hold_threshold_ms.max(60.0)
+                } else {
+                    self.config.jitter_hold_threshold_ms
+                };
+                if self.smoothed_jitter_ms >= jitter_hold_ms {
                     return (
                         self.current_bitrate_kbps.min(cap_kbps),
                         AbrAdjustmentReason::Steady,
@@ -438,7 +448,15 @@ impl AbrController {
                 } else if self.current_fps < path_max_fps
                     && self.cooldown_ticks == 0
                     && self.bbr_warmup_ticks == 0
-                    && self.smoothed_jitter_ms < self.config.jitter_hold_threshold_ms
+                    && self.smoothed_jitter_ms
+                        < if matches!(
+                            path,
+                            TransportPathKind::Relay | TransportPathKind::Connecting
+                        ) {
+                            self.config.jitter_hold_threshold_ms.max(60.0)
+                        } else {
+                            self.config.jitter_hold_threshold_ms
+                        }
                     && self.healthy_streak >= self.config.fps_recovery_ticks
                 {
                     self.current_fps = step_up_fps(self.current_fps, path_max_fps);

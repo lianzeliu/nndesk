@@ -123,7 +123,7 @@ fn connecting_low_initial_bitrate_still_jumps_to_profile_midpoint_on_lan_upgrade
     let first = abr.observe(&sample(TransportPathKind::Connecting, 25, 0.0, 0, t0));
     assert_eq!(first.recommended_bitrate_kbps, 2_500);
 
-    // 250ms 后升级为 DirectLan：首拍必须跃迁至 balanced 中点 23_500 kbps & 60fps！
+    // 250ms 后升级为 DirectLan：首拍必须跃迁至 balanced 中点 17_500 kbps & 60fps！
     let upgraded = abr.observe(&sample(
         TransportPathKind::DirectLan,
         2,
@@ -132,7 +132,7 @@ fn connecting_low_initial_bitrate_still_jumps_to_profile_midpoint_on_lan_upgrade
         t0 + Duration::from_millis(300),
     ));
     assert_eq!(upgraded.reason, AbrAdjustmentReason::PathChanged);
-    assert_eq!(upgraded.recommended_bitrate_kbps, 23_500);
+    assert_eq!(upgraded.recommended_bitrate_kbps, 17_500);
     assert_eq!(upgraded.recommended_fps, 60);
 }
 
@@ -187,7 +187,7 @@ fn first_direct_sample_after_slow_relay_startup_resets_stale_rtt_and_boosts_imme
         upgraded.recommended_bitrate_kbps
     );
     assert!(
-        upgraded.recommended_bitrate_kbps >= 23_500,
+        upgraded.recommended_bitrate_kbps >= 17_500,
         "应直接应用均衡档中点跃迁: {}",
         upgraded.recommended_bitrate_kbps
     );
@@ -207,7 +207,7 @@ fn first_direct_sample_after_slow_relay_startup_resets_stale_rtt_and_boosts_imme
     let connecting_upgrade =
         from_connecting.observe(&sample(TransportPathKind::DirectLan, 2, 0.0, 0, t0));
     assert_eq!(connecting_upgrade.reason, AbrAdjustmentReason::PathChanged);
-    assert!(connecting_upgrade.recommended_bitrate_kbps >= 23_500);
+    assert!(connecting_upgrade.recommended_bitrate_kbps >= 17_500);
 }
 
 /// 回归测试：所有画质档位在慢速 Relay/Connecting（1000ms）被压至 500 kbps 后，

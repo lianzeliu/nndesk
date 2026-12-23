@@ -51,7 +51,7 @@ fn relay_hot_profile_reconfigure_aligns_abr_and_encoder_config() {
         reconfigure_hot_profile_abr(&mut abr, &game, TransportPathKind::Relay, 600);
     let (floor, cap) =
         AbrConfig::from_profile(&game).effective_path_bitrate_bounds(TransportPathKind::Relay, 600);
-    assert_eq!((floor, cap), (350, 1_000));
+    assert_eq!((floor, cap), (350, 2_000));
     assert_eq!(encoder_kbps, abr.current_bitrate_kbps());
     assert_eq!(encoder_fps, abr.current_fps());
     assert_eq!(encoder_kbps, cap);

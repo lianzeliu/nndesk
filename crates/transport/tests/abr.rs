@@ -354,38 +354,38 @@ fn stats_window_loss_handles_small_samples_and_idle_decay() {
     assert_eq!(loss, 0.0);
 }
 
-/// 验证 Relay 默认码率上限收敛为 4 Mbps、稳态高绝对 RTT（260ms）主动降速至 <= 2 Mbps & <= 30 fps，
+/// 验证 Relay 默认码率上限为 10 Mbps、稳态高绝对 RTT（260ms）封顶 5 Mbps & <= 30 fps（防蜂窝中转马赛克），
 /// 以及 `initial_bitrate_for_path` 在 Relay/Connecting 路径下收敛低初始码率防止首帧拥堵。
 #[test]
 fn relay_default_cap_high_rtt_throttling_and_initial_bitrate_for_path() {
     let default_cfg = AbrConfig::default();
-    assert_eq!(default_cfg.relay_cap_bitrate_kbps, 4_000);
+    assert_eq!(default_cfg.relay_cap_bitrate_kbps, 10_000);
     assert!(default_cfg.path_bitrate_cap(TransportPathKind::Connecting) <= 2_500);
     assert_eq!(
         default_cfg.effective_path_bitrate_cap(TransportPathKind::Relay, 260),
-        2_000
+        5_000
     );
     assert_eq!(
         default_cfg.effective_path_bitrate_cap(TransportPathKind::Relay, 180),
-        3_000
+        8_000
     );
     assert_eq!(
         default_cfg.effective_path_bitrate_cap(TransportPathKind::Relay, 80),
-        4_000
+        10_000
     );
     assert_eq!(
         default_cfg.effective_path_bitrate_cap(TransportPathKind::DirectWan, 260),
         8_000
     );
 
-    // 稳态 260ms 高 RTT Relay（零丢包且 queue_delay == 0）：绝不能盲目拉高码率，必须收敛 <= 2000 kbps & <= 30 fps。
+    // 稳态 260ms 高 RTT Relay（零丢包且 queue_delay == 0）：码率封顶 5000 kbps & <= 30 fps。
     let mut abr = AbrController::new(AbrConfig::default());
     let mut now = Instant::now();
     for _ in 0..10 {
         let decision = abr.observe(&sample(TransportPathKind::Relay, 260, 0.0, 0, now));
         assert!(
-            decision.recommended_bitrate_kbps <= 2_000,
-            "260ms Relay 稳态高延迟码率应 <= 2000 kbps，实际={}",
+            decision.recommended_bitrate_kbps <= 5_000,
+            "260ms Relay 稳态高延迟码率应 <= 5000 kbps，实际={}",
             decision.recommended_bitrate_kbps
         );
         assert!(
@@ -396,35 +396,35 @@ fn relay_default_cap_high_rtt_throttling_and_initial_bitrate_for_path() {
         now += Duration::from_millis(300);
     }
 
-    // 180ms 中等高 RTT Relay：默认 4 Mbps 上限下优先锁定 <= 30 fps 保护单帧清晰度，码率 <= 3000 kbps。
+    // 180ms 中等高 RTT Relay：锁定 <= 30 fps 保护单帧清晰度，码率 <= 8000 kbps。
     let mut abr_mid = AbrController::new(AbrConfig::default());
     let mid_decision = abr_mid.observe(&sample(TransportPathKind::Relay, 180, 0.0, 0, now));
-    assert!(mid_decision.recommended_bitrate_kbps <= 3_000);
+    assert!(mid_decision.recommended_bitrate_kbps <= 8_000);
     assert!(mid_decision.recommended_fps <= 30);
 
-    // 56ms 低延迟国内中继（默认 4 Mbps 上限）：主动锁定 30 fps 把单帧画质预算翻倍，杜绝 60fps 稀释糊屏。
+    // 56ms 低延迟国内中继：帧率封顶 45 fps，码率预算优先给单帧清晰度。
     let mut abr_cn_relay = AbrController::new(AbrConfig::default());
     let cn_decision = abr_cn_relay.observe(&sample(TransportPathKind::Relay, 56, 0.0, 0, now));
-    assert_eq!(cn_decision.recommended_fps, 30);
+    assert_eq!(cn_decision.recommended_fps, 45);
 
     // 验证 `initial_bitrate_for_path` 对 Relay / Connecting / DirectLan 与 profile 上下限钳位。
     let balanced = StreamProfile::balanced();
     let relay_low_rtt = initial_bitrate_for_path(&balanced, TransportPathKind::Relay, 80);
-    assert!((2_500..=3_000).contains(&relay_low_rtt));
+    assert!((5_000..=6_000).contains(&relay_low_rtt));
     let relay_high_rtt = initial_bitrate_for_path(&balanced, TransportPathKind::Relay, 260);
-    assert!(relay_high_rtt <= 2_000);
+    assert!(relay_high_rtt <= 5_000);
     let connecting_init = initial_bitrate_for_path(&balanced, TransportPathKind::Connecting, 0);
     assert_eq!(connecting_init, 2_500);
     let lan_init = initial_bitrate_for_path(&balanced, TransportPathKind::DirectLan, 3);
     assert!(lan_init > relay_low_rtt);
 }
 
-/// 验证海外慢速 Relay 出现极端高延迟（如 4165ms）时，ABR 可突破 2000kbps 常规下限压降至 <= 500kbps & 15fps 排空缓冲，
+/// 验证海外慢速 Relay 出现极端高延迟（如 4165ms）时，ABR 可突破 5000kbps 常规下限压降至 <= 500kbps & 15fps 排空缓冲，
 /// 打洞升级至 DirectWan 后立即恢复高码率与流畅帧率。
 #[test]
 fn relay_extreme_rtt_breaks_profile_floor_to_drain_bufferbloat() {
     let balanced = StreamProfile::balanced();
-    assert_eq!(balanced.min_bitrate_kbps, 2_000);
+    assert_eq!(balanced.min_bitrate_kbps, 5_000);
     assert!(initial_bitrate_for_path(&balanced, TransportPathKind::Relay, 1_500) <= 500);
 
     let mut abr = AbrController::from_profile(&balanced);
@@ -435,7 +435,7 @@ fn relay_extreme_rtt_breaks_profile_floor_to_drain_bufferbloat() {
     }
     assert!(
         abr.current_bitrate_kbps() <= 500,
-        "4165ms 极端慢中继必须突破 2000kbps 下限排空缓冲，实际={}",
+        "4165ms 极端慢中继必须突破 5000kbps 下限排空缓冲，实际={}",
         abr.current_bitrate_kbps()
     );
     assert_eq!(abr.current_fps(), 15);
@@ -463,11 +463,11 @@ fn connecting_or_relay_upgrade_to_lan_immediately_boosts_bitrate_and_fps() {
     });
     let mut now = Instant::now();
 
-    // 建链初期位于 Connecting，码率被压至 <= 2500 kbps、帧率 30fps。
+    // 建链初期位于 Connecting，码率被压至 <= 2500 kbps、帧率封顶 45fps。
     for _ in 0..3 {
         let d = abr.observe(&sample(TransportPathKind::Connecting, 35, 0.0, 0, now));
         assert!(d.recommended_bitrate_kbps <= 2_500);
-        assert_eq!(d.recommended_fps, 30);
+        assert_eq!(d.recommended_fps, 45);
         now += Duration::from_millis(300);
     }
 
@@ -498,15 +498,23 @@ fn all_profiles_respect_relay_and_connecting_bounds_at_rtt_boundaries() {
 
     for (name, profile) in &profiles {
         let cfg = AbrConfig::from_profile(profile);
-        let expected_floor = profile
-            .min_bitrate_kbps
-            .min(nndesk_transport_emergency_floor())
-            .min(cfg.max_bitrate_kbps);
+        let expected_floor_for = |path: TransportPathKind, rtt: u32| {
+            let floor_cap = if path == TransportPathKind::Relay && rtt < 500 {
+                1_000
+            } else {
+                nndesk_transport_emergency_floor()
+            };
+            profile
+                .min_bitrate_kbps
+                .min(floor_cap)
+                .min(cfg.max_bitrate_kbps)
+        };
         for path in [TransportPathKind::Relay, TransportPathKind::Connecting] {
             for rtt in rtts {
                 let (floor, cap) = cfg.effective_path_bitrate_bounds(path, rtt);
                 assert_eq!(
-                    floor, expected_floor,
+                    floor,
+                    expected_floor_for(path, rtt),
                     "{name} {path:?} rtt={rtt} 下限应为紧急保活下限"
                 );
                 assert!(
@@ -515,10 +523,10 @@ fn all_profiles_respect_relay_and_connecting_bounds_at_rtt_boundaries() {
                     cfg.max_bitrate_kbps
                 );
                 let expected_cap = match (path, rtt) {
-                    (TransportPathKind::Relay, 0..=149) => 4_000,
-                    (TransportPathKind::Relay, 150..=249) => 3_000,
-                    (TransportPathKind::Relay, 250..=499) => 2_000,
-                    (TransportPathKind::Relay, 500..=999) => 1_000,
+                    (TransportPathKind::Relay, 0..=149) => 10_000,
+                    (TransportPathKind::Relay, 150..=249) => 8_000,
+                    (TransportPathKind::Relay, 250..=499) => 5_000,
+                    (TransportPathKind::Relay, 500..=999) => 2_000,
                     (TransportPathKind::Relay, _) => 500,
                     (TransportPathKind::Connecting, 0..=249) => 2_500,
                     (TransportPathKind::Connecting, 250..=499) => 2_000,
@@ -580,7 +588,7 @@ fn all_profiles_respect_relay_and_connecting_bounds_at_rtt_boundaries() {
 
 /// 首拍采样前收到 Ultra/4K 档位热重配时，已绑定启动路径的控制器必须按路径边界钳位，
 /// 未绑定路径的默认控制器只按安全下限与上限钳位且不执行扩容 boost，两者都绝不能把 500 kbps
-/// 跳升到 8~10 Mbps；而未绑定路径的 65 Mbps 协商档位收紧到均衡档时应落在 45 Mbps 上限。
+/// 跳升到 8~10 Mbps；而未绑定路径的 65 Mbps 协商档位收紧到均衡档时应落在 30 Mbps 上限。
 #[test]
 fn reconfigure_before_first_sample_respects_startup_relay_and_unbound_controller_bounds() {
     let ultra = StreamProfile::ultra_hdr();
@@ -605,12 +613,12 @@ fn reconfigure_before_first_sample_respects_startup_relay_and_unbound_controller
     assert!(conservative.current_bitrate_kbps() >= connecting_floor);
     assert!(conservative.current_bitrate_kbps() <= 500);
 
-    // 还原 `build_negotiated_abr_controller`：65 Mbps 协商初始值在首拍前收紧到均衡档应精确落在 45 Mbps。
+    // 还原 `build_negotiated_abr_controller`：65 Mbps 协商初始值在首拍前收紧到均衡档应精确落在 30 Mbps。
     let mut negotiated_cfg = AbrConfig::from_profile(&StreamProfile::high_refresh_game());
     negotiated_cfg.initial_bitrate_kbps = 65_000;
     let mut negotiated = AbrController::new(negotiated_cfg);
     negotiated.reconfigure_from_profile(&StreamProfile::balanced());
-    assert_eq!(negotiated.current_bitrate_kbps(), 45_000);
+    assert_eq!(negotiated.current_bitrate_kbps(), 30_000);
 }
 
 /// 手工构造倒置区间（`min_bitrate_kbps > max_bitrate_kbps`）的 ABR 配置时，
@@ -675,7 +683,7 @@ fn reconfigure_for_path_resets_lan_state_and_converges_to_relay_600ms_bounds() {
     abr.reconfigure_for_path(&game, TransportPathKind::Relay, 600);
     let (floor, cap) =
         AbrConfig::from_profile(&game).effective_path_bitrate_bounds(TransportPathKind::Relay, 600);
-    assert_eq!((floor, cap), (350, 1_000));
+    assert_eq!((floor, cap), (350, 2_000));
     assert_eq!(abr.current_bitrate_kbps(), cap);
     assert!(abr.current_bitrate_kbps() >= floor && abr.current_bitrate_kbps() <= cap);
     let (min_fps, max_fps) =
@@ -716,10 +724,11 @@ fn reconfigure_for_path_on_direct_media_path_keeps_direct_bounds() {
     assert_eq!((floor, cap), (8_000, 120_000));
     assert_eq!(abr.current_bitrate_kbps(), 64_000);
     assert!(abr.current_bitrate_kbps() >= floor && abr.current_bitrate_kbps() <= cap);
-    assert_eq!(abr.current_fps(), 144);
+    // balanced 与 game 同为 144fps 上限、帧率未扩容，热重配只把中继期 15fps 抬回 min_fps，后续健康采样再阶梯恢复。
+    assert_eq!(abr.current_fps(), 30);
 }
 
-/// Relay 静帧 IdleHold 期间 RTT 从 100ms 恶化到 1200ms 时，FPS 必须立即从 30 降至路径上限 15。
+/// Relay 静帧 IdleHold 期间 RTT 从 100ms 恶化到 1200ms 时，FPS 必须立即从 45 降至路径上限 15。
 #[test]
 fn idle_hold_relay_rtt_increase_clamps_fps_to_path_ceiling() {
     let profile = StreamProfile::balanced();
@@ -734,7 +743,7 @@ fn idle_hold_relay_rtt_increase_clamps_fps_to_path_ceiling() {
         AbrLinkActivity::idle_or_keepalive(100.0, 0, 1),
     );
     assert_eq!(initial.reason, AbrAdjustmentReason::IdleHold);
-    assert_eq!(initial.recommended_fps, 30);
+    assert_eq!(initial.recommended_fps, 45);
     assert!(abr.is_in_idle_hold());
 
     let degraded = abr.observe_with_activity(
