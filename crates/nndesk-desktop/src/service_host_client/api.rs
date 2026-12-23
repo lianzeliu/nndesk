@@ -81,6 +81,7 @@ impl ServiceHostClient {
             allow_same_account: None,
             unattended_password_configured: None,
             server_access_key_configured: None,
+            local_custom_alias: None,
         };
         let client = Self::assemble(ServiceHostClientInit {
             pipe_name: pipe_name.clone(),

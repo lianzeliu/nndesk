@@ -621,6 +621,7 @@ async fn legacy_v0_1_29_host_receives_empty_string_for_clear_and_clears_secrets(
         allow_same_account: None,
         unattended_password_configured: None,
         server_access_key_configured: None,
+        local_custom_alias: None,
     };
 
     let (tx, _rx) = unbounded();

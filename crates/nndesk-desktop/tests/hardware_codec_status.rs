@@ -63,6 +63,7 @@ fn service_snapshot(dto: Option<HostHardwareCodecDto>) -> HostServiceSnapshot {
         allow_same_account: None,
         unattended_password_configured: None,
         server_access_key_configured: None,
+        local_custom_alias: None,
     }
 }
 

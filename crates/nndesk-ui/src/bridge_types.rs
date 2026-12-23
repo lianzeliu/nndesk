@@ -95,7 +95,7 @@ pub struct AccountSessionSnapshot {
     pub relay_quic_port: Option<u16>,
     /// 本账号同步设备 endpoint_id 集合（分组与保存到「其他设备」都以此为准：本账号设备不进「其他设备」）。
     pub synced_endpoint_ids: Vec<String>,
-    /// 登录同步到的本机自定义 ID（服务端本机设备 alias）；未同步到时 None，UI 回退本地偏好。
+    /// 服务端认定的本机自定义 ID：登录同步结果，或未登录/未同步时被控服务心跳响应回填；拿不到时 None，UI 回退本地偏好。
     pub local_custom_alias: Option<String>,
 }
 

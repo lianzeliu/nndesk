@@ -202,6 +202,7 @@ fn host_hardware_codec_dto_roundtrip_covers_all_modes_and_legacy_snapshot_compat
         allow_same_account: Some(true),
         unattended_password_configured: Some(false),
         server_access_key_configured: None,
+        local_custom_alias: None,
     };
     let mut value = serde_json::to_value(&snapshot).expect("serialize snapshot");
     let back: HostServiceSnapshot =
@@ -311,6 +312,7 @@ async fn host_control_named_pipe_roundtrip_succeeds_with_self_client_verificatio
         allow_same_account: Some(true),
         unattended_password_configured: Some(true),
         server_access_key_configured: None,
+        local_custom_alias: None,
     };
     let snap_for_server = expected_snap.clone();
 
@@ -368,6 +370,7 @@ fn legacy_host_service_snapshot_missing_new_auth_fields_decodes_as_none_and_keep
         allow_same_account: Some(false),
         unattended_password_configured: Some(true),
         server_access_key_configured: None,
+        local_custom_alias: None,
     };
 
     // 新版快照经 JSON 与完整 IPC 帧往返后，3 个新增字段必须精准保留
@@ -396,6 +399,26 @@ fn legacy_host_service_snapshot_missing_new_auth_fields_decodes_as_none_and_keep
     assert_eq!(legacy_snap.unattended_password_configured, None);
     assert_eq!(legacy_snap.host_name, "Modern-Host");
     assert_eq!(legacy_snap.config_revision, Some(3));
+    assert_eq!(legacy_snap.local_custom_alias, None);
+
+    // 本机 alias 回填字段：新版服务携带时往返保留，旧版 JSON 缺失时解码为 None。
+    let alias_snap = HostServiceSnapshot {
+        local_custom_alias: Some("12345".to_owned()),
+        ..modern_snap.clone()
+    };
+    let alias_json = serde_json::to_value(&alias_snap).expect("serialize alias snapshot");
+    assert_eq!(alias_json["local_custom_alias"], "12345");
+    let alias_back: HostServiceSnapshot =
+        serde_json::from_value(alias_json.clone()).expect("roundtrip alias snapshot");
+    assert_eq!(alias_back.local_custom_alias.as_deref(), Some("12345"));
+    let mut no_alias_json = alias_json;
+    no_alias_json
+        .as_object_mut()
+        .expect("json object")
+        .remove("local_custom_alias");
+    let no_alias: HostServiceSnapshot =
+        serde_json::from_value(no_alias_json).expect("deserialize snapshot without alias");
+    assert_eq!(no_alias.local_custom_alias, None);
 
     // 新增字段均为 None 时，序列化应省略对应键，且再次反序列化仍保持 None
     let serialized_legacy = serde_json::to_string(&legacy_snap).expect("serialize none fields");

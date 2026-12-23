@@ -336,6 +336,10 @@ pub fn build_snapshot(host: &HeadlessHostRuntime) -> HostServiceSnapshot {
         allow_same_account: Some(allow_same_account),
         unattended_password_configured: Some(host.orchestrator.has_unattended_secret()),
         server_access_key_configured: Some(server_access_key_configured),
+        local_custom_alias: host
+            .cloud_sync
+            .as_ref()
+            .and_then(|mgr| mgr.local_custom_alias()),
     }
 }
 

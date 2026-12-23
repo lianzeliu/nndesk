@@ -234,6 +234,7 @@ impl AccountSyncManager {
                     nat_discovery: stored.nat_discovery.clone(),
                 };
                 guard.session = Some(stored.clone());
+                guard.local_custom_alias = None;
                 guard.last_synced_at = None;
                 guard.last_synced_instant = None;
                 guard.last_sync_count = 0;
@@ -304,6 +305,15 @@ impl AccountSyncManager {
 
     /// 返回当前面向 UI 的只读账号会话快照（含自建服务器通告的中继地址与 QAD 端口）。
     pub fn snapshot(&self) -> AccountSessionSnapshot {
+        // 被控服务心跳/注册响应认定的本机 alias（经 IPC 快照）：未登录/未同步时
+        // 回填显示，删配置重生成后服务端接管转移的旧 ID 不必手动重设。
+        // 已登录且同步过则以账号同步结果为准（含已被转移走的空值），不回填。
+        let host_alias = self
+            .service_host
+            .as_ref()
+            .and_then(|svc| svc.snapshot().local_custom_alias)
+            .map(|alias| alias.trim().to_ascii_lowercase())
+            .filter(|alias| !alias.is_empty());
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         match &guard.session {
             Some(sess) => {
@@ -354,10 +364,17 @@ impl AccountSyncManager {
                         .iter()
                         .map(|ep| ep.as_str().to_owned())
                         .collect(),
-                    local_custom_alias: guard.local_custom_alias.clone(),
+                    local_custom_alias: if guard.last_synced_at.is_some() {
+                        guard.local_custom_alias.clone()
+                    } else {
+                        guard.local_custom_alias.clone().or(host_alias)
+                    },
                 }
             }
-            None => AccountSessionSnapshot::default(),
+            None => AccountSessionSnapshot {
+                local_custom_alias: guard.local_custom_alias.clone().or(host_alias),
+                ..AccountSessionSnapshot::default()
+            },
         }
     }
 

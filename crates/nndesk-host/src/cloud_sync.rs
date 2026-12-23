@@ -25,8 +25,9 @@ use nndesk_domain::{AccessMode, AccessPolicy, EndpointIdentity, TrustRecord};
 use nndesk_infrastructure::{
     EncryptedSecretVault,
     cloud::server_client::{
-        HeartbeatDeviceRequest, RegisterDeviceRequest, ServerApiClient, ServerDevicesListResponse,
-        UnauthHeartbeatRequest, device_os_to_api, is_controller_device_view,
+        HeartbeatDeviceRequest, RegisterDeviceRequest, ServerApiClient, ServerDeviceView,
+        ServerDevicesListResponse, UnauthHeartbeatRequest, device_os_to_api,
+        is_controller_device_view,
     },
 };
 use nndesk_transport::{CustomRelayHint, IrohTransportEndpoint};
@@ -52,6 +53,10 @@ struct CloudSyncState {
     last_synced_instant: Option<Instant>,
     synced_endpoints: Vec<EndpointIdentity>,
     controller_endpoints: Vec<EndpointIdentity>,
+    /// 最近一次心跳/注册/设备列表响应里服务端认定的本机自定义 ID。
+    /// 删配置重生成后服务端同指纹接管转移旧 ID 时靠它经 IPC 回填桌面本机卡片，
+    /// 否则服务端已转移、本机仍显示未设置。`None` = 未绑定/尚未拿到响应。
+    local_custom_alias: Option<String>,
 }
 
 /// 可合并去重的云端后台同步与中继热切换调度状态：同一时刻至多存在一个执行中的后台工作循环，
@@ -104,7 +109,19 @@ impl HostCloudSyncManager {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned);
-        *self.server_url.lock().unwrap_or_else(|p| p.into_inner()) = normalized;
+        let changed = {
+            let mut guard = self.server_url.lock().unwrap_or_else(|p| p.into_inner());
+            let changed = *guard != normalized;
+            *guard = normalized;
+            changed
+        };
+        if changed {
+            // 换服务器后旧 alias 不再作数，等新服务器心跳响应重新认定。
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .local_custom_alias = None;
+        }
         self.unauth_heartbeat_notify.notify_one();
     }
 
@@ -225,6 +242,9 @@ impl HostCloudSyncManager {
                 guard.controller_endpoints.clear();
                 guard.last_synced_instant = None;
             }
+            if identity_changed {
+                guard.local_custom_alias = None;
+            }
             identity_changed || had_stale_endpoints
         };
         if need_policy_refresh {
@@ -341,6 +361,26 @@ impl HostCloudSyncManager {
         });
     }
 
+    /// 最近一次服务端响应认定的本机自定义 ID（供控制面快照回填桌面显示）。
+    pub fn local_custom_alias(&self) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .local_custom_alias
+            .clone()
+    }
+
+    /// 记录心跳/注册响应里的本机 alias：仅认本机 endpoint 的响应，空值即服务端未绑定。
+    fn record_local_custom_alias(&self, view: &ServerDeviceView) {
+        if view.endpoint_id != self.endpoint.local_endpoint_id().as_str() {
+            return;
+        }
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .local_custom_alias = normalize_local_custom_alias(view.alias.as_deref());
+    }
+
     /// 判断当前是否已持有登录态云端会话。
     pub fn has_session(&self) -> bool {
         self.state
@@ -409,6 +449,8 @@ impl HostCloudSyncManager {
             guard.last_synced_instant = None;
             guard.synced_endpoints.clear();
             guard.controller_endpoints.clear();
+            // 登出后等免登录心跳重新认定 alias，不拿旧账号响应回填。
+            guard.local_custom_alias = None;
         }
         self.shutdown().await;
         self.apply_effective_access_policy()
@@ -631,16 +673,23 @@ impl HostCloudSyncManager {
         if !self.api.has_access_key() {
             return Err("未配置访问密钥，已跳过设备注册".to_owned());
         }
-        if let Err(err) = self
+        match self
             .api
             .register_device(&sess.server_url, &sess.token, &reg_req)
             .await
         {
-            if err.contains("unauthorized") {
-                drop(_guard);
-                let _ = self.clear_session_if_generation(expected_gen).await;
+            Ok(view) => {
+                if self.session_generation.load(Ordering::SeqCst) == expected_gen {
+                    self.record_local_custom_alias(&view);
+                }
             }
-            return Err(err);
+            Err(err) => {
+                if err.contains("unauthorized") {
+                    drop(_guard);
+                    let _ = self.clear_session_if_generation(expected_gen).await;
+                }
+                return Err(err);
+            }
         }
         if self.session_generation.load(Ordering::SeqCst) != expected_gen {
             return Ok(0);
@@ -710,7 +759,11 @@ impl HostCloudSyncManager {
                     .unauth_heartbeat(&server_url, local_id.as_str(), &req)
                     .await
                 {
-                    Ok((_, measured_ms)) => last_latency_ms = Some(measured_ms),
+                    Ok((view, measured_ms)) => {
+                        last_latency_ms = Some(measured_ms);
+                        // 接管转移后的旧 ID 在响应 alias 里，保存供桌面回填本机卡片。
+                        mgr.record_local_custom_alias(&view);
+                    }
                     Err(err) => {
                         debug!("免登录心跳上报失败（旧服务端可能无此接口）：{err}");
                     }
@@ -766,7 +819,12 @@ impl HostCloudSyncManager {
                             machine_fingerprint: nndesk_infrastructure::current_machine_fingerprint_hex(),
                         };
                         match mgr.api.heartbeat_device(&sess.server_url, &sess.token, &hb_req).await {
-                            Ok((_, measured_ms)) => last_latency_ms = Some(measured_ms),
+                            Ok((view, measured_ms)) => {
+                                last_latency_ms = Some(measured_ms);
+                                if mgr.session_generation.load(Ordering::SeqCst) == expected_gen {
+                                    mgr.record_local_custom_alias(&view);
+                                }
+                            }
                             Err(err) if err.contains("unauthorized") => {
                                 warn!("服务 15s 心跳检测到账号令牌失效，清理会话：{err}");
                                 if mgr.clear_session_if_generation(expected_gen).await.unwrap_or(false)
@@ -832,12 +890,23 @@ impl HostCloudSyncManager {
                 controller_eps.push(ep);
             }
         }
+        let local_fingerprint = nndesk_infrastructure::current_machine_fingerprint_hex();
         let mut synced_eps = Vec::new();
+        let mut local_custom_alias: Option<Option<String>> = None;
         for item in &cloud.devices {
             let Ok(ep) = EndpointIdentity::parse(&item.endpoint_id) else {
                 continue;
             };
             if ep == local_id {
+                local_custom_alias = Some(normalize_local_custom_alias(item.alias.as_deref()));
+                continue;
+            }
+            // 同主板指纹、非本机 = 删配置前的旧身份（无论在线离线，关闭服务
+            // 未等离线时它还显示在线）：不进信任列表，也不抢本机 alias。
+            if local_fingerprint.is_some()
+                && item.machine_fingerprint.as_deref() == local_fingerprint.as_deref()
+            {
+                controller_eps.retain(|ctrl| ctrl != &ep);
                 continue;
             }
             if is_controller_device_view(item) {
@@ -855,6 +924,9 @@ impl HostCloudSyncManager {
         }
         guard.synced_endpoints = synced_eps;
         guard.controller_endpoints = controller_eps;
+        if let Some(alias) = local_custom_alias {
+            guard.local_custom_alias = alias;
+        }
         guard.last_synced_instant = Some(Instant::now());
         true
     }
@@ -917,6 +989,13 @@ impl HostCloudSyncManager {
             .update_access_policy(policy)
             .map_err(|err| format!("更新服务被控端访问策略失败：{err}"))
     }
+}
+
+/// 归一化服务端返回的本机 alias：去空白、转小写，空即未绑定。
+fn normalize_local_custom_alias(alias: Option<&str>) -> Option<String> {
+    alias
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
 }
 
 /// 逐字段比对云端账号会话是否完全一致，用于避免未变更会话触发冗余注册与中继重绑。

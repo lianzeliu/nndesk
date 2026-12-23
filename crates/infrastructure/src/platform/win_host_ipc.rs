@@ -134,6 +134,10 @@ pub struct HostServiceSnapshot {
     /// 服务侧中继 auth_token 是否已配置；旧版服务缺失时为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_access_key_configured: Option<bool>,
+    /// 服务侧最近一次心跳/注册响应里服务端认定的本机自定义 ID；旧版服务缺失、
+    /// 尚未心跳或服务端未绑定时为 `None`（桌面仅在拿到非空值时回填显示/偏好）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_custom_alias: Option<String>,
 }
 
 /// 配置补丁字段的显式三态模型：

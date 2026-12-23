@@ -81,7 +81,8 @@ impl ServiceHostClient {
                     || snapshot_guard.assist_auth_mode != fresh.assist_auth_mode
                     || snapshot_guard.allow_same_account != fresh.allow_same_account
                     || snapshot_guard.unattended_password_configured
-                        != fresh.unattended_password_configured;
+                        != fresh.unattended_password_configured
+                    || snapshot_guard.local_custom_alias != fresh.local_custom_alias;
                 *snapshot_guard = fresh.clone();
                 self.snapshot_epoch.fetch_add(1, SNAPSHOT_ORDERING);
                 let before = connection.state;

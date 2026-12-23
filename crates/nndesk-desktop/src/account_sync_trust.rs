@@ -109,12 +109,13 @@ impl AccountSyncManager {
                 }
                 continue;
             }
-            // 同主板指纹、非本机、已离线 = 删配置前的旧身份：不进列表并清本地残留，
-            // 只剩新本机；同指纹还在线（克隆 UUID）则保留，避免误删正在用的机器。
+            // 同主板指纹、非本机 = 删配置前的旧身份：无论在线离线都不进列表并清
+            // 本地残留，只剩新本机。关闭服务没等离线就删配置时旧身份在服务端还
+            // 显示在线，保留它会让旧 ID 挂在旧条目上、本机 alias 同步不过来。
             if local_fingerprint.is_some()
                 && item.machine_fingerprint.as_deref() == local_fingerprint.as_deref()
-                && !item.online
             {
+                controller_endpoints.retain(|ctrl| ctrl != &ep);
                 if let Some(stale) = by_ep.remove(ep.as_str()) {
                     let _ = self.device_repo.delete_device(stale.id).await;
                 }

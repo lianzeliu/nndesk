@@ -311,6 +311,7 @@ impl AccountSyncManager {
             // 代次推进与内存会话/动态端点清除必须处于同一把状态锁内，避免并发读取到旧代次配新会话。
             self.session_generation.fetch_add(1, Ordering::SeqCst);
             guard.session = None;
+            guard.local_custom_alias = None;
             guard.discovered_relay = DiscoveredRelayInfo::default();
             guard.last_synced_at = None;
             guard.last_synced_instant = None;
@@ -374,6 +375,7 @@ impl AccountSyncManager {
             let installed_gen = {
                 let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 guard.session = Some(stored);
+                guard.local_custom_alias = None;
                 guard.discovered_relay = discovered;
                 guard.last_synced_at = None;
                 guard.last_synced_instant = None;

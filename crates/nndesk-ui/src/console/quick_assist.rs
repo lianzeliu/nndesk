@@ -131,7 +131,9 @@ pub(super) fn init_assist_inputs(
 }
 
 /// 本机自定义 ID 权威值：已登录且完成过同步时以服务端为准（服务端为 null 即已被
-/// 强制转移走/未设置，显示未设置，绝不回退本地旧偏好）；未登录/未同步才回退本地偏好。
+/// 强制转移走/未设置，显示未设置，绝不回退本地旧偏好）；未登录/未同步时优先用
+/// 被控服务心跳响应回填的服务端 alias（删配置重生成后接管转移的旧 ID），
+/// 拿不到才回退本地偏好。
 pub(crate) fn effective_local_custom_alias(view: &MainConsoleView) -> String {
     let account = &view.account_snapshot;
     if account.signed_in && account.last_synced_at.is_some() {
@@ -140,6 +142,13 @@ pub(crate) fn effective_local_custom_alias(view: &MainConsoleView) -> String {
             .clone()
             .filter(|alias| !alias.trim().is_empty())
             .unwrap_or_default();
+    }
+    if let Some(alias) = account
+        .local_custom_alias
+        .clone()
+        .filter(|alias| !alias.trim().is_empty())
+    {
+        return alias;
     }
     view.ui_prefs.custom_alias.clone()
 }
