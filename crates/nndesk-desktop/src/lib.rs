@@ -196,7 +196,7 @@ fn run_as_primary(
 
 /// 初始化日志：优先读取 `RUST_LOG`（默认 `info`），同时落文件到
 /// `<配置根>/logs/nndesk.log`（GUI 程序无控制台，诊断日志必须可导出；
-/// 追加写入不截断上一轮，超过 5MB 启动时轮转保留 `.old`/`.old.1` 两代）。文件打开失败回退控制台。
+/// 超过 5MB 启动时轮转一份 `.old`）。文件打开失败回退控制台。
 fn init_tracing(config_root: &std::path::Path) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
@@ -204,7 +204,6 @@ fn init_tracing(config_root: &std::path::Path) {
     let log_path = log_dir.join("nndesk.log");
     let file = std::fs::create_dir_all(&log_dir).ok().and_then(|()| {
         if std::fs::metadata(&log_path).is_ok_and(|m| m.len() > 5 * 1024 * 1024) {
-            let _ = std::fs::rename(log_dir.join("nndesk.log.old"), log_dir.join("nndesk.log.old.1"));
             let _ = std::fs::rename(&log_path, log_dir.join("nndesk.log.old"));
         }
         std::fs::OpenOptions::new()
