@@ -475,3 +475,112 @@ fn input_bridge_scroll_accumulates_with_scale_and_resets_on_guard_boundaries() {
             .is_empty()
     );
 }
+
+/// 回归测试（B3）：锁定版 `gpui-pre-windows 0.3.14` 仅在窗口创建时缓存滚轮倍率，不响应运行期
+/// `SPI_SETWHEELSCROLLLINES/CHARS`。存活窗口跨系统设置变更（`3 → 6 → u32::MAX → 3`）时，
+/// 继续使用创建时固化快照可稳定产出离散 1 格；新窗口/新桥接按新倍率创建时同样精准输出 1 格。
+#[test]
+fn wheel_scale_snapshot_stays_coherent_across_runtime_spi_changes() {
+    use std::time::{Duration, Instant};
+
+    use nndesk_ui::{
+        WheelSystemScrollScale,
+        gpui_kit::{ScrollDelta, point},
+    };
+
+    let t0 = Instant::now();
+    let expected_notch = vec![ReliableInputEvent::MouseWheel {
+        delta_x: 0,
+        delta_y: 1,
+        high_resolution: false,
+    }];
+
+    // 存活窗口在 SPI=3 时创建：GPUI 始终按缓存倍率 3 发射单格 Lines(0, 3.0)。
+    let mut alive_bridge = InputBridge::new();
+    let frozen_at_3 = WheelSystemScrollScale::from_windows_spi(Some(3), Some(3));
+    for (step, simulated_os_lines) in [3u32, 6, u32::MAX, 3].into_iter().enumerate() {
+        let _simulated_live_scale =
+            WheelSystemScrollScale::from_windows_spi(Some(simulated_os_lines), Some(3));
+        assert_eq!(
+            alive_bridge.on_scroll_with_scale_at(
+                ScrollDelta::Lines(point(0.0, 3.0)),
+                Modifiers::none(),
+                AccessMode::FullControl,
+                true,
+                frozen_at_3,
+                t0 + Duration::from_millis(step as u64 * 400),
+            ),
+            expected_notch,
+            "存活窗口在模拟系统设置变更为 {simulated_os_lines} 后仍须使用创建时快照输出 1 格"
+        );
+    }
+
+    // 存活窗口在 SPI=u32::MAX 时创建：切回模拟 SPI=3 后继续使用创建时快照也不会爆炸。
+    let mut alive_page_bridge = InputBridge::new();
+    let frozen_at_page = WheelSystemScrollScale::from_windows_spi(Some(u32::MAX), Some(3));
+    for (step, simulated_os_lines) in [u32::MAX, 3, 6, u32::MAX].into_iter().enumerate() {
+        let _simulated_live_scale =
+            WheelSystemScrollScale::from_windows_spi(Some(simulated_os_lines), Some(3));
+        assert_eq!(
+            alive_page_bridge.on_scroll_with_scale_at(
+                ScrollDelta::Lines(point(0.0, u32::MAX as f32)),
+                Modifiers::none(),
+                AccessMode::FullControl,
+                true,
+                frozen_at_page,
+                t0 + Duration::from_millis(step as u64 * 400),
+            ),
+            expected_notch,
+            "WHEEL_PAGESCROLL 窗口在模拟系统设置变更为 {simulated_os_lines} 后仍须稳定输出 1 格"
+        );
+    }
+
+    // 反证：若错误地混用实时查询倍率，`3 → u32::MAX` 归零，`u32::MAX → 3` 爆炸至 i16::MAX。
+    let mut mismatch_bridge = InputBridge::new();
+    assert!(
+        mismatch_bridge
+            .on_scroll_with_scale_at(
+                ScrollDelta::Lines(point(0.0, 3.0)),
+                Modifiers::none(),
+                AccessMode::FullControl,
+                true,
+                frozen_at_page,
+                t0,
+            )
+            .is_empty()
+    );
+    assert_eq!(
+        mismatch_bridge.on_scroll_with_scale_at(
+            ScrollDelta::Lines(point(0.0, u32::MAX as f32)),
+            Modifiers::none(),
+            AccessMode::FullControl,
+            true,
+            frozen_at_3,
+            t0 + Duration::from_millis(400),
+        ),
+        // `u32::MAX as f32` 在 f32 精度下舍入为 `2^32`，除以 `3` 非整数，因此还会被误判为高精度并钳制至 `i16::MAX`。
+        vec![ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: i16::MAX,
+            high_resolution: true,
+        }]
+    );
+
+    // 新窗口/新桥接按最新系统倍率（6 或 u32::MAX）创建时，单格物理滚轮精准输出 1 格。
+    for new_lines in [6u32, u32::MAX] {
+        let mut new_bridge = InputBridge::new();
+        let new_scale = WheelSystemScrollScale::from_windows_spi(Some(new_lines), Some(new_lines));
+        assert_eq!(
+            new_bridge.on_scroll_with_scale_at(
+                ScrollDelta::Lines(point(0.0, new_lines as f32)),
+                Modifiers::none(),
+                AccessMode::FullControl,
+                true,
+                new_scale,
+                t0,
+            ),
+            expected_notch,
+            "新窗口按倍率 {new_lines} 创建时应精准输出离散 1 格"
+        );
+    }
+}

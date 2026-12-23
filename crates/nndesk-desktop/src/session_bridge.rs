@@ -293,6 +293,11 @@ pub struct DesktopSessionBridge {
     /// 钩子线程无锁读取的修饰键映射策略快照：由 GPUI 侧 `set_hook_modifier_policy` 维护，
     /// 与 `InputBridge::modifier_policy` 同源，保证 Windows→macOS `Ctrl↔Command` 对钩子同样生效。
     pub(super) hook_modifier_policy: Arc<HookModifierPolicySnapshot>,
+    /// 窗口创建时固化的系统滚轮倍率快照（匹配 `gpui-pre-windows 0.3.14` 窗口级缓存生命周期）。
+    ///
+    /// 设计原因：锁定版 `gpui-pre-windows 0.3.14` 不响应 `SPI_SETWHEELSCROLLLINES/CHARS`，
+    /// 固化创建时快照保证 GPUI 事件生成端与反归一化端始终同源；新开窗口/重连创建新 bridge 时会重新采集最新系统设置。
+    pub(super) wheel_system_scroll_scale: nndesk_ui::WheelSystemScrollScale,
     pub(super) keyboard_hook: KeyboardHookHandle,
     pub(super) pointer_lock: PointerLockHandle,
     /// P2-01：原生系统光标可见性状态机（挂起恢复、引用计数与有界重试共用）。
@@ -558,6 +563,7 @@ impl DesktopSessionBridge {
             Arc::new(ProductionNativeCursorRuntime),
             shared_native_cursor_restore_coordinator(),
         );
+        let wheel_system_scroll_scale = query_local_wheel_system_scroll_scale();
         let bridge = Arc::new(Self {
             session,
             secondary_display_id,
@@ -573,6 +579,7 @@ impl DesktopSessionBridge {
             pending_pre_paste: AtomicBool::new(false),
             hook_generation: AtomicU64::new(1),
             hook_modifier_policy,
+            wheel_system_scroll_scale,
             keyboard_hook,
             pointer_lock,
             native_cursor_visibility,

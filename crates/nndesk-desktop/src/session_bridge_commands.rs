@@ -383,9 +383,12 @@ impl SessionCommandBridge for DesktopSessionBridge {
         self.session.mac_key_mapping()
     }
 
-    /// 返回当前平台用于反归一化 GPUI `ScrollDelta::Lines` 的实时系统滚轮倍率。
+    /// 返回桥接创建时固化的系统滚轮倍率快照。
+    ///
+    /// 设计原因：锁定版 `gpui-pre-windows 0.3.14` 不响应 `SPI_SETWHEELSCROLLLINES/CHARS`，
+    /// 固化创建时快照保证 GPUI 事件生成端与反归一化端始终同源；新开窗口/重连创建新 bridge 时会重新采集最新系统设置。
     fn wheel_system_scroll_scale(&self) -> nndesk_ui::WheelSystemScrollScale {
-        super::query_local_wheel_system_scroll_scale()
+        self.wheel_system_scroll_scale
     }
 
     /// 返回当前平台是否支持可靠隐藏本地系统光标（Linux 仅 X11 支持，Wayland 诚实返回 false）。
