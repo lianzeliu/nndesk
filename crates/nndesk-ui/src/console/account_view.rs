@@ -139,6 +139,10 @@ pub fn render_account_panel(
                         Button::new("account-sync-now")
                             .primary()
                             .small()
+                            .w(px(110.0))
+                            .h(px(36.0))
+                            .min_h(px(36.0))
+                            .max_h(px(36.0))
                             .disabled(busy)
                             .icon(IconName::RefreshCw)
                             .label(if syncing {
@@ -383,8 +387,8 @@ pub(crate) fn submit_account_auth(
     .detach();
 }
 
-/// 被控服务单个启停按键（与被控蓝块同宽 110）：放在同步/登录按钮行最右侧，
-/// 底边与「立即同步」按钮对齐；运行中红色「停止服务」，停止时蓝色「启动服务」。
+/// 被控服务单个启停按键（与「立即同步」同大 110×36）：放在同步/登录按钮行最右侧，
+/// 底边与「立即同步」按钮对齐、右对齐；运行中红色「停止服务」，停止时蓝色「启动服务」。
 fn render_host_service_toggle(
     view: &MainConsoleView,
     theme: ThemeTokens,
@@ -395,7 +399,7 @@ fn render_host_service_toggle(
         return div()
             .flex_shrink_0()
             .w(px(110.0))
-            .h(px(32.0))
+            .h(px(36.0))
             .into_any_element();
     }
     let busy = view.host_service_busy.is_some();
@@ -415,7 +419,7 @@ fn render_host_service_toggle(
         .id("home-host-service-toggle")
         .flex_shrink_0()
         .w(px(110.0))
-        .h(px(32.0))
+        .h(px(36.0))
         .rounded(theme.radius_panel)
         .bg(if running { theme.danger } else { theme.accent })
         .text_color(theme.primary_foreground)

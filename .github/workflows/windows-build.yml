@@ -70,6 +70,22 @@ jobs:
         run: |
           cargo build --locked --release --target "$TARGET" -p nndesk-desktop -p nndesk-host
 
+      - name: Report exe sizes and host-code strings
+        shell: pwsh
+        run: |
+          $dir = "target/$env:TARGET/release"
+          foreach ($name in @('nndesk-desktop.exe','nndesk-host.exe')) {
+            $f = Get-Item "$dir/$name"
+            Write-Host ("EXE_SIZE {0} {1} bytes ({2:N1} MB)" -f $name, $f.Length, ($f.Length/1MB))
+          }
+          # 被控代码残留证据：主界面二进制里不应再出现截屏/编码/注入专属标识串
+          $bytes = [IO.File]::ReadAllBytes("$dir/nndesk-desktop.exe")
+          $text = [Text.Encoding]::ASCII.GetString($bytes)
+          foreach ($kw in @('DxgiCapture','HostCaptureAndInput','WinGdiScreenCapturer','EncoderFactory','host_runner','SendSAS')) {
+            $count = ([regex]::Matches($text, [regex]::Escape($kw))).Count
+            Write-Host ("HOST_STRING {0} {1}" -f $kw, $count)
+          }
+
       - name: Package and smoke-test Windows Inno Setup installer
         shell: pwsh
         env:

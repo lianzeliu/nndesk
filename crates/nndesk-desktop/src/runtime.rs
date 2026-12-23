@@ -104,7 +104,7 @@ pub struct DesktopRuntime {
     pub(crate) isolated_env: bool,
     pub(crate) codec_report: RwLock<CodecProbeReport>,
     pub(crate) hardware_codec_status: Mutex<HardwareCodecStatusSnapshot>,
-    pub displays: Vec<DisplayInfo>,
+    pub displays: RwLock<Vec<DisplayInfo>>,
     pub device_repo: Arc<SqliteDeviceRepository>,
     pub settings_store: Arc<TomlSettingsStore>,
     pub vault: Arc<EncryptedSecretVault>,
@@ -304,7 +304,6 @@ impl DesktopRuntime {
 
         let permission_checker = create_permission_checker();
         // 电源/虚拟屏/音频端点均归系统服务托管，主界面不再构造与还原，避免误拆服务状态。
-        let power_control = nndesk_infrastructure::create_host_power_control();
         let clipboard = Arc::new(SystemClipboardPort::system());
         let wol = Arc::new(UdpWakeOnLanPort::new());
 
@@ -331,16 +330,15 @@ impl DesktopRuntime {
             port_forward_runtime,
         } = init_transfer_and_port_forward(&prefs, &window_cmd_tx);
 
-        // 探针已在启动早期并行 spawn（见 codec_probe_task），此处才收结果：
-        // Vault/服务连接/endpoint bind/设备列表的耗时已与探针重叠。
-        let (codec_outcome, displays) = codec_probe_task
-            .await
-            .map_err(|err| AppError::Internal(format!("后台探测本机媒体能力失败：{err}")))?;
-        let codec_report = codec_outcome.report;
+        // 启动瘦身：编解码探针（跨进程子进程）与显示器枚举不再阻塞窗口，
+        // 先以软件编解码报告装配，探针在后台完成后回写 codec_report/状态/显示器
+        // 并刷新 UI 快照；连接别人发生在探针完成前也只是先按软件解码协商。
+        let codec_report = nndesk_media::software_only_codec_probe_report();
         let initial_hw_codec_status = hw_codec::map_guard_state_to_ui_snapshot(
-            &codec_outcome.guard_state,
-            codec_outcome.freshly_tripped_fault,
+            &nndesk_media::current_guard_state_snapshot(),
+            false,
         );
+        let displays: Vec<DisplayInfo> = Vec::new();
         let display_descriptors = display_infos_to_descriptors(&displays);
         // 4:4:4/HDR 需双端能力交集，日志如实记录本机双侧真值，便于定位打不开是哪一侧不支持。
         let preprobed = codec_report.preprobed_format_support.unwrap_or_default();
@@ -382,14 +380,10 @@ impl DesktopRuntime {
             .with_clock(Arc::new(Utc::now))
             .with_interactive_desktop(bootstrap::interactive_app_desktop),
         );
-        let (initial_peripheral_drivers, initial_driver_report) =
-            probe_drivers_and_apply_host_capabilities(
-                &ui_prefs,
-                &power_control,
-                &permission_checker,
-                &host_orchestrator,
-            )
-            .await;
+        // 驱动健康探测（虚拟屏/虚拟音频/音频端点）同样后置后台，不阻塞首帧；
+        // 初始快照为空，探测完成回写缓存并刷新 UI。
+        let initial_peripheral_drivers = PeripheralDriverSnapshot::default();
+        let initial_driver_report = None;
 
         let mut has_unattended_secret = false;
         if let Some(secret) = loaded_secrets.unattended_secret {
@@ -448,7 +442,7 @@ impl DesktopRuntime {
             isolated_env,
             codec_report: RwLock::new(codec_report),
             hardware_codec_status: Mutex::new(initial_hw_codec_status),
-            displays,
+            displays: RwLock::new(displays),
             device_repo,
             settings_store,
             vault,
@@ -490,8 +484,69 @@ impl DesktopRuntime {
         });
         info!(
             elapsed_ms = startup_started_at.elapsed().as_millis() as u64,
-            "桌面组合根装配完成（窗口打开前串行段，探针已并行）"
+            "桌面组合根装配完成（窗口打开前串行段，编解码/驱动探测已后置后台）"
         );
+        // 后台回写编解码探针与显示器枚举结果，不阻塞窗口首帧。
+        {
+            let rt_bg = Arc::clone(&rt);
+            rt.runtime_handle.spawn(async move {
+                if let Ok((outcome, displays)) = codec_probe_task.await {
+                    let preprobed = outcome.report.preprobed_format_support.unwrap_or_default();
+                    info!(
+                        hw_encoder = outcome.report.has_hardware_encoder(),
+                        hw_decoder = outcome.report.has_hardware_decoder(),
+                        host_yuv444 = preprobed.host_yuv444,
+                        viewer_yuv444 = preprobed.viewer_yuv444,
+                        displays = displays.len(),
+                        "后台编解码器与显示器能力探测完成"
+                    );
+                    let host_caps = outcome.report.host_capabilities();
+                    *rt_bg
+                        .codec_report
+                        .write()
+                        .unwrap_or_else(|p| p.into_inner()) = outcome.report;
+                    *rt_bg
+                        .hardware_codec_status
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) =
+                        hw_codec::map_guard_state_to_ui_snapshot(
+                            &outcome.guard_state,
+                            outcome.freshly_tripped_fault,
+                        );
+                    *rt_bg.displays.write().unwrap_or_else(|p| p.into_inner()) = displays;
+                    rt_bg.host_orchestrator.update_host_capabilities(host_caps);
+                    let _ = rt_bg
+                        .window_cmd_tx
+                        .send(WindowCommand::RefreshConsoleSnapshots);
+                }
+            });
+        }
+        // 后台驱动健康探测回写缓存，不阻塞首帧。
+        if !isolated_env {
+            let rt_bg = Arc::clone(&rt);
+            let ui_prefs_bg = ui_prefs.clone();
+            rt.runtime_handle.spawn(async move {
+                let power_control = nndesk_infrastructure::create_host_power_control();
+                let (drivers, report) = probe_drivers_and_apply_host_capabilities(
+                    &ui_prefs_bg,
+                    &power_control,
+                    &rt_bg.permission_checker,
+                    &rt_bg.host_orchestrator,
+                )
+                .await;
+                *rt_bg
+                    .cached_peripheral_drivers
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = drivers;
+                *rt_bg
+                    .cached_driver_report
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = report;
+                let _ = rt_bg
+                    .window_cmd_tx
+                    .send(WindowCommand::RefreshConsoleSnapshots);
+            });
+        }
         rt.set_cached_devices(raw_initial_devices);
         if !isolated_env {
             rt.spawn_other_devices_status_refresh();

@@ -334,7 +334,9 @@ impl DesktopRuntime {
         session.set_system_clipboard(Some(Arc::clone(&self.clipboard)));
         session.set_preferred_display_id(req.preferred_display_id);
         session.set_fallback_auth_method(fallback_auth_method);
-        session.set_local_display_spec(primary_local_display_spec(&self.displays));
+        session.set_local_display_spec(primary_local_display_spec(
+            &self.displays.read().unwrap_or_else(|p| p.into_inner()),
+        ));
         let prefs_for_mapping = Arc::clone(&self.prefs);
         session.set_mac_key_mapping_reader(Arc::new(move || {
             prefs_for_mapping.ui_preferences().mac_key_mapping

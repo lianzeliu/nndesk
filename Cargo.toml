@@ -115,6 +115,20 @@ strip = "symbols"
 debug = false
 incremental = false
 
+# 主界面瘦身：UI 框架与界面层按体积优化（热路径媒体/传输保持 opt-level 3），
+# 减小 nnDesk.exe 体积与启动时页面载入量。
+[profile.release.package.gpui-pre]
+opt-level = "s"
+
+[profile.release.package.gpui-kit]
+opt-level = "s"
+
+[profile.release.package.nndesk-ui]
+opt-level = "s"
+
+[profile.release.package.nndesk-desktop]
+opt-level = "s"
+
 # 开发期对热路径渲染与色彩编解码包开启高级优化，保障调试期帧率与交互流畅
 [profile.dev.package.gpui-pre]
 opt-level = 3
