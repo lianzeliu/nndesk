@@ -15,6 +15,7 @@ pub mod file_transfer;
 pub mod link_diagnostics_panel;
 pub mod session;
 pub mod theme;
+pub mod wheel;
 pub(crate) mod window_drag;
 
 pub use bridge::{
@@ -72,6 +73,10 @@ pub use theme::{
         control_center_right_offset_px, session_topbar_budget, titlebar_layout_budget,
     },
     window_controls::{register_window_should_close, request_window_close},
+};
+pub use wheel::{
+    DEFAULT_SYSTEM_SCROLL_LINES, WHEEL_SEQUENCE_RESET_TIMEOUT, WheelAxisScale,
+    WheelDeltaAccumulator, WheelSystemScrollScale,
 };
 /// 判断指定文本输入框是否正处于系统输入法组字（preedit/marked text）阶段，供所有 `PressEnter` 订阅共用以避免截断候选上屏。
 pub(crate) fn is_ime_composing<T: 'static>(

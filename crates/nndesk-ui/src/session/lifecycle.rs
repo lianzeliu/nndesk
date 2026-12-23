@@ -303,8 +303,9 @@ impl RemoteSessionView {
             ui_changed = true;
         }
         if gen_changed || left_streaming {
-            // 换代或离开推流阶段统一清空路径反馈/手动探测状态，杜绝旧周期横幅或按钮禁用态泄漏。
+            // 换代或离开推流阶段统一清空路径反馈/手动探测状态与滚轮余量，杜绝旧周期横幅、按键或余量泄漏。
             self.path_feedback.reset();
+            self.input_bridge.reset_wheel_accumulator();
             self.reset_os_input_hooks();
             self.release_input_guard(cx);
             ui_changed = true;

@@ -10,12 +10,14 @@
 //!
 //! @author kongweiguang
 
+use std::time::Instant;
+
 use gpui_kit::{Modifiers, MouseButton as GpuiMouseButton, ScrollDelta, TouchPhase};
 use nndesk_application::{KeyState, ModifierFlags, NormalizedCoord, ReliableInputEvent, hid};
 use nndesk_domain::AccessMode;
 
 use super::{InputBridge, TrackedKey, hid_to_wire_scancode, map_mouse_button};
-use crate::session::video_canvas::map_scroll_delta_to_wheel;
+use crate::WheelSystemScrollScale;
 
 /// 双指捏合缩放单位增量（`delta = 1.0` 即 100% 缩放变化）对应的高精度滚轮微步数：
 /// `600` 微步 = `5` 个标准 `Ctrl+滚轮` 刻度（每 `20%` 双指缩放对应 `1` 格标准缩放，手感线性跟手）。
@@ -176,8 +178,7 @@ impl InputBridge {
         }
     }
 
-    /// 处理画布滚轮事件：按协议契约转换为 `MouseWheel`，同时兼容旧式触摸板驱动直接注入
-    /// `MK_CONTROL + WM_MOUSEWHEEL`（未前置 `KeyDown(Ctrl)`）的场景，自动补齐合成 `Ctrl` 闭环。
+    /// 处理画布滚轮事件（单位倍率兼容入口）：委托给带系统倍率与余量累积的 `on_scroll_with_scale`。
     pub fn on_scroll(
         &mut self,
         delta: ScrollDelta,
@@ -185,10 +186,50 @@ impl InputBridge {
         access_mode: AccessMode,
         streaming: bool,
     ) -> Vec<ReliableInputEvent> {
+        self.on_scroll_with_scale(
+            delta,
+            event_modifiers,
+            access_mode,
+            streaming,
+            WheelSystemScrollScale::identity(),
+        )
+    }
+
+    /// 处理带系统倍率反归一化与按轴余量累积的画布滚轮事件，同时兼容旧式触摸板驱动直接注入
+    /// `MK_CONTROL + WM_MOUSEWHEEL`（未前置 `KeyDown(Ctrl)`）的场景。
+    pub fn on_scroll_with_scale(
+        &mut self,
+        delta: ScrollDelta,
+        event_modifiers: Modifiers,
+        access_mode: AccessMode,
+        streaming: bool,
+        scale: WheelSystemScrollScale,
+    ) -> Vec<ReliableInputEvent> {
+        self.on_scroll_with_scale_at(
+            delta,
+            event_modifiers,
+            access_mode,
+            streaming,
+            scale,
+            Instant::now(),
+        )
+    }
+
+    /// 以显式时间戳处理画布滚轮事件，便于回归测试确定性覆盖空闲超时与模式切换。
+    pub fn on_scroll_with_scale_at(
+        &mut self,
+        delta: ScrollDelta,
+        event_modifiers: Modifiers,
+        access_mode: AccessMode,
+        streaming: bool,
+        scale: WheelSystemScrollScale,
+        now: Instant,
+    ) -> Vec<ReliableInputEvent> {
         if !streaming || access_mode == AccessMode::ViewOnly {
+            self.wheel_accumulator.reset();
             return Vec::new();
         }
-        let Some(wheel) = map_scroll_delta_to_wheel(delta) else {
+        let Some(wheel) = self.wheel_accumulator.push_at(delta, scale, now) else {
             return Vec::new();
         };
 

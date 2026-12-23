@@ -383,6 +383,11 @@ impl SessionCommandBridge for DesktopSessionBridge {
         self.session.mac_key_mapping()
     }
 
+    /// 返回当前平台用于反归一化 GPUI `ScrollDelta::Lines` 的实时系统滚轮倍率。
+    fn wheel_system_scroll_scale(&self) -> nndesk_ui::WheelSystemScrollScale {
+        super::query_local_wheel_system_scroll_scale()
+    }
+
     /// 返回当前平台是否支持可靠隐藏本地系统光标（Linux 仅 X11 支持，Wayland 诚实返回 false）。
     fn supports_local_cursor_hiding(&self) -> bool {
         super::os_state::native_hide_supported()

@@ -663,3 +663,36 @@ impl DesktopSessionBridge {
         Ok(())
     }
 }
+
+/// 读取本机平台用于反归一化 GPUI `ScrollDelta::Lines` 的系统滚轮倍率。
+///
+/// 设计原因：锁定版 `gpui-pre-windows` 会将滚轮格数乘以 `SPI_GETWHEELSCROLLLINES/CHARS`
+/// （含 `0` 与 `WHEEL_PAGESCROLL = u32::MAX` 原值），`gpui-pre-linux` 固定乘以 `3.0`，
+/// `gpui-pre-macos` 保持 `1.0`。放在桌面层按需读取可即时响应系统设置变更且避免 `nndesk-ui` 引入 OS 依赖。
+pub fn query_local_wheel_system_scroll_scale() -> nndesk_ui::WheelSystemScrollScale {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, SystemParametersInfoW,
+        };
+        let query_spi = |action: u32| -> Option<u32> {
+            let mut value: u32 = 0;
+            // SAFETY: `value` 为有效栈上 `u32`，符合 `SPI_GETWHEELSCROLLLINES/CHARS` 的输出指针契约。
+            let ok = unsafe {
+                SystemParametersInfoW(action, 0, (&mut value as *mut u32).cast(), 0) != 0
+            };
+            ok.then_some(value)
+        };
+        let lines = query_spi(SPI_GETWHEELSCROLLLINES);
+        let chars = query_spi(SPI_GETWHEELSCROLLCHARS);
+        nndesk_ui::WheelSystemScrollScale::from_windows_spi(lines, chars)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        nndesk_ui::WheelSystemScrollScale::linux_default()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        nndesk_ui::WheelSystemScrollScale::identity()
+    }
+}

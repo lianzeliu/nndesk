@@ -17,9 +17,10 @@ use nndesk_media::{
         CG_EVENT_FLAG_ALPHA_SHIFT, CG_EVENT_FLAG_ALTERNATE, CG_EVENT_FLAG_COMMAND,
         CG_EVENT_FLAG_CONTROL, CG_EVENT_FLAG_NUMERIC_PAD, CG_EVENT_FLAG_SECONDARY_FN,
         CG_EVENT_FLAG_SHIFT, MAC_SCROLL_LINES_PER_NOTCH, MAX_CGEVENT_UTF16_UNITS,
-        MacClickStateTracker, MacLogicalDisplayRect, MacModifierTracker, MacScrollAction,
-        MacScrollUnit, build_authoritative_cg_flags, chunk_unicode_for_cgevent,
-        compute_mac_scroll_action, map_normalized_to_mac_logical_point, split_grapheme_clusters,
+        MacClickStateTracker, MacHighResWheelAccumulator, MacLogicalDisplayRect,
+        MacModifierTracker, MacScrollAction, MacScrollUnit, build_authoritative_cg_flags,
+        chunk_unicode_for_cgevent, compute_mac_scroll_action, map_normalized_to_mac_logical_point,
+        split_grapheme_clusters,
     },
 };
 use nndesk_protocol::{ModifierFlags, MouseButton, hid::usage};
@@ -207,8 +208,15 @@ fn mac_click_state_flags_and_scroll_rules_are_accurate() {
             clear_shift_flag: false,
         })
     );
+    // 单次无状态 -5 微步不足 1px，不再强行保底 ±1px
+    assert_eq!(compute_mac_scroll_action(0, -5, true, false), None);
+
+    // 跨事件有理数累加：首次 -5 暂存，第二次 -5 累计输出 -1px
+    let t0 = Instant::now();
+    let mut wheel = MacHighResWheelAccumulator::new();
+    assert_eq!(wheel.compute_action_at(0, -5, true, false, t0), None);
     assert_eq!(
-        compute_mac_scroll_action(0, -5, true, false),
+        wheel.compute_action_at(0, -5, true, false, t0 + Duration::from_millis(16)),
         Some(MacScrollAction {
             unit: MacScrollUnit::Pixel,
             wheel_y: -1,
@@ -216,6 +224,117 @@ fn mac_click_state_flags_and_scroll_rules_are_accurate() {
             clear_shift_flag: false,
         })
     );
+}
+
+/// 验证 macOS 高精度滚轮有理数累加器的总量守恒、反转/离散/超时重置与 Shift 轴隔离。
+#[test]
+fn mac_high_res_wheel_accumulator_conserves_total_and_isolates_axes() {
+    let t0 = Instant::now();
+    let mut acc = MacHighResWheelAccumulator::new();
+
+    // 1. 120 次 delta=1 精确累计为 12px，无浮点误差或保底放大
+    let mut total_y = 0;
+    for i in 0..120 {
+        if let Some(action) =
+            acc.compute_action_at(0, 1, true, false, t0 + Duration::from_millis(i * 4))
+        {
+            assert_eq!(action.unit, MacScrollUnit::Pixel);
+            assert_eq!(action.wheel_x, 0);
+            total_y += action.wheel_y;
+        }
+    }
+    assert_eq!(total_y, 12);
+
+    // 2. 轴向反转必须清空旧余数，不得先抵消旧残渣
+    let mut now = t0 + Duration::from_secs(1);
+    assert_eq!(acc.compute_action_at(0, -5, true, false, now), None);
+    now += Duration::from_millis(10);
+    assert_eq!(acc.compute_action_at(0, 5, true, false, now), None);
+    now += Duration::from_millis(10);
+    assert_eq!(
+        acc.compute_action_at(0, 5, true, false, now),
+        Some(MacScrollAction {
+            unit: MacScrollUnit::Pixel,
+            wheel_y: 1,
+            wheel_x: 0,
+            clear_shift_flag: false,
+        })
+    );
+
+    // 3. 离散滚轮清空对应活跃轴余数，同时保留另一轴余数
+    assert_eq!(acc.compute_action_at(5, -5, true, false, now), None);
+    now += Duration::from_millis(10);
+    assert_eq!(
+        acc.compute_action_at(0, 1, false, false, now),
+        Some(MacScrollAction {
+            unit: MacScrollUnit::Line,
+            wheel_y: MAC_SCROLL_LINES_PER_NOTCH,
+            wheel_x: 0,
+            clear_shift_flag: false,
+        })
+    );
+    // Y 轴余数已清，首次 -5 不应立刻发出 -1px；X 轴余数保留，再加 5 立刻发出 +1px
+    now += Duration::from_millis(10);
+    assert_eq!(
+        acc.compute_action_at(5, -5, true, false, now),
+        Some(MacScrollAction {
+            unit: MacScrollUnit::Pixel,
+            wheel_y: 0,
+            wheel_x: 1,
+            clear_shift_flag: false,
+        })
+    );
+
+    // Y 轴在步骤 3 末尾已积攒 -60，再给 -5 恰好累计输出 -1px 并清零
+    now += Duration::from_millis(10);
+    assert_eq!(
+        acc.compute_action_at(0, -5, true, false, now),
+        Some(MacScrollAction {
+            unit: MacScrollUnit::Pixel,
+            wheel_y: -1,
+            wheel_x: 0,
+            clear_shift_flag: false,
+        })
+    );
+
+    // 4. Shift+Scroll 垂直->水平映射进入与退出时隔离余数，防止串轴
+    now += Duration::from_millis(10);
+    assert_eq!(acc.compute_action_at(0, -5, true, false, now), None);
+    now += Duration::from_millis(10);
+    assert_eq!(acc.compute_action_at(0, -5, true, true, now), None);
+    now += Duration::from_millis(10);
+    assert_eq!(
+        acc.compute_action_at(0, -5, true, true, now),
+        Some(MacScrollAction {
+            unit: MacScrollUnit::Pixel,
+            wheel_y: 0,
+            wheel_x: -1,
+            clear_shift_flag: true,
+        })
+    );
+    now += Duration::from_millis(10);
+    assert_eq!(acc.compute_action_at(0, 5, true, true, now), None);
+    now += Duration::from_millis(10);
+    assert_eq!(acc.compute_action_at(0, 5, true, false, now), None);
+
+    // 5. 空闲超过 300ms 自动清空余量
+    now += Duration::from_millis(350);
+    assert_eq!(acc.compute_action_at(0, 5, true, false, now), None);
+    now += Duration::from_millis(10);
+    assert_eq!(
+        acc.compute_action_at(0, 5, true, false, now),
+        Some(MacScrollAction {
+            unit: MacScrollUnit::Pixel,
+            wheel_y: 1,
+            wheel_x: 0,
+            clear_shift_flag: false,
+        })
+    );
+
+    // 6. reset() 清空全部待累积余量
+    assert_eq!(acc.compute_action_at(0, 5, true, false, now), None);
+    acc.reset();
+    assert_eq!(acc.compute_action_at(0, 5, true, false, now), None);
 }
 
 /// 验证 CoreAudio Process Tap 14.2+ 版本门控与无锁 SPSC 环形缓冲回绕读写完整性。

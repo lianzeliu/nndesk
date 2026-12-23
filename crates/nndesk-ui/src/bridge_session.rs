@@ -300,6 +300,13 @@ pub trait SessionCommandBridge: Send + Sync {
         MacKeyMapping::default()
     }
 
+    /// 返回当前平台用于反归一化 GPUI `ScrollDelta::Lines` 的系统滚轮倍率。
+    ///
+    /// 默认返回单位倍率 `(1.0, 1.0)` 以兼容 macOS 及既有测试桩；桌面组合根在 Windows/Linux 上覆写为真实倍率。
+    fn wheel_system_scroll_scale(&self) -> crate::WheelSystemScrollScale {
+        crate::WheelSystemScrollScale::identity()
+    }
+
     /// 返回当前平台是否支持可靠隐藏本地系统光标（避免不支持隐藏的平台出现双光标）。
     ///
     /// Linux 下仅 X11 会话支持（通过 XFixes 隐藏指针），Wayland 因无全局光标隐藏 API 诚实返回 `false`。

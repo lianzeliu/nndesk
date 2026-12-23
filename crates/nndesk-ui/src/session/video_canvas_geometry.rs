@@ -7,10 +7,7 @@
 use gpui_kit::ScrollDelta;
 use nndesk_application::{NormalizedCoord, ReliableInputEvent};
 
-/// 触控板/高精度像素滚动换算为 1 个标准滚轮刻度（120 微步）的逻辑像素基准。
-pub const WHEEL_PIXELS_PER_NOTCH: f32 = 40.0;
-/// 协议高精度滚轮模式（`high_resolution = true`）下每个标准刻度对应的微步数。
-pub const WHEEL_MICRO_STEPS_PER_NOTCH: f32 = 120.0;
+pub use crate::wheel::{WHEEL_MICRO_STEPS_PER_NOTCH, WHEEL_PIXELS_PER_NOTCH};
 
 /// 画布缩放模式：自适应窗口等比缩放或 DPI 校正后的 1:1 物理像素尺寸。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -284,9 +281,10 @@ fn sanitize_scale_factor(scale_factor: f32) -> f32 {
     }
 }
 
-/// 将 GPUI `ScrollDelta` 严格按协议 v2 契约转换为 `ReliableInputEvent::MouseWheel`：
-/// - `ScrollDelta::Lines`：发送离散格数配合 `high_resolution: false`（绝不提前乘 120，根治 120×120 倍率 bug）；
-/// - `ScrollDelta::Pixels`：按 `120 / 40 = 3` 比例转换为 `1/120` 精细微步配合 `high_resolution: true`。
+/// 无状态兼容包装：按单位倍率将 GPUI `ScrollDelta` 转换为 `ReliableInputEvent::MouseWheel`。
+///
+/// 生产画布统一改用 `WheelDeltaAccumulator`（含跨平台系统倍率反归一化与按轴余量累积）；
+/// 本函数仅保留给无状态旧调用方与兼容测试，保留“极小非零滑动保底 `±1`”语义。
 pub fn map_scroll_delta_to_wheel(delta: ScrollDelta) -> Option<ReliableInputEvent> {
     let (delta_x, delta_y, high_resolution) = match delta {
         ScrollDelta::Lines(lines) => (

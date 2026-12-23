@@ -23,8 +23,9 @@ use nndesk_ui::{
     BannerTone, CursorOverlayStore, InMemoryUiBridge, InputBridge, KeyDispatchOutcome,
     LocalShortcutAction, MACOS_TRAFFIC_LIGHT_INSET_PX, ScaleMode, SessionCommandBridge,
     SessionFeature, SystemControlAck, SystemControlAckTracker, ThemeTokens, UiAppBridge,
-    ViewportGeometry, compute_cursor_overlay_bounds, console_titlebar_budget,
-    control_center_right_offset_px, evaluate_feature_capability, format_shortcut_for_os,
+    ViewportGeometry, WHEEL_SEQUENCE_RESET_TIMEOUT, WheelDeltaAccumulator, WheelSystemScrollScale,
+    compute_cursor_overlay_bounds, console_titlebar_budget, control_center_right_offset_px,
+    evaluate_feature_capability, format_shortcut_for_os,
     gpui_kit::{Keystroke, Modifiers, ScrollDelta, point, px},
     is_modifier_hid, key_name_to_scancode, map_scroll_delta_to_wheel, permission_banner_summary,
     resolve_key_name_to_hid, resolve_local_display_spec,
@@ -1095,4 +1096,293 @@ fn apply_snapshot_hot_refreshes_mac_key_mapping_and_scale_refresh_guard() {
     assert!(!should_refresh_local_display_spec(1.0, f32::NAN));
     assert!(should_refresh_local_display_spec(1.0, 1.25));
     assert!(should_refresh_local_display_spec(2.0, 1.5));
+}
+
+#[test]
+fn cross_platform_wheel_scale_normalization_and_accumulator_hold_contract() {
+    use std::time::{Duration, Instant};
+
+    let t0 = Instant::now();
+
+    // 1. Windows 系统倍率 1 / 3 / 6 / 10 单格归一化输出均为离散 1 格
+    for factor in [1u32, 3, 6, 10] {
+        let mut acc = WheelDeltaAccumulator::new();
+        let scale = WheelSystemScrollScale::from_windows_spi(Some(factor), Some(factor));
+        assert_eq!(
+            acc.push_at(ScrollDelta::Lines(point(0.0, factor as f32)), scale, t0),
+            Some(ReliableInputEvent::MouseWheel {
+                delta_x: 0,
+                delta_y: 1,
+                high_resolution: false,
+            })
+        );
+        assert_eq!(
+            acc.push_at(
+                ScrollDelta::Lines(point(0.0, (factor * 2) as f32)),
+                scale,
+                t0 + Duration::from_millis(20),
+            ),
+            Some(ReliableInputEvent::MouseWheel {
+                delta_x: 0,
+                delta_y: 2,
+                high_resolution: false,
+            })
+        );
+    }
+
+    // 2. Windows 特殊值：0 禁用、u32::MAX (WHEEL_PAGESCROLL) 保留原值除法、None 默认 3.0
+    let mut acc = WheelDeltaAccumulator::new();
+    let disabled = WheelSystemScrollScale::from_windows_spi(Some(0), Some(3));
+    assert_eq!(
+        acc.push_at(ScrollDelta::Lines(point(0.0, 3.0)), disabled, t0),
+        None
+    );
+    assert_eq!(
+        acc.push_at(
+            ScrollDelta::Lines(point(3.0, 3.0)),
+            disabled,
+            t0 + Duration::from_millis(10),
+        ),
+        Some(ReliableInputEvent::MouseWheel {
+            delta_x: 1,
+            delta_y: 0,
+            high_resolution: false,
+        })
+    );
+    let page_scroll = WheelSystemScrollScale::from_windows_spi(Some(u32::MAX), Some(u32::MAX));
+    assert_eq!(
+        acc.push_at(
+            ScrollDelta::Lines(point(0.0, u32::MAX as f32)),
+            page_scroll,
+            t0 + Duration::from_millis(20),
+        ),
+        Some(ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: 1,
+            high_resolution: false,
+        })
+    );
+    assert_eq!(
+        acc.push_at(
+            ScrollDelta::Lines(point(0.0, 1.0)),
+            page_scroll,
+            t0 + Duration::from_millis(30),
+        ),
+        None
+    );
+    let fallback = WheelSystemScrollScale::from_windows_spi(None, None);
+    assert_eq!(
+        acc.push_at(
+            ScrollDelta::Lines(point(0.0, 3.0)),
+            fallback,
+            t0 + Duration::from_millis(40),
+        ),
+        Some(ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: 1,
+            high_resolution: false,
+        })
+    );
+
+    // 3. Linux 默认倍率 (3.0, 3.0)：离散 3.0 输出 false, 1
+    let linux = WheelSystemScrollScale::linux_default();
+    assert_eq!(
+        acc.push_at(
+            ScrollDelta::Lines(point(0.0, 3.0)),
+            linux,
+            t0 + Duration::from_millis(50),
+        ),
+        Some(ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: 1,
+            high_resolution: false,
+        })
+    );
+
+    // 4. 分数格 0.25 (Windows Lines=0.75 / 3.0) 连续 4 次累计输出 120 微步
+    let mut frac_acc = WheelDeltaAccumulator::new();
+    let mut frac_total = 0i32;
+    for i in 0..4 {
+        let ev = frac_acc
+            .push_at(
+                ScrollDelta::Lines(point(0.0, 0.75)),
+                linux,
+                t0 + Duration::from_millis(i * 10),
+            )
+            .expect("0.25 格应输出 30 微步");
+        assert_eq!(
+            ev,
+            ReliableInputEvent::MouseWheel {
+                delta_x: 0,
+                delta_y: 30,
+                high_resolution: true,
+            }
+        );
+        if let ReliableInputEvent::MouseWheel { delta_y, .. } = ev {
+            frac_total += i32::from(delta_y);
+        }
+    }
+    assert_eq!(frac_total, 120);
+
+    // 同序列内紧跟整格 3.0 (1.0 格) 保持 high_resolution=true 输出 120，避免标志抖动
+    assert_eq!(
+        frac_acc.push_at(
+            ScrollDelta::Lines(point(0.0, 3.0)),
+            linux,
+            t0 + Duration::from_millis(50),
+        ),
+        Some(ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: 120,
+            high_resolution: true,
+        })
+    );
+
+    // 超过 300ms 空闲重置后恢复离散模式
+    assert_eq!(
+        frac_acc.push_at(
+            ScrollDelta::Lines(point(0.0, 3.0)),
+            linux,
+            t0 + Duration::from_millis(50)
+                + WHEEL_SEQUENCE_RESET_TIMEOUT
+                + Duration::from_millis(1),
+        ),
+        Some(ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: 1,
+            high_resolution: false,
+        })
+    );
+
+    // 5. Pixels 40.0 -> 120 微步；0.1px 连续 10 次精确累计 3 微步
+    let mut px_acc = WheelDeltaAccumulator::new();
+    let mac = WheelSystemScrollScale::identity();
+    assert_eq!(
+        px_acc.push_at(ScrollDelta::Pixels(point(px(0.0), px(40.0))), mac, t0),
+        Some(ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: 120,
+            high_resolution: true,
+        })
+    );
+    let mut tiny_total = 0i32;
+    for i in 1..=10 {
+        if let Some(ReliableInputEvent::MouseWheel {
+            delta_x,
+            delta_y,
+            high_resolution,
+        }) = px_acc.push_at(
+            ScrollDelta::Pixels(point(px(0.0), px(0.1))),
+            mac,
+            t0 + Duration::from_millis(i * 10),
+        ) {
+            assert!(high_resolution);
+            assert_eq!(delta_x, 0);
+            tiny_total += i32::from(delta_y);
+        }
+    }
+    assert_eq!(tiny_total, 3);
+
+    // 6. 双轴独立：零轴与单轴反转均不清空另一轴余量
+    let mut dual = WheelDeltaAccumulator::new();
+    assert_eq!(
+        dual.push_at(ScrollDelta::Pixels(point(px(0.2), px(0.2))), mac, t0),
+        None
+    );
+    // 仅 X 轴反转：Y 轴 0.6 微步保留，再加 0.2px (0.6 微步) Y 轴立即产出 1 微步
+    assert_eq!(
+        dual.push_at(
+            ScrollDelta::Pixels(point(px(-0.2), px(0.0))),
+            mac,
+            t0 + Duration::from_millis(10),
+        ),
+        None
+    );
+    assert_eq!(
+        dual.push_at(
+            ScrollDelta::Pixels(point(px(0.0), px(0.2))),
+            mac,
+            t0 + Duration::from_millis(20),
+        ),
+        Some(ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: 1,
+            high_resolution: true,
+        })
+    );
+    // X 轴仍保有 -0.6 微步，再给 -0.2px 应产出 -1 微步
+    assert_eq!(
+        dual.push_at(
+            ScrollDelta::Pixels(point(px(-0.2), px(0.0))),
+            mac,
+            t0 + Duration::from_millis(30),
+        ),
+        Some(ReliableInputEvent::MouseWheel {
+            delta_x: -1,
+            delta_y: 0,
+            high_resolution: true,
+        })
+    );
+
+    // 7. 倍率变化与 reset() 清空余量
+    assert_eq!(
+        dual.push_at(
+            ScrollDelta::Pixels(point(px(0.2), px(0.0))),
+            mac,
+            t0 + Duration::from_millis(40),
+        ),
+        None
+    );
+    assert_eq!(
+        dual.push_at(
+            ScrollDelta::Pixels(point(px(0.2), px(0.0))),
+            linux,
+            t0 + Duration::from_millis(50),
+        ),
+        None
+    );
+    dual.reset();
+    assert_eq!(
+        dual.push_at(
+            ScrollDelta::Pixels(point(px(0.2), px(0.0))),
+            linux,
+            t0 + Duration::from_millis(60),
+        ),
+        None
+    );
+
+    // 8. 非有限与溢出输入安全忽略/钳制且不留巨大欠账
+    assert_eq!(
+        dual.push_at(
+            ScrollDelta::Lines(point(f32::NAN, f32::INFINITY)),
+            mac,
+            t0 + Duration::from_millis(70),
+        ),
+        None
+    );
+    assert_eq!(
+        dual.push_at(
+            ScrollDelta::Pixels(point(px(0.0), px(1_000_000.0))),
+            mac,
+            t0 + Duration::from_millis(80),
+        ),
+        Some(ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: i16::MAX,
+            high_resolution: true,
+        })
+    );
+    // 钳制后无欠账泄漏
+    assert_eq!(
+        dual.push_at(
+            ScrollDelta::Pixels(point(px(0.0), px(1.0))),
+            mac,
+            t0 + Duration::from_millis(90),
+        ),
+        Some(ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: 3,
+            high_resolution: true,
+        })
+    );
 }

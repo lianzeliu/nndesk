@@ -288,6 +288,7 @@ impl InputBridge {
         self.modifiers = Modifiers::none();
         self.pinch_accumulator = 0.0;
         self.synthetic_pinch_modifier = None;
+        self.wheel_accumulator.reset();
     }
 
     /// 构造释放全部已按下鼠标键与键盘键（先鼠标键与非修饰键、后修饰键）+ `ReleaseAllModifiers` 的防卡键/防卡拖拽序列并清空本地态。
@@ -323,6 +324,7 @@ impl InputBridge {
         self.modifiers = Modifiers::none();
         self.pinch_accumulator = 0.0;
         self.synthetic_pinch_modifier = None;
+        self.wheel_accumulator.reset();
         events.push(ReliableInputEvent::ReleaseAllModifiers);
         events
     }

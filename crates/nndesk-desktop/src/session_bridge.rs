@@ -38,8 +38,8 @@ use os_state::control_message_to_system_kind;
 pub use os_state::{
     hidden_cursor_owner_count, is_gui_thread, is_real_gui_thread,
     last_native_cursor_visibility_result, native_hide_failed, native_hide_supported,
-    next_native_cursor_visibility_sequence, record_gui_thread,
-    record_native_cursor_visibility_result, run_macos_cursor_depth_op,
+    next_native_cursor_visibility_sequence, query_local_wheel_system_scroll_scale,
+    record_gui_thread, record_native_cursor_visibility_result, run_macos_cursor_depth_op,
     run_show_cursor_visibility_op, sync_system_cursor_visibility,
 };
 

@@ -29,6 +29,9 @@ pub const DEFAULT_MAC_DOUBLE_CLICK_RADIUS_PT: f64 = 5.0;
 /// 离散滚轮每格对应的 macOS 滚动行数。
 pub const MAC_SCROLL_LINES_PER_NOTCH: i32 = 3;
 
+/// macOS 被控端高精度滚轮余量累加器的空闲重置阈值（超过后清空双轴余量与 Shift 映射态）。
+pub const MAC_WHEEL_RESET_TIMEOUT: Duration = Duration::from_millis(300);
+
 /// Apple `CGEventFlags` 权威修饰键位掩码常量。
 pub const CG_EVENT_FLAG_ALPHA_SHIFT: u64 = 0x0001_0000;
 pub const CG_EVENT_FLAG_SHIFT: u64 = 0x0002_0000;
@@ -317,59 +320,145 @@ pub struct MacScrollAction {
     pub clear_shift_flag: bool,
 }
 
-/// 按协议 `MouseWheel` 契约计算 macOS `Pixel`/`Line` 滚轮步长，并处理 `Shift+Scroll` 水平滚动：
+/// macOS 被控端高精度滚轮（`1/120` 微步）有理数余量累加器，按 X/Y 轴独立维护 `i32` 分子余数。
+///
+/// 设计原因：锁定协议中高精度微步以 `1/120` 格计量，而 `CGEventCreateScrollWheelEvent2` 的像素单位
+/// 仅接受整数像素；旧实现将任意非零微步强行保底 `±1px` 会过度放大微小触控滑动。
+/// 使用 `delta * 12 / 120` 有理数精确累积可消除浮点漂移并保证总量守恒（例如 `120 × 1 == 12px`）。
+#[derive(Clone, Debug, Default)]
+pub struct MacHighResWheelAccumulator {
+    rem_x: i32,
+    rem_y: i32,
+    last_activity: Option<Instant>,
+    last_shift_mapped: bool,
+}
+
+impl MacHighResWheelAccumulator {
+    /// 创建空白的 macOS 高精度滚轮余量累加器。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 清空双轴有理数余数、活动时间戳与 `Shift+Scroll` 轴映射态。
+    pub fn reset(&mut self) {
+        self.rem_x = 0;
+        self.rem_y = 0;
+        self.last_activity = None;
+        self.last_shift_mapped = false;
+    }
+
+    /// 按当前单调时钟累积并计算本次需要注入的 macOS 滚轮事件参数；两轴像素均为 0 时返回 `None`。
+    pub fn compute_action(
+        &mut self,
+        delta_x: i16,
+        delta_y: i16,
+        high_resolution: bool,
+        shift_held: bool,
+    ) -> Option<MacScrollAction> {
+        self.compute_action_at(
+            delta_x,
+            delta_y,
+            high_resolution,
+            shift_held,
+            Instant::now(),
+        )
+    }
+
+    /// 以显式时间戳 `now` 计算 macOS 滚轮事件参数，便于确定性测试 `300ms` 超时重置与轴切换隔离。
+    pub fn compute_action_at(
+        &mut self,
+        delta_x: i16,
+        delta_y: i16,
+        high_resolution: bool,
+        shift_held: bool,
+        now: Instant,
+    ) -> Option<MacScrollAction> {
+        if delta_x == 0 && delta_y == 0 {
+            return None;
+        }
+        if let Some(last) = self.last_activity
+            && now.saturating_duration_since(last) > MAC_WHEEL_RESET_TIMEOUT
+        {
+            self.reset();
+        }
+
+        // 先执行 Shift+Scroll 垂直->水平重映射再按目标轴累积，防止微步未满 1px 前串轴或丢失。
+        let (eff_x, eff_y, clear_shift_flag) = if shift_held && delta_x == 0 && delta_y != 0 {
+            (delta_y, 0, true)
+        } else {
+            (delta_x, delta_y, false)
+        };
+        if clear_shift_flag != self.last_shift_mapped {
+            // 进入或退出 Shift 横滚映射时清空旧余数，杜绝残留垂直/水平余量串到另一轴。
+            self.rem_x = 0;
+            self.rem_y = 0;
+            self.last_shift_mapped = clear_shift_flag;
+        }
+
+        self.last_activity = Some(now);
+        if !high_resolution {
+            // 离散滚轮到达时清空对应活跃轴的高精度余数，避免离散与精细滚动叠加跳变。
+            if eff_x != 0 {
+                self.rem_x = 0;
+            }
+            if eff_y != 0 {
+                self.rem_y = 0;
+            }
+            return Some(MacScrollAction {
+                unit: MacScrollUnit::Line,
+                wheel_y: i32::from(eff_y).saturating_mul(MAC_SCROLL_LINES_PER_NOTCH),
+                wheel_x: i32::from(eff_x).saturating_mul(MAC_SCROLL_LINES_PER_NOTCH),
+                clear_shift_flag,
+            });
+        }
+
+        let wheel_x = accumulate_high_res_axis(&mut self.rem_x, eff_x);
+        let wheel_y = accumulate_high_res_axis(&mut self.rem_y, eff_y);
+        if wheel_x == 0 && wheel_y == 0 {
+            return None;
+        }
+        Some(MacScrollAction {
+            unit: MacScrollUnit::Pixel,
+            wheel_y,
+            wheel_x,
+            clear_shift_flag,
+        })
+    }
+}
+
+/// 按协议 `MouseWheel` 契约计算单次无状态 macOS `Pixel`/`Line` 滚轮步长，并处理 `Shift+Scroll` 水平滚动：
 /// - `high_resolution == false`：离散滚轮格数（`±1`），映射为 `Line` 单位（每格 `3` 行）；
-/// - `high_resolution == true`：`1/120` 精细微步，映射为 `Pixel` 单位并保留非零符号；
-/// - 按住 `Shift` 且仅存在垂直滚轮量时，自动转为水平滚动并指示清除本次滚轮事件上的 `Shift` 标志。
+/// - `high_resolution == true`：`1/120` 精细微步按 `delta * 12 / 120` 取整，不足 `1px` 返回 `None`；
+/// - 真实注入路径由 `MacCgEventInjector` 持有 `MacHighResWheelAccumulator` 进行跨事件余量累积。
 pub fn compute_mac_scroll_action(
     delta_x: i16,
     delta_y: i16,
     high_resolution: bool,
     shift_held: bool,
 ) -> Option<MacScrollAction> {
-    if delta_x == 0 && delta_y == 0 {
-        return None;
-    }
-    let (unit, mut wheel_x, mut wheel_y) = if high_resolution {
-        (
-            MacScrollUnit::Pixel,
-            scale_high_res_wheel_to_pixels(delta_x),
-            scale_high_res_wheel_to_pixels(delta_y),
-        )
-    } else {
-        (
-            MacScrollUnit::Line,
-            i32::from(delta_x).saturating_mul(MAC_SCROLL_LINES_PER_NOTCH),
-            i32::from(delta_y).saturating_mul(MAC_SCROLL_LINES_PER_NOTCH),
-        )
-    };
-
-    let mut clear_shift_flag = false;
-    if shift_held && wheel_x == 0 && wheel_y != 0 {
-        wheel_x = wheel_y;
-        wheel_y = 0;
-        clear_shift_flag = true;
-    }
-
-    Some(MacScrollAction {
-        unit,
-        wheel_y,
-        wheel_x,
-        clear_shift_flag,
-    })
+    MacHighResWheelAccumulator::new().compute_action_at(
+        delta_x,
+        delta_y,
+        high_resolution,
+        shift_held,
+        Instant::now(),
+    )
 }
 
-/// 将 `1/120` 精细滚轮增量换算为像素步长，保证任何非零微步至少产生 `±1` 像素响应。
-fn scale_high_res_wheel_to_pixels(delta: i16) -> i32 {
+/// 单轴 `1/120` 高精度微步有理数累加；方向反转清空旧余数，返回本次可输出整数像素。
+fn accumulate_high_res_axis(remainder: &mut i32, delta: i16) -> i32 {
     if delta == 0 {
         return 0;
     }
-    let scaled = (i32::from(delta) * 12) / 120;
-    if scaled == 0 {
-        if delta > 0 { 1 } else { -1 }
-    } else {
-        scaled
+    if *remainder != 0 && (*remainder > 0) != (delta > 0) {
+        *remainder = 0;
     }
+    let numerator = i32::from(delta)
+        .saturating_mul(12)
+        .saturating_add(*remainder);
+    let pixels = numerator / 120;
+    *remainder = numerator % 120;
+    pixels
 }
 
 /// 将任意 UTF-8 文本按扩展字素簇（Grapheme Cluster）切分并打包为多个 UTF-16 块，
@@ -503,9 +592,9 @@ mod platform {
     };
 
     use super::{
-        CG_EVENT_FLAG_SHIFT, MacLogicalDisplayRect, MacModifierTracker, MacMouseLifecycle,
-        MouseEventKind, MouseEventPlan, build_authoritative_cg_flags, chunk_unicode_for_cgevent,
-        compose_cg_flags, compute_mac_scroll_action, map_normalized_to_mac_logical_point,
+        CG_EVENT_FLAG_SHIFT, MacHighResWheelAccumulator, MacLogicalDisplayRect, MacModifierTracker,
+        MacMouseLifecycle, MouseEventKind, MouseEventPlan, build_authoritative_cg_flags,
+        chunk_unicode_for_cgevent, compose_cg_flags, map_normalized_to_mac_logical_point,
     };
 
     type CfTypeRef = *const c_void;
@@ -661,6 +750,7 @@ mod platform {
         mouse_state: MacMouseLifecycle,
         pressed_keycodes: HashSet<u16>,
         modifier_tracker: MacModifierTracker,
+        wheel_accumulator: MacHighResWheelAccumulator,
         held_modifiers: ModifierFlags,
         caps_lock_on: bool,
         ax_trusted_cache: Option<(Instant, bool)>,
@@ -692,6 +782,7 @@ mod platform {
                 mouse_state: MacMouseLifecycle::new(initial_cursor),
                 pressed_keycodes: HashSet::new(),
                 modifier_tracker: MacModifierTracker::default(),
+                wheel_accumulator: MacHighResWheelAccumulator::new(),
                 held_modifiers: ModifierFlags::default(),
                 caps_lock_on,
                 ax_trusted_cache: None,
@@ -1034,9 +1125,12 @@ mod platform {
                     high_resolution,
                 } => {
                     let shift_held = self.held_modifiers.contains(ModifierFlags::SHIFT);
-                    let Some(action) =
-                        compute_mac_scroll_action(*delta_x, *delta_y, *high_resolution, shift_held)
-                    else {
+                    let Some(action) = self.wheel_accumulator.compute_action(
+                        *delta_x,
+                        *delta_y,
+                        *high_resolution,
+                        shift_held,
+                    ) else {
                         return Ok(());
                     };
                     let wheel_count = if action.wheel_x != 0 { 2 } else { 1 };
@@ -1113,6 +1207,7 @@ mod platform {
             // 1. 先释放所有尚未抬起的非修饰普通键
             let held: Vec<u16> = self.pressed_keycodes.drain().collect();
             self.modifier_tracker.reset();
+            self.wheel_accumulator.reset();
             self.held_modifiers = ModifierFlags::default();
             for kc in held {
                 if !ALL_MAC_MODIFIER_KEYCODES.contains(&kc) {

@@ -351,3 +351,127 @@ fn focus_lost_releases_held_mouse_buttons_symmetrically_before_release_all_modif
         None
     );
 }
+
+/// 验证 InputBridge 滚轮归一化、余量累积、失焦/切只读重置及不足 1 微步时不误发合成 Ctrl。
+#[test]
+fn input_bridge_scroll_accumulates_with_scale_and_resets_on_guard_boundaries() {
+    use std::time::{Duration, Instant};
+
+    use nndesk_ui::{
+        WheelSystemScrollScale,
+        gpui_kit::{ScrollDelta, point, px},
+    };
+
+    let t0 = Instant::now();
+    let mut bridge = InputBridge::new();
+    let win_scale = WheelSystemScrollScale::from_windows_spi(Some(3), Some(3));
+
+    // Windows 3 倍率单格离散滚轮归一化为 1 格
+    assert_eq!(
+        bridge.on_scroll_with_scale_at(
+            ScrollDelta::Lines(point(0.0, 3.0)),
+            Modifiers::none(),
+            AccessMode::FullControl,
+            true,
+            win_scale,
+            t0,
+        ),
+        vec![ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: 1,
+            high_resolution: false,
+        }]
+    );
+
+    // 微小像素滚动不足 1 微步时不输出事件（且携带 Ctrl 修饰键时也不提前发出悬空 Ctrl）
+    assert!(
+        bridge
+            .on_scroll_with_scale_at(
+                ScrollDelta::Pixels(point(px(0.0), px(0.2))),
+                Modifiers {
+                    control: true,
+                    ..Modifiers::none()
+                },
+                AccessMode::FullControl,
+                true,
+                win_scale,
+                t0 + Duration::from_millis(10),
+            )
+            .is_empty()
+    );
+
+    // 再叠加 0.2px 达到 1.2 微步 -> 产出完整 Ctrl按下 + 1微步 + Ctrl释放 闭环
+    let emitted = bridge.on_scroll_with_scale_at(
+        ScrollDelta::Pixels(point(px(0.0), px(0.2))),
+        Modifiers {
+            control: true,
+            ..Modifiers::none()
+        },
+        AccessMode::FullControl,
+        true,
+        win_scale,
+        t0 + Duration::from_millis(20),
+    );
+    assert_eq!(emitted.len(), 3);
+    assert_eq!(
+        emitted[1],
+        ReliableInputEvent::MouseWheel {
+            delta_x: 0,
+            delta_y: 1,
+            high_resolution: true,
+        }
+    );
+
+    // 失焦必须清空滚轮余量：先暂存 0.2px，失焦后再给 0.2px 仍不足 1 微步
+    assert!(
+        bridge
+            .on_scroll_with_scale_at(
+                ScrollDelta::Pixels(point(px(0.0), px(0.2))),
+                Modifiers::none(),
+                AccessMode::FullControl,
+                true,
+                win_scale,
+                t0 + Duration::from_millis(30),
+            )
+            .is_empty()
+    );
+    let _ = bridge.on_focus_lost(AccessMode::FullControl);
+    assert!(
+        bridge
+            .on_scroll_with_scale_at(
+                ScrollDelta::Pixels(point(px(0.0), px(0.2))),
+                Modifiers::none(),
+                AccessMode::FullControl,
+                true,
+                win_scale,
+                t0 + Duration::from_millis(40),
+            )
+            .is_empty()
+    );
+
+    // 进入只读模式或停止推流同样清空余量
+    assert!(
+        bridge
+            .on_scroll_with_scale_at(
+                ScrollDelta::Pixels(point(px(0.0), px(0.2))),
+                Modifiers::none(),
+                AccessMode::ViewOnly,
+                true,
+                win_scale,
+                t0 + Duration::from_millis(50),
+            )
+            .is_empty()
+    );
+    assert!(
+        bridge
+            .on_scroll_with_scale_at(
+                ScrollDelta::Pixels(point(px(0.0), px(0.2))),
+                Modifiers::none(),
+                AccessMode::FullControl,
+                true,
+                win_scale,
+                t0 + Duration::from_millis(60),
+            )
+            .is_empty()
+    );
+}

@@ -328,18 +328,19 @@ fn handle_scroll(
     if !view.can_control_remote() {
         return;
     }
-    let events = view.input_bridge.on_scroll(
+    let scale = view.bridge.wheel_system_scroll_scale();
+    let events = view.input_bridge.on_scroll_with_scale(
         event.delta,
         event.modifiers,
         view.snapshot.access_mode,
         view.is_streaming(),
+        scale,
     );
-    if !events.is_empty() {
-        for item in events {
-            let _ = view.bridge.send_reliable_input(item);
-        }
-        cx.stop_propagation();
+    for item in events {
+        let _ = view.bridge.send_reliable_input(item);
     }
+    // 合法远控滚轮即使因余量不足暂未发包，也必须消费事件，防止小幅滚动同时带动本地父容器。
+    cx.stop_propagation();
 }
 
 /// 处理笔记本触摸板双指捏合缩放手势：先同步远端指针位置以锚定缩放中心，再透传 `Ctrl + 高精度滚轮` 序列。

@@ -316,7 +316,7 @@ fn injected_unsupported_platform_never_spawns_probe_even_when_forced() {
 }
 
 /// 真实 Linux 目标必须让两个公开探测入口都在子进程、指纹和熔断文件工作前返回软件态。
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 #[test]
 fn real_unsupported_platform_public_probe_entries_never_spawn_or_touch_guard_file() {
     let _lock = GLOBAL_PROBE_TEST_LOCK
