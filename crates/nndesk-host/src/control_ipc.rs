@@ -875,6 +875,9 @@ async fn apply_config_patch_inner(
             .set_assist_auth_mode(map_dto_auth_mode(mode));
     }
 
+    // 会话补丁本身（哪怕与现会话相同）也代表桌面在要求服务确认注册：
+    // 此前注册失败被吞/密钥后填时，同会话重推不再触发同步，host 行会一直无主。
+    let session_patch_present = !matches!(decoded_session, DecodedSessionPatch::Unchanged);
     let mut session_changed = false;
     match decoded_session {
         DecodedSessionPatch::Unchanged => {}
@@ -947,7 +950,12 @@ async fn apply_config_patch_inner(
     revision::confirm_applied(host, config_revision)?;
 
     if let Some(ref mgr) = host.cloud_sync {
-        let sync_cloud = (policy_or_name_changed || relay_policy_changed || session_changed)
+        let sync_cloud = (policy_or_name_changed
+            || relay_policy_changed
+            || session_changed
+            || session_patch_present
+            || !patch.server_access_key.is_unchanged()
+            || !patch.server_url.is_unchanged())
             && mgr.has_session();
         mgr.schedule_relay_rebind_and_sync(
             relay_rebind_needed.then(|| settings.relay_policy.clone()),

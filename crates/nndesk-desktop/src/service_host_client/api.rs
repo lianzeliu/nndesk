@@ -227,6 +227,19 @@ impl ServiceHostClient {
         });
     }
 
+    /// 同步等待云端账号会话 JSON 收敛到系统服务（设 ID 前确保服务已收到会话、
+    /// 已调度 host 身份注册，再轮询服务端账号列表确认 host 行已绑账号）。
+    pub async fn push_account_session_await(
+        &self,
+        session_json: Option<String>,
+    ) -> Result<(), String> {
+        self.update_config(HostServiceConfigPatch {
+            account_session_json: nndesk_infrastructure::PatchValue::from_clearable(session_json),
+            ..HostServiceConfigPatch::default()
+        })
+        .await
+    }
+
     /// 异步通知系统服务立即清空云端会话并停止心跳；登出意图必须同步清除完整 desired 中的旧会话。
     pub async fn clear_cloud_session(&self) -> Result<(), String> {
         self.record_desired_patch(HostServiceConfigPatch {

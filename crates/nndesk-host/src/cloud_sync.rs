@@ -353,7 +353,10 @@ impl HostCloudSyncManager {
                 if !do_sync || !mgr.has_session() {
                     continue;
                 }
-                let _ = mgr.register_and_sync_once().await;
+                if let Err(err) = mgr.register_and_sync_once().await {
+                    // 注册失败不能静默吞：host 行无主时设 ID/同步都会查无此设备。
+                    warn!("服务 host 身份注册/同步失败（下一轮心跳重试）：{err}");
+                }
                 if restart_hb && mgr.has_session() {
                     mgr.restart_heartbeat_task().await;
                 }

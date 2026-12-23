@@ -280,6 +280,7 @@ impl AccountSyncManager {
                     return;
                 }
                 let _ = self.register_local_and_sync().await;
+                self.ensure_service_host_row_in_account().await;
                 if self.session_generation.load(Ordering::SeqCst) == expected_gen {
                     self.restart_heartbeat_task().await;
                 }
@@ -529,6 +530,77 @@ impl AccountSyncManager {
         }
     }
 
+    /// 同步等待当前账号会话收敛到被控服务（服务收到后调度 host 身份注册）。
+    pub(crate) async fn push_current_session_to_service_host_await(&self) {
+        let Some(ref svc) = self.service_host else {
+            return;
+        };
+        let sess_json = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session
+            .as_ref()
+            .and_then(|s| serde_json::to_string(s).ok());
+        if let Err(err) = svc.push_account_session_await(sess_json).await {
+            debug!("同步账号会话至被控服务失败（继续轮询确认 host 行）：{err}");
+        }
+    }
+
+    /// 确保被控 host 身份行已绑到当前账号下：先查账号设备列表，已在则直接返回；
+    /// 不在（删配置重生成后新 host 行还是无主行）则把会话同步给被控服务触发其
+    /// register，再轮询列表等 host 行出现。桌面绝不冒用被控身份注册，只等服务自己注册。
+    pub(crate) async fn ensure_host_row_in_account(
+        self: &Arc<Self>,
+        sess: &StoredAccountSession,
+        host_endpoint_id: &EndpointIdentity,
+    ) -> bool {
+        let host_in_list = |mgr: &Arc<Self>| {
+            let api = mgr.api.clone();
+            let server_url = sess.server_url.clone();
+            let token = sess.token.clone();
+            let host_id = host_endpoint_id.as_str().to_owned();
+            async move {
+                api.list_devices(&server_url, &token)
+                    .await
+                    .map(|list| list.devices.iter().any(|item| item.endpoint_id == host_id))
+                    .unwrap_or(false)
+            }
+        };
+        if host_in_list(self).await {
+            return true;
+        }
+        for _ in 0..2 {
+            self.push_current_session_to_service_host_await().await;
+            let _ = self.register_local_and_sync().await;
+            for _ in 0..8 {
+                if host_in_list(self).await {
+                    // host 行刚绑账号，立即再同步一轮把 alias/列表刷到最新，不等心跳。
+                    let _ = self.register_local_and_sync().await;
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+        false
+    }
+
+    /// 登录/恢复后确保被控 host 行已绑账号并同步到最新 alias/列表：
+    /// 不等下一轮 15s 心跳，登录完成列表只剩新机、旧 ID 立即回来。
+    pub(crate) async fn ensure_service_host_row_in_account(self: &Arc<Self>) {
+        let sess = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session
+            .clone();
+        let (Some(sess), Some(svc)) = (sess, self.service_host.as_ref()) else {
+            return;
+        };
+        let host_id = svc.endpoint_id();
+        let _ = self.ensure_host_row_in_account(&sess, &host_id).await;
+    }
+
     /// 设置本机自定义 ID：已登录 PATCH 本机设备 alias；未登录走 bind 接口凭访问密钥绑定。
     /// `host_endpoint_id` 必须传被控端身份（服务委派模式为系统服务 `H`）：服务端 devices 表
     /// 登记的是被控端，传桌面主控身份 `V` 会查无此设备返回 404，alias 存不进去。
@@ -588,20 +660,50 @@ impl AccountSyncManager {
             }),
             ..Default::default()
         };
-        self.api
+        // 删配置重生成后新 host 行可能还是无主行，直接 PATCH 会报「未找到当前账号
+        // 下的设备」：先确保 host 行已绑账号，PATCH 仍 404 再同步一轮重试一次。
+        let host_ready = self
+            .ensure_host_row_in_account(&sess, host_endpoint_id)
+            .await;
+        let mut result = self
+            .api
             .patch_device_checked(
                 &sess.server_url,
                 &sess.token,
                 host_endpoint_id.as_str(),
                 &req,
             )
-            .await
+            .await;
+        if matches!(&result, Err(err) if err.status == Some(404)) {
+            self.push_current_session_to_service_host_await().await;
+            let _ = self.register_local_and_sync().await;
+            if self
+                .ensure_host_row_in_account(&sess, host_endpoint_id)
+                .await
+            {
+                result = self
+                    .api
+                    .patch_device_checked(
+                        &sess.server_url,
+                        &sess.token,
+                        host_endpoint_id.as_str(),
+                        &req,
+                    )
+                    .await;
+            }
+        }
+        result
             .map(|_| {
                 self.note_local_alias_changed(alias);
             })
             .map_err(|err| {
                 if err.status == Some(409) {
                     nndesk_ui::SetCustomAliasError::Conflict(err.message)
+                } else if err.status == Some(404) && !host_ready {
+                    nndesk_ui::SetCustomAliasError::Other(format!(
+                        "{}（本机被控行尚未绑到账号：请确认访问密钥已填、被控服务已启动，稍后重试）",
+                        err.message
+                    ))
                 } else {
                     nndesk_ui::SetCustomAliasError::Other(err.message)
                 }
@@ -625,7 +727,12 @@ impl AccountSyncManager {
             .clone();
         let result = match sess {
             Some(sess) => {
-                self.api
+                // 同 set_custom_alias：host 行无主时先同步绑账号再强制设 ID，404 重试一次。
+                let _ = self
+                    .ensure_host_row_in_account(&sess, host_endpoint_id)
+                    .await;
+                let mut result = self
+                    .api
                     .force_set_alias(
                         &sess.server_url,
                         &sess.token,
@@ -633,7 +740,24 @@ impl AccountSyncManager {
                         alias.trim(),
                         access_key.trim(),
                     )
-                    .await
+                    .await;
+                if matches!(&result, Err(err) if err.status == Some(404))
+                    && self
+                        .ensure_host_row_in_account(&sess, host_endpoint_id)
+                        .await
+                {
+                    result = self
+                        .api
+                        .force_set_alias(
+                            &sess.server_url,
+                            &sess.token,
+                            host_endpoint_id.as_str(),
+                            alias.trim(),
+                            access_key.trim(),
+                        )
+                        .await;
+                }
+                result
             }
             None => {
                 let server_url = self.server_url_or_preferred(preferred_server_url);

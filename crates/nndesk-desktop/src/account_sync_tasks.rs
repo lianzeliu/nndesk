@@ -398,6 +398,8 @@ impl AccountSyncManager {
         }
 
         let _ = self.register_local_and_sync().await?;
+        // host 行绑账号+alias 同步在登录完成前落定，列表只剩新机、旧 ID 立即显示。
+        self.ensure_service_host_row_in_account().await;
         if self.session_generation.load(Ordering::SeqCst) == installed_gen {
             self.restart_heartbeat_task().await;
         }
