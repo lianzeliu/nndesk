@@ -237,9 +237,30 @@ pub(crate) struct ClipboardTxArgs {
     pub cancel: CancellationToken,
 }
 
+/// 旧版 `FEAT_REMOTE_FILE_OFFER` 两阶段准备与提交后的单步裁决结果。
+enum LegacyOfferStep {
+    Offered(Vec<nndesk_protocol::OfferedRemoteFile>),
+    Empty,
+    RetryLater,
+    Cancelled,
+}
+
+/// 复核无头被控端当前剪贴板同步实时状态；文件供给分支额外要求 `allow_file_transfer` 仍开启。
+fn host_clipboard_live(
+    args: &ClipboardTxArgs,
+    epoch: Option<&CancellationToken>,
+    require_file_transfer: bool,
+) -> bool {
+    !args.cancel.is_cancelled()
+        && args.clipboard_sync_enabled.load(Ordering::SeqCst)
+        && args.orchestrator.owns_clipboard_sync(args.session_id)
+        && (!require_file_transfer || args.allow_file_transfer)
+        && epoch.is_none_or(|token| !token.is_cancelled())
+}
+
 /// 生成 250ms 周期的被控端本地剪贴板增量轮询发送泵：
-/// - 对端声明 `FEAT_BIDIR_VIRTUAL_FILE_TREE` 时经 `VirtualClipboardShelf`（1.5s 枚举预算）下发 `ClipboardVirtualFilesOffer`；
-/// - 旧对端仅声明 `FEAT_REMOTE_FILE_OFFER` 时自动沿用既有 `RemoteFilesOffered` 顶层普通文件兼容路径。
+/// - 对端声明 `FEAT_BIDIR_VIRTUAL_FILE_TREE` 时复用 `collect_virtual_clipboard_tree_offer_since` 下发目录树供给；
+/// - 旧对端仅声明 `FEAT_REMOTE_FILE_OFFER` 时走两阶段准备/提交的 `RemoteFilesOffered` 兼容路径并共享 `last_files_seq` 游标。
 pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(CLIPBOARD_POLL_INTERVAL);
@@ -261,6 +282,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                     if !args.orchestrator.owns_clipboard_sync(args.session_id) {
                         continue;
                     }
+                    let epoch: Option<CancellationToken> = None;
                     let seq_before = args.clipboard.change_sequence();
                     if seq_before.is_some() && seq_before == last_polled_seq {
                         continue;
@@ -273,40 +295,51 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             let fg = Arc::clone(&args.file_guard);
                             let shelf = Arc::clone(&args.virtual_clip_shelf);
                             let caps = peer_caps.clone();
+                            let offer_epoch: Option<CancellationToken> = None;
+                            let cancel_bg = args.cancel.clone();
+                            let sync_bg = Arc::clone(&args.clipboard_sync_enabled);
+                            let orch_bg = Arc::clone(&args.orchestrator);
+                            let sid_bg = args.session_id;
+                            let allow_ft_bg = args.allow_file_transfer;
                             let files_cursor = last_files_seq;
-                            match tokio::task::spawn_blocking(move || {
-                                use crate::session_vclip_bridge::VirtualClipboardCollectOutcome;
+                            let join = tokio::task::spawn_blocking(move || {
+                                use crate::session_vclip_bridge::{
+                                    VirtualClipboardCollectContext,
+                                    collect_virtual_clipboard_tree_offer_since,
+                                };
                                 let mut cursor = files_cursor;
-                                // 慢速剪贴板读取与跨会话探针在 `ClipGate` 锁外执行，避免阻塞其他剪贴板事件；
-                                // 使用外部游标 `poll_changed_files_since`，确保发送失败或代次取消时可无损重试。
-                                let raw_paths = match sc.poll_changed_files_since(&mut cursor) {
-                                    Ok(Some(paths)) if !paths.is_empty() => paths,
-                                    Ok(_) => return (cursor, VirtualClipboardCollectOutcome::Empty),
-                                    Err(err) => {
-                                        tracing::warn!(%err, "无头被控端读取剪贴板文件列表失败，等待下一拍重试");
-                                        return (cursor, VirtualClipboardCollectOutcome::RetryLater);
-                                    }
+                                let ctx = VirtualClipboardCollectContext {
+                                    clipboard: &sc,
+                                    file_guard: &fg,
+                                    shelf: &shelf,
+                                    peer_caps: &caps,
+                                    expected_seq: seq_before,
                                 };
-                                let commit = || {
-                                    let safe_paths = fg.replace_clipboard_offered_files(&raw_paths);
-                                    if safe_paths.is_empty() {
-                                        tracing::warn!(
-                                            raw_count = raw_paths.len(),
-                                            "无头被控端剪贴板文件全部被安全策略过滤或无法规范化"
-                                        );
-                                        return VirtualClipboardCollectOutcome::Empty;
-                                    }
-                                    match shelf.offer_paths(&safe_paths).to_control_message_for_peer(&caps, true) {
-                                        Some(msg) => VirtualClipboardCollectOutcome::Offer(msg),
-                                        None => VirtualClipboardCollectOutcome::Empty,
-                                    }
+                                let can_commit = || {
+                                    !cancel_bg.is_cancelled()
+                                        && sync_bg.load(Ordering::SeqCst)
+                                        && orch_bg.owns_clipboard_sync(sid_bg)
+                                        && allow_ft_bg
+                                        && offer_epoch.as_ref().is_none_or(|t| !t.is_cancelled())
                                 };
-                                let outcome = commit();
+                                let outcome = collect_virtual_clipboard_tree_offer_since(
+                                    &ctx,
+                                    &mut cursor,
+                                    can_commit,
+                                    |commit_op| Some(commit_op()),
+                                );
                                 (cursor, outcome)
                             })
-                            .await
-                            {
+                            .await;
+                            match join {
                                 Ok((cursor, crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Offer(offer_msg))) => {
+                                    if !host_clipboard_live(&args, epoch.as_ref(), true)
+                                        || args.clipboard.change_sequence() != seq_before
+                                    {
+                                        args.virtual_clip_shelf.clear_and_withdraw();
+                                        args.file_guard.clear_clipboard_offered_files();
+                                        continue;
+                                    }
                                     if args
                                         .webrtc_slot
                                         .send_control_prefer_p2p(&args.peer, &offer_msg)
@@ -317,9 +350,13 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         tracing::warn!("发送被控端剪贴板文件供给失败，保留轮询等待下一拍重试");
                                         continue;
                                     }
-                                    last_files_seq = cursor;
-                                    last_sent = None;
-                                    last_polled_seq = seq_before;
+                                    crate::session_vclip_bridge::commit_file_offer_sent(
+                                        &mut last_files_seq,
+                                        &mut last_polled_seq,
+                                        &mut last_sent,
+                                        cursor,
+                                        seq_before,
+                                    );
                                     continue;
                                 }
                                 Ok((_, crate::session_vclip_bridge::VirtualClipboardCollectOutcome::RetryLater | crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Cancelled)) => {
@@ -327,41 +364,146 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     continue;
                                 }
                                 Ok((cursor, crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Empty)) => {
+                                    if !host_clipboard_live(&args, epoch.as_ref(), true)
+                                        || args.clipboard.change_sequence() != seq_before
+                                    {
+                                        continue;
+                                    }
                                     last_files_seq = cursor;
                                 }
-                                Err(_) => {}
+                                Err(err) => {
+                                    tracing::warn!(%err, "无头被控端剪贴板文件目录树采集任务异常退出，跳过本轮");
+                                    continue;
+                                }
                             }
                         } else if peer_caps.supports(nndesk_protocol::FEAT_REMOTE_FILE_OFFER) {
                             let sc = Arc::clone(&args.clipboard);
                             let fg = Arc::clone(&args.file_guard);
-                            if let Ok(Some(files)) = tokio::task::spawn_blocking(move || {
-                                crate::host_net_diag::collect_offered_clipboard_files(&sc, Some(&fg))
+                            let offer_epoch: Option<CancellationToken> = None;
+                            let cancel_bg = args.cancel.clone();
+                            let sync_bg = Arc::clone(&args.clipboard_sync_enabled);
+                            let orch_bg = Arc::clone(&args.orchestrator);
+                            let sid_bg = args.session_id;
+                            let allow_ft_bg = args.allow_file_transfer;
+                            let files_cursor = last_files_seq;
+                            let join = tokio::task::spawn_blocking(move || {
+                                use crate::host_net_diag::{
+                                    PreparedLegacyClipboardFilesOutcome,
+                                    prepare_offered_clipboard_files_since,
+                                };
+                                let mut cursor = files_cursor;
+                                let prepared = prepare_offered_clipboard_files_since(
+                                    &sc,
+                                    &mut cursor,
+                                    Some(&fg),
+                                );
+                                let live_ok = !cancel_bg.is_cancelled()
+                                    && sync_bg.load(Ordering::SeqCst)
+                                    && orch_bg.owns_clipboard_sync(sid_bg)
+                                    && allow_ft_bg
+                                    && offer_epoch.as_ref().is_none_or(|t| !t.is_cancelled());
+                                if !live_ok {
+                                    return (files_cursor, LegacyOfferStep::Cancelled);
+                                }
+                                if sc.change_sequence() != seq_before {
+                                    return (files_cursor, LegacyOfferStep::RetryLater);
+                                }
+                                match prepared {
+                                    PreparedLegacyClipboardFilesOutcome::Prepared(prep) => {
+                                        if fg.verify_console_identity().is_err() {
+                                            let clear_op = || fg.commit_clipboard_offered_files(&[]);
+                                            clear_op();
+                                            return (files_cursor, LegacyOfferStep::Cancelled);
+                                        }
+                                        let commit_op = || {
+                                            prep.commit_whitelist(Some(&fg));
+                                            prep.into_files()
+                                        };
+                                        let committed = Some(commit_op());
+                                        match committed {
+                                            Some(files) => (cursor, LegacyOfferStep::Offered(files)),
+                                            None => (files_cursor, LegacyOfferStep::Cancelled),
+                                        }
+                                    }
+                                    PreparedLegacyClipboardFilesOutcome::AllFiltered => {
+                                        let clear_op = || fg.commit_clipboard_offered_files(&[]);
+                                        clear_op();
+                                        let cleared = Some(());
+                                        match cleared {
+                                            Some(()) => (cursor, LegacyOfferStep::Empty),
+                                            None => (files_cursor, LegacyOfferStep::Cancelled),
+                                        }
+                                    }
+                                    PreparedLegacyClipboardFilesOutcome::Empty => {
+                                        (cursor, LegacyOfferStep::Empty)
+                                    }
+                                    PreparedLegacyClipboardFilesOutcome::RetryLater => {
+                                        (files_cursor, LegacyOfferStep::RetryLater)
+                                    }
+                                }
                             })
-                            .await
-                            {
-                                let offer_id = next_offer_id;
-                                next_offer_id = next_offer_id.saturating_add(1);
-                                if args
-                                    .webrtc_slot
-                                    .send_control_prefer_p2p(
-                                        &args.peer,
-                                        &ControlMessage::RemoteFilesOffered { offer_id, files },
-                                    )
-                                    .await
-                                    .is_err()
-                                {
-                                    tracing::warn!("发送被控端普通文件供给失败，保留轮询等待下一拍重试");
+                            .await;
+                            match join {
+                                Ok((cursor, LegacyOfferStep::Offered(files))) => {
+                                    if !host_clipboard_live(&args, epoch.as_ref(), true)
+                                        || args.clipboard.change_sequence() != seq_before
+                                    {
+                                        args.file_guard.clear_clipboard_offered_files();
+                                        continue;
+                                    }
+                                    let offer_id = next_offer_id;
+                                    next_offer_id = next_offer_id.saturating_add(1);
+                                    if args
+                                        .webrtc_slot
+                                        .send_control_prefer_p2p(
+                                            &args.peer,
+                                            &ControlMessage::RemoteFilesOffered { offer_id, files },
+                                        )
+                                        .await
+                                        .is_err()
+                                    {
+                                        tracing::warn!("发送被控端普通文件供给失败，保留轮询等待下一拍重试");
+                                        continue;
+                                    }
+                                    crate::session_vclip_bridge::commit_file_offer_sent(
+                                        &mut last_files_seq,
+                                        &mut last_polled_seq,
+                                        &mut last_sent,
+                                        cursor,
+                                        seq_before,
+                                    );
                                     continue;
                                 }
-                                last_polled_seq = seq_before;
-                                continue;
+                                Ok((_, LegacyOfferStep::RetryLater | LegacyOfferStep::Cancelled)) => {
+                                    continue;
+                                }
+                                Ok((cursor, LegacyOfferStep::Empty)) => {
+                                    if !host_clipboard_live(&args, epoch.as_ref(), true)
+                                        || args.clipboard.change_sequence() != seq_before
+                                    {
+                                        continue;
+                                    }
+                                    last_files_seq = cursor;
+                                }
+                                Err(err) => {
+                                    tracing::warn!(%err, "无头被控端旧版剪贴板文件采集任务异常退出，跳过本轮");
+                                    continue;
+                                }
                             }
                         }
                     }
                     match args.clipboard.read().await {
                         Ok(Some(payload)) => {
-                            args.file_guard.clear_clipboard_offered_files();
-                            let _ = args.virtual_clip_shelf.clear_and_withdraw();
+                            if !host_clipboard_live(&args, epoch.as_ref(), false)
+                                || args.clipboard.change_sequence() != seq_before
+                            {
+                                continue;
+                            }
+                            let clear_files = || {
+                                args.file_guard.clear_clipboard_offered_files();
+                                let _ = args.virtual_clip_shelf.clear_and_withdraw();
+                            };
+                            clear_files();
                             let mut hasher = blake3::Hasher::new();
                             match &payload {
                                 ClipboardPayload::Text(text) => {
@@ -403,6 +545,11 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             last_polled_seq = seq_before;
                         }
                         Ok(None) => {
+                            if !host_clipboard_live(&args, epoch.as_ref(), false)
+                                || args.clipboard.change_sequence() != seq_before
+                            {
+                                continue;
+                            }
                             last_polled_seq = seq_before;
                         }
                         Err(_) => {}

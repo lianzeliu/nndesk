@@ -333,18 +333,17 @@ impl HostFileAccessGuard {
         Ok(())
     }
 
-    /// 登记本轮被控端用户剪贴板复制后通过 `RemoteFilesOffered` 显式授权下载的文件路径集合。
+    /// 在锁外完成剪贴板 Offer 文件的活体身份核验、语法检查、规范化解析与绝对黑名单过滤。
     ///
-    /// 约束：自动规范化并剔除落入绝对黑名单或不存在的路径，返回实际获准进入白名单的规范路径列表。
-    pub fn replace_clipboard_offered_files(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
-        // Offer 登记同样不得在身份失效后触碰路径；同时清理旧白名单，避免身份恢复时重放陈旧授权。
+    /// 设计约束：本方法绝不修改 `self.offered_files` 白名单状态，便于在 `ClipGate` 锁外执行慢速
+    /// 文件系统 `canonicalize`，再由 `commit_clipboard_offered_files` 在短临界区内原子提交。
+    pub fn prepare_clipboard_offered_files(&self, raw_paths: &[PathBuf]) -> Vec<PathBuf> {
         if self.verify_console_identity().is_err() {
-            self.clear_clipboard_offered_files();
             return Vec::new();
         }
         let mut accepted_paths = Vec::new();
         let mut accepted_keys = BTreeSet::new();
-        for raw in paths.iter().take(MAX_OFFERED_CLIPBOARD_FILES) {
+        for raw in raw_paths.iter().take(MAX_OFFERED_CLIPBOARD_FILES) {
             if validate_raw_path_syntax(raw).is_err() {
                 continue;
             }
@@ -359,9 +358,35 @@ impl HostFileAccessGuard {
                 accepted_paths.push(canonical);
             }
         }
+        accepted_paths
+    }
+
+    /// 用已规范化的候选路径在纯内存中原子替换当前剪贴板 Offer 文件白名单（零文件系统 I/O）。
+    ///
+    /// 安全约束：仍执行纯内存语法与绝对黑名单复核并限制上限，既保证锁内提交毫秒级完成，
+    /// 又防止外部误传未过滤或超长路径列表突破安全边界。
+    pub fn commit_clipboard_offered_files(&self, prepared_canonical: &[PathBuf]) {
+        let mut accepted_keys = BTreeSet::new();
+        for path in prepared_canonical.iter().take(MAX_OFFERED_CLIPBOARD_FILES) {
+            if validate_raw_path_syntax(path).is_err() {
+                continue;
+            }
+            let key = canonical_compare_key(path);
+            if !self.is_forbidden_key(&key) {
+                accepted_keys.insert(key);
+            }
+        }
         if let Ok(mut guard) = self.offered_files.lock() {
             *guard = accepted_keys;
         }
+    }
+
+    /// 登记本轮被控端用户剪贴板复制后通过 `RemoteFilesOffered` 显式授权下载的文件路径集合。
+    ///
+    /// 约束：复用两阶段准备与提交接口；身份失效时准备结果为空并清空旧白名单，避免身份恢复时重放陈旧授权。
+    pub fn replace_clipboard_offered_files(&self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        let accepted_paths = self.prepare_clipboard_offered_files(paths);
+        self.commit_clipboard_offered_files(&accepted_paths);
         accepted_paths
     }
 

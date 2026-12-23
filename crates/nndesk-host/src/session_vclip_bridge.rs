@@ -82,37 +82,144 @@ pub enum VirtualClipboardCollectOutcome {
     Cancelled,
 }
 
-/// 在阻塞线程中采集被控端本机复制的文件/文件夹路径（含 `RetryLater` 瞬时锁冲突识别），
-/// 经 `HostFileAccessGuard` 剔除敏感黑名单并登记旧路径兼容白名单，
-/// 再按 `1.5s` 预算登记至会话 `VirtualClipboardShelf` 并按对端能力编码为 `ControlMessage`。
+/// 单次两阶段虚拟剪贴板目录树采集所需的只读上下文与期望序列号。
+pub struct VirtualClipboardCollectContext<'a> {
+    pub clipboard: &'a SystemClipboardPort,
+    pub file_guard: &'a HostFileAccessGuard,
+    pub shelf: &'a VirtualClipboardShelf,
+    pub peer_caps: &'a PeerCapabilitiesExtInfo,
+    /// 调用方采样时的剪贴板序列号；`Some` 时用于拦截慢读取或枚举期间跨代覆盖。
+    pub expected_seq: Option<u64>,
+}
+
+/// 在成功发送剪贴板文件供给后统一提交两级游标并清空文本/图像出站去重缓存，确保 `文本 A → 文件 → 文本 A` 再次发送。
+pub fn commit_file_offer_sent(
+    last_files_seq: &mut Option<u64>,
+    last_polled_seq: &mut Option<u64>,
+    last_sent: &mut Option<(u64, blake3::Hash)>,
+    candidate_files_seq: Option<u64>,
+    seq_before: Option<u64>,
+) {
+    *last_files_seq = candidate_files_seq;
+    *last_polled_seq = seq_before;
+    *last_sent = None;
+}
+
+/// 在锁外完成读取、规范化、黑名单校验与目录树枚举，仅在 `in_commit_lock` 短临界区内提交白名单与货架。
+///
+/// 设计原因与约束：
+/// - 慢速系统剪贴板读取、文件 `canonicalize` 及最长 `1.5s` 的目录树遍历全部在 `ClipGate` 锁外完成，
+///   确保 `set_enabled(false)` 不会被阻塞；
+/// - 准备完成后先复核 `can_commit()`、剪贴板序列号与活体控制台身份，任一失配均回滚游标且不污染货架；
+/// - 仅在 `in_commit_lock` 返回 `Some(...)` 时提交纯内存白名单与货架（若期间代次被取消则回滚游标并返回 `Cancelled`）。
+pub fn collect_virtual_clipboard_tree_offer_since(
+    ctx: &VirtualClipboardCollectContext<'_>,
+    cursor: &mut Option<u64>,
+    can_commit: impl FnOnce() -> bool,
+    in_commit_lock: impl FnOnce(
+        &mut dyn FnMut() -> VirtualClipboardCollectOutcome,
+    ) -> Option<VirtualClipboardCollectOutcome>,
+) -> VirtualClipboardCollectOutcome {
+    let prev_cursor = *cursor;
+    let seq_before = ctx.expected_seq.or_else(|| ctx.clipboard.change_sequence());
+    let raw_paths: Vec<PathBuf> = match ctx.clipboard.poll_changed_files_since(cursor) {
+        Ok(Some(paths)) if !paths.is_empty() => paths,
+        Ok(_) => {
+            if !can_commit() {
+                *cursor = prev_cursor;
+                return VirtualClipboardCollectOutcome::Cancelled;
+            }
+            if ctx.clipboard.change_sequence() != seq_before {
+                *cursor = prev_cursor;
+                return VirtualClipboardCollectOutcome::RetryLater;
+            }
+            return VirtualClipboardCollectOutcome::Empty;
+        }
+        Err(err) => {
+            *cursor = prev_cursor;
+            tracing::warn!(%err, "无头被控端读取剪贴板文件列表失败，等待下一拍重试");
+            return VirtualClipboardCollectOutcome::RetryLater;
+        }
+    };
+
+    // 慢速规范化、符号链接与敏感黑名单校验以及 1.5s 目录树枚举全部在 `ClipGate` 锁外执行。
+    let prepared_paths = ctx.file_guard.prepare_clipboard_offered_files(&raw_paths);
+    let prepared_offer =
+        (!prepared_paths.is_empty()).then(|| ctx.shelf.prepare_offer_paths(&prepared_paths));
+
+    if !can_commit() {
+        *cursor = prev_cursor;
+        return VirtualClipboardCollectOutcome::Cancelled;
+    }
+    if ctx.clipboard.change_sequence() != seq_before {
+        *cursor = prev_cursor;
+        return VirtualClipboardCollectOutcome::RetryLater;
+    }
+    if ctx.file_guard.verify_console_identity().is_err() {
+        *cursor = prev_cursor;
+        let mut clear_only = || {
+            ctx.file_guard.commit_clipboard_offered_files(&[]);
+            VirtualClipboardCollectOutcome::Cancelled
+        };
+        let _ = in_commit_lock(&mut clear_only);
+        return VirtualClipboardCollectOutcome::Cancelled;
+    }
+
+    let raw_count = raw_paths.len();
+    let mut pending_paths = Some(prepared_paths);
+    let mut pending_offer = Some(prepared_offer);
+    let mut commit_fn = || {
+        let Some(safe_paths) = pending_paths.take() else {
+            return VirtualClipboardCollectOutcome::Cancelled;
+        };
+        let offer_opt = pending_offer.take().flatten();
+        if safe_paths.is_empty() {
+            // 同步清空旧白名单，避免复制敏感文件后旧授权仍残留可下载；若外层代次已取消则不会执行本闭包。
+            ctx.file_guard.commit_clipboard_offered_files(&[]);
+            tracing::warn!(
+                raw_count,
+                "无头被控端剪贴板文件全部被安全策略过滤或无法规范化"
+            );
+            return VirtualClipboardCollectOutcome::Empty;
+        }
+        ctx.file_guard.commit_clipboard_offered_files(&safe_paths);
+        let Some(prepared) = offer_opt else {
+            return VirtualClipboardCollectOutcome::Empty;
+        };
+        match ctx
+            .shelf
+            .commit_prepared_offer(prepared)
+            .to_control_message_for_peer(ctx.peer_caps, true)
+        {
+            Some(msg) => VirtualClipboardCollectOutcome::Offer(msg),
+            None => VirtualClipboardCollectOutcome::Empty,
+        }
+    };
+    match in_commit_lock(&mut commit_fn) {
+        Some(outcome) => outcome,
+        None => {
+            *cursor = prev_cursor;
+            VirtualClipboardCollectOutcome::Cancelled
+        }
+    }
+}
+
+/// 在阻塞线程中采集被控端本机复制的文件/文件夹路径（兼容旧签名：以临时游标薄包装 `collect_virtual_clipboard_tree_offer_since`）。
 pub fn collect_virtual_clipboard_tree_offer_outcome(
     clipboard: &SystemClipboardPort,
     file_guard: &HostFileAccessGuard,
     shelf: &VirtualClipboardShelf,
     peer_caps: &PeerCapabilitiesExtInfo,
 ) -> VirtualClipboardCollectOutcome {
-    let raw_paths: Vec<PathBuf> = match clipboard.poll_changed_files() {
-        Ok(Some(paths)) if !paths.is_empty() => paths,
-        Ok(_) => return VirtualClipboardCollectOutcome::Empty,
-        Err(err) => {
-            tracing::warn!(%err, "无头被控端读取剪贴板文件列表失败，等待下一拍重试");
-            return VirtualClipboardCollectOutcome::RetryLater;
-        }
+    let ctx = VirtualClipboardCollectContext {
+        clipboard,
+        file_guard,
+        shelf,
+        peer_caps,
+        expected_seq: None,
     };
-    // 同步调用 `replace_clipboard_offered_files`：既过滤敏感黑名单，又确保顶层普通文件兼容旧版 `DownloadRequest` 拉流路径。
-    let safe_paths = file_guard.replace_clipboard_offered_files(&raw_paths);
-    if safe_paths.is_empty() {
-        tracing::warn!(
-            raw_count = raw_paths.len(),
-            "无头被控端剪贴板文件全部被安全策略过滤或无法规范化"
-        );
-        return VirtualClipboardCollectOutcome::Empty;
-    }
-    let snapshot = shelf.offer_paths(&safe_paths);
-    match snapshot.to_control_message_for_peer(peer_caps, true) {
-        Some(msg) => VirtualClipboardCollectOutcome::Offer(msg),
-        None => VirtualClipboardCollectOutcome::Empty,
-    }
+    let mut cursor = None;
+    collect_virtual_clipboard_tree_offer_since(&ctx, &mut cursor, || true, |op| Some(op()))
 }
 
 /// 在阻塞线程中采集被控端本机复制的文件/文件夹路径（兼容旧签名）。

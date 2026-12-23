@@ -29,6 +29,23 @@ use crate::{
 /// 本地剪贴板货架保留的历史批次上限（保留最近 4 次复制，避免粘贴途中再次复制导致前次流中断）。
 pub const MAX_VIRTUAL_CLIP_SHELF_SLOTS: usize = 4;
 
+/// 锁外完成目录树枚举后的待提交快照；尚未分配正式 `offer_id`，也未写入活跃货架。
+///
+/// 设计原因：将最长 `1.5s` 的目录遍历与 `ClipGate` 提交临界区解耦，同时把 `offer_id` 分配延后至
+/// `commit_prepared_offer` 锁内执行，杜绝枚举期被 `clear_and_withdraw` 抢先后发生编号回退。
+#[derive(Clone, Debug)]
+pub struct PreparedVirtualClipboardOffer {
+    paths: Vec<PathBuf>,
+    snapshot: VirtualClipboardTreeSnapshot,
+}
+
+impl PreparedVirtualClipboardOffer {
+    /// 判断锁外枚举结果是否为空（无顶层项且无目录树条目）。
+    pub fn is_empty(&self) -> bool {
+        self.snapshot.top_items.is_empty() && self.snapshot.entries.is_empty()
+    }
+}
+
 /// 发送端本地虚拟剪贴板授权货架：记录最近 4 次复制快照，防止对端伪造未供给路径越权读取本地文件。
 pub struct VirtualClipboardShelf {
     next_offer_id: AtomicU64,
@@ -51,33 +68,64 @@ impl VirtualClipboardShelf {
         }
     }
 
+    /// 在不持有货架锁且不修改活跃快照的前提下，按默认 `1.5s` 时间预算准备待提交目录树。
+    pub fn prepare_offer_paths(&self, paths: &[PathBuf]) -> PreparedVirtualClipboardOffer {
+        self.prepare_offer_paths_with_budget(paths, VIRTUAL_CLIP_ENUM_BUDGET)
+    }
+
+    /// 使用指定时间预算在锁外枚举目录树并生成待提交快照（不消费 `offer_id`，不触碰活跃货架）。
+    pub fn prepare_offer_paths_with_budget(
+        &self,
+        paths: &[PathBuf],
+        budget: Duration,
+    ) -> PreparedVirtualClipboardOffer {
+        // 使用占位编号 0 枚举；若该批次在提交前被取消或代次过期，不会污染货架或浪费单调编号。
+        let snapshot = enumerate_virtual_clipboard_tree_with_budget(0, paths, budget);
+        PreparedVirtualClipboardOffer {
+            paths: paths.to_vec(),
+            snapshot,
+        }
+    }
+
+    /// 在纯内存短临界区内为已准备快照分配单调唯一 `offer_id` 并写入活跃货架。
+    ///
+    /// 并发约束：与 `clear_and_withdraw` 共享同一把 `snapshots` 互斥锁分配编号，确保提交编号与
+    /// 撤回编号构成严格全序，避免锁外准备完成较晚时把旧编号压在撤回事件之后。
+    pub fn commit_prepared_offer(
+        &self,
+        mut prepared: PreparedVirtualClipboardOffer,
+    ) -> VirtualClipboardTreeSnapshot {
+        let mut guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
+        let offer_id = self.next_offer_id.fetch_add(1, Ordering::Relaxed);
+        prepared.snapshot.offer_id = offer_id;
+        guard.push_back((prepared.paths, prepared.snapshot.clone()));
+        while guard.len() > MAX_VIRTUAL_CLIP_SHELF_SLOTS {
+            guard.pop_front();
+        }
+        prepared.snapshot
+    }
+
     /// 按默认 `1.5s` 时间预算枚举并登记一批本地复制路径，返回可供广播的目录树快照。
     pub fn offer_paths(&self, paths: &[PathBuf]) -> VirtualClipboardTreeSnapshot {
         self.offer_paths_with_budget(paths, VIRTUAL_CLIP_ENUM_BUDGET)
     }
 
-    /// 使用指定时间预算枚举并登记本地复制路径。
+    /// 使用指定时间预算枚举并登记本地复制路径（复用两阶段准备与提交实现）。
     pub fn offer_paths_with_budget(
         &self,
         paths: &[PathBuf],
         budget: Duration,
     ) -> VirtualClipboardTreeSnapshot {
-        let offer_id = self.next_offer_id.fetch_add(1, Ordering::Relaxed);
-        let snapshot = enumerate_virtual_clipboard_tree_with_budget(offer_id, paths, budget);
-        let mut guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
-        guard.push_back((paths.to_vec(), snapshot.clone()));
-        while guard.len() > MAX_VIRTUAL_CLIP_SHELF_SLOTS {
-            guard.pop_front();
-        }
-        snapshot
+        let prepared = self.prepare_offer_paths_with_budget(paths, budget);
+        self.commit_prepared_offer(prepared)
     }
 
     /// 清空本地货架并返回新一代撤回 `offer_id`（用于发送 `withdrawn = true` 控制消息）。
+    ///
+    /// 并发约束：与 `commit_prepared_offer` 在同一把 `snapshots` 锁内递增编号，保证撤回与新供给全序一致。
     pub fn clear_and_withdraw(&self) -> u64 {
-        self.snapshots
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
+        let mut guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
+        guard.clear();
         self.next_offer_id.fetch_add(1, Ordering::Relaxed)
     }
 

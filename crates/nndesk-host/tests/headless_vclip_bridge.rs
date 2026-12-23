@@ -30,12 +30,14 @@ use nndesk_host::{
     host_file_security::build_headless_file_access_guard,
     host_net_diag::HOST_EXT_FEATURE_BITS,
     session_vclip_bridge::{
+        VirtualClipboardCollectContext, VirtualClipboardCollectOutcome,
         WindowedBulkVirtualFileSource, build_tree_virtual_descriptors,
-        collect_virtual_clipboard_tree_offer,
+        collect_virtual_clipboard_tree_offer, collect_virtual_clipboard_tree_offer_since,
+        commit_file_offer_sent,
     },
 };
 use nndesk_infrastructure::{
-    FileAccessOperation, SystemClipboardPort,
+    ClipboardBackend, ClipboardOutboundGuard, FileAccessOperation, InfraError, SystemClipboardPort,
     platform::{
         clipboard_files::MemoryClipboardBackend,
         virtual_file_source::{VirtualFileChunkSource, VirtualFileError},
@@ -354,4 +356,237 @@ fn collect_virtual_clipboard_tree_offer_filters_vault_and_populates_legacy_white
             .is_err(),
         "敏感 vault.toml 必须被剔除在树形供给与白名单之外"
     );
+}
+
+/// 可注入文件读取失败与序列号变更的确定性测试剪贴板后端。
+struct ConfigurableFilesBackend {
+    seq: Mutex<u64>,
+    files: Mutex<Vec<std::path::PathBuf>>,
+    fail_files: AtomicBool,
+    bump_seq_on_read: Mutex<Option<u64>>,
+}
+
+impl ConfigurableFilesBackend {
+    fn new(seq: u64, files: Vec<std::path::PathBuf>) -> Self {
+        Self {
+            seq: Mutex::new(seq),
+            files: Mutex::new(files),
+            fail_files: AtomicBool::new(false),
+            bump_seq_on_read: Mutex::new(None),
+        }
+    }
+
+    fn set_seq(&self, seq: u64) {
+        *self.seq.lock().unwrap_or_else(|p| p.into_inner()) = seq;
+    }
+
+    fn set_files(&self, files: Vec<std::path::PathBuf>) {
+        *self.files.lock().unwrap_or_else(|p| p.into_inner()) = files;
+    }
+}
+
+impl ClipboardBackend for ConfigurableFilesBackend {
+    fn read_raw(&self) -> Result<Option<nndesk_application::ClipboardPayload>, InfraError> {
+        Ok(None)
+    }
+
+    fn write_raw(&self, _payload: &nndesk_application::ClipboardPayload) -> Result<(), InfraError> {
+        Ok(())
+    }
+
+    fn change_sequence(&self) -> Option<u64> {
+        Some(*self.seq.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    fn read_files_raw(&self) -> Result<Vec<std::path::PathBuf>, InfraError> {
+        if self.fail_files.load(Ordering::Acquire) {
+            return Err(InfraError::Clipboard {
+                reason: "模拟系统剪贴板瞬时占用".to_owned(),
+            });
+        }
+        let files = self.files.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(next_seq) = self
+            .bump_seq_on_read
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            *self.seq.lock().unwrap_or_else(|p| p.into_inner()) = next_seq;
+        }
+        Ok(files)
+    }
+}
+
+/// 直接验证生产级 `collect_virtual_clipboard_tree_offer_since` 的成功、`RetryLater`、`Empty`、`Cancelled`、
+/// 序列号漂移拦截与 `文本 A → 文件 → 文本 A` 去重重置语义。
+#[test]
+fn collect_virtual_clipboard_tree_offer_since_covers_outcomes_and_dedup_reset() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cfg_root = temp.path().join("cfg");
+    let downloads = cfg_root.join("downloads");
+    let work = temp.path().join("work");
+    std::fs::create_dir_all(&downloads).expect("mkdir downloads");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    let shared = work.join("doc.txt");
+    let vault = cfg_root.join("vault.toml");
+    std::fs::write(&shared, b"payload").expect("write shared");
+    std::fs::write(&vault, b"secret").expect("write vault");
+
+    let backend = Arc::new(ConfigurableFilesBackend::new(1, vec![shared.clone()]));
+    let clipboard = SystemClipboardPort::with_backend(backend.clone());
+    let file_guard = build_headless_file_access_guard(
+        Some(&cfg_root),
+        &downloads,
+        false,
+        AuthMethod::TemporaryPin,
+        false,
+    );
+    let shelf = VirtualClipboardShelf::new();
+    let peer_caps = PeerCapabilitiesExtInfo {
+        feature_bits: FEAT_BIDIR_VIRTUAL_FILE_TREE,
+        hw_encode: false,
+        capture_backend: String::new(),
+    };
+    let mut cursor = None;
+
+    // 1. 瞬时读取失败返回 RetryLater，不推进游标，也不污染货架或白名单。
+    backend.fail_files.store(true, Ordering::Release);
+    let ctx = VirtualClipboardCollectContext {
+        clipboard: &clipboard,
+        file_guard: &file_guard,
+        shelf: &shelf,
+        peer_caps: &peer_caps,
+        expected_seq: Some(1),
+    };
+    assert!(matches!(
+        collect_virtual_clipboard_tree_offer_since(&ctx, &mut cursor, || true, |op| Some(op())),
+        VirtualClipboardCollectOutcome::RetryLater
+    ));
+    assert_eq!(cursor, None);
+    assert!(
+        file_guard
+            .authorize(&shared, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+    assert!(
+        shelf
+            .authorize_stream_source(&shared.to_string_lossy())
+            .is_err()
+    );
+
+    // 2. 恢复后 `can_commit == false` 或提交锁返回 `None` 均返回 Cancelled 且回滚游标、不写入状态。
+    backend.fail_files.store(false, Ordering::Release);
+    assert!(matches!(
+        collect_virtual_clipboard_tree_offer_since(&ctx, &mut cursor, || false, |op| Some(op())),
+        VirtualClipboardCollectOutcome::Cancelled
+    ));
+    assert_eq!(cursor, None);
+    assert!(matches!(
+        collect_virtual_clipboard_tree_offer_since(&ctx, &mut cursor, || true, |_| None),
+        VirtualClipboardCollectOutcome::Cancelled
+    ));
+    assert_eq!(cursor, None);
+    assert!(
+        file_guard
+            .authorize(&shared, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+
+    // 3. 慢读期间序列号推进返回 RetryLater 且不提交旧代次。
+    *backend
+        .bump_seq_on_read
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(2);
+    assert!(matches!(
+        collect_virtual_clipboard_tree_offer_since(&ctx, &mut cursor, || true, |op| Some(op())),
+        VirtualClipboardCollectOutcome::RetryLater
+    ));
+    assert_eq!(cursor, None);
+    assert!(
+        file_guard
+            .authorize(&shared, FileAccessOperation::ReadDownload)
+            .is_err()
+    );
+
+    // 4. 正常成功返回 Offer，推进游标并登记货架与旧版白名单；随后验证 `文本 A → 文件 → 文本 A` 去重重置。
+    let ctx_seq2 = VirtualClipboardCollectContext {
+        expected_seq: Some(2),
+        ..ctx
+    };
+    let outcome = collect_virtual_clipboard_tree_offer_since(
+        &ctx_seq2,
+        &mut cursor,
+        || true,
+        |op| Some(op()),
+    );
+    assert!(matches!(outcome, VirtualClipboardCollectOutcome::Offer(_)));
+    assert_eq!(cursor, Some(2));
+    assert!(
+        file_guard
+            .authorize(&shared, FileAccessOperation::ReadDownload)
+            .is_ok()
+    );
+
+    let outbound = ClipboardOutboundGuard::new();
+    let text_a = blake3::hash(b"T:alpha");
+    let mut last_files_seq = None;
+    let mut last_polled_seq = Some(1);
+    let mut last_sent = Some((outbound.generation(), text_a));
+    assert!(outbound.is_duplicate(last_sent, text_a));
+    commit_file_offer_sent(
+        &mut last_files_seq,
+        &mut last_polled_seq,
+        &mut last_sent,
+        cursor,
+        Some(2),
+    );
+    assert_eq!(last_files_seq, Some(2));
+    assert_eq!(last_polled_seq, Some(2));
+    assert!(last_sent.is_none());
+    assert!(
+        !outbound.is_duplicate(last_sent, text_a),
+        "成功发送文件供给后必须重置文本去重状态，使随后的文本 A 再次送达"
+    );
+
+    // 5. 复制全部被过滤的敏感文件返回 Empty、推进游标并清空旧白名单。
+    backend.set_files(vec![vault]);
+    backend.set_seq(3);
+    let ctx_seq3 = VirtualClipboardCollectContext {
+        expected_seq: Some(3),
+        ..ctx
+    };
+    assert!(matches!(
+        collect_virtual_clipboard_tree_offer_since(
+            &ctx_seq3,
+            &mut cursor,
+            || true,
+            |op| Some(op())
+        ),
+        VirtualClipboardCollectOutcome::Empty
+    ));
+    assert_eq!(cursor, Some(3));
+    assert!(
+        file_guard
+            .authorize(&shared, FileAccessOperation::ReadDownload)
+            .is_err(),
+        "敏感文件批次在有效代次提交后必须清空旧白名单"
+    );
+
+    // 6. 剪贴板为空文件列表时返回 Empty 并推进游标。
+    backend.set_files(Vec::new());
+    backend.set_seq(4);
+    let ctx_seq4 = VirtualClipboardCollectContext {
+        expected_seq: Some(4),
+        ..ctx
+    };
+    assert!(matches!(
+        collect_virtual_clipboard_tree_offer_since(
+            &ctx_seq4,
+            &mut cursor,
+            || true,
+            |op| Some(op())
+        ),
+        VirtualClipboardCollectOutcome::Empty
+    ));
+    assert_eq!(cursor, Some(4));
 }

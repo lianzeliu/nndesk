@@ -493,7 +493,8 @@ pub(crate) async fn start_viewer_pipelines(
                 tokio::select! {
                     _ = c_clip.cancelled() => break,
                     _ = interval.tick() => {
-                        if !sess_clip.clipboard_sync.load(Ordering::Relaxed)
+                        if !sess_clip.clipboard_sync.load(Ordering::Acquire)
+                            || sess_clip.closed_by_user.load(Ordering::Acquire)
                             || !clip_backoff.ready()
                         {
                             continue;
@@ -509,56 +510,112 @@ pub(crate) async fn start_viewer_pipelines(
                             let sc = Arc::clone(&sys_clip);
                             let sh = Arc::clone(&local_clip_shelf);
                             let cancelled = c_clip.clone();
+                            let sess_bg = Arc::clone(&sess_clip);
                             let ext_for_msg = remote_ext.clone();
+                            let sys_seq_before = sys_clip.change_sequence();
                             // 文件游标按会话独立：Desktop 与 RemoteApp 并发轮询同一剪贴板端口时不得互相吞掉 Explorer 复制。
-                            let cursor = last_files_seq;
+                            let prev_cursor = last_files_seq;
                             let offer = tokio::task::spawn_blocking(move || {
-                                let mut cursor = cursor;
-                                let (paths, read_error) =
-                                    match sc.poll_changed_files_since(&mut cursor) {
-                                        Ok(paths) => (paths, None),
-                                        Err(error) => (None, Some(error.to_string())),
-                                    };
-                                let message = paths.filter(|paths| !paths.is_empty()).and_then(|paths| {
-                                    let snap = sh.offer_paths(&paths);
-                                    if cancelled.is_cancelled() {
-                                        sh.clear_and_withdraw();
-                                        None
-                                    } else {
-                                        snap.to_control_message_for_peer(&ext_for_msg, false)
+                                use crate::net_diag::{
+                                    ClipboardPostReadGate, evaluate_clipboard_slow_read_gate,
+                                };
+                                let mut cursor = prev_cursor;
+                                let paths = match sc.poll_changed_files_since(&mut cursor) {
+                                    Ok(paths) => paths,
+                                    Err(error) => {
+                                        tracing::warn!(%error, "读取主控端剪贴板文件失败，等待下一轮重试");
+                                        return (prev_cursor, None, true);
                                     }
-                                });
-                                (cursor, message, read_error)
+                                };
+                                let Some(paths) = paths.filter(|paths| !paths.is_empty()) else {
+                                    let live_ok = !cancelled.is_cancelled()
+                                        && sess_bg.clipboard_sync.load(Ordering::Acquire)
+                                        && !sess_bg.closed_by_user.load(Ordering::Acquire);
+                                    return if evaluate_clipboard_slow_read_gate(
+                                        live_ok,
+                                        sys_seq_before,
+                                        sc.change_sequence(),
+                                    ) == ClipboardPostReadGate::Proceed
+                                    {
+                                        (cursor, None, false)
+                                    } else {
+                                        (prev_cursor, None, true)
+                                    };
+                                };
+                                // 锁外准备目录树快照；复核实时状态与序列号通过后再提交货架，防止旧代次污染。
+                                let prepared = sh.prepare_offer_paths(&paths);
+                                let live_ok = !cancelled.is_cancelled()
+                                    && sess_bg.clipboard_sync.load(Ordering::Acquire)
+                                    && !sess_bg.closed_by_user.load(Ordering::Acquire);
+                                if evaluate_clipboard_slow_read_gate(
+                                    live_ok,
+                                    sys_seq_before,
+                                    sc.change_sequence(),
+                                ) != ClipboardPostReadGate::Proceed
+                                {
+                                    return (prev_cursor, None, true);
+                                }
+                                let message = sh
+                                    .commit_prepared_offer(prepared)
+                                    .to_control_message_for_peer(&ext_for_msg, false);
+                                (cursor, message, false)
                             })
                             .await;
-                            if let Ok((cursor, message, read_error)) = offer {
-                                if let Some(error) = read_error {
-                                    clip_backoff.on_failure("主控端剪贴板文件", &error);
+                            let (cursor, message, skip_tick) = match offer {
+                                Ok(triple) => triple,
+                                Err(error) => {
+                                    tracing::warn!(%error, "主控端剪贴板文件目录树读取任务异常退出，跳过本轮");
                                     continue;
                                 }
-                                if let Some(offer_msg) = message {
-                                    tracing::debug!("主控端检测到本地剪贴板文件，正在下发 ClipboardVirtualFilesOffer");
-                                    match send_clipboard_control(&t_clip, &c_clip, "clipboard_offer", &offer_msg).await {
-                                        nndesk_application::ClipboardDelivery::Sent => {
-                                            // 仅在真正发送成功后才提交文件游标与作废旧文本/图像出站去重缓存，发送失败保留旧游标自动重试。
-                                            last_files_seq = cursor;
-                                            last_sent = None;
-                                            last_polled_seq = seq_before;
-                                            if let Some(seq) = seq_before {
-                                                sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
-                                            }
-                                            continue;
-                                        }
-                                        nndesk_application::ClipboardDelivery::Failed => continue,
-                                        nndesk_application::ClipboardDelivery::Cancelled => break,
-                                    }
-                                }
-                                last_files_seq = cursor;
+                            };
+                            if skip_tick {
+                                continue;
                             }
+                            if let Some(offer_msg) = message {
+                                if c_clip.is_cancelled()
+                                    || !sess_clip.clipboard_sync.load(Ordering::Acquire)
+                                    || sess_clip.closed_by_user.load(Ordering::Acquire)
+                                    || sys_clip.change_sequence() != sys_seq_before
+                                    || clipboard.change_sequence() != seq_before
+                                {
+                                    local_clip_shelf.clear_and_withdraw();
+                                    continue;
+                                }
+                                tracing::debug!("主控端检测到本地剪贴板文件，正在下发 ClipboardVirtualFilesOffer");
+                                match send_clipboard_control(&t_clip, &c_clip, "clipboard_offer", &offer_msg).await {
+                                    nndesk_application::ClipboardDelivery::Sent => {
+                                        // 仅在真正发送成功后才提交文件游标与作废旧文本/图像出站去重缓存，发送失败保留旧游标自动重试。
+                                        last_files_seq = cursor;
+                                        last_sent = None;
+                                        last_polled_seq = seq_before;
+                                        if let Some(seq) = seq_before {
+                                            sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
+                                        }
+                                        continue;
+                                    }
+                                    nndesk_application::ClipboardDelivery::Failed => continue,
+                                    nndesk_application::ClipboardDelivery::Cancelled => break,
+                                }
+                            }
+                            if c_clip.is_cancelled()
+                                || !sess_clip.clipboard_sync.load(Ordering::Acquire)
+                                || sess_clip.closed_by_user.load(Ordering::Acquire)
+                                || sys_clip.change_sequence() != sys_seq_before
+                                || clipboard.change_sequence() != seq_before
+                            {
+                                continue;
+                            }
+                            last_files_seq = cursor;
                         }
                         match clipboard.read().await {
                             Ok(Some(payload)) => {
-                                clip_backoff.on_success();
+                                if c_clip.is_cancelled()
+                                    || !sess_clip.clipboard_sync.load(Ordering::Acquire)
+                                    || sess_clip.closed_by_user.load(Ordering::Acquire)
+                                    || clipboard.change_sequence() != seq_before
+                                {
+                                    continue;
+                                }
                                 local_clip_shelf.clear_and_withdraw();
                                 if !nndesk_infrastructure::clipboard_payload_fits_control_frame(&payload) {
                                     // 超限载荷必须在入队前拦截：让异步组帧失败会把整条轮询链路打死。
@@ -597,7 +654,13 @@ pub(crate) async fn start_viewer_pipelines(
                                 }
                             }
                             Ok(None) => {
-                                clip_backoff.on_success();
+                                if c_clip.is_cancelled()
+                                    || !sess_clip.clipboard_sync.load(Ordering::Acquire)
+                                    || sess_clip.closed_by_user.load(Ordering::Acquire)
+                                    || clipboard.change_sequence() != seq_before
+                                {
+                                    continue;
+                                }
                                 last_polled_seq = seq_before;
                                 if let Some(seq) = seq_before {
                                     sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
