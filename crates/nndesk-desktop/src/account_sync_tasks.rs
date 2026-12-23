@@ -128,10 +128,14 @@ impl AccountSyncManager {
                 return Ok(0);
             }
             self.apply_effective_access_policy()?;
+            // 返回数只计同步集（已登录）远程机器，与「我的设备」口径一致；
+            // 已退出机器落「其他设备」或不显示，不计入。
             Ok(list
                 .machines
                 .iter()
-                .filter(|item| item.fingerprint != self.local_identity().fingerprint)
+                .filter(|item| {
+                    item.logged_in && item.fingerprint != self.local_identity().fingerprint
+                })
                 .count())
         }
         .await;

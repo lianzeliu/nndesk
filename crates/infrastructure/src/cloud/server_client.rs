@@ -227,6 +227,15 @@ pub struct MachineView {
     pub last_seen_at: String,
     #[serde(default)]
     pub online: bool,
+    /// 该机器当前是否登录本账号；`false` 表示已退出账号（其他端凭 alias 移入「其他设备」）。
+    /// 旧服务端不带此字段时默认 `true`，保持原同步集行为不误分区。
+    #[serde(default = "default_logged_in")]
+    pub logged_in: bool,
+}
+
+/// 旧服务端机器视图缺失 `logged_in` 时的默认值：视为已登录，兼容旧协议。
+fn default_logged_in() -> bool {
+    true
 }
 
 /// `GET /api/v1/machines` 响应体：账号机器列表 + 同账号免密主控 endpoint 白名单。
@@ -480,16 +489,37 @@ impl ServerApiClient {
     }
 
     /// 调用 `POST /api/v1/auth/logout` 吊销当前 Bearer 令牌。
-    pub async fn logout(&self, server_url: &str, token: &str) -> Result<(), String> {
+    /// 带本机主板指纹时以 JSON body 标记本机机器已退出账号（其他端据此分区）；
+    /// 指纹读不到时不带 body，照常登出、服务端只吊销令牌。
+    pub async fn logout(
+        &self,
+        server_url: &str,
+        token: &str,
+        fingerprint: Option<&str>,
+    ) -> Result<(), String> {
         let base = Self::normalize_base_url(server_url)?;
-        let _: serde_json::Value = self
-            .send_json::<(), _>(
-                Method::POST,
-                &format!("{base}/api/v1/auth/logout"),
-                Some(token),
-                None,
-            )
-            .await?;
+        let url = format!("{base}/api/v1/auth/logout");
+        match fingerprint.map(str::trim).filter(|fp| !fp.is_empty()) {
+            Some(fingerprint) => {
+                #[derive(Serialize)]
+                struct LogoutRequest<'a> {
+                    fingerprint: &'a str,
+                }
+                let _: serde_json::Value = self
+                    .send_json(
+                        Method::POST,
+                        &url,
+                        Some(token),
+                        Some(&LogoutRequest { fingerprint }),
+                    )
+                    .await?;
+            }
+            None => {
+                let _: serde_json::Value = self
+                    .send_json::<(), _>(Method::POST, &url, Some(token), None)
+                    .await?;
+            }
+        }
         Ok(())
     }
 

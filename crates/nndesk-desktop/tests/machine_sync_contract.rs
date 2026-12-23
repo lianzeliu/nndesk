@@ -32,6 +32,10 @@ enum Mode {
     SelfWithAlias,
     SelfNoAlias,
     Peer,
+    /// 对端已退出账号且有 alias：应落「其他设备」。
+    PeerLoggedOut,
+    /// 对端已退出账号且无 alias：应不显示。
+    PeerLoggedOutNoAlias,
 }
 
 #[derive(Default)]
@@ -140,11 +144,24 @@ async fn write_json(stream: &mut TcpStream, status: &str, body: &str) {
     stream.write_all(resp.as_bytes()).await.expect("write resp");
 }
 
-/// 单台机器 JSON。
+/// 单台机器 JSON（不带 `logged_in`，模拟旧服务端：客户端应默认已登录）。
 fn machine_json(fingerprint: &str, endpoint_id: &str, name: &str, alias: Option<&str>) -> String {
+    machine_json_logged_in(fingerprint, endpoint_id, name, alias, None)
+}
+
+/// 单台机器 JSON，可带 `logged_in` 分区字段（`None` 时省略该字段）。
+fn machine_json_logged_in(
+    fingerprint: &str,
+    endpoint_id: &str,
+    name: &str,
+    alias: Option<&str>,
+    logged_in: Option<bool>,
+) -> String {
     let alias_json = alias.map_or_else(|| "null".to_owned(), |a| format!("\"{a}\""));
+    let logged_in_json =
+        logged_in.map_or_else(String::new, |value| format!(r#","logged_in":{value}"#));
     format!(
-        r#"{{"fingerprint":"{fingerprint}","endpoint_id":"{endpoint_id}","name":"{name}","os":"windows","alias":{alias_json},"favorite":true,"wol_mac":"AA:BB:CC:DD:EE:FF","wol_broadcast":"192.168.1.255","relay_url":"https://relay.example","direct_addrs":["192.168.1.20:5000"],"latency_ms":12,"last_seen_at":"2026-01-01T00:00:00Z","online":true}}"#
+        r#"{{"fingerprint":"{fingerprint}","endpoint_id":"{endpoint_id}","name":"{name}","os":"windows","alias":{alias_json},"favorite":true,"wol_mac":"AA:BB:CC:DD:EE:FF","wol_broadcast":"192.168.1.255","relay_url":"https://relay.example","direct_addrs":["192.168.1.20:5000"],"latency_ms":12,"last_seen_at":"2026-01-01T00:00:00Z","online":true{logged_in_json}}}"#
     )
 }
 
@@ -267,11 +284,31 @@ fn spawn_mock(listener: TcpListener) -> Arc<Mutex<MockState>> {
                     Mode::Peer => {
                         machine_json("fp-peer", &"b".repeat(64), "Peer-New", Some("peer1"))
                     }
+                    Mode::PeerLoggedOut => machine_json_logged_in(
+                        "fp-peer",
+                        &"b".repeat(64),
+                        "Peer-New",
+                        Some("peer1"),
+                        Some(false),
+                    ),
+                    Mode::PeerLoggedOutNoAlias => machine_json_logged_in(
+                        "fp-peer",
+                        &"b".repeat(64),
+                        "Peer-New",
+                        None,
+                        Some(false),
+                    ),
+                };
+                // 已退出模式故意在白名单残留对端 endpoint，验证客户端剔除不免密。
+                let trusted = if mode == Mode::PeerLoggedOut {
+                    format!(r#"["{}"]"#, "b".repeat(64))
+                } else {
+                    "[]".to_owned()
                 };
                 write_json(
                     &mut stream,
                     "200 OK",
-                    &format!(r#"{{"machines":[{machines}],"trusted_endpoint_ids":[]}}"#),
+                    &format!(r#"{{"machines":[{machines}],"trusted_endpoint_ids":{trusted}}}"#),
                 )
                 .await;
             } else if line.starts_with("GET /api/v1/resolve/") {
@@ -512,6 +549,28 @@ async fn fingerprint_merge_patch_delete_and_logout_trust_only() {
             .any(|line| line.starts_with(&format!("DELETE /api/v1/machines/{self_fp}"))),
         "登出不得删本机机器行，实际：{requests:?}"
     );
+    // 登出带本机主板指纹标记已退出；指纹读不到（ep: 回退）时不带 body。
+    let bodies = state
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .bodies
+        .clone();
+    let logout_body = requests
+        .iter()
+        .position(|line| line.starts_with("POST /api/v1/auth/logout"))
+        .map(|index| bodies[index].clone())
+        .expect("登出应调服务端 logout");
+    if self_fp.starts_with("ep:") {
+        assert!(
+            !logout_body.contains("fingerprint"),
+            "主板指纹读不到时 logout 不带指纹，实际 body：{logout_body}"
+        );
+    } else {
+        assert!(
+            logout_body.contains(&format!(r#""fingerprint":"{self_fp}""#)),
+            "logout 应带本机主板指纹，实际 body：{logout_body}"
+        );
+    }
     mgr.shutdown().await;
 }
 
@@ -552,5 +611,162 @@ async fn set_alias_conflict_force_and_resolve_direct_addrs() {
         .expect("resolve 应记入 peer hint");
     assert_eq!(hint.direct_addrs, vec!["10.0.0.9:6000".to_owned()]);
     assert_eq!(hint.relay_url.as_deref(), Some("https://relay.example"));
+    mgr.shutdown().await;
+}
+
+/// 分区：对端退出账号（有 alias）从同步集移入「其他设备」（无指纹、留 alias、
+/// 保存密码保留、白名单残留剔除）；重新登录认领回同步集不重复；再次退出
+/// 其他设备记录回来且密码仍在；无 alias 退出则不显示。
+#[tokio::test]
+async fn logged_out_peer_moves_to_other_and_back_without_duplicate() {
+    let dir = tempdir().expect("tempdir");
+    let (mgr, vault, repo) = build_manager(dir.path()).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let state = spawn_mock(listener);
+    state.lock().unwrap_or_else(|p| p.into_inner()).mode = Some(Mode::Peer);
+    mgr.set_server_access_key(Some("key-1"));
+    mgr.login(&url, "tester", "secret-pass")
+        .await
+        .expect("login");
+
+    // 已登录（旧服务端不带 logged_in 默认 true）：在同步集。
+    assert_eq!(mgr.snapshot().synced_endpoint_ids, vec!["b".repeat(64)]);
+    let devices = repo.list_devices().await.expect("list");
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].machine_fingerprint.as_deref(), Some("fp-peer"));
+    // 模拟此前连接保存的无人值守密码。
+    vault
+        .store_secret(
+            &format!("nndesk/device-credential/v1/{}", "b".repeat(64)),
+            b"saved-pass",
+        )
+        .await
+        .expect("seed credential");
+
+    // 对端退出账号：移出同步集，落无指纹其他设备记录，密码保留。
+    state.lock().unwrap_or_else(|p| p.into_inner()).mode = Some(Mode::PeerLoggedOut);
+    let count = mgr.sync_devices().await.expect("sync logged out");
+    assert_eq!(count, 0, "已退出机器不计入同步集数量");
+    assert!(
+        mgr.snapshot().synced_endpoint_ids.is_empty(),
+        "已退出机器不得留在同步集（我的设备）"
+    );
+    assert!(
+        mgr.trusted_endpoints().is_empty(),
+        "已退出机器 endpoint 即使白名单残留也须剔除，不免密"
+    );
+    let devices = repo.list_devices().await.expect("list");
+    assert_eq!(devices.len(), 1, "退出后应只留一份其他设备记录");
+    assert_eq!(devices[0].machine_fingerprint, None);
+    assert_eq!(devices[0].custom_alias.as_deref(), Some("peer1"));
+    assert_eq!(devices[0].endpoint_id.as_str(), "b".repeat(64));
+    let cred = vault
+        .load_secret(&format!("nndesk/device-credential/v1/{}", "b".repeat(64)))
+        .await
+        .expect("load cred");
+    assert_eq!(cred.as_deref(), Some(b"saved-pass".as_slice()));
+
+    // 重复同步已退出状态不增殖。
+    mgr.sync_devices().await.expect("sync logged out again");
+    assert_eq!(repo.list_devices().await.expect("list").len(), 1);
+
+    // 对端重新登录：认领回同步集，其他设备不留重复。
+    state.lock().unwrap_or_else(|p| p.into_inner()).mode = Some(Mode::Peer);
+    mgr.sync_devices().await.expect("sync relogin");
+    assert_eq!(mgr.snapshot().synced_endpoint_ids, vec!["b".repeat(64)]);
+    let devices = repo.list_devices().await.expect("list");
+    assert_eq!(devices.len(), 1, "重新登录后不得与其他设备重复并存");
+    assert_eq!(devices[0].machine_fingerprint.as_deref(), Some("fp-peer"));
+    assert_eq!(devices[0].custom_alias.as_deref(), Some("peer1"));
+
+    // 再次退出：其他设备记录回来，保存密码仍保留。
+    state.lock().unwrap_or_else(|p| p.into_inner()).mode = Some(Mode::PeerLoggedOut);
+    mgr.sync_devices().await.expect("sync logged out twice");
+    assert!(mgr.snapshot().synced_endpoint_ids.is_empty());
+    let devices = repo.list_devices().await.expect("list");
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].machine_fingerprint, None);
+    assert_eq!(devices[0].custom_alias.as_deref(), Some("peer1"));
+    let cred = vault
+        .load_secret(&format!("nndesk/device-credential/v1/{}", "b".repeat(64)))
+        .await
+        .expect("load cred");
+    assert_eq!(
+        cred.as_deref(),
+        Some(b"saved-pass".as_slice()),
+        "再次退出不得清掉保存的无人值守密码"
+    );
+
+    // 无 alias 退出：直接不显示，本地记录清掉。
+    state.lock().unwrap_or_else(|p| p.into_inner()).mode = Some(Mode::PeerLoggedOutNoAlias);
+    mgr.sync_devices().await.expect("sync logged out no alias");
+    assert!(mgr.snapshot().synced_endpoint_ids.is_empty());
+    assert!(
+        repo.list_devices().await.expect("list").is_empty(),
+        "没设 ID 的机器退出后不得显示在任何分组"
+    );
+    mgr.shutdown().await;
+}
+
+/// 已退出机器首次出现即落其他设备；预存同 alias 不同 endpoint 的其他设备
+/// 记录在对方重新登录时被认领合并（不重复、保存密码随迁到新 endpoint）。
+#[tokio::test]
+async fn logged_out_first_seen_and_alias_claim_on_relogin() {
+    let dir = tempdir().expect("tempdir");
+    let (mgr, vault, repo) = build_manager(dir.path()).await;
+    // 预存手动保存的其他设备：同 alias、旧 endpoint，带保存密码。
+    let old_ep = EndpointIdentity::parse("c".repeat(64)).expect("old ep");
+    let mut other = Device::new(
+        "Peer-Old",
+        old_ep.clone(),
+        DeviceOs::Windows,
+        chrono::Utc::now(),
+    )
+    .expect("other device");
+    other.custom_alias = Some("peer1".to_owned());
+    other.notes = Some("温州那台".to_owned());
+    repo.save_device(&other).await.expect("seed other");
+    vault
+        .store_secret(
+            &format!("nndesk/device-credential/v1/{}", old_ep.as_str()),
+            b"saved-pass",
+        )
+        .await
+        .expect("seed credential");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let state = spawn_mock(listener);
+    // 首次同步时对端已退出：认领同 alias 记录更新 endpoint，仍只一份。
+    state.lock().unwrap_or_else(|p| p.into_inner()).mode = Some(Mode::PeerLoggedOut);
+    mgr.set_server_access_key(Some("key-1"));
+    mgr.login(&url, "tester", "secret-pass")
+        .await
+        .expect("login");
+    assert!(mgr.snapshot().synced_endpoint_ids.is_empty());
+    let devices = repo.list_devices().await.expect("list");
+    assert_eq!(devices.len(), 1, "同 alias 其他设备应认领合并，不重复");
+    assert_eq!(devices[0].machine_fingerprint, None);
+    assert_eq!(devices[0].custom_alias.as_deref(), Some("peer1"));
+    assert_eq!(devices[0].endpoint_id.as_str(), "b".repeat(64));
+    assert_eq!(devices[0].notes.as_deref(), Some("温州那台"));
+    let cred = vault
+        .load_secret(&format!("nndesk/device-credential/v1/{}", "b".repeat(64)))
+        .await
+        .expect("load cred");
+    assert_eq!(
+        cred.as_deref(),
+        Some(b"saved-pass".as_slice()),
+        "endpoint 变化时保存密码应随迁"
+    );
+
+    // 重新登录回同步集仍只一份。
+    state.lock().unwrap_or_else(|p| p.into_inner()).mode = Some(Mode::Peer);
+    mgr.sync_devices().await.expect("sync relogin");
+    assert_eq!(mgr.snapshot().synced_endpoint_ids, vec!["b".repeat(64)]);
+    let devices = repo.list_devices().await.expect("list");
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0].machine_fingerprint.as_deref(), Some("fp-peer"));
     mgr.shutdown().await;
 }

@@ -790,10 +790,18 @@ impl HostCloudSyncManager {
     ) -> bool {
         let local_id = self.endpoint.local_endpoint_id();
         let local_fingerprint = self.local_identity().fingerprint;
+        // 已退出账号的机器不免密：白名单残留其 endpoint 时剔除（与桌面端分区口径一致）。
+        let logged_out_eps: Vec<EndpointIdentity> = cloud
+            .machines
+            .iter()
+            .filter(|item| !item.logged_in && item.fingerprint != local_fingerprint)
+            .filter_map(|item| EndpointIdentity::parse(&item.endpoint_id).ok())
+            .collect();
         let mut trusted_eps = Vec::new();
         for raw in &cloud.trusted_endpoint_ids {
             if let Ok(ep) = EndpointIdentity::parse(raw)
                 && ep != local_id
+                && !logged_out_eps.contains(&ep)
                 && !trusted_eps.contains(&ep)
             {
                 trusted_eps.push(ep);

@@ -2,9 +2,13 @@
 //!
 //! 设计约束：
 //! - 机器以 fingerprint 为主键合并（endpoint 变化仍同一台，保存密码随迁）；
-//!   本机指纹行只回填 alias 不进列表；上一轮同步集消失的指纹连本地副本清掉，
-//!   「其他设备」本地记录（无指纹）不受影响，分组/隐藏不跟 alias 走；
-//! - 免密白名单只认 trusted_endpoint_ids，不再把机器列表 endpoint 自动信任；
+//!   本机指纹行只回填 alias 不进列表；上一轮同步集消失的指纹连本地副本清掉；
+//! - 分区按 `logged_in`：已登录进同步集（「我的设备」）；已退出且有 alias 的
+//!   同记录变换为无指纹「其他设备」（保留备注/收藏/WoL 与按 endpoint 保存的
+//!   无人值守密码，连接走 resolve+密码不免密）；已退出且无 alias 的不显示、
+//!   连本地副本清掉。重新登录时按指纹/endpoint/alias 认领回同步集并清重复；
+//! - 免密白名单只认 trusted_endpoint_ids，不再把机器列表 endpoint 自动信任，
+//!   已退出机器的 endpoint 即使仍在白名单里也剔除；
 //! - 合并写入失败向上报错（界面展示），不吞。
 //!
 //! @author kongweiguang
@@ -24,7 +28,88 @@ use nndesk_domain::{AccessMode, Device, EndpointIdentity, TrustRecord};
 use tracing::{debug, warn};
 
 use super::AccountSyncManager;
-use crate::server_client::{MachinesListResponse, PatchMachineRequest, api_to_device_os};
+use crate::server_client::{
+    MachineView, MachinesListResponse, PatchMachineRequest, api_to_device_os,
+};
+
+/// 从无指纹本地记录中取走第一条满足条件者（认领为同一台机器的本地副本）。
+fn take_other_device(
+    devices: &mut Vec<Device>,
+    matches: impl Fn(&Device) -> bool,
+) -> Option<Device> {
+    let pos = devices.iter().position(matches)?;
+    Some(devices.remove(pos))
+}
+
+/// 判断无指纹本地记录的自定义 ID 是否与目标 alias 相同（忽略大小写与首尾空白）。
+fn alias_matches(dev: &Device, alias: &str) -> bool {
+    dev.custom_alias
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| value.eq_ignore_ascii_case(alias))
+}
+
+/// 取走与目标机器同 endpoint 或同 alias 的无指纹重复记录，防分区切换后双份并存。
+fn take_other_duplicates(
+    devices: &mut Vec<Device>,
+    ep: &EndpointIdentity,
+    alias: Option<&str>,
+) -> Vec<Device> {
+    let mut duplicates = Vec::new();
+    let mut index = 0;
+    while index < devices.len() {
+        if devices[index].endpoint_id == *ep
+            || alias.is_some_and(|value| alias_matches(&devices[index], value))
+        {
+            duplicates.push(devices.remove(index));
+        } else {
+            index += 1;
+        }
+    }
+    duplicates
+}
+
+/// 从服务端机器视图解析 WoL 配置（MAC 非法时视为未配置，不阻断整轮同步）。
+fn wol_from_machine(item: &MachineView) -> Option<nndesk_domain::WakeOnLanConfig> {
+    let mac = item.wol_mac.as_deref()?;
+    let parsed_mac = nndesk_domain::MacAddress::parse(mac).ok()?;
+    let mut wol = nndesk_domain::WakeOnLanConfig::new(parsed_mac);
+    if let Some(broadcast) = item
+        .wol_broadcast
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        wol.broadcast_addr = broadcast.to_owned();
+    }
+    Some(wol)
+}
+
+/// 把服务端在线态/直连地址/延迟写入本地记录（同步集与退出分区共用同一口径）。
+fn apply_machine_presence(dev: &mut Device, item: &MachineView, now: chrono::DateTime<Utc>) {
+    if item.online {
+        dev.mark_online(item.direct_addrs.clone(), now);
+        dev.latency_ms = item.latency_ms;
+    } else {
+        dev.mark_offline(now);
+        dev.lan_addresses = item.direct_addrs.clone();
+    }
+}
+
+/// 按服务端机器名更新本地名：占位名不覆写本地真实名，返回是否需要回补云端真实名。
+fn rename_from_machine(dev: &mut Device, item: &MachineView, now: chrono::DateTime<Utc>) -> bool {
+    if is_placeholder_device_name(&item.name) {
+        if !is_placeholder_device_name(&dev.name) {
+            return true;
+        }
+        let friendly = clean_peer_display_name_for_os(&item.name, dev.os);
+        let _ = dev.rename(friendly, now);
+        false
+    } else {
+        let _ = dev.rename(&item.name, now);
+        false
+    }
+}
 
 /// 入站握手触发按需同步的超时上限，兼顾局域网/公网快速响应与离线降级不拖慢 PIN 握手。
 const PRE_HANDSHAKE_SYNC_TIMEOUT: Duration = Duration::from_millis(1_800);
@@ -54,15 +139,14 @@ impl AccountSyncManager {
             return Ok(false);
         }
         let mut by_fingerprint: HashMap<String, Device> = HashMap::new();
-        let mut by_endpoint: HashMap<String, Device> = HashMap::new();
+        // 无指纹记录（「其他设备」）保留为列表：认领/去重既要按 endpoint 也要按 alias。
+        let mut other_devices: Vec<Device> = Vec::new();
         for dev in existing {
             match &dev.machine_fingerprint {
                 Some(fp) if !fp.trim().is_empty() => {
                     by_fingerprint.insert(fp.clone(), dev);
                 }
-                _ => {
-                    by_endpoint.insert(dev.endpoint_id.as_str().to_owned(), dev);
-                }
+                _ => other_devices.push(dev),
             }
         }
 
@@ -89,6 +173,8 @@ impl AccountSyncManager {
         let mut synced_endpoints = Vec::new();
         let mut fingerprint_by_endpoint = HashMap::new();
         let mut current_fingerprints: HashSet<String> = HashSet::new();
+        // 已退出机器的 endpoint：免密白名单里即使残留也剔除，不免密。
+        let mut logged_out_endpoints: Vec<EndpointIdentity> = Vec::new();
 
         for item in &cloud.machines {
             if !self.session_generation_matches(expected_gen) {
@@ -117,6 +203,100 @@ impl AccountSyncManager {
             if self.is_self_endpoint(&ep) {
                 continue;
             }
+            let alias = item
+                .alias
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned);
+            let item_os = api_to_device_os(&item.os);
+
+            if !item.logged_in {
+                // 已退出账号分区：不进同步集/指纹映射/peer hint，连接走其他设备
+                // 路径（resolve alias + 无人值守密码），不免密。
+                logged_out_endpoints.push(ep.clone());
+                let Some(alias) = alias else {
+                    // 没设 ID 的机器退出后直接不显示：指纹副本与同 endpoint
+                    // 无指纹副本一并清掉（保存密码留在 Vault，日后设 ID 再退出
+                    // 时仍可恢复，不在此误删）。
+                    if let Some(stale) = by_fingerprint.remove(&fingerprint) {
+                        let _ = self.device_repo.delete_device(stale.id).await;
+                    }
+                    for stale in take_other_duplicates(&mut other_devices, &ep, None) {
+                        let _ = self.device_repo.delete_device(stale.id).await;
+                    }
+                    continue;
+                };
+                // 同记录变换为「其他设备」：优先认领指纹副本（备注/收藏/WoL 与
+                // 按 endpoint 保存的密码都随记录保留），其次同 endpoint、同 alias
+                // 的无指纹副本（endpoint 在退出期间变化时靠 alias 认领并迁密码）。
+                let existing_dev = by_fingerprint
+                    .remove(&fingerprint)
+                    .or_else(|| take_other_device(&mut other_devices, |dev| dev.endpoint_id == ep))
+                    .or_else(|| {
+                        take_other_device(&mut other_devices, |dev| alias_matches(dev, &alias))
+                    });
+                let duplicates =
+                    take_other_duplicates(&mut other_devices, &ep, Some(alias.as_str()));
+                let mut old_endpoints: Vec<String> = duplicates
+                    .iter()
+                    .map(|dev| dev.endpoint_id.as_str().to_owned())
+                    .collect();
+                if let Some(dev) = &existing_dev
+                    && dev.endpoint_id != ep
+                {
+                    old_endpoints.push(dev.endpoint_id.as_str().to_owned());
+                }
+                let existed = existing_dev.is_some();
+                let mut dev = match existing_dev {
+                    Some(mut dev) => {
+                        dev.endpoint_id = ep.clone();
+                        dev.os = item_os;
+                        dev
+                    }
+                    None => {
+                        let clean_name = clean_peer_display_name_for_os(&item.name, item_os);
+                        match Device::new(clean_name, ep.clone(), item_os, now) {
+                            Ok(created) => created,
+                            Err(_) => continue,
+                        }
+                    }
+                };
+                // 退出分区不回补云端占位名（对方已退出，不代它改名）。
+                let _ = rename_from_machine(&mut dev, item, now);
+                if !existed {
+                    // 首次见到已退出机器：收藏/WoL 以服务端为准落本地；
+                    // 已有记录保留本地收藏/WoL，不被每轮同步覆写。
+                    dev.favorite = item.favorite;
+                    dev.wol = wol_from_machine(item);
+                }
+                dev.machine_fingerprint = None;
+                dev.custom_alias = Some(alias);
+                apply_machine_presence(&mut dev, item, now);
+                if !self.session_generation_matches(expected_gen) {
+                    return Ok(false);
+                }
+                // 重复副本先删再写，避免 endpoint/alias 唯一索引冲突整轮失败。
+                for stale in duplicates {
+                    let _ = self.device_repo.delete_device(stale.id).await;
+                }
+                // CloudSync 作用域按传入值写 alias/指纹（含指纹清空），
+                // 普通保存的 COALESCE 兜底清不掉旧指纹、会残留同步集身份。
+                self.device_repo
+                    .save_cloud_synced_device_details(&dev)
+                    .await
+                    .map_err(|err| format!("写入已退出机器至本地设备簿失败：{err}"))?;
+                for old_endpoint in old_endpoints {
+                    crate::runtime::migrate_device_credential(
+                        &self.vault,
+                        &old_endpoint,
+                        ep.as_str(),
+                    )
+                    .await;
+                }
+                continue;
+            }
+
             synced_endpoints.push(ep.clone());
             fingerprint_by_endpoint.insert(ep.as_str().to_owned(), fingerprint.clone());
             peer_hints.insert(
@@ -128,15 +308,27 @@ impl AccountSyncManager {
                 },
             );
 
-            let item_os = api_to_device_os(&item.os);
-            // 按指纹找旧记录（endpoint 可变）；找不到再按 endpoint 认领无指纹本地行。
+            // 按指纹找旧记录（endpoint 可变）；找不到再按 endpoint、alias 认领
+            // 无指纹本地行（退出期间落的「其他设备」记录，重新登录认领回同步集，
+            // 备注与保存密码随之保留，不再另留一份重复）。
             let existing_dev = by_fingerprint
                 .remove(&fingerprint)
-                .or_else(|| by_endpoint.remove(ep.as_str()));
-            let previous_endpoint = existing_dev
-                .as_ref()
+                .or_else(|| take_other_device(&mut other_devices, |dev| dev.endpoint_id == ep))
+                .or_else(|| {
+                    alias.as_deref().and_then(|value| {
+                        take_other_device(&mut other_devices, |dev| alias_matches(dev, value))
+                    })
+                });
+            let duplicates = take_other_duplicates(&mut other_devices, &ep, alias.as_deref());
+            let mut old_endpoints: Vec<String> = duplicates
+                .iter()
                 .map(|dev| dev.endpoint_id.as_str().to_owned())
-                .filter(|old| old != ep.as_str());
+                .collect();
+            if let Some(dev) = &existing_dev
+                && dev.endpoint_id != ep
+            {
+                old_endpoints.push(dev.endpoint_id.as_str().to_owned());
+            }
             let mut dev = match existing_dev {
                 Some(mut dev) => {
                     dev.endpoint_id = ep.clone();
@@ -151,73 +343,43 @@ impl AccountSyncManager {
                     }
                 }
             };
-            if is_placeholder_device_name(&item.name) {
-                if !is_placeholder_device_name(&dev.name) {
-                    self.spawn_cloud_name_repair(fingerprint.clone(), dev.name.clone());
-                } else {
-                    let friendly = clean_peer_display_name_for_os(&item.name, item_os);
-                    let _ = dev.rename(friendly, now);
-                }
-            } else {
-                let _ = dev.rename(&item.name, now);
+            if rename_from_machine(&mut dev, item, now) {
+                self.spawn_cloud_name_repair(fingerprint.clone(), dev.name.clone());
             }
             dev.favorite = item.favorite;
             dev.machine_fingerprint = Some(fingerprint.clone());
-            dev.custom_alias = item
-                .alias
-                .as_deref()
-                .map(str::trim)
-                .filter(|alias| !alias.is_empty())
-                .map(str::to_owned);
-            dev.wol = match item.wol_mac.as_deref() {
-                Some(mac) => match nndesk_domain::MacAddress::parse(mac) {
-                    Ok(parsed_mac) => {
-                        let mut wol = nndesk_domain::WakeOnLanConfig::new(parsed_mac);
-                        if let Some(broadcast) = item
-                            .wol_broadcast
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|b| !b.is_empty())
-                        {
-                            wol.broadcast_addr = broadcast.to_owned();
-                        }
-                        Some(wol)
-                    }
-                    Err(_) => None,
-                },
-                None => None,
-            };
-            if item.online {
-                dev.mark_online(item.direct_addrs.clone(), now);
-                dev.latency_ms = item.latency_ms;
-            } else {
-                dev.mark_offline(now);
-                dev.lan_addresses = item.direct_addrs.clone();
-            }
+            dev.custom_alias = alias;
+            dev.wol = wol_from_machine(item);
+            apply_machine_presence(&mut dev, item, now);
             if !self.session_generation_matches(expected_gen) {
                 return Ok(false);
             }
-            // endpoint 被另一条无指纹旧行占着时先删旧行，避免唯一索引冲突整轮失败。
-            if let Some(stale) = by_endpoint.remove(ep.as_str()) {
+            // 同 endpoint/alias 的无指纹重复副本先删再写，避免唯一索引冲突
+            // 整轮失败，也保证回同步集后「其他设备」不再留一份重复。
+            for stale in duplicates {
                 let _ = self.device_repo.delete_device(stale.id).await;
             }
             self.device_repo
                 .save_cloud_synced_device_details(&dev)
                 .await
                 .map_err(|err| format!("写入同步机器至本地设备簿失败：{err}"))?;
-            if let Some(old_endpoint) = previous_endpoint {
+            for old_endpoint in old_endpoints {
                 crate::runtime::migrate_device_credential(&self.vault, &old_endpoint, ep.as_str())
                     .await;
             }
         }
 
         // 本轮列表已无的指纹行（含上一轮同步集消失、重启后残留、换账号旧行）：
-        // 连本地副本清掉，不掉进「其他设备」。无指纹本地记录不在此列。
+        // 连本地副本清掉，不掉进「其他设备」。无指纹本地记录不在此列
+        // （已退出有 alias 的已在上面变换为无指纹记录保留）。
         for (fingerprint, stale) in by_fingerprint.drain() {
             if !current_fingerprints.contains(&fingerprint) {
                 let _ = self.device_repo.delete_device(stale.id).await;
             }
         }
+        // 已退出机器不免密：白名单残留其 endpoint 时剔除（单进程形态下
+        // 主控/被控同 endpoint 时尤其不能靠残留白名单直连）。
+        trusted_endpoints.retain(|ep| !logged_out_endpoints.contains(ep));
 
         let remote_count = synced_endpoints.len();
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());

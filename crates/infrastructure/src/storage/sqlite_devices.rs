@@ -75,10 +75,10 @@ impl SqliteDeviceRepository {
         })
     }
 
-    /// 保存账号同步合并后的设备资料：`custom_alias` 以服务端同步结果为准，
-    /// 服务端已清除 ID（`None`）时本地旧 ID 一并清空。仅供账号同步集内设备
-    /// 调用；普通资料保存仍保留本地 alias，避免「其他设备」保存的 ID 被
-    /// 无关的资料刷新误删。
+    /// 保存账号同步合并后的设备资料：`custom_alias` 与 `machine_fingerprint`
+    /// 以服务端同步结果为准（含 `None` 清空，如机器退出账号后变换为无指纹
+    /// 「其他设备」记录）。仅供账号同步合并调用；普通资料保存仍保留本地
+    /// alias/指纹，避免「其他设备」保存的 ID 被无关的资料刷新误删。
     pub async fn save_cloud_synced_device_details(&self, device: &Device) -> Result<(), AppError> {
         self.save_scoped(device, SaveScope::CloudSync)
             .await

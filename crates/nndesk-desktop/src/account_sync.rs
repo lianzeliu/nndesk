@@ -875,8 +875,13 @@ impl AccountSyncManager {
     }
 
     /// 退出登录：先撤销本地会话/动态信任并停心跳（不再 report），再 DELETE trust
-    /// 撤销本机主控免密登记并通知服务清会话；不删本机机器行（alias/列表保留）。
+    /// 撤销本机主控免密登记并通知服务清会话，最后调服务端 logout 并带本机主板指纹
+    /// 标记本机已退出（其他端凭 alias 把本机移入「其他设备」）；不删本机机器行。
+    /// 主板指纹读不到（回退 `ep:` 身份）时不带指纹，照常登出。
     pub async fn logout(&self) -> Result<(), String> {
+        // 指纹在清会话前取好（纯本地读取，不改变既有登出顺序）。
+        let identity = self.local_identity();
+        let logout_fingerprint = identity.smbios_ok.then_some(identity.fingerprint);
         let (active, expected_gen) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             (
@@ -915,7 +920,10 @@ impl AccountSyncManager {
                 }
             }
             if self.access_key_configured()
-                && let Err(err) = self.api.logout(&sess.server_url, &sess.token).await
+                && let Err(err) = self
+                    .api
+                    .logout(&sess.server_url, &sess.token, logout_fingerprint.as_deref())
+                    .await
             {
                 debug!("退出登录通知服务端吊销令牌失败（仍继续本地清理）：{err}");
             }
