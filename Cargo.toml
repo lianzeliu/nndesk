@@ -115,19 +115,9 @@ strip = "symbols"
 debug = false
 incremental = false
 
-# 主界面瘦身：UI 框架与界面层按体积优化（热路径媒体/传输保持 opt-level 3），
-# 减小 nnDesk.exe 体积与启动时页面载入量。
-[profile.release.package.gpui-pre]
-opt-level = "s"
-
-[profile.release.package.gpui-kit]
-opt-level = "z"
-
-[profile.release.package.nndesk-ui]
-opt-level = "z"
-
-[profile.release.package.nndesk-desktop]
-opt-level = "z"
+# UI 栈不做体积优化：2026-12-23 瘦身曾把 gpui-pre 降到 "s"、gpui-kit/
+# nndesk-ui/nndesk-desktop 降到 "z"，远程会话画面渲染与光标叠加就在这一层，
+# 用户实测流畅度明显下降。恢复与媒体/传输一致的 opt-level 3，体积让位于帧率。
 
 # 开发期对热路径渲染与色彩编解码包开启高级优化，保障调试期帧率与交互流畅
 [profile.dev.package.gpui-pre]
