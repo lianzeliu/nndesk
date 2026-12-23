@@ -67,12 +67,13 @@ pub struct VideoQueueMetrics {
 }
 
 impl VideoQueueMetrics {
-    /// 返回发送侧因真实拥塞（队列溢出、超时过期或慢流中断）丢弃的视频帧总数，供 ABR 感知拥塞背压；
-    /// 刻意不包含新 IDR 主动淘汰旧 P 帧的正常参考链刷新计数。
+    /// 返回发送侧因真实拥塞（队列溢出、超时过期）丢弃的视频帧总数，供 ABR 感知拥塞背压；
+    /// 刻意不包含新 IDR 主动淘汰旧 P 帧的正常参考链刷新计数，也不包含流重置计数——
+    /// 重置已通过 ABR 的 `delta_stream_resets` 单独上报，重复计入会让一次重置被当成
+    /// 「丢帧+重置」双重拥塞信号，误触发 Severe 降档。
     pub fn total_send_drops(&self) -> u64 {
         self.dropped_backlog_frames
             .saturating_add(self.dropped_expired_frames)
-            .saturating_add(self.reset_in_flight_streams)
     }
 
     /// 返回累计发送成功的常规运动视频帧数（总已发帧扣除静态保活脉冲帧）。

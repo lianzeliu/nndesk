@@ -333,6 +333,9 @@ impl AbrController {
 
                 if self.cooldown_ticks > 0 {
                     self.cooldown_ticks -= 1;
+                    // 冷却只冻结码率加性探测，不冻结帧率恢复计数：链路已健康时帧率应能先回升，
+                    // 否则一次短暂拥塞叠加震荡冷却（最长 24 拍）会让画面在最低帧率卡数秒。
+                    self.healthy_streak = self.healthy_streak.saturating_add(1);
                     return (
                         self.current_bitrate_kbps.min(cap_kbps),
                         AbrAdjustmentReason::Steady,
@@ -446,7 +449,6 @@ impl AbrController {
                     };
                     self.current_fps = self.current_fps.max(boost_fps);
                 } else if self.current_fps < path_max_fps
-                    && self.cooldown_ticks == 0
                     && self.bbr_warmup_ticks == 0
                     && self.smoothed_jitter_ms
                         < if matches!(
@@ -460,7 +462,8 @@ impl AbrController {
                     && self.healthy_streak >= self.config.fps_recovery_ticks
                 {
                     self.current_fps = step_up_fps(self.current_fps, path_max_fps);
-                    self.healthy_streak = 0;
+                    // 只回退两拍而非清零：后续档位每约 500ms 升一档，避免从地板爬回满帧率要数秒。
+                    self.healthy_streak = self.config.fps_recovery_ticks.saturating_sub(2);
                 }
             }
         }

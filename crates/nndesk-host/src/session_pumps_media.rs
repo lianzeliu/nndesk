@@ -28,7 +28,7 @@ use nndesk_protocol::{DatagramPacket, DisplayDescriptor};
 use nndesk_transport::{AbrConfig, AbrController, IrohPeerTransport};
 use tokio::{sync::Notify, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
-use tracing::debug;
+use tracing::{debug, info, warn};
 
 use super::{
     SessionPumpDeps,
@@ -378,6 +378,10 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
         let mut display_switch_retries = 0u8;
         let mut last_runner_instance_id: Option<u64> = None;
         let mut request_primary_idr_next_tick = false;
+        // ABR 决策此前完全无日志，断流时无法区分拥塞误判与采集/编码停滞；只在拥塞等级
+        // 或帧率档位变化时打一行，带齐判定输入，便于真机日志定界。
+        let mut last_logged_congestion: Option<nndesk_transport::CongestionLevel> = None;
+        let mut last_logged_fps: Option<u16> = None;
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -567,6 +571,52 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                         let mut guard = abr.lock().unwrap_or_else(|p| p.into_inner());
                         guard.observe_with_activity(&sample, activity)
                     };
+                    if last_logged_congestion != Some(decision.congestion_level)
+                        || last_logged_fps != Some(decision.recommended_fps)
+                    {
+                        let log_fields = (
+                            decision.congestion_level,
+                            decision.reason,
+                            sample.stats.path_kind,
+                            sample.stats.rtt_ms,
+                            sample.stats.packet_loss_pct,
+                            sample.dropped_video_frames,
+                            activity.delta_stream_resets,
+                            decision.recommended_bitrate_kbps,
+                            decision.recommended_fps,
+                        );
+                        if decision.congestion_level
+                            == nndesk_transport::CongestionLevel::Severe
+                        {
+                            warn!(
+                                congestion = ?log_fields.0,
+                                reason = ?log_fields.1,
+                                path = ?log_fields.2,
+                                rtt_ms = log_fields.3,
+                                loss_pct = log_fields.4,
+                                dropped_total = log_fields.5,
+                                delta_resets = log_fields.6,
+                                bitrate_kbps = log_fields.7,
+                                fps = log_fields.8,
+                                "ABR 拥塞状态变化"
+                            );
+                        } else {
+                            info!(
+                                congestion = ?log_fields.0,
+                                reason = ?log_fields.1,
+                                path = ?log_fields.2,
+                                rtt_ms = log_fields.3,
+                                loss_pct = log_fields.4,
+                                dropped_total = log_fields.5,
+                                delta_resets = log_fields.6,
+                                bitrate_kbps = log_fields.7,
+                                fps = log_fields.8,
+                                "ABR 拥塞状态变化"
+                            );
+                        }
+                        last_logged_congestion = Some(decision.congestion_level);
+                        last_logged_fps = Some(decision.recommended_fps);
+                    }
                     {
                         let mut cfg = active_enc_cfg.lock().unwrap_or_else(|p| p.into_inner());
                         let diff = cfg.bitrate_kbps.abs_diff(decision.recommended_bitrate_kbps);
