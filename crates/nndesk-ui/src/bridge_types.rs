@@ -97,6 +97,10 @@ pub struct AccountSessionSnapshot {
     pub synced_endpoint_ids: Vec<String>,
     /// 服务端认定的本机自定义 ID：登录同步结果，或未登录/未同步时被控服务心跳响应回填；拿不到时 None，UI 回退本地偏好。
     pub local_custom_alias: Option<String>,
+    /// 最近一次账号同步失败文案（界面必须展示，不吞错）；同步成功后清空。
+    pub sync_error: Option<String>,
+    /// 主板指纹读取失败提示（回退 ep: 指纹时展示「删配置后将视为新机」）。
+    pub fingerprint_warning: Option<String>,
 }
 
 impl Default for AccountSessionSnapshot {
@@ -112,11 +116,13 @@ impl Default for AccountSessionSnapshot {
             relay_quic_port: None,
             synced_endpoint_ids: Vec::new(),
             local_custom_alias: None,
+            sync_error: None,
+            fingerprint_warning: None,
         }
     }
 }
 
-/// 自定义 ID 解析结果（服务端只返回身份与在线态，不返回直连地址）。
+/// 自定义 ID 解析结果（含直连地址，连接时直连优先、中继兜底）。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ResolvedCustomId {
     pub endpoint_id: String,
@@ -125,8 +131,9 @@ pub struct ResolvedCustomId {
     pub online: bool,
     pub relay_url: Option<String>,
     pub alias: String,
-    /// 设备自测到服务端的最近心跳往返延迟（毫秒）；旧服务端不返回时为 `None`。
-    pub latency_ms: Option<u32>,
+    /// 对端上报的直连候选地址（连接直连优先）。
+    pub direct_addrs: Vec<String>,
+    pub last_seen_at: String,
 }
 
 /// 设置本机自定义 ID 的错误：409 占用单独区分，UI 据此弹验证码强制更改框，不靠匹配文案。

@@ -133,7 +133,7 @@ impl HostCloudSyncManager {
             .unwrap_or_default()
     }
 
-    /// 先刷新并恢复中继提示再注册设备，确保首次心跳上报最终绑定的端口；
+    /// 先刷新并恢复中继提示再 report 本机机器，确保首次上报最终绑定的端口；
     /// `health()` 放在 `session_op_lock` 之外避免阻塞并发注销，其余 Vault 读写、内存提交与重启心跳均在锁内核对 `session_generation`（DEFECT-08 / Codex M02）。
     pub async fn restore_saved_session(self: &Arc<Self>) {
         let initial_gen;
@@ -160,7 +160,10 @@ impl HostCloudSyncManager {
             guard.session = Some(parsed.clone());
             parsed
         };
-        if let Ok((health, _)) = self.api.health(&stored.server_url).await {
+        // 空密钥自动路径全不发请求：保留会话，填好密钥后配置事务触发同步。
+        if self.api.has_access_key()
+            && let Ok((health, _)) = self.api.health(&stored.server_url).await
+        {
             let changed = stored.relay_url != health.relay_url
                 || stored.relay_quic_port != health.relay_quic_port
                 || stored.relay_stun_ports != health.relay_stun_ports
@@ -205,16 +208,16 @@ impl HostCloudSyncManager {
         if self.session_generation.load(Ordering::SeqCst) != initial_gen {
             return;
         }
-        match self.register_and_sync_once().await {
+        match self.report_and_sync_once().await {
             Ok(count) => {
-                info!(username = %stored.username, devices = count, "系统服务已恢复云端账号登录态并完成本机上线注册")
+                info!(username = %stored.username, machines = count, "系统服务已恢复云端账号登录态并完成本机机器上报")
             }
             Err(err) if err.contains("unauthorized") => {
                 warn!("服务已保存的云端令牌失效，自动清理：{err}");
                 let _ = self.clear_session_if_generation(initial_gen).await;
                 return;
             }
-            Err(err) => warn!("服务启动同步云端暂不可达，已保留会话由后台 30s 心跳自动重连：{err}"),
+            Err(err) => warn!("服务启动同步云端暂不可达，已保留会话由后台心跳自动重连：{err}"),
         }
         let _op_guard = self.session_op_lock.lock().await;
         if self.session_generation.load(Ordering::SeqCst) != initial_gen {

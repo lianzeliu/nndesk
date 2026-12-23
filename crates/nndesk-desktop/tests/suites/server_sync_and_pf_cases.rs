@@ -68,23 +68,21 @@ fn account_http_sync_vault_restore_and_same_account_pinless_handshake() {
     );
 
     // 4. 节点 B 对同步来的节点 A 执行无 PIN（credential: None）一键连接，验证直通 Streaming，
-    //    同时核验本机自身节点不会被写入本地设备簿，且 RegisterDeviceRequest.favorite=None 时序列化省略该字段。
-    let reg_json = serde_json::to_value(nndesk_desktop::server_client::RegisterDeviceRequest {
+    //    同时核验本机自身节点不会被写入本地设备簿，且 ReportMachineRequest 不携带 favorite/alias，
+    //    上报绝不覆写云端收藏与本机 ID。
+    let reg_json = serde_json::to_value(nndesk_desktop::server_client::ReportMachineRequest {
+        fingerprint: "fp-self-node".to_owned(),
         endpoint_id: ep_b.as_str().to_owned(),
         name: "Self-Node".to_owned(),
         os: "windows".to_owned(),
-        role: None,
-        favorite: None,
-        wol_mac: None,
-        wol_broadcast: None,
         relay_url: None,
         direct_addrs: Vec::new(),
-        machine_fingerprint: None,
+        latency_ms: None,
     })
-    .expect("serialize RegisterDeviceRequest");
+    .expect("serialize ReportMachineRequest");
     assert!(
-        reg_json.get("favorite").is_none(),
-        "注册设备时 favorite=None 必须省略字段以免覆写云端已收藏状态"
+        reg_json.get("favorite").is_none() && reg_json.get("alias").is_none(),
+        "上报机器时不得携带 favorite/alias，以免覆写云端收藏与本机 ID"
     );
 
     let devs_b = bridge_b.devices();

@@ -546,3 +546,49 @@ pub fn current_machine_fingerprint_hex() -> Option<String> {
     current_machine_fingerprint()
         .map(|bytes| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>())
 }
+
+/// 主板指纹读取失败时界面与日志共用的明确提示（不静默回退）。
+pub const MACHINE_FINGERPRINT_FALLBACK_WARNING: &str = "主板指纹读取失败，删配置后将视为新机";
+
+/// 本机同步身份：主板指纹为主键；SMBIOS 读不到/空/全零时回退 `ep:{endpoint_id}`，
+/// `smbios_ok=false` 供界面提示与日志告警，绝不静默冒充稳定指纹。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MachineIdentity {
+    pub fingerprint: String,
+    pub smbios_ok: bool,
+}
+
+/// 纯函数：由 SMBIOS 指纹十六进制（可空）与本机 endpoint 合成本机同步身份，供契约测试锁定。
+pub fn resolve_machine_identity(
+    smbios_fingerprint_hex: Option<String>,
+    endpoint_id: &str,
+) -> MachineIdentity {
+    match smbios_fingerprint_hex
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty() && value.bytes().any(|byte| byte != b'0'))
+    {
+        Some(fingerprint) => MachineIdentity {
+            fingerprint,
+            smbios_ok: true,
+        },
+        None => MachineIdentity {
+            fingerprint: format!("ep:{}", endpoint_id.trim().to_ascii_lowercase()),
+            smbios_ok: false,
+        },
+    }
+}
+
+/// 读取本机同步身份；回退时每进程只打一条明确告警日志，避免心跳刷屏又不静默。
+pub fn local_machine_identity(endpoint_id: &str) -> MachineIdentity {
+    let identity = resolve_machine_identity(current_machine_fingerprint_hex(), endpoint_id);
+    if !identity.smbios_ok {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "{}：SMBIOS UUID 读不到/为空/全零，本机同步指纹回退为 ep:{{endpoint_id}}，删配置重生成后服务端将视为新机",
+                MACHINE_FINGERPRINT_FALLBACK_WARNING
+            );
+        });
+    }
+    identity
+}

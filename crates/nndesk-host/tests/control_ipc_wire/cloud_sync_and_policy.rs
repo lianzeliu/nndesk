@@ -25,7 +25,7 @@ use tokio::{
 
 use super::{CONTROL_IPC_TEST_LOCK, execute_wire, shutdown, test_config};
 
-/// 读取完整 HTTP/1.1 请求头与可选请求体，返回请求首行（如 `"GET /api/v1/devices HTTP/1.1"`）。
+/// 读取完整 HTTP/1.1 请求头与可选请求体，返回请求首行（如 `"GET /api/v1/machines HTTP/1.1"`）。
 async fn read_http_request_line(stream: &mut TcpStream) -> String {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0u8; 1024];
@@ -111,12 +111,12 @@ async fn spawn_target_account_server(
                         break;
                     };
                     let req_line = read_http_request_line(&mut stream).await;
-                    if req_line.starts_with("POST /api/v1/devices/register") {
-                        let body = serde_json::json!({
+                    if req_line.starts_with("POST /api/v1/machines/report") {
+                        let body = serde_json::json!({"machine": {
+                            "fingerprint": "fp-target-host",
                             "endpoint_id": "node-self-host-01",
                             "name": "Target-Host",
                             "os": "windows",
-                            "role": "host",
                             "favorite": false,
                             "wol_mac": null,
                             "wol_broadcast": null,
@@ -124,13 +124,13 @@ async fn spawn_target_account_server(
                             "direct_addrs": [],
                             "last_seen_at": "2026-01-01T00:00:00Z",
                             "online": true
-                        })
+                        }})
                         .to_string();
                         write_json_response(&mut stream, "200 OK", &body).await;
-                    } else if req_line.starts_with("GET /api/v1/devices") {
+                    } else if req_line.starts_with("GET /api/v1/machines") {
                         let body = serde_json::json!({
-                            "devices": [],
-                            "controller_endpoint_ids": [trusted_endpoint]
+                            "machines": [],
+                            "trusted_endpoint_ids": [trusted_endpoint]
                         })
                         .to_string();
                         write_json_response(&mut stream, "200 OK", &body).await;
@@ -213,10 +213,10 @@ impl Drop for VaultDeleteBlocker {
 }
 
 /// 回归测试：从账号 A 切换到账号 B（`session_generation` 推进）后，
-/// 账号 A 在途或迟到的 `list_devices` 200 响应与 `401 unauthorized` 响应
+/// 账号 A 在途或迟到的 `list_machines` 200 响应与 `401 unauthorized` 响应
 /// 均不得覆盖 B 的白名单端点，也不得误清 B 的会话。
 #[tokio::test]
-async fn account_switch_blocks_stale_list_devices_and_unauthorized_from_overwriting_or_clearing_new_session()
+async fn account_switch_blocks_stale_list_machines_and_unauthorized_from_overwriting_or_clearing_new_session()
  {
     let _lock = CONTROL_IPC_TEST_LOCK.lock().await;
 
@@ -224,7 +224,7 @@ async fn account_switch_blocks_stale_list_devices_and_unauthorized_from_overwrit
     let ep_b_active = EndpointIdentity::parse("b".repeat(64)).expect("ep_b_active");
     let probe_peer = EndpointIdentity::parse("c".repeat(64)).expect("probe_peer");
 
-    // 场景 1：账号 A 在途 list_devices 返回 200 OK 时已切换到账号 B，A 的端点不得写入 B 的白名单
+    // 场景 1：账号 A 在途 list_machines 返回 200 OK 时已切换到账号 B，A 的端点不得写入 B 的白名单
     {
         let a_listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -234,17 +234,17 @@ async fn account_switch_blocks_stale_list_devices_and_unauthorized_from_overwrit
         let (a_release_tx, a_release_rx) = tokio::sync::oneshot::channel::<()>();
         let ep_a_for_srv = ep_a_stale.as_str().to_owned();
         let a_task = tokio::spawn(async move {
-            let (mut stream, _) = a_listener.accept().await.expect("accept A list_devices");
+            let (mut stream, _) = a_listener.accept().await.expect("accept A list_machines");
             let req_line = read_http_request_line(&mut stream).await;
             assert!(
-                req_line.starts_with("GET /api/v1/devices"),
-                "预期请求 GET /api/v1/devices，实际：{req_line}"
+                req_line.starts_with("GET /api/v1/machines"),
+                "预期请求 GET /api/v1/machines，实际：{req_line}"
             );
             let _ = a_arrived_tx.send(());
             let _ = a_release_rx.await;
             let body = serde_json::json!({
-                "devices": [],
-                "controller_endpoint_ids": [ep_a_for_srv]
+                "machines": [],
+                "trusted_endpoint_ids": [ep_a_for_srv]
             })
             .to_string();
             write_json_response(&mut stream, "200 OK", &body).await;
@@ -271,6 +271,8 @@ async fn account_switch_blocks_stale_list_devices_and_unauthorized_from_overwrit
         )
         .expect("create mgr");
 
+        mgr.set_server_url(None);
+        mgr.set_server_access_key(Some("test-access-key"));
         mgr.store_session_without_sync(make_stored_session(server_a_url, "user-a", "token-a"))
             .await
             .expect("store account A");
@@ -283,7 +285,7 @@ async fn account_switch_blocks_stale_list_devices_and_unauthorized_from_overwrit
 
         tokio::time::timeout(Duration::from_secs(3), a_arrived_rx)
             .await
-            .expect("等待账号 A list_devices 到达超时")
+            .expect("等待账号 A list_machines 到达超时")
             .expect("a_arrived_tx dropped");
 
         // 账号 A 请求挂起期间切换到账号 B，推进 session_generation 并调度 B 同步
@@ -291,7 +293,7 @@ async fn account_switch_blocks_stale_list_devices_and_unauthorized_from_overwrit
             .await
             .expect("switch A -> B");
 
-        // 放行账号 A 迟到的 200 list_devices 响应
+        // 放行账号 A 迟到的 200 list_machines 响应
         let _ = a_release_tx.send(());
         tokio::time::timeout(Duration::from_secs(3), refresh_task)
             .await
@@ -309,7 +311,7 @@ async fn account_switch_blocks_stale_list_devices_and_unauthorized_from_overwrit
         );
         assert!(
             !trusted.iter().any(|tp| tp.peer_endpoint == ep_a_stale),
-            "账号 A 迟到的 list_devices 不得污染账号 B 白名单：{trusted:?}"
+            "账号 A 迟到的 list_machines 不得污染账号 B 白名单：{trusted:?}"
         );
 
         let _ = stop_b_tx.send(());
@@ -331,9 +333,9 @@ async fn account_switch_blocks_stale_list_devices_and_unauthorized_from_overwrit
             let (mut stream, _) = a_listener
                 .accept()
                 .await
-                .expect("accept A 401 list_devices");
+                .expect("accept A 401 list_machines");
             let req_line = read_http_request_line(&mut stream).await;
-            assert!(req_line.starts_with("GET /api/v1/devices"));
+            assert!(req_line.starts_with("GET /api/v1/machines"));
             let _ = a_arrived_tx.send(());
             let _ = a_release_rx.await;
             let body = serde_json::json!({
@@ -367,6 +369,8 @@ async fn account_switch_blocks_stale_list_devices_and_unauthorized_from_overwrit
         )
         .expect("create mgr");
 
+        mgr.set_server_url(None);
+        mgr.set_server_access_key(Some("test-access-key"));
         mgr.store_session_without_sync(make_stored_session(server_a_url, "user-a", "token-a"))
             .await
             .expect("store account A");

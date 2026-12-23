@@ -33,6 +33,7 @@ pub(crate) struct RawDeviceRow {
     pub notes: Option<String>,
     pub custom_alias: Option<String>,
     pub latency_ms: Option<i64>,
+    pub machine_fingerprint: Option<String>,
 }
 
 /// 持久化前再次校验设备名称、WoL 与默认画质，防止绕过领域构造函数写入脏数据。
@@ -89,7 +90,7 @@ pub(crate) fn load_device_rows_with_filter(
         "SELECT id, name, endpoint_id, os, status, discovery_source, favorite,
                 lan_addresses_json, last_seen_at, created_at, updated_at,
                 wol_mac, wol_broadcast_addr, wol_port, default_profile_json, notes, custom_alias,
-                latency_ms
+                latency_ms, machine_fingerprint
          FROM devices
          {where_clause}
          ORDER BY favorite DESC, name COLLATE NOCASE ASC, id ASC"
@@ -118,6 +119,7 @@ pub(crate) fn load_device_rows_with_filter(
             notes: row.get(15)?,
             custom_alias: row.get(16)?,
             latency_ms: row.get(17)?,
+            machine_fingerprint: row.get(18)?,
         })
     };
 
@@ -177,6 +179,7 @@ fn decode_device_row(row: RawDeviceRow) -> Result<Device, InfraError> {
         notes: row.notes,
         custom_alias: row.custom_alias,
         latency_ms: row.latency_ms.and_then(|v| u32::try_from(v).ok()),
+        machine_fingerprint: row.machine_fingerprint,
     })
 }
 

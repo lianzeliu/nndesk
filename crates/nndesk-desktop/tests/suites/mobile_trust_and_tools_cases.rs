@@ -5,32 +5,40 @@
 use super::*;
 
 #[test]
-fn server_devices_list_backward_compat_and_controller_detection() {
-    let legacy_json = json!({
-        "devices": [{
+fn machines_list_contract_and_trusted_ids() {
+    // 新协议：机器列表只含被控机器，免密信任只认 trusted_endpoint_ids，
+    // 机器行本身（哪怕 os=android）绝不自动变信任。
+    let parsed: MachinesListResponse = serde_json::from_value(json!({
+        "machines": [{
+            "fingerprint": "fp-legacy-pc",
             "endpoint_id": "pc000000000000000000000000000001",
             "name": "Legacy-PC",
             "os": "windows",
+            "alias": null,
             "favorite": false,
             "wol_mac": null,
             "wol_broadcast": null,
             "relay_url": null,
             "direct_addrs": [],
+            "latency_ms": null,
             "last_seen_at": "2026-12-05T00:00:00Z",
             "online": true
-        }]
-    });
-    let legacy: ServerDevicesListResponse =
-        serde_json::from_value(legacy_json).expect("legacy response must deserialize");
-    assert_eq!(legacy.devices.len(), 1);
-    assert!(legacy.controller_endpoint_ids.is_empty());
-    assert!(!is_controller_device_view(&legacy.devices[0]));
+        }],
+        "trusted_endpoint_ids": ["and00000000000000000000000000002"]
+    }))
+    .expect("machines list must deserialize");
+    assert_eq!(parsed.machines.len(), 1);
+    assert_eq!(parsed.machines[0].fingerprint, "fp-legacy-pc");
+    assert_eq!(
+        parsed.trusted_endpoint_ids,
+        vec!["and00000000000000000000000000002".to_owned()]
+    );
 
-    let mobile_view: ServerDeviceView = serde_json::from_value(json!({
+    let machine: MachineView = serde_json::from_value(json!({
+        "fingerprint": "fp-pixel",
         "endpoint_id": "and00000000000000000000000000002",
         "name": "Pixel 8",
         "os": "android",
-        "role": "controller",
         "favorite": false,
         "wol_mac": null,
         "wol_broadcast": null,
@@ -39,16 +47,16 @@ fn server_devices_list_backward_compat_and_controller_detection() {
         "last_seen_at": "2026-12-05T00:00:00Z",
         "online": true
     }))
-    .expect("mobile view");
-    assert!(is_controller_device_view(&mobile_view));
+    .expect("machine view");
+    assert_eq!(machine.fingerprint, "fp-pixel");
 
-    let legacy_me: ServerMeResponse = serde_json::from_value(json!({
+    let me: ServerMeResponse = serde_json::from_value(json!({
         "id": "u-1",
         "username": "alice",
         "device_count": 2
     }))
-    .expect("legacy me");
-    assert_eq!(legacy_me.controller_count, 0);
+    .expect("me response");
+    assert_eq!(me.device_count, 2);
 }
 
 #[test]
@@ -117,7 +125,7 @@ fn mobile_controller_pinless_trust_hygiene_prehandshake_and_revocation() {
     let synced_hosts = bridge.sync_account_devices().expect("sync with mobile_a");
     assert_eq!(synced_hosts, 1, "仅桌面主机计入受控设备数");
     assert_eq!(
-        host_rt.account_sync.controller_endpoints(),
+        host_rt.account_sync.trusted_endpoints(),
         vec![ep_mobile_a.clone()]
     );
     assert!(
@@ -127,7 +135,7 @@ fn mobile_controller_pinless_trust_hygiene_prehandshake_and_revocation() {
             .trusted_peers
             .iter()
             .any(|tp| tp.peer_endpoint == ep_mobile_a && !tp.revoked),
-        "controller_endpoint_ids 必须自动注入被控端 AccessPolicy.trusted_peers"
+        "trusted_endpoint_ids 必须自动注入被控端 AccessPolicy.trusted_peers"
     );
     let sqlite_devices = tokio_rt
         .block_on(host_rt.device_repo.list_devices())
@@ -182,7 +190,7 @@ fn mobile_controller_pinless_trust_hygiene_prehandshake_and_revocation() {
     bridge
         .sync_account_devices()
         .expect("sync after mobile logout");
-    assert!(host_rt.account_sync.controller_endpoints().is_empty());
+    assert!(host_rt.account_sync.trusted_endpoints().is_empty());
     assert!(
         !host_rt
             .host_orchestrator

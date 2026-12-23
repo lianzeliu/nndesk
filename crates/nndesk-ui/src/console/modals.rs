@@ -386,8 +386,8 @@ impl MainConsoleView {
         }
     }
 
-    /// 打开主页更改本机自定义 ID 弹层：预填当前 ID 并聚焦输入框（不登录也可设置，
-    /// 未登录提交走 bind 接口凭访问密钥绑定）。
+    /// 打开主页更改本机自定义 ID 弹层：预填当前 ID 并聚焦输入框（新协议设 ID
+    /// 走 PUT machines/{指纹}/alias，需先登录账号；未登录提交会明确报错）。
     pub(crate) fn open_change_custom_alias_modal(
         &mut self,
         window: &mut Window,

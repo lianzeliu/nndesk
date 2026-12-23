@@ -199,6 +199,8 @@ impl DesktopUiBridge {
                         target_dev.endpoint_id.as_str().to_owned(),
                         Some(target_dev.name),
                         Some(target_dev.favorite),
+                        None,
+                        None,
                     );
                 }
                 if let Ok(fresh) = rt.directory.list_merged_devices().await {
@@ -244,6 +246,8 @@ impl DesktopUiBridge {
                     saved_dev.endpoint_id.as_str().to_owned(),
                     Some(saved_dev.name.clone()),
                     Some(saved_dev.favorite),
+                    None,
+                    None,
                 );
                 if let Ok(fresh) = rt.directory.list_merged_devices().await {
                     rt.set_cached_devices(fresh);

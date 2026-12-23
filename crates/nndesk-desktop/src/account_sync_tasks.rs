@@ -1,4 +1,4 @@
-//! 自建服务器本机设备注册、15s 周期心跳与本地会话清理（`account_sync` 子模块）。
+//! 自建服务器机器同步周期（trust/report+machines/report+GET machines）、15s 心跳与会话清理。
 //!
 //! @author kongweiguang
 
@@ -17,12 +17,7 @@ use super::{
     ACCOUNT_SESSION_LOGOUT_MARKER_JSON, ACCOUNT_SESSION_VAULT_KEY, AccountSyncManager,
     DiscoveredRelayInfo, HEARTBEAT_INTERVAL, StoredAccountSession, relay::hint_from_health,
 };
-use crate::{
-    server_client::{
-        HeartbeatDeviceRequest, RegisterDeviceRequest, ServerHealthResponse, device_os_to_api,
-    },
-    shared_peer::{current_device_os, resolve_effective_device_name},
-};
+use crate::server_client::ServerHealthResponse;
 
 impl AccountSyncManager {
     /// 启动恢复登录态后重新挂载发现提示。
@@ -72,73 +67,88 @@ impl AccountSyncManager {
         }
     }
 
-    /// 绑定本机节点并拉取当前账号受控主机与移动端白名单，合并入本地 SQLite 与同账号免 PIN 信任策略。
-    /// 设计约束：跨网络 `.await` 绑定起始会话代次，任何旧账号的成功响应在提交前必须核验代次后被丢弃。
-    pub(super) async fn register_local_and_sync(&self) -> Result<usize, String> {
+    /// 一轮完整同步：trust/report 本机主控 endpoint → machines/report 本机机器
+    /// （alias 回填）→ GET machines 按指纹合并列表与 trusted 白名单。
+    /// 空密钥不发任何请求并明确报错；失败写 sync_error 界面展示不吞；
+    /// 401 令牌失效自动清会话。跨 await 核验代次，旧账号响应丢弃。
+    pub(super) async fn report_local_and_sync(&self) -> Result<usize, String> {
+        let result = self.report_local_and_sync_inner().await;
+        match &result {
+            Ok(_) => self.record_sync_error(None),
+            Err(err) => {
+                warn!("账号机器同步失败（界面已报错）：{err}");
+                self.record_sync_error(Some(err.clone()));
+            }
+        }
+        result
+    }
+
+    /// 同步内层：不写 sync_error，由外层统一记录。
+    async fn report_local_and_sync_inner(&self) -> Result<usize, String> {
+        if !self.access_key_configured() {
+            return Err("未配置访问密钥，填好后自动同步".to_owned());
+        }
         let _sync_guard = self.sync_lock.lock().await;
         let (sess, expected_gen) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let sess = guard
                 .session
                 .clone()
-                .ok_or_else(|| "请先登录自建服务器账号后再同步设备".to_owned())?;
+                .ok_or_else(|| "请先登录自建服务器账号后再同步".to_owned())?;
             (sess, self.session_generation.load(Ordering::SeqCst))
         };
-
-        let local_id = self.endpoint.local_endpoint_id();
-        let local_addr = self.endpoint.local_peer_address().ok();
-        let direct_addrs = local_addr
-            .as_ref()
-            .map(|a| a.direct_addrs.clone())
-            .unwrap_or_default();
-        let relay_url = local_addr
-            .as_ref()
-            .and_then(|a| a.relay_url.clone())
-            .or_else(|| sess.relay_url.clone());
-        let raw_name = self
-            .device_name
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let effective_name = resolve_effective_device_name(&raw_name);
-        *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) = effective_name.clone();
-        self.host_orchestrator.update_host_name(&effective_name);
-
-        let reg_req = RegisterDeviceRequest {
-            endpoint_id: local_id.as_str().to_owned(),
-            name: effective_name,
-            os: device_os_to_api(current_device_os()).to_owned(),
-            // 系统服务委派模式下，桌面端以 `role = "controller"` 注册纯主控身份（不污染其他设备的主机列表，
-            // 同时自动进入同账号 `controller_endpoint_ids` 免密白名单）；由系统服务独立以 `role = "host"` 注册。
-            role: Some("controller".to_owned()),
-            favorite: None,
-            wol_mac: None,
-            wol_broadcast: None,
-            relay_url,
-            direct_addrs,
-            machine_fingerprint: nndesk_infrastructure::current_machine_fingerprint_hex(),
-        };
-        if !self.access_key_configured() {
-            return Err("未配置访问密钥，已跳过设备注册（填好密钥后自动同步）".to_owned());
+        let sync_once: Result<usize, String> = async {
+            self.api
+                .report_trust(
+                    &sess.server_url,
+                    &sess.token,
+                    self.endpoint.local_endpoint_id().as_str(),
+                )
+                .await?;
+            let machine = self.report_local_machine(&sess).await?;
+            if self.session_generation.load(Ordering::SeqCst) == expected_gen
+                && let Some(alias) = machine
+                    .alias
+                    .as_deref()
+                    .map(|alias| alias.trim().to_ascii_lowercase())
+                    .filter(|alias| !alias.is_empty())
+            {
+                // report 响应 alias 先回填；为空时不误清，列表本机行为准确认清除。
+                self.state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .local_custom_alias = Some(alias);
+            }
+            let list = self
+                .api
+                .list_machines(&sess.server_url, &sess.token)
+                .await?;
+            if !self.merge_machines(expected_gen, &list).await? {
+                debug!("机器列表响应属于已过期会话代次，已丢弃");
+                return Ok(0);
+            }
+            self.apply_effective_access_policy()?;
+            Ok(list
+                .machines
+                .iter()
+                .filter(|item| item.fingerprint != self.local_identity().fingerprint)
+                .count())
         }
-        self.api
-            .register_device(&sess.server_url, &sess.token, &reg_req)
-            .await?;
-        if self.session_generation.load(Ordering::SeqCst) != expected_gen {
-            debug!("账号本机注册响应到达时登录会话已切换，已丢弃旧代次结果");
-            return Ok(0);
+        .await;
+        match sync_once {
+            Err(err) if err.contains("unauthorized") => {
+                warn!("同步检测到账号令牌已失效，自动切回未登录态：{err}");
+                drop(_sync_guard);
+                if let Err(clear_err) = self.clear_local_session_if_generation(expected_gen).await {
+                    warn!("失效会话清理本地凭据失败：{clear_err}");
+                }
+                Err(err)
+            }
+            other => other,
         }
-
-        let cloud_resp = self.api.list_devices(&sess.server_url, &sess.token).await?;
-        if !self.merge_cloud_devices(expected_gen, &cloud_resp).await? {
-            debug!("账号设备清单响应属于已过期会话代次，已丢弃");
-            return Ok(0);
-        }
-        self.apply_effective_access_policy()?;
-        Ok(cloud_resp.devices.len())
     }
 
-    /// 重启 15s 周期心跳与设备/主控白名单拉取任务，先取消旧任务防重复并发。
+    /// 重启 15s 周期同步任务（每周期一轮完整同步），先取消旧任务防重复并发。
     pub(super) async fn restart_heartbeat_task(self: &Arc<Self>) {
         let next_cancel = CancellationToken::new();
         {
@@ -147,107 +157,28 @@ impl AccountSyncManager {
                 old.cancel();
             }
         }
-
         let mgr = Arc::clone(self);
         self.runtime_handle.spawn(async move {
             let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
-            // 上一次心跳实测往返延迟，下一次心跳上报；首次为 None 不带。
-            let mut last_latency_ms: Option<u32> = None;
             interval.tick().await;
             loop {
                 tokio::select! {
                     _ = next_cancel.cancelled() => break,
                     _ = interval.tick() => {
-                        let (sess, expected_gen) = {
-                            let guard = mgr
-                                .state
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner());
-                            let Some(sess) = guard.session.clone() else {
-                                break;
-                            };
-                            (sess, mgr.session_generation.load(Ordering::SeqCst))
-                        };
+                        let signed_in = mgr
+                            .state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .session
+                            .is_some();
+                        if !signed_in {
+                            break;
+                        }
                         if !mgr.access_key_configured() {
-                            // 未填访问密钥：不发心跳，避免空密钥被服务端拒刷屏；填好后下一周期自动恢复。
                             continue;
                         }
-                        let local_id = mgr.endpoint.local_endpoint_id();
-                        let local_addr = mgr.endpoint.local_peer_address().ok();
-                        let hb_req = HeartbeatDeviceRequest {
-                            endpoint_id: local_id.as_str().to_owned(),
-                            relay_url: local_addr
-                                .as_ref()
-                                .and_then(|a| a.relay_url.clone())
-                                .or_else(|| sess.relay_url.clone()),
-                            direct_addrs: local_addr
-                                .map(|a| a.direct_addrs)
-                                .unwrap_or_default(),
-                            latency_ms: last_latency_ms,
-                            machine_fingerprint: nndesk_infrastructure::current_machine_fingerprint_hex(),
-                        };
-                        let heartbeat_result = mgr
-                            .api
-                            .heartbeat_device(&sess.server_url, &sess.token, &hb_req)
-                            .await;
-                        if let Ok((_, measured_ms)) = &heartbeat_result {
-                            last_latency_ms = Some(*measured_ms);
-                        }
-                        if let Err(err) = heartbeat_result {
-                            if err.contains("unauthorized") {
-                                warn!("15s 心跳检测到账号会话令牌已失效，自动切回未登录态：{err}");
-                                if let Err(clear_err) = mgr
-                                    .clear_local_session_if_generation(expected_gen)
-                                    .await
-                                {
-                                    warn!("心跳失效会话清理本地凭据失败：{clear_err}");
-                                }
-                                break;
-                            }
-                            if err.contains("not_found") {
-                                let _ = mgr.register_local_and_sync().await;
-                                continue;
-                            }
-                            debug!("自建服务器 15s 心跳上报失败：{err}");
-                            continue;
-                        }
-                        if mgr.session_generation.load(Ordering::SeqCst) != expected_gen {
-                            debug!("心跳成功响应到达时账号会话已切换，停止旧心跳循环");
-                            break;
-                        }
-
-                        let _sync_guard = mgr.sync_lock.lock().await;
-                        if mgr.session_generation.load(Ordering::SeqCst) != expected_gen {
-                            break;
-                        }
-                        match mgr
-                            .api
-                            .list_devices(&sess.server_url, &sess.token)
-                            .await
-                        {
-                            Ok(cloud_resp) => {
-                                if matches!(
-                                    mgr.merge_cloud_devices(expected_gen, &cloud_resp).await,
-                                    Ok(true)
-                                ) {
-                                    let _ = mgr.apply_effective_access_policy();
-                                }
-                            }
-                            Err(err) if err.contains("unauthorized") => {
-                                warn!("心跳设备同步检测到账号令牌失效，自动切回未登录态：{err}");
-                                drop(_sync_guard);
-                                if let Err(clear_err) = mgr
-                                    .clear_local_session_if_generation(expected_gen)
-                                    .await
-                                {
-                                    warn!("心跳失效会话清理本地凭据失败：{clear_err}");
-                                }
-                                break;
-                            }
-                            Err(err) => {
-                                debug!("心跳拉取账号设备清单失败：{err}");
-                            }
-                        }
+                        // 失败已写 sync_error 界面展示，下一周期重试。
+                        let _ = mgr.report_local_and_sync().await;
                     }
                 }
             }
@@ -318,7 +249,9 @@ impl AccountSyncManager {
             guard.last_sync_count = 0;
             guard.peer_hints.clear();
             guard.synced_endpoints.clear();
-            guard.controller_endpoints.clear();
+            guard.fingerprint_by_endpoint.clear();
+            guard.trusted_endpoints.clear();
+            guard.sync_error = None;
         }
         let policy_res = self.apply_effective_access_policy();
         self.shutdown().await;
@@ -382,7 +315,9 @@ impl AccountSyncManager {
                 guard.last_sync_count = 0;
                 guard.peer_hints.clear();
                 guard.synced_endpoints.clear();
-                guard.controller_endpoints.clear();
+                guard.fingerprint_by_endpoint.clear();
+                guard.trusted_endpoints.clear();
+                guard.sync_error = None;
                 self.session_generation.fetch_add(1, Ordering::SeqCst) + 1
             };
             // 安装/替换会话后立即清除旧账号的动态信任策略，再继续后续中继与应用同步。
@@ -397,14 +332,11 @@ impl AccountSyncManager {
             self.apply_health_hint(health).await;
         }
 
-        // 注册/同步失败（没填密钥、服务端暂时拒绝等）不得阻断登录完成：会话已落盘，
-        // 若在此 return Err 会留下「已登录但没启动心跳」的僵尸态，后填密钥也不自动同步。
+        // 同步失败（没填密钥等）不阻断登录完成，但必须写 sync_error 界面报错；
         // 心跳照常启动周期重试，填好密钥时 set_server_access_key 立即再触发一轮。
-        if let Err(err) = self.register_local_and_sync().await {
-            warn!("登录已完成，设备注册/同步暂失败（心跳将周期重试）：{err}");
+        if let Err(err) = self.report_local_and_sync().await {
+            warn!("登录已完成，机器同步暂失败（界面已报错，心跳周期重试）：{err}");
         }
-        // host 行绑账号+alias 同步在登录完成前落定，列表只剩新机、旧 ID 立即显示。
-        self.ensure_service_host_row_in_account().await;
         if self.session_generation.load(Ordering::SeqCst) == installed_gen {
             self.restart_heartbeat_task().await;
         }

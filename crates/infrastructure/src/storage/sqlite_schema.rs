@@ -107,8 +107,11 @@ pub(super) fn migrate_schema(conn: &mut Connection, path: &Path) -> Result<(), I
     if initial < 5 {
         migrate_v5(conn)?;
     }
+    if initial < 6 {
+        migrate_v6(conn)?;
+    }
     validate_schema_tables(conn)?;
-    conn.prepare("SELECT last_app_tab, custom_alias, latency_ms FROM devices")
+    conn.prepare("SELECT last_app_tab, custom_alias, latency_ms, machine_fingerprint FROM devices")
         .map_err(migration_error)?;
     conn.prepare("SELECT launch_mode,app_id FROM device_quick_apps")
         .map_err(migration_error)?;
@@ -252,6 +255,33 @@ fn migrate_v5(conn: &mut Connection) -> Result<(), InfraError> {
         .map_err(migration_error)?;
     tx.execute(
         "INSERT OR IGNORE INTO schema_migrations(version, description, applied_at) VALUES (5, 'add devices.latency_ms for server-reported heartbeat latency', ?1)",
+        [Utc::now().to_rfc3339()],
+    )
+    .map_err(migration_error)?;
+    tx.commit().map_err(migration_error)
+}
+
+/// v6：设备表新增 `machine_fingerprint` 列，账号同步机器以主板指纹为主键合并
+/// （endpoint 变化仍是同一台机）；「其他设备」本地记录该列为空。
+fn migrate_v6(conn: &mut Connection) -> Result<(), InfraError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(migration_error)?;
+    if read_schema_version(&tx)? >= 6 {
+        return Ok(());
+    }
+    if !table_has_column(&tx, "devices", "machine_fingerprint")? {
+        tx.execute_batch("ALTER TABLE devices ADD COLUMN machine_fingerprint TEXT;")
+            .map_err(migration_error)?;
+    }
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_machine_fingerprint
+             ON devices(machine_fingerprint) WHERE machine_fingerprint IS NOT NULL;
+         PRAGMA user_version=6;",
+    )
+    .map_err(migration_error)?;
+    tx.execute(
+        "INSERT OR IGNORE INTO schema_migrations(version, description, applied_at) VALUES (6, 'add devices.machine_fingerprint as account sync key', ?1)",
         [Utc::now().to_rfc3339()],
     )
     .map_err(migration_error)?;

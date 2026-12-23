@@ -86,7 +86,7 @@ async fn build_account_manager_with_service(
         service_host,
     })
     .expect("create AccountSyncManager");
-    // 空密钥门控下注册/同步不发请求；本文件 mock 均按已填密钥的正常同步路径编排。
+    // 空密钥门控下同步不发请求；本文件 mock 均按已填密钥的正常同步路径编排。
     manager.set_server_access_key(Some("test-access-key"));
     (manager, orchestrator)
 }
@@ -96,21 +96,31 @@ async fn build_account_manager(dir: &std::path::Path) -> Arc<AccountSyncManager>
     build_account_manager_with_orchestrator(dir).await.0
 }
 
-/// 生成符合 `ServerDeviceView` 契约的单台设备 JSON。
+/// 生成符合新契约 `MachineView` 的单台机器 JSON（指纹由 endpoint 派生保证唯一）。
 fn device_view_json(endpoint_id: &str, name: &str) -> String {
     format!(
-        r#"{{"endpoint_id":"{endpoint_id}","name":"{name}","os":"windows","role":"host","favorite":false,"wol_mac":null,"wol_broadcast":null,"relay_url":null,"direct_addrs":[],"last_seen_at":"2026-01-01T00:00:00Z","online":true}}"#
+        r#"{{"fingerprint":"fp-{endpoint_id}","endpoint_id":"{endpoint_id}","name":"{name}","os":"windows","alias":null,"favorite":false,"wol_mac":null,"wol_broadcast":null,"relay_url":null,"direct_addrs":[],"latency_ms":null,"last_seen_at":"2026-01-01T00:00:00Z","online":true}}"#
     )
 }
 
-/// 生成设备清单响应 JSON，便于mock云端同账号主机列表。
+/// 生成 report 响应 JSON（{machine:{...}}）。
+fn machine_response_json(endpoint_id: &str, name: &str) -> String {
+    format!(r#"{{"machine":{}}}"#, device_view_json(endpoint_id, name))
+}
+
+/// 生成机器列表响应：机器进 machines，其 endpoint 同时进 trusted 白名单。
 fn devices_response_json(devices: &[(&str, &str)]) -> String {
     let items = devices
         .iter()
         .map(|(endpoint_id, name)| device_view_json(endpoint_id, name))
         .collect::<Vec<_>>()
         .join(",");
-    format!(r#"{{"devices":[{items}],"controller_endpoint_ids":[]}}"#)
+    let trusted = devices
+        .iter()
+        .map(|(endpoint_id, _)| format!(r#""{endpoint_id}""#))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(r#"{{"machines":[{items}],"trusted_endpoint_ids":[{trusted}]}}"#)
 }
 
 /// 生成登录成功响应 JSON。
@@ -191,16 +201,18 @@ fn spawn_account_http_server(
                     r#"{"status":"ok","version":"0.1.29","relay_url":null,"embedded_relay_enabled":false,"registration_mode":"open"}"#,
                 )
                 .await;
-            } else if line.starts_with("POST /api/v1/devices") {
+            } else if line.starts_with("POST /api/v1/trust/report") {
+                write_json(&mut stream, "200 OK", "{}").await;
+            } else if line.starts_with("POST /api/v1/machines/report") {
                 write_json(
                     &mut stream,
                     "200 OK",
-                    &device_view_json("register-http", "Desktop-Test"),
+                    &machine_response_json("register-http", "Desktop-Test"),
                 )
                 .await;
-            } else if line.starts_with("GET /api/v1/devices") {
+            } else if line.starts_with("GET /api/v1/machines") {
                 write_json(&mut stream, "200 OK", &devices_json).await;
-            } else if line.starts_with("DELETE /api/v1/devices/") {
+            } else if line.starts_with("DELETE /api/v1/trust/") {
                 if let Some((entered_tx, release)) = delete_gate.take() {
                     let _ = entered_tx.send(());
                     release.notified().await;
@@ -407,7 +419,7 @@ async fn stale_restore_unauthorized_cannot_wipe_newer_logged_in_session() {
     let listener_b = TcpListener::bind("127.0.0.1:0").await.expect("bind B");
     let url_b = format!("http://{}", listener_b.local_addr().expect("addr B"));
     let srv_b = tokio::spawn(async move {
-        for _ in 0..4 {
+        for _ in 0..5 {
             let (mut stream, _) = listener_b.accept().await.expect("accept B");
             let line = read_request_line(&mut stream).await;
             if line.starts_with("POST /api/v1/auth/login") {
@@ -424,18 +436,20 @@ async fn stale_restore_unauthorized_cannot_wipe_newer_logged_in_session() {
                     r#"{"status":"ok","version":"0.1.29","relay_url":null,"embedded_relay_enabled":false,"registration_mode":"open","nat_discovery":{"version":2,"stun_sites":[{"id":"edge","host":"198.51.100.7","ports":[3478,3479],"supports_rfc5780":false}],"qad":[]}}"#,
                 )
                 .await;
-            } else if line.starts_with("POST /api/v1/devices") {
+            } else if line.starts_with("POST /api/v1/trust/report") {
+                write_json(&mut stream, "200 OK", "{}").await;
+            } else if line.starts_with("POST /api/v1/machines/report") {
                 write_json(
                     &mut stream,
                     "200 OK",
-                    r#"{"endpoint_id":"b","name":"Desktop-Test","os":"windows","favorite":false,"wol_mac":null,"wol_broadcast":null,"relay_url":null,"direct_addrs":[],"last_seen_at":"2026-01-01T00:00:00Z","online":true}"#,
+                    r#"{"machine":{"fingerprint":"fp-b","endpoint_id":"b","name":"Desktop-Test","os":"windows","alias":null,"favorite":false,"wol_mac":null,"wol_broadcast":null,"relay_url":null,"direct_addrs":[],"latency_ms":null,"last_seen_at":"2026-01-01T00:00:00Z","online":true}}"#,
                 )
                 .await;
-            } else if line.starts_with("GET /api/v1/devices") {
+            } else if line.starts_with("GET /api/v1/machines") {
                 write_json(
                     &mut stream,
                     "200 OK",
-                    r#"{"devices":[],"controller_endpoint_ids":[]}"#,
+                    r#"{"machines":[],"trusted_endpoint_ids":[]}"#,
                 )
                 .await;
             } else {
@@ -487,7 +501,7 @@ async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
     let a_devices = devices_response_json(&[(endpoint_a, "Alice Workstation")]);
     let b_devices = devices_response_json(&[(endpoint_b, "Bob Workstation")]);
 
-    // 服务器 A：前 4 个请求完成 alice 登录；第 5/6 个请求来自后台 sync_devices，
+    // 服务器 A：前 5 个请求完成 alice 登录；后续 sync_devices 的机器列表响应挂起，
     // 其中设备清单响应挂起，等 B 会话安装后再释放，模拟跨账号迟到成功响应。
     let listener_a = TcpListener::bind("127.0.0.1:0").await.expect("bind A");
     let url_a = format!("http://{}", listener_a.local_addr().expect("addr A"));
@@ -516,15 +530,17 @@ async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
                     r#"{"status":"ok","version":"0.1.29","relay_url":null,"embedded_relay_enabled":false,"registration_mode":"open"}"#,
                 )
                 .await;
-            } else if line.starts_with("POST /api/v1/devices") {
+            } else if line.starts_with("POST /api/v1/trust/report") {
+                write_json(&mut stream, "200 OK", "{}").await;
+            } else if line.starts_with("POST /api/v1/machines/report") {
                 write_json(
                     &mut stream,
                     "200 OK",
-                    &device_view_json("register0001", "Desktop-Test"),
+                    &machine_response_json("register0001", "Desktop-Test"),
                 )
                 .await;
-            } else if line.starts_with("GET /api/v1/devices") {
-                if request_index == 4 {
+            } else if line.starts_with("GET /api/v1/machines") {
+                if request_index == 5 {
                     write_json(&mut stream, "200 OK", &a_devices_srv).await;
                 } else {
                     if let Some(tx) = stale_list_entered_tx.take() {
@@ -536,7 +552,7 @@ async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
             } else {
                 write_json(&mut stream, "404 Not Found", "{}").await;
             }
-            if request_index >= 6 {
+            if request_index >= 8 {
                 break;
             }
         }
@@ -557,7 +573,7 @@ async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
     let sync_task = tokio::spawn(async move { sync_mgr.sync_devices().await });
     tokio::time::timeout(Duration::from_secs(3), stale_list_entered_rx)
         .await
-        .expect("stale A list_devices entered")
+        .expect("stale A list_machines entered")
         .expect("stale list signal");
 
     // 服务器 B：bob 登录并返回自己的设备列表。
@@ -565,7 +581,7 @@ async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
     let url_b = format!("http://{}", listener_b.local_addr().expect("addr B"));
     let b_devices_srv = b_devices.clone();
     let srv_b = tokio::spawn(async move {
-        for _ in 0..4 {
+        for _ in 0..5 {
             let (mut stream, _) = listener_b.accept().await.expect("accept B");
             let line = read_request_line(&mut stream).await;
             if line.starts_with("POST /api/v1/auth/login") {
@@ -582,14 +598,16 @@ async fn stale_successful_cloud_response_cannot_leak_previous_account_trust() {
                     r#"{"status":"ok","version":"0.1.29","relay_url":null,"embedded_relay_enabled":false,"registration_mode":"open"}"#,
                 )
                 .await;
-            } else if line.starts_with("POST /api/v1/devices") {
+            } else if line.starts_with("POST /api/v1/trust/report") {
+                write_json(&mut stream, "200 OK", "{}").await;
+            } else if line.starts_with("POST /api/v1/machines/report") {
                 write_json(
                     &mut stream,
                     "200 OK",
-                    &device_view_json("register0002", "Desktop-Test"),
+                    &machine_response_json("register0002", "Desktop-Test"),
                 )
                 .await;
-            } else if line.starts_with("GET /api/v1/devices") {
+            } else if line.starts_with("GET /api/v1/machines") {
                 write_json(&mut stream, "200 OK", &b_devices_srv).await;
             } else {
                 write_json(&mut stream, "404 Not Found", "{}").await;
@@ -684,7 +702,7 @@ async fn logout_surfaces_vault_delete_failure_after_revoking_memory_trust() {
         listener.local_addr().expect("addr logout server")
     );
     let srv = tokio::spawn(async move {
-        for _ in 0..5 {
+        for _ in 0..7 {
             let (mut stream, _) = listener.accept().await.expect("accept logout server");
             let line = read_request_line(&mut stream).await;
             if line.starts_with("POST /api/v1/auth/login") {
@@ -701,14 +719,16 @@ async fn logout_surfaces_vault_delete_failure_after_revoking_memory_trust() {
                     r#"{"status":"ok","version":"0.1.29","relay_url":null,"embedded_relay_enabled":false,"registration_mode":"open"}"#,
                 )
                 .await;
-            } else if line.starts_with("POST /api/v1/devices") {
+            } else if line.starts_with("POST /api/v1/trust/report") {
+                write_json(&mut stream, "200 OK", "{}").await;
+            } else if line.starts_with("POST /api/v1/machines/report") {
                 write_json(
                     &mut stream,
                     "200 OK",
-                    &device_view_json("register0003", "Desktop-Test"),
+                    &machine_response_json("register0003", "Desktop-Test"),
                 )
                 .await;
-            } else if line.starts_with("GET /api/v1/devices") {
+            } else if line.starts_with("GET /api/v1/machines") {
                 write_json(&mut stream, "200 OK", &a_devices).await;
             } else if line.starts_with("POST /api/v1/auth/logout") {
                 write_json(&mut stream, "200 OK", r#"{"status":"ok"}"#).await;

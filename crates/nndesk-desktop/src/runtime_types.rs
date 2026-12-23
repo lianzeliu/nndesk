@@ -742,6 +742,8 @@ impl DesktopRuntime {
                         peer_endpoint.as_str().to_owned(),
                         Some(clean),
                         None,
+                        None,
+                        None,
                     );
                 }
             }
@@ -800,9 +802,9 @@ impl DesktopRuntime {
         other_devices_refresh_notify().notify_one();
     }
 
-    /// 其他设备在线状态定期刷新：每 15s 用 alias 调服务端 resolve 刷新
-    /// online/endpoint 并回写本地库与缓存。服务端 online 依赖对方免登录心跳
-    /// 续期 last_seen；对方未发心跳时 resolve 仍可能报离线。
+    /// 其他设备在线状态定期刷新：每 15s 用 alias 调 resolve 刷新 online/直连地址。
+    /// 本地记录按 endpoint 认领：resolve 出的 endpoint 与记录不一致时不改记录
+    /// （alias 可能已换主人），只更新同 endpoint 记录的在线态与直连地址。
     pub fn spawn_other_devices_status_refresh(self: &Arc<Self>) {
         let rt = Arc::clone(self);
         self.runtime_handle.spawn(async move {
@@ -846,30 +848,19 @@ impl DesktopRuntime {
                     else {
                         continue;
                     };
-                    let before = dev.clone();
-                    if let Ok(ep) = EndpointIdentity::parse(&resolved.endpoint_id) {
-                        if ep != dev.endpoint_id {
-                            // 别名接管新 endpoint：已保存密码迁到新键，不丢无人值守凭据。
-                            super::migrate_device_credential(
-                                &rt.vault,
-                                dev.endpoint_id.as_str(),
-                                ep.as_str(),
-                            )
-                            .await;
-                        }
-                        dev.endpoint_id = ep;
+                    // endpoint 不一致说明 alias 已指向另一台机：不改本地记录、不跟 alias 迁移。
+                    if resolved.endpoint_id != dev.endpoint_id.as_str() {
+                        continue;
                     }
+                    let before = dev.clone();
                     let now = chrono::Utc::now();
                     if resolved.online {
-                        dev.mark_online(dev.lan_addresses.clone(), now);
-                        dev.latency_ms = resolved.latency_ms;
+                        dev.mark_online(resolved.direct_addrs.clone(), now);
                     } else {
                         dev.mark_offline(now);
+                        dev.lan_addresses = resolved.direct_addrs.clone();
                     }
-                    if dev.status != before.status
-                        || dev.endpoint_id != before.endpoint_id
-                        || dev.latency_ms != before.latency_ms
-                    {
+                    if dev.status != before.status || dev.lan_addresses != before.lan_addresses {
                         changed = true;
                         let _ = rt.device_repo.save_device_details(&dev).await;
                     }

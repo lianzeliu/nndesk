@@ -130,10 +130,9 @@ pub(super) fn init_assist_inputs(
     (target_input, credential_input, vec![target_sub, cred_sub])
 }
 
-/// 本机自定义 ID 权威值：已登录且完成过同步时以服务端为准（服务端为 null 即已被
-/// 强制转移走/未设置，显示未设置，绝不回退本地旧偏好）；未登录/未同步时优先用
-/// 被控服务心跳响应回填的服务端 alias（删配置重生成后接管转移的旧 ID），
-/// 拿不到才回退本地偏好。
+/// 本机自定义 ID 权威值：已登录且完成过同步时以服务端本机机器 alias 为准
+/// （服务端为 null 即未设置/已被强抢，显示未设置，绝不回退本地旧偏好）；
+/// 未登录/未同步时用 report/列表回填值，拿不到才回退本地偏好。
 pub(crate) fn effective_local_custom_alias(view: &MainConsoleView) -> String {
     let account = &view.account_snapshot;
     if account.signed_in && account.last_synced_at.is_some() {

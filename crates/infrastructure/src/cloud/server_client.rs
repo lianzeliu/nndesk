@@ -1,5 +1,5 @@
 //! 自建 `nndesk-server` HTTP/JSON 客户端（严格对齐 `nndesk-server/docs/api.md` v1 契约）：
-//! 完整封装全部 `/api/v1/*` 端点、受控主机（`host`）与纯主控端（`controller`）角色声明、
+//! 机器以主板指纹为唯一同步主键（旧 devices/register/heartbeat 协议已删、不兼容）、
 //! 统一中文错误解包与超时控制，严禁伪造响应或泄露明文凭据。
 //!
 //! @author kongweiguang
@@ -197,118 +197,99 @@ pub struct ServerAuthResponse {
 pub struct ServerMeResponse {
     pub id: String,
     pub username: String,
-    pub device_count: u64,
     #[serde(default)]
-    pub controller_count: u64,
+    pub device_count: u64,
 }
 
-/// 服务端单条设备视图（`POST /devices/register`、`heartbeat`、`GET /devices`、`PATCH` 共用）。
+/// 服务端单台机器视图（`report` / `GET /machines` / `PATCH` / `PUT alias` 共用）。
+/// `fingerprint` 为同步主键（主板指纹，读不到时客户端回退 `ep:{endpoint_id}`）。
 #[derive(Clone, Debug, Deserialize)]
-pub struct ServerDeviceView {
+pub struct MachineView {
+    pub fingerprint: String,
     pub endpoint_id: String,
     pub name: String,
-    /// 全局唯一自定义 ID（旧服务器不返回时为 `None`）。
+    pub os: String,
     #[serde(default)]
     pub alias: Option<String>,
-    pub os: String,
     #[serde(default)]
-    pub role: Option<String>,
     pub favorite: bool,
+    #[serde(default)]
     pub wol_mac: Option<String>,
+    #[serde(default)]
     pub wol_broadcast: Option<String>,
+    #[serde(default)]
     pub relay_url: Option<String>,
     #[serde(default)]
     pub direct_addrs: Vec<String>,
+    #[serde(default)]
+    pub latency_ms: Option<u32>,
+    #[serde(default)]
     pub last_seen_at: String,
+    #[serde(default)]
     pub online: bool,
-    /// 设备自测到服务端的最近心跳往返延迟（毫秒）；旧服务端不返回时为 `None`。
-    #[serde(default)]
-    pub latency_ms: Option<u32>,
-    /// 主板指纹哈希；旧服务端不返回时为 `None`。
-    #[serde(default)]
-    pub machine_fingerprint: Option<String>,
 }
 
-/// `GET /api/v1/devices` 响应体：
-/// - `devices`：当前账号名下的受控桌面主机列表（`role = "host"`）；
-/// - `controller_endpoint_ids`：当前账号名下已注册的移动端或纯主控桌面节点标识列表，
-///   使用 `#[serde(default)]` 保持对未返回该字段的旧版自建服务器 100% 向后兼容。
+/// `GET /api/v1/machines` 响应体：账号机器列表 + 同账号免密主控 endpoint 白名单。
 #[derive(Clone, Debug, Default, Deserialize)]
-pub struct ServerDevicesListResponse {
+pub struct MachinesListResponse {
     #[serde(default)]
-    pub devices: Vec<ServerDeviceView>,
+    pub machines: Vec<MachineView>,
     #[serde(default)]
-    pub controller_endpoint_ids: Vec<String>,
+    pub trusted_endpoint_ids: Vec<String>,
 }
 
-/// `POST /api/v1/devices/register` 请求体：
-/// - `role` 为 `None` 时服务端默认按桌面受控主机（`"host"`）注册；委派服务模式下桌面主控端显式传 `Some("controller")`；
-/// - `favorite` 为 `None` 时省略字段，防止覆盖云端已保存的收藏状态。
+/// `POST /api/v1/machines/report` 请求体（Bearer，已登录本机上报/心跳）。
 #[derive(Clone, Debug, Serialize)]
-pub struct RegisterDeviceRequest {
+pub struct ReportMachineRequest {
+    pub fingerprint: String,
     pub endpoint_id: String,
     pub name: String,
     pub os: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub favorite: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wol_mac: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wol_broadcast: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
     pub direct_addrs: Vec<String>,
-    /// 主板指纹哈希；服务端据此清理同机离线旧身份。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub machine_fingerprint: Option<String>,
-}
-
-/// `POST /api/v1/devices/{endpoint_id}/heartbeat` 免登录心跳请求体：
-/// 未登录账号的被控端凭 `X-Access-Key` 续期在线态（服务端更新 last_seen）。
-#[derive(Clone, Debug, Serialize)]
-pub struct UnauthHeartbeatRequest {
-    pub name: String,
-    pub os: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub relay_url: Option<String>,
-    pub direct_addrs: Vec<String>,
-    /// 上一次心跳自测的往返延迟（毫秒）；首次无测量值时省略不带。
+    /// 上一次上报自测的往返延迟（毫秒）；首次无测量值时省略不带。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latency_ms: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub machine_fingerprint: Option<String>,
 }
 
-/// `POST /api/v1/devices/heartbeat` 请求体。
+/// `POST /api/v1/machines/report` 与 `PUT .../alias` 响应体。
+#[derive(Clone, Debug, Deserialize)]
+pub struct MachineResponse {
+    pub machine: MachineView,
+}
+
+/// `POST /api/v1/machines/endpoint` 请求体（access-key，未登录被控心跳刷新地址；
+/// 服务端无此机器行时 no-op，不建行、不回 alias）。
 #[derive(Clone, Debug, Serialize)]
-pub struct HeartbeatDeviceRequest {
+pub struct ReportEndpointRequest {
+    pub fingerprint: String,
     pub endpoint_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
     pub direct_addrs: Vec<String>,
-    /// 上一次心跳自测的往返延迟（毫秒）；首次无测量值时省略不带。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub latency_ms: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub machine_fingerprint: Option<String>,
 }
 
-/// `PATCH /api/v1/devices/{endpoint_id}` 请求体（仅序列化需更新的字段）。
+/// `PATCH /api/v1/machines/{fingerprint}` 请求体（仅序列化需更新的字段；
+/// WoL 三态：外层 `Some(None)` 输出 `null` 清除，`None` 不修改）。
 #[derive(Clone, Debug, Default, Serialize)]
-pub struct PatchDeviceRequest {
+pub struct PatchMachineRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub favorite: Option<bool>,
-    /// 自定义 ID：`Some(Some(alias))` 设置，`Some(None)` 清除，`None` 不修改。
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_double_option"
     )]
-    pub alias: Option<Option<String>>,
+    pub wol_mac: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_double_option"
+    )]
+    pub wol_broadcast: Option<Option<String>>,
 }
 
 /// 序列化三态可选字段：外层 `Some` 时内层 `None` 输出 JSON `null` 以便服务端清除。
@@ -325,18 +306,40 @@ where
     }
 }
 
-/// `GET /api/v1/resolve/{alias}` 响应体：自定义 ID 解析结果（不含直连地址，防地址泄露）。
+/// `GET /api/v1/resolve/{alias}` 响应体：自定义 ID 解析结果（含直连地址，连接直连优先）。
 #[derive(Clone, Debug, Deserialize)]
 pub struct ResolveAliasResponse {
+    pub alias: String,
     pub endpoint_id: String,
     pub name: String,
     pub os: String,
-    pub online: bool,
-    pub relay_url: Option<String>,
-    pub alias: String,
-    /// 设备自测到服务端的最近心跳往返延迟（毫秒）；旧服务端不返回时为 `None`。
     #[serde(default)]
-    pub latency_ms: Option<u32>,
+    pub relay_url: Option<String>,
+    #[serde(default)]
+    pub direct_addrs: Vec<String>,
+    #[serde(default)]
+    pub online: bool,
+    #[serde(default)]
+    pub last_seen_at: String,
+}
+
+/// `force=false` 时省略字段，请求体保持最小契约形态。
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// 路径段百分号编码：指纹回退值含 `:`、alias 可能含保留字符，必须编码后再拼 URL。
+pub fn encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.trim().bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 #[derive(Serialize)]
@@ -502,201 +505,148 @@ impl ServerApiClient {
         .await
     }
 
-    /// 调用 `POST /api/v1/devices/register` 幂等绑定/刷新本机设备。
-    pub async fn register_device(
+    /// 调用 `POST /api/v1/machines/report`（Bearer）：已登录本机上报/心跳，
+    /// 返回服务端机器视图（含 alias 回填）与本次实测往返毫秒。
+    pub async fn report_machine(
         &self,
         server_url: &str,
         token: &str,
-        req: &RegisterDeviceRequest,
-    ) -> Result<ServerDeviceView, String> {
-        let base = Self::normalize_base_url(server_url)?;
-        self.send_json(
-            Method::POST,
-            &format!("{base}/api/v1/devices/register"),
-            Some(token),
-            Some(req),
-        )
-        .await
-    }
-
-    /// 调用 `POST /api/v1/devices/heartbeat` 续期本机在线态并上报最新可达地址，
-    /// 同时实测本次请求往返毫秒耗时返回，调用方在下一次心跳以 `latency_ms` 上报
-    /// （复用现有心跳，不增加请求数）。
-    pub async fn heartbeat_device(
-        &self,
-        server_url: &str,
-        token: &str,
-        req: &HeartbeatDeviceRequest,
-    ) -> Result<(ServerDeviceView, u32), String> {
+        req: &ReportMachineRequest,
+    ) -> Result<(MachineView, u32), String> {
         let base = Self::normalize_base_url(server_url)?;
         let started = Instant::now();
-        let view = self
+        let resp: MachineResponse = self
             .send_json(
                 Method::POST,
-                &format!("{base}/api/v1/devices/heartbeat"),
+                &format!("{base}/api/v1/machines/report"),
                 Some(token),
                 Some(req),
             )
             .await?;
         let latency_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-        Ok((view, latency_ms))
+        Ok((resp.machine, latency_ms))
     }
 
-    /// 调用 `POST /api/v1/devices/{endpoint_id}/heartbeat` 免登录心跳：
-    /// 不带账号令牌，靠 `X-Access-Key` 头鉴权，供未登录被控端续期在线态，
-    /// 使 resolve 返回的 `online` 准确。旧服务端无此接口时返回错误，调用方静默忽略。
-    pub async fn unauth_heartbeat(
+    /// 调用 `POST /api/v1/machines/endpoint`（access-key）：未登录被控心跳刷新地址，
+    /// 服务端无行时 no-op。返回本次实测往返毫秒。
+    pub async fn report_endpoint(
         &self,
         server_url: &str,
-        endpoint_id: &str,
-        req: &UnauthHeartbeatRequest,
-    ) -> Result<(ServerDeviceView, u32), String> {
+        req: &ReportEndpointRequest,
+    ) -> Result<u32, String> {
         let base = Self::normalize_base_url(server_url)?;
         let started = Instant::now();
-        let view = self
+        let _: serde_json::Value = self
             .send_json(
                 Method::POST,
-                &format!("{base}/api/v1/devices/{endpoint_id}/heartbeat"),
+                &format!("{base}/api/v1/machines/endpoint"),
                 None,
                 Some(req),
             )
             .await?;
-        let latency_ms = started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
-        Ok((view, latency_ms))
+        Ok(started.elapsed().as_millis().min(u128::from(u32::MAX)) as u32)
     }
 
-    /// 调用 `GET /api/v1/devices` 拉取当前账号名下受控主机列表（含实时 `online` 标志）与同账号主控白名单。
-    pub async fn list_devices(
+    /// 调用 `GET /api/v1/machines`（Bearer）拉取账号机器列表与免密白名单。
+    pub async fn list_machines(
         &self,
         server_url: &str,
         token: &str,
-    ) -> Result<ServerDevicesListResponse, String> {
+    ) -> Result<MachinesListResponse, String> {
         let base = Self::normalize_base_url(server_url)?;
         self.send_json::<(), _>(
             Method::GET,
-            &format!("{base}/api/v1/devices"),
+            &format!("{base}/api/v1/machines"),
             Some(token),
             None,
         )
         .await
     }
 
-    /// 调用 `PATCH /api/v1/devices/{endpoint_id}` 同步设备名称或收藏状态。
-    pub async fn patch_device(
+    /// 调用 `PATCH /api/v1/machines/{fingerprint}` 同步改名/收藏/WoL。
+    pub async fn patch_machine(
         &self,
         server_url: &str,
         token: &str,
-        endpoint_id: &str,
-        req: &PatchDeviceRequest,
-    ) -> Result<ServerDeviceView, String> {
+        fingerprint: &str,
+        req: &PatchMachineRequest,
+    ) -> Result<(), String> {
         let base = Self::normalize_base_url(server_url)?;
-        self.send_json(
-            Method::PATCH,
-            &format!("{base}/api/v1/devices/{endpoint_id}"),
-            Some(token),
-            Some(req),
-        )
-        .await
+        let fp = encode_path_segment(fingerprint);
+        // 契约未规定 PATCH 返回体：按任意 JSON/空体容错，成功以 HTTP 状态为准。
+        let _: serde_json::Value = self
+            .send_json(
+                Method::PATCH,
+                &format!("{base}/api/v1/machines/{fp}"),
+                Some(token),
+                Some(req),
+            )
+            .await?;
+        Ok(())
     }
 
-    /// 同 `patch_device`，但保留 HTTP 状态码（设置自定义 ID 区分 409 占用用）。
-    pub async fn patch_device_checked(
+    /// 调用 `DELETE /api/v1/machines/{fingerprint}` 真删机器行（alias 随之不可解析）。
+    pub async fn delete_machine(
         &self,
         server_url: &str,
         token: &str,
-        endpoint_id: &str,
-        req: &PatchDeviceRequest,
-    ) -> Result<ServerDeviceView, ServerApiError> {
-        let base = Self::normalize_base_url(server_url).map_err(|message| ServerApiError {
-            status: None,
-            message,
-        })?;
-        self.send_json_checked(
-            Method::PATCH,
-            &format!("{base}/api/v1/devices/{endpoint_id}"),
-            Some(token),
-            Some(req),
-        )
-        .await
+        fingerprint: &str,
+    ) -> Result<(), String> {
+        let base = Self::normalize_base_url(server_url)?;
+        let fp = encode_path_segment(fingerprint);
+        let _: serde_json::Value = self
+            .send_json::<(), _>(
+                Method::DELETE,
+                &format!("{base}/api/v1/machines/{fp}"),
+                Some(token),
+                None,
+            )
+            .await?;
+        Ok(())
     }
 
-    /// 调用 `POST /api/v1/devices/{endpoint_id}/alias/force`：验证码（服务端 access-key）正确时
-    /// 强制抢占已被其他设备占用的自定义 ID；验证码错误或服务端未启用 access-key 返回 403。
-    pub async fn force_set_alias(
+    /// 调用 `PUT /api/v1/machines/{fingerprint}/alias` 设置/清除本机自定义 ID；
+    /// 被占返回 409（保留状态码供 UI 弹强抢），`force` 时带验证码（access key）强抢。
+    /// 手动设与当前相同的 ID 服务端应直接成功。
+    pub async fn set_machine_alias(
         &self,
         server_url: &str,
         token: &str,
-        endpoint_id: &str,
-        alias: &str,
-        access_key: &str,
-    ) -> Result<ServerDeviceView, ServerApiError> {
+        fingerprint: &str,
+        alias: Option<&str>,
+        force: bool,
+        verification_code: Option<&str>,
+    ) -> Result<MachineView, ServerApiError> {
         let base = Self::normalize_base_url(server_url).map_err(|message| ServerApiError {
             status: None,
             message,
         })?;
         #[derive(Serialize)]
-        struct ForceAliasRequest<'a> {
-            alias: &'a str,
-            access_key: &'a str,
+        struct AliasRequest<'a> {
+            alias: Option<&'a str>,
+            #[serde(skip_serializing_if = "is_false")]
+            force: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            verification_code: Option<&'a str>,
         }
-        self.send_json_checked(
-            Method::POST,
-            &format!("{base}/api/v1/devices/{endpoint_id}/alias/force"),
-            Some(token),
-            Some(&ForceAliasRequest { alias, access_key }),
-        )
-        .await
+        let fp = encode_path_segment(fingerprint);
+        let resp: MachineResponse = self
+            .send_json_checked(
+                Method::PUT,
+                &format!("{base}/api/v1/machines/{fp}/alias"),
+                Some(token),
+                Some(&AliasRequest {
+                    alias,
+                    force,
+                    verification_code,
+                }),
+            )
+            .await?;
+        Ok(resp.machine)
     }
 
-    /// 调用 `POST /api/v1/devices/{endpoint_id}/alias/bind`：不登录绑定本机自定义 ID。
-    ///
-    /// 凭请求头 `X-Access-Key`（由 `send_json_checked` 统一带上）证明归属；服务端未配
-    /// access-key 返回 403，alias 被其他设备占用返回 409，`force_access_key`（服务器验证码）
-    /// 正确时强制抢占、错误返回 403。`name`/`os` 供服务端首次登记该设备时落行。
-    pub async fn bind_alias(
-        &self,
-        server_url: &str,
-        endpoint_id: &str,
-        alias: &str,
-        name: Option<&str>,
-        os: Option<&str>,
-        force_access_key: Option<&str>,
-    ) -> Result<ServerDeviceView, ServerApiError> {
-        let base = Self::normalize_base_url(server_url).map_err(|message| ServerApiError {
-            status: None,
-            message,
-        })?;
-        #[derive(Serialize)]
-        struct BindAliasRequest<'a> {
-            alias: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            name: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            os: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            force_access_key: Option<&'a str>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            machine_fingerprint: Option<String>,
-        }
-        self.send_json_checked(
-            Method::POST,
-            &format!("{base}/api/v1/devices/{endpoint_id}/alias/bind"),
-            None,
-            Some(&BindAliasRequest {
-                alias,
-                name,
-                os,
-                force_access_key,
-                machine_fingerprint: crate::current_machine_fingerprint_hex(),
-            }),
-        )
-        .await
-    }
-
-    /// 调用 `GET /api/v1/resolve/{alias}` 按自定义 ID 解析目标设备（无需登录，带访问密钥头）。
-    ///
-    /// 错误文案按状态码区分：404 自定义 ID 不存在、401/403 访问密钥错误、其余透传服务端中文错误；
-    /// 网络层失败在 `send_json` 中统一报「无法连接自建服务器」。
+    /// 调用 `GET /api/v1/resolve/{alias}` 按自定义 ID 解析目标机器（access-key）。
+    /// 解析失败明确报错（404 不存在、401/403 密钥错误），调用方不得死磕缓存 endpoint。
     pub async fn resolve_alias(
         &self,
         server_url: &str,
@@ -704,9 +654,10 @@ impl ServerApiClient {
     ) -> Result<ResolveAliasResponse, String> {
         let base = Self::normalize_base_url(server_url)?;
         let alias = alias.trim();
+        let encoded = encode_path_segment(alias);
         self.send_json::<(), _>(
             Method::GET,
-            &format!("{base}/api/v1/resolve/{alias}"),
+            &format!("{base}/api/v1/resolve/{encoded}"),
             None,
             None,
         )
@@ -725,45 +676,42 @@ impl ServerApiClient {
         })
     }
 
-    /// 调用 `DELETE /api/v1/devices/{endpoint_id}`（缺省语义=登出清理）：
-    /// 带 alias 的行服务端降级为无主行保留 ID 可解析，其余真删。
-    /// 登出清理本机行走此路径；用户 UI 删除设备必须走 `delete_device_purge`。
-    pub async fn delete_device(
+    /// 调用 `POST /api/v1/trust/report`（Bearer）登记本机主控 endpoint 进同账号免密白名单。
+    pub async fn report_trust(
         &self,
         server_url: &str,
         token: &str,
         endpoint_id: &str,
-    ) -> Result<(), String> {
-        self.delete_device_impl(server_url, token, endpoint_id, false)
-            .await
-    }
-
-    /// 调用 `DELETE /api/v1/devices/{endpoint_id}?purge=true`（用户 UI 删除设备）：
-    /// 服务端真删整行，自定义 ID 随之不可解析，不降级无主行。
-    pub async fn delete_device_purge(
-        &self,
-        server_url: &str,
-        token: &str,
-        endpoint_id: &str,
-    ) -> Result<(), String> {
-        self.delete_device_impl(server_url, token, endpoint_id, true)
-            .await
-    }
-
-    /// DELETE 设备共享实现：`purge` 决定是否带 `?purge=true` 真删。
-    async fn delete_device_impl(
-        &self,
-        server_url: &str,
-        token: &str,
-        endpoint_id: &str,
-        purge: bool,
     ) -> Result<(), String> {
         let base = Self::normalize_base_url(server_url)?;
-        let query = if purge { "?purge=true" } else { "" };
+        #[derive(Serialize)]
+        struct TrustRequest<'a> {
+            endpoint_id: &'a str,
+        }
+        let _: serde_json::Value = self
+            .send_json(
+                Method::POST,
+                &format!("{base}/api/v1/trust/report"),
+                Some(token),
+                Some(&TrustRequest { endpoint_id }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// 调用 `DELETE /api/v1/trust/{endpoint_id}`（Bearer）撤销本机免密登记（登出时）。
+    pub async fn delete_trust(
+        &self,
+        server_url: &str,
+        token: &str,
+        endpoint_id: &str,
+    ) -> Result<(), String> {
+        let base = Self::normalize_base_url(server_url)?;
+        let ep = encode_path_segment(endpoint_id);
         let _: serde_json::Value = self
             .send_json::<(), _>(
                 Method::DELETE,
-                &format!("{base}/api/v1/devices/{endpoint_id}{query}"),
+                &format!("{base}/api/v1/trust/{ep}"),
                 Some(token),
                 None,
             )
@@ -834,7 +782,9 @@ impl ServerApiClient {
             });
         }
 
-        serde_json::from_slice(&bytes).map_err(|err| ServerApiError {
+        // DELETE/trust 等端点可能返回 204 空体：按 JSON null 解包，不误报解析失败。
+        let payload: &[u8] = if bytes.is_empty() { b"null" } else { &bytes };
+        serde_json::from_slice(payload).map_err(|err| ServerApiError {
             status: Some(status.as_u16()),
             message: format!(
                 "解析服务器 JSON 响应失败（HTTP {}）：{err}",
@@ -862,22 +812,6 @@ pub fn api_to_device_os(raw: &str) -> DeviceOs {
         "linux" => DeviceOs::Linux,
         _ => DeviceOs::Unknown,
     }
-}
-
-/// 判断服务端设备条目是否属于纯主控端（`role == "controller"` 或移动端系统 `android` / `ios`），
-/// 防止异常或全量响应中的不可被控主控节点混入桌面受控主机设备簿。
-pub fn is_controller_device_view(view: &ServerDeviceView) -> bool {
-    if view
-        .role
-        .as_deref()
-        .is_some_and(|role| role.trim().eq_ignore_ascii_case("controller"))
-    {
-        return true;
-    }
-    matches!(
-        view.os.trim().to_ascii_lowercase().as_str(),
-        "android" | "ios"
-    )
 }
 
 /// 解析 `nndesk-server` 统一错误结构，保留防爆破 `retry_after_secs` 与可读中文说明。

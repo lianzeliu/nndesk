@@ -822,15 +822,14 @@ async fn concurrent_cloud_sync_cannot_overwrite_newly_disabled_allow_incoming() 
                                 "id": "u-sync",
                                 "username": "sync-race-user",
                                 "device_count": 1,
-                                "controller_count": 0
-                            })
+                                                            })
                             .to_string()
-                        } else if req.starts_with("POST /api/v1/devices/register") {
-                            serde_json::json!({
+                        } else if req.starts_with("POST /api/v1/machines/report") {
+                            serde_json::json!({"machine": {
+                                "fingerprint": "fp-self",
                                 "endpoint_id": peer_ep,
                                 "name": "P1-05-Host",
                                 "os": "windows",
-                                "role": "host",
                                 "favorite": false,
                                 "wol_mac": null,
                                 "wol_broadcast": null,
@@ -838,15 +837,15 @@ async fn concurrent_cloud_sync_cannot_overwrite_newly_disabled_allow_incoming() 
                                 "direct_addrs": [],
                                 "last_seen_at": "2026-01-01T00:00:00Z",
                                 "online": true
-                            })
+                            }})
                             .to_string()
                         } else {
                             serde_json::json!({
-                                "devices": [{
+                                "machines": [{
+                                    "fingerprint": "fp-peer",
                                     "endpoint_id": peer_ep,
                                     "name": "Peer-PC",
                                     "os": "windows",
-                                    "role": "host",
                                     "online": true,
                                     "favorite": false,
                                     "wol_mac": null,
@@ -855,7 +854,7 @@ async fn concurrent_cloud_sync_cannot_overwrite_newly_disabled_allow_incoming() 
                                     "relay_url": null,
                                     "last_seen_at": "2026-01-01T00:00:00Z"
                                 }],
-                                "controller_endpoint_ids": []
+                                "trusted_endpoint_ids": []
                             })
                             .to_string()
                         };
@@ -925,6 +924,7 @@ async fn concurrent_cloud_sync_cannot_overwrite_newly_disabled_allow_incoming() 
         service_host: None,
     })
     .expect("create account manager");
+    mgr.set_server_access_key(Some("test-access-key"));
     mgr.restore_saved_session().await;
 
     // 并发执行：一方将 allow_incoming 设为 false，另一方高频切换同账号开关并触发云端设备同步。
@@ -1028,12 +1028,12 @@ async fn login_never_switches_relay_to_advertised() {
                                 "expires_at": "2099-01-01T00:00:00Z",
                                 "user": { "id": "u-no-switch", "username": "no-switch-user" }
                             }).to_string()
-                        } else if req.starts_with("POST /api/v1/devices/register") {
-                            serde_json::json!({
+                        } else if req.starts_with("POST /api/v1/machines/report") {
+                            serde_json::json!({"machine": {
+                                "fingerprint": "fp-self",
                                 "endpoint_id": local_ep,
                                 "name": "No-Switch-Host",
                                 "os": "windows",
-                                "role": "host",
                                 "favorite": false,
                                 "wol_mac": null,
                                 "wol_broadcast": null,
@@ -1041,11 +1041,11 @@ async fn login_never_switches_relay_to_advertised() {
                                 "direct_addrs": [],
                                 "last_seen_at": "2026-01-01T00:00:00Z",
                                 "online": true
-                            }).to_string()
+                            }}).to_string()
                         } else {
                             serde_json::json!({
-                                "devices": [],
-                                "controller_endpoint_ids": []
+                                "machines": [],
+                                "trusted_endpoint_ids": []
                             }).to_string()
                         };
                         let resp = format!(
@@ -1060,6 +1060,8 @@ async fn login_never_switches_relay_to_advertised() {
         }
     });
 
+    rt.account_sync
+        .set_server_access_key(Some("test-access-key"));
     rt.account_sync
         .login(&server_url, "no-switch-user", "secret")
         .await

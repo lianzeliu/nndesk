@@ -241,6 +241,8 @@ impl DesktopUiBridge {
                         saved.endpoint_id.as_str().to_owned(),
                         Some(saved.name),
                         None,
+                        None,
+                        None,
                     );
                 }
                 let _ = rt
@@ -262,6 +264,8 @@ impl DesktopUiBridge {
                 rt.account_sync.sync_device_patch_best_effort(
                     updated.endpoint_id.as_str().to_owned(),
                     Some(updated.name.clone()),
+                    None,
+                    None,
                     None,
                 );
                 if let Ok(fresh) = rt.directory.list_merged_devices().await {
@@ -291,6 +295,8 @@ impl DesktopUiBridge {
                         saved.endpoint_id.as_str().to_owned(),
                         None,
                         Some(saved.favorite),
+                        None,
+                        None,
                     );
                 }
                 let _ = rt
@@ -320,6 +326,8 @@ impl DesktopUiBridge {
                     updated.endpoint_id.as_str().to_owned(),
                     None,
                     Some(updated.favorite),
+                    None,
+                    None,
                 );
                 if let Ok(fresh) = rt.directory.list_merged_devices().await {
                     rt.set_cached_devices(fresh);

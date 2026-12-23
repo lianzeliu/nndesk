@@ -1,6 +1,7 @@
-//! 自建服务器账号与设备同步管理器（`AccountSyncManager`）：
-//! 负责加密保存/恢复 Bearer Token（经 `EncryptedSecretVault`）、登录后自动绑定本机与 15s 心跳、
-//! 云端设备在线态与直连地址同步、同账号免 PIN 信任白名单注入及退出注销清理。
+//! 自建服务器账号与机器同步管理器（`AccountSyncManager`）：
+//! 本机身份=主板指纹一台机器一行；登录后 trust/report 本机主控 endpoint、
+//! machines/report 本机机器、GET machines 按指纹同步列表，15s 周期同此。
+//! 未登录被控心跳只由系统服务走 machines/endpoint，桌面主界面不冒用被控身份。
 //!
 //! @author kongweiguang
 
@@ -38,7 +39,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::{
-    server_client::{PatchDeviceRequest, ServerApiClient, device_os_to_api},
+    server_client::{
+        MachineView, PatchMachineRequest, ReportMachineRequest, ServerApiClient, device_os_to_api,
+    },
     service_host_client::ServiceHostClient,
     shared_peer::{current_device_os, resolve_effective_device_name},
 };
@@ -114,9 +117,15 @@ pub(crate) struct AccountRuntimeState {
     pub(crate) last_sync_count: usize,
     pub(crate) peer_hints: HashMap<String, PeerAddress>,
     pub(crate) synced_endpoints: Vec<EndpointIdentity>,
-    /// 登录同步到的本机自定义 ID（服务端本机 host 设备 alias），供主页显示刷新。
+    /// 同步集 endpoint -> 机器指纹（改名/收藏/WoL/删除回写按指纹寻址）。
+    pub(crate) fingerprint_by_endpoint: HashMap<String, String>,
+    /// report/列表回填的本机自定义 ID（服务端本机机器 alias），供主页显示刷新。
     pub(crate) local_custom_alias: Option<String>,
-    pub(crate) controller_endpoints: Vec<EndpointIdentity>,
+    pub(crate) trusted_endpoints: Vec<EndpointIdentity>,
+    /// 最近一次同步失败文案，界面展示不吞错；成功后清空。
+    pub(crate) sync_error: Option<String>,
+    /// 上一次 machines/report 实测往返延迟，下一次上报带回。
+    pub(crate) last_latency_ms: Option<u32>,
 }
 
 /// 桌面端自建服务器账号、15s 心跳与同账号免 PIN 信任协调器。
@@ -139,10 +148,10 @@ pub struct AccountSyncManager {
     /// 避免并发云端同步与本地开关竞态导致已关闭的 `allow_incoming` 被旧策略覆盖。
     pub(crate) policy_apply_lock: Mutex<()>,
     pub(crate) heartbeat_cancel: AsyncMutex<Option<CancellationToken>>,
-    /// 偏好中的自建服务器地址（未登录免登录心跳用）。
+    /// 偏好中的自建服务器地址（未登录解析 ID 的回退地址）。
     pub(crate) preferred_server_url: Mutex<Option<String>>,
-    /// 免登录心跳立即触发信号：地址热更新/绑定 ID 后不等下一个 15s 周期。
-    pub(crate) unauth_heartbeat_notify: Arc<tokio::sync::Notify>,
+    /// SMBIOS 主板指纹是否可读（构造时探测一次）；不可读时界面常驻提示。
+    pub(crate) smbios_ok: bool,
     /// 单调递增的登录会话代次；仅在 `session_op_lock` 保护下切换会话或清理时推进，
     /// 防止旧登录/心跳/预检任务收到的延迟 `401 unauthorized` 误清空更新的登录态。
     pub(crate) session_generation: AtomicU64,
@@ -188,12 +197,50 @@ impl AccountSyncManager {
             policy_apply_lock: Mutex::new(()),
             heartbeat_cancel: AsyncMutex::new(None),
             preferred_server_url: Mutex::new(None),
-            unauth_heartbeat_notify: Arc::new(tokio::sync::Notify::new()),
+            smbios_ok: nndesk_infrastructure::resolve_machine_identity(
+                nndesk_infrastructure::current_machine_fingerprint_hex(),
+                "probe",
+            )
+            .smbios_ok,
             session_generation: AtomicU64::new(0),
             session_op_lock: AsyncMutex::new(()),
         });
-        mgr.spawn_unauth_heartbeat_task();
+        if !mgr.smbios_ok {
+            // 明确日志+界面提示，不静默回退 ep: 指纹。
+            let _ = mgr.local_identity();
+        }
         Ok(mgr)
+    }
+
+    /// 本机被控 endpoint：委派模式为系统服务 H，单进程为桌面自身。
+    /// 机器行 endpoint 必须用它，绝不用桌面主控 V 覆盖（V 只进 trust 白名单）。
+    pub(crate) fn effective_host_endpoint(&self) -> EndpointIdentity {
+        self.service_host
+            .as_ref()
+            .map(|svc| svc.endpoint_id())
+            .unwrap_or_else(|| self.endpoint.local_endpoint_id())
+    }
+
+    /// 本机同步身份（主板指纹；SMBIOS 失败回退 `ep:{被控endpoint}` 并告警）。
+    pub(crate) fn local_identity(&self) -> nndesk_infrastructure::MachineIdentity {
+        nndesk_infrastructure::local_machine_identity(self.effective_host_endpoint().as_str())
+    }
+
+    /// 主板指纹读取失败的界面提示文案（可读时为 `None`）。
+    pub(crate) fn fingerprint_warning(&self) -> Option<String> {
+        if self.smbios_ok {
+            None
+        } else {
+            Some(nndesk_infrastructure::MACHINE_FINGERPRINT_FALLBACK_WARNING.to_owned())
+        }
+    }
+
+    /// 记录/清除同步失败文案供界面展示（同步失败不吞）。
+    pub(crate) fn record_sync_error(&self, err: Option<String>) {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sync_error = err;
     }
 
     /// 启动时从 `EncryptedSecretVault` 静默恢复已保存的账号会话，刷新健康检查 QAD 提示并启动 15s 心跳。
@@ -240,7 +287,9 @@ impl AccountSyncManager {
                 guard.last_sync_count = 0;
                 guard.peer_hints.clear();
                 guard.synced_endpoints.clear();
-                guard.controller_endpoints.clear();
+                guard.fingerprint_by_endpoint.clear();
+                guard.trusted_endpoints.clear();
+                guard.sync_error = None;
                 self.session_generation.fetch_add(1, Ordering::SeqCst) + 1
             };
             // 安装会话后立即重算策略，清除上一次登录遗留的动态同账号信任。
@@ -249,6 +298,12 @@ impl AccountSyncManager {
             }
             (stored, next_gen)
         };
+        if !self.access_key_configured() {
+            // 空密钥自动路径全不发请求：保留会话，填好密钥后立即同步。
+            self.record_sync_error(Some("未配置访问密钥，填好后自动同步".to_owned()));
+            self.push_current_session_to_service_host();
+            return;
+        }
         match self.api.me(&stored.server_url, &stored.token).await {
             Ok(me) => {
                 if self.session_generation.load(Ordering::SeqCst) != expected_gen {
@@ -279,8 +334,7 @@ impl AccountSyncManager {
                 if self.session_generation.load(Ordering::SeqCst) != expected_gen {
                     return;
                 }
-                let _ = self.register_local_and_sync().await;
-                self.ensure_service_host_row_in_account().await;
+                let _ = self.report_local_and_sync().await;
                 if self.session_generation.load(Ordering::SeqCst) == expected_gen {
                     self.restart_heartbeat_task().await;
                 }
@@ -306,9 +360,8 @@ impl AccountSyncManager {
 
     /// 返回当前面向 UI 的只读账号会话快照（含自建服务器通告的中继地址与 QAD 端口）。
     pub fn snapshot(&self) -> AccountSessionSnapshot {
-        // 被控服务心跳/注册响应认定的本机 alias（经 IPC 快照）：未登录/未同步时
-        // 回填显示，删配置重生成后服务端接管转移的旧 ID 不必手动重设。
-        // 已登录且同步过则以账号同步结果为准（含已被转移走的空值），不回填。
+        // 被控服务 report 响应认定的本机 alias（经 IPC 快照）：未同步时回填显示；
+        // 已登录且同步过则以账号同步结果为准（含已被强抢的空值），不回填。
         let host_alias = self
             .service_host
             .as_ref()
@@ -318,7 +371,7 @@ impl AccountSyncManager {
         let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
         match &guard.session {
             Some(sess) => {
-                let sync_summary = if guard.controller_endpoints.is_empty() {
+                let sync_summary = if guard.trusted_endpoints.is_empty() {
                     format!(
                         "已同步 {} 台账号设备 · {}s 在线心跳",
                         guard.last_sync_count,
@@ -328,7 +381,7 @@ impl AccountSyncManager {
                     format!(
                         "已同步 {} 台账号设备（含 {} 台免密主控端）· {}s 在线心跳",
                         guard.last_sync_count,
-                        guard.controller_endpoints.len(),
+                        guard.trusted_endpoints.len(),
                         nndesk_domain::ONLINE_HEARTBEAT_SECS
                     )
                 };
@@ -370,16 +423,20 @@ impl AccountSyncManager {
                     } else {
                         guard.local_custom_alias.clone().or(host_alias)
                     },
+                    sync_error: guard.sync_error.clone(),
+                    fingerprint_warning: self.fingerprint_warning(),
                 }
             }
             None => AccountSessionSnapshot {
                 local_custom_alias: guard.local_custom_alias.clone().or(host_alias),
+                sync_error: guard.sync_error.clone(),
+                fingerprint_warning: self.fingerprint_warning(),
                 ..AccountSessionSnapshot::default()
             },
         }
     }
 
-    /// 自动路径（心跳/注册/同步/改名删除回写/入站预检/其他设备 resolve）统一门控：
+    /// 自动路径（心跳/同步/改名删除回写/入站预检/其他设备 resolve/启动恢复）统一门控：
     /// 未配置访问密钥时一律不发请求，避免空密钥被服务端拒绝刷日志。
     /// 用户显式动作（登录、手动连接解析、设 ID）不在此列，失败要给用户反馈。
     pub(crate) fn access_key_configured(&self) -> bool {
@@ -387,8 +444,8 @@ impl AccountSyncManager {
     }
 
     /// 热更新服务器访问密钥：后续所有 API 请求带 `X-Access-Key` 头（为空则不带）。
-    /// 密钥真正变更且变为非空时，若已登录立即触发一轮注册同步（含 host 行绑账号），
-    /// 解决「登录时没填密钥、事后填好却要等心跳周期甚至永不同步」；同值重复保存不触发。
+    /// 密钥真正变更且变为非空时，若已登录立即同步一轮并重启心跳（填好立即同步）；
+    /// 同值重复保存不触发。
     pub fn set_server_access_key(self: &Arc<Self>, key: Option<&str>) {
         let changed = !self.api.access_key_equals(key);
         self.api.set_access_key(key);
@@ -404,17 +461,15 @@ impl AccountSyncManager {
         if signed_in {
             let mgr = Arc::clone(self);
             self.runtime_handle.spawn(async move {
-                if let Err(err) = mgr.register_local_and_sync().await {
-                    debug!("填好访问密钥后立即同步失败（等下一轮心跳重试）：{err}");
+                if let Err(err) = mgr.report_local_and_sync().await {
+                    warn!("填好访问密钥后立即同步失败（界面已报错，心跳周期重试）：{err}");
                 }
-                mgr.ensure_service_host_row_in_account().await;
+                mgr.restart_heartbeat_task().await;
             });
-        } else {
-            self.trigger_unauth_heartbeat();
         }
     }
 
-    /// 热更新偏好服务器地址（未登录免登录心跳目标）。
+    /// 热更新偏好服务器地址（未登录解析 ID 回退地址）。
     pub fn set_preferred_server_url(&self, url: Option<&str>) {
         let normalized = url
             .map(str::trim)
@@ -424,103 +479,36 @@ impl AccountSyncManager {
             .preferred_server_url
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = normalized;
-        self.unauth_heartbeat_notify.notify_one();
     }
 
-    /// 立即触发一次免登录心跳（绑定自定义 ID 成功后调用，在线态秒级生效）。
-    pub fn trigger_unauth_heartbeat(&self) {
-        self.unauth_heartbeat_notify.notify_one();
-    }
-
-    /// 免登录心跳常驻任务（仅单进程模式；服务委派模式由被控服务自己发）：
-    /// 未登录时每 15s 凭 X-Access-Key 续期本机在线态，已登录跳过走原账号心跳。
-    fn spawn_unauth_heartbeat_task(self: &Arc<Self>) {
-        // 主界面只做主控，免登录被控心跳只由系统服务发送，桌面永不冒用被控身份上线。
-        if true {
-            return;
-        }
-        let mgr = Arc::clone(self);
-        self.runtime_handle.spawn(async move {
-            let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
-            // 上一次心跳实测往返延迟，下一次心跳上报；首次为 None 不带。
-            let mut last_latency_ms: Option<u32> = None;
-            loop {
-                // 首个 tick 立即触发；地址热更新/绑定后经 Notify 立即再发，不等满 15s。
-                tokio::select! {
-                    _ = interval.tick() => {}
-                    _ = mgr.unauth_heartbeat_notify.notified() => {}
-                }
-                let signed_in = mgr
-                    .state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .session
-                    .is_some();
-                if signed_in || !mgr.api.has_access_key() {
-                    // 未填访问密钥不发免登录心跳，避免 token_len=0 刷服务端日志。
-                    continue;
-                }
-                let server_url = mgr
-                    .preferred_server_url
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone()
-                    .unwrap_or_else(|| {
-                        nndesk_application::ports::transport::DEFAULT_SERVER_URL.to_owned()
-                    });
-                let local_id = mgr.endpoint.local_endpoint_id();
-                let local_addr = mgr.endpoint.local_peer_address().ok();
-                let req = crate::server_client::UnauthHeartbeatRequest {
-                    name: mgr
-                        .device_name
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone(),
-                    os: device_os_to_api(current_device_os()).to_owned(),
-                    relay_url: local_addr.as_ref().and_then(|a| a.relay_url.clone()),
-                    direct_addrs: local_addr.map(|a| a.direct_addrs).unwrap_or_default(),
-                    latency_ms: last_latency_ms,
-                    machine_fingerprint: nndesk_infrastructure::current_machine_fingerprint_hex(),
-                };
-                match mgr
-                    .api
-                    .unauth_heartbeat(&server_url, local_id.as_str(), &req)
-                    .await
-                {
-                    Ok((_, measured_ms)) => last_latency_ms = Some(measured_ms),
-                    Err(err) => {
-                        debug!("免登录心跳上报失败（旧服务端可能无此接口）：{err}");
-                    }
-                }
-            }
-        });
-    }
-
-    /// 按自定义 ID 向自建服务器解析对端（无需登录）；服务器地址优先当前会话，其次调用方偏好值。
-    /// 本函数是用户显式连接路径，不做空密钥门控（失败要反馈给用户）；
-    /// 自动周期刷新调用方必须先查 `access_key_configured` 再调用。
+    /// 按自定义 ID 向自建服务器解析对端（access-key，无需登录）；服务器地址优先当前会话，其次偏好值。
+    /// 显式连接路径不做空密钥门控（失败反馈用户）；解析成功把 direct_addrs+relay
+    /// 记入 peer hint，连接直连优先。解析失败明确报错，绝不死磕缓存 endpoint。
     pub async fn resolve_custom_id(
         &self,
         preferred_server_url: &str,
         alias: &str,
     ) -> Result<crate::server_client::ResolveAliasResponse, String> {
-        let server_url = {
-            let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            guard
-                .session
-                .as_ref()
-                .map(|sess| sess.server_url.clone())
-                .unwrap_or_else(|| preferred_server_url.trim().to_owned())
-        };
-        let server_url = if server_url.is_empty() {
-            nndesk_application::ports::transport::DEFAULT_SERVER_URL.to_owned()
-        } else {
-            server_url
-        };
-        self.api.resolve_alias(&server_url, alias).await
+        let server_url = self.server_url_or_preferred(preferred_server_url);
+        let resolved = self.api.resolve_alias(&server_url, alias).await?;
+        if let Ok(ep) = EndpointIdentity::parse(&resolved.endpoint_id) {
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .peer_hints
+                .insert(
+                    ep.as_str().to_owned(),
+                    PeerAddress {
+                        endpoint_id: ep,
+                        relay_url: resolved.relay_url.clone(),
+                        direct_addrs: resolved.direct_addrs.clone(),
+                    },
+                );
+        }
+        Ok(resolved)
     }
 
-    /// 未登录时解析服务器地址：优先当前会话，其次调用方偏好值，空则默认地址。
+    /// 服务器地址解析：优先当前会话，其次调用方偏好值，空则默认地址。
     fn server_url_or_preferred(&self, preferred_server_url: &str) -> String {
         let server_url = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -537,298 +525,173 @@ impl AccountSyncManager {
         }
     }
 
-    /// 改 ID 成功后立即回写本地快照并触发一轮同步，不等 15s 周期：
-    /// 主页/设置页马上显示新 ID，设备列表随即刷新（其他机器下一轮同步可见）。
-    fn note_local_alias_changed(self: &Arc<Self>, alias: &str) {
-        let normalized = alias.trim().to_ascii_lowercase();
+    /// 改 ID 成功后立即回写本地快照并触发一轮同步，不等 15s 周期。
+    fn note_local_alias_changed(self: &Arc<Self>, alias: Option<&str>) {
         let signed_in = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            guard.local_custom_alias = if normalized.is_empty() {
-                None
-            } else {
-                Some(normalized)
-            };
+            guard.local_custom_alias = alias
+                .map(|value| value.trim().to_ascii_lowercase())
+                .filter(|value| !value.is_empty());
             guard.session.is_some()
         };
         if signed_in {
             let mgr = Arc::clone(self);
             self.runtime_handle.spawn(async move {
-                if let Err(err) = mgr.register_local_and_sync().await {
-                    debug!("改 ID 后立即同步失败（等下一轮心跳）：{err}");
+                if let Err(err) = mgr.report_local_and_sync().await {
+                    warn!("改 ID 后立即同步失败（界面已报错）：{err}");
                 }
             });
-        } else {
-            self.trigger_unauth_heartbeat();
         }
     }
 
-    /// 同步等待当前账号会话收敛到被控服务（服务收到后调度 host 身份注册）。
-    pub(crate) async fn push_current_session_to_service_host_await(&self) {
-        let Some(ref svc) = self.service_host else {
-            return;
-        };
-        let sess_json = self
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .session
-            .as_ref()
-            .and_then(|s| serde_json::to_string(s).ok());
-        if let Err(err) = svc.push_account_session_await(sess_json).await {
-            debug!("同步账号会话至被控服务失败（继续轮询确认 host 行）：{err}");
-        }
-    }
-
-    /// 确保被控 host 身份行已绑到当前账号下：先查账号设备列表，已在则直接返回；
-    /// 不在（删配置重生成后新 host 行还是无主行）则把会话同步给被控服务触发其
-    /// register，再轮询列表等 host 行出现。桌面绝不冒用被控身份注册，只等服务自己注册。
-    pub(crate) async fn ensure_host_row_in_account(
-        self: &Arc<Self>,
+    /// 上报本机机器一行（指纹主键、被控 endpoint 与其直连/中继地址），
+    /// 返回服务端机器视图供 alias 回填。委派模式地址取服务快照，单进程取自身。
+    pub(crate) async fn report_local_machine(
+        &self,
         sess: &StoredAccountSession,
-        host_endpoint_id: &EndpointIdentity,
-    ) -> bool {
-        if !self.access_key_configured() {
-            // 未填密钥不轮询设备列表刷被拒日志；填好后密钥变更触发的同步会再确保。
-            return false;
-        }
-        let host_in_list = |mgr: &Arc<Self>| {
-            let api = mgr.api.clone();
-            let server_url = sess.server_url.clone();
-            let token = sess.token.clone();
-            let host_id = host_endpoint_id.as_str().to_owned();
-            async move {
-                api.list_devices(&server_url, &token)
-                    .await
-                    .map(|list| list.devices.iter().any(|item| item.endpoint_id == host_id))
-                    .unwrap_or(false)
+    ) -> Result<MachineView, String> {
+        let identity = self.local_identity();
+        let host_endpoint = self.effective_host_endpoint();
+        let (relay_url, direct_addrs) = match &self.service_host {
+            Some(svc) => {
+                let snap = svc.snapshot();
+                (
+                    snap.relay_url.or_else(|| sess.relay_url.clone()),
+                    snap.direct_addrs,
+                )
+            }
+            None => {
+                let local_addr = self.endpoint.local_peer_address().ok();
+                (
+                    local_addr
+                        .as_ref()
+                        .and_then(|addr| addr.relay_url.clone())
+                        .or_else(|| sess.relay_url.clone()),
+                    local_addr.map(|addr| addr.direct_addrs).unwrap_or_default(),
+                )
             }
         };
-        if host_in_list(self).await {
-            return true;
-        }
-        for _ in 0..2 {
-            self.push_current_session_to_service_host_await().await;
-            let _ = self.register_local_and_sync().await;
-            for _ in 0..8 {
-                if host_in_list(self).await {
-                    // host 行刚绑账号，立即再同步一轮把 alias/列表刷到最新，不等心跳。
-                    let _ = self.register_local_and_sync().await;
-                    return true;
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        }
-        false
-    }
-
-    /// 登录/恢复后确保被控 host 行已绑账号并同步到最新 alias/列表：
-    /// 不等下一轮 15s 心跳，登录完成列表只剩新机、旧 ID 立即回来。
-    pub(crate) async fn ensure_service_host_row_in_account(self: &Arc<Self>) {
-        let sess = self
+        let raw_name = self
+            .device_name
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let effective_name = resolve_effective_device_name(&raw_name);
+        *self.device_name.lock().unwrap_or_else(|p| p.into_inner()) = effective_name.clone();
+        self.host_orchestrator.update_host_name(&effective_name);
+        let latency_ms = self
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .session
-            .clone();
-        let (Some(sess), Some(svc)) = (sess, self.service_host.as_ref()) else {
-            return;
+            .last_latency_ms;
+        let req = ReportMachineRequest {
+            fingerprint: identity.fingerprint,
+            endpoint_id: host_endpoint.as_str().to_owned(),
+            name: effective_name,
+            os: device_os_to_api(current_device_os()).to_owned(),
+            relay_url,
+            direct_addrs,
+            latency_ms,
         };
-        let host_id = svc.endpoint_id();
-        let _ = self.ensure_host_row_in_account(&sess, &host_id).await;
+        let (machine, measured_ms) = self
+            .api
+            .report_machine(&sess.server_url, &sess.token, &req)
+            .await?;
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .last_latency_ms = Some(measured_ms);
+        Ok(machine)
     }
 
-    /// 设置本机自定义 ID：已登录 PATCH 本机设备 alias；未登录走 bind 接口凭访问密钥绑定。
-    /// `host_endpoint_id` 必须传被控端身份（服务委派模式为系统服务 `H`）：服务端 devices 表
-    /// 登记的是被控端，传桌面主控身份 `V` 会查无此设备返回 404，alias 存不进去。
+    /// 设置本机自定义 ID：PUT /machines/{本机指纹}/alias（需登录；新协议无未登录设 ID）。
+    /// 先 report 确保本机机器行存在；被占 409 由 UI 弹验证码强抢；设相同 ID 直接成功。
     pub async fn set_custom_alias(
         self: &Arc<Self>,
-        preferred_server_url: &str,
-        host_endpoint_id: &EndpointIdentity,
+        _preferred_server_url: &str,
+        _host_endpoint_id: &EndpointIdentity,
         alias: &str,
     ) -> Result<(), nndesk_ui::SetCustomAliasError> {
         let alias = alias.trim();
-        let sess = self
+        let Some(sess) = self
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .session
-            .clone();
-        let Some(sess) = sess else {
-            // 未登录：bind 接口凭 X-Access-Key 头绑定，带本机 name/os 供服务端首次落行。
-            let server_url = self.server_url_or_preferred(preferred_server_url);
-            let name = resolve_effective_device_name(
-                &self
-                    .device_name
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .clone(),
-            );
-            let os = device_os_to_api(current_device_os());
-            return self
-                .api
-                .bind_alias(
-                    &server_url,
-                    host_endpoint_id.as_str(),
-                    alias,
-                    Some(&name),
-                    Some(os),
-                    None,
-                )
-                .await
-                .map(|_| {
-                    // 绑定成功立即回写快照+发免登录心跳，在线态与显示秒级生效。
-                    self.note_local_alias_changed(alias);
-                })
-                .map_err(|err| match err.status {
-                    Some(409) => nndesk_ui::SetCustomAliasError::Conflict(err.message),
-                    Some(403) => nndesk_ui::SetCustomAliasError::Other(
-                        "服务端未启用不登录设置 ID，或访问密钥错误：请核对「快速连接」的访问密钥，并确认服务端已配置 --access-key"
-                            .to_owned(),
-                    ),
-                    _ => nndesk_ui::SetCustomAliasError::Other(err.message),
-                });
+            .clone()
+        else {
+            return Err(nndesk_ui::SetCustomAliasError::Other(
+                "请先登录账号后再设置本机 ID".to_owned(),
+            ));
         };
-        let req = PatchDeviceRequest {
-            alias: Some(if alias.is_empty() {
-                None
-            } else {
-                Some(alias.to_owned())
-            }),
-            ..Default::default()
-        };
-        // 删配置重生成后新 host 行可能还是无主行，直接 PATCH 会报「未找到当前账号
-        // 下的设备」：先确保 host 行已绑账号，PATCH 仍 404 再同步一轮重试一次。
-        let host_ready = self
-            .ensure_host_row_in_account(&sess, host_endpoint_id)
-            .await;
-        let mut result = self
-            .api
-            .patch_device_checked(
+        if !self.access_key_configured() {
+            return Err(nndesk_ui::SetCustomAliasError::Other(
+                "未配置访问密钥，请先在「快速连接」填写访问密钥".to_owned(),
+            ));
+        }
+        if let Err(err) = self.report_local_machine(&sess).await {
+            return Err(nndesk_ui::SetCustomAliasError::Other(err));
+        }
+        let fingerprint = self.local_identity().fingerprint;
+        let alias_opt = if alias.is_empty() { None } else { Some(alias) };
+        self.api
+            .set_machine_alias(
                 &sess.server_url,
                 &sess.token,
-                host_endpoint_id.as_str(),
-                &req,
+                &fingerprint,
+                alias_opt,
+                false,
+                None,
             )
-            .await;
-        if matches!(&result, Err(err) if err.status == Some(404)) {
-            self.push_current_session_to_service_host_await().await;
-            let _ = self.register_local_and_sync().await;
-            if self
-                .ensure_host_row_in_account(&sess, host_endpoint_id)
-                .await
-            {
-                result = self
-                    .api
-                    .patch_device_checked(
-                        &sess.server_url,
-                        &sess.token,
-                        host_endpoint_id.as_str(),
-                        &req,
-                    )
-                    .await;
-            }
-        }
-        result
-            .map(|_| {
-                self.note_local_alias_changed(alias);
+            .await
+            .map(|machine| {
+                self.note_local_alias_changed(machine.alias.as_deref());
             })
-            .map_err(|err| {
-                if err.status == Some(409) {
-                    nndesk_ui::SetCustomAliasError::Conflict(err.message)
-                } else if err.status == Some(404) && !host_ready {
-                    nndesk_ui::SetCustomAliasError::Other(format!(
-                        "{}（本机被控行尚未绑到账号：请确认访问密钥已填、被控服务已启动，稍后重试）",
-                        err.message
-                    ))
-                } else {
-                    nndesk_ui::SetCustomAliasError::Other(err.message)
-                }
+            .map_err(|err| match err.status {
+                Some(409) => nndesk_ui::SetCustomAliasError::Conflict(err.message),
+                _ => nndesk_ui::SetCustomAliasError::Other(err.message),
             })
     }
 
-    /// 自定义 ID 被占用时凭服务器验证码强制更改（验证码须与服务端 --access-key 一致）：
-    /// 已登录走 alias/force，未登录走 bind + force_access_key。
+    /// 自定义 ID 被占用时凭服务器验证码（access key）强制更改：PUT alias + force。
     pub async fn force_set_custom_alias(
         self: &Arc<Self>,
-        preferred_server_url: &str,
-        host_endpoint_id: &EndpointIdentity,
+        _preferred_server_url: &str,
+        _host_endpoint_id: &EndpointIdentity,
         alias: &str,
         access_key: &str,
     ) -> Result<(), String> {
-        let sess = self
+        let Some(sess) = self
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .session
-            .clone();
-        let result = match sess {
-            Some(sess) => {
-                // 同 set_custom_alias：host 行无主时先同步绑账号再强制设 ID，404 重试一次。
-                let _ = self
-                    .ensure_host_row_in_account(&sess, host_endpoint_id)
-                    .await;
-                let mut result = self
-                    .api
-                    .force_set_alias(
-                        &sess.server_url,
-                        &sess.token,
-                        host_endpoint_id.as_str(),
-                        alias.trim(),
-                        access_key.trim(),
-                    )
-                    .await;
-                if matches!(&result, Err(err) if err.status == Some(404))
-                    && self
-                        .ensure_host_row_in_account(&sess, host_endpoint_id)
-                        .await
-                {
-                    result = self
-                        .api
-                        .force_set_alias(
-                            &sess.server_url,
-                            &sess.token,
-                            host_endpoint_id.as_str(),
-                            alias.trim(),
-                            access_key.trim(),
-                        )
-                        .await;
-                }
-                result
-            }
-            None => {
-                let server_url = self.server_url_or_preferred(preferred_server_url);
-                let name = resolve_effective_device_name(
-                    &self
-                        .device_name
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone(),
-                );
-                let os = device_os_to_api(current_device_os());
-                self.api
-                    .bind_alias(
-                        &server_url,
-                        host_endpoint_id.as_str(),
-                        alias.trim(),
-                        Some(&name),
-                        Some(os),
-                        Some(access_key.trim()),
-                    )
-                    .await
-            }
+            .clone()
+        else {
+            return Err("请先登录账号后再设置本机 ID".to_owned());
         };
-        let alias_owned = alias.trim().to_owned();
-        result
-            .map(|_| {
-                self.note_local_alias_changed(&alias_owned);
-            })
+        self.report_local_machine(&sess).await?;
+        let fingerprint = self.local_identity().fingerprint;
+        let machine = self
+            .api
+            .set_machine_alias(
+                &sess.server_url,
+                &sess.token,
+                &fingerprint,
+                Some(alias.trim()),
+                true,
+                Some(access_key.trim()),
+            )
+            .await
             .map_err(|err| {
                 if err.status == Some(403) {
                     "服务器验证码错误，或服务端未启用访问密钥（--access-key）".to_owned()
                 } else {
                     err.message
                 }
-            })
+            })?;
+        self.note_local_alias_changed(machine.alias.as_deref());
+        Ok(())
     }
 
     /// 按对端 `EndpointId` 查询云端最新同步的直连地址与中继 URL 提示，辅助 P2P 一键建链。
@@ -841,12 +704,12 @@ impl AccountSyncManager {
             .cloned()
     }
 
-    /// 返回当前已同步缓存的同账号移动端主控节点（`controller_endpoint_ids`）只读列表。
-    pub fn controller_endpoints(&self) -> Vec<EndpointIdentity> {
+    /// 返回当前已同步缓存的同账号免密主控节点（`trusted_endpoint_ids`）只读列表。
+    pub fn trusted_endpoints(&self) -> Vec<EndpointIdentity> {
         self.state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .controller_endpoints
+            .trusted_endpoints
             .clone()
     }
 
@@ -905,7 +768,7 @@ impl AccountSyncManager {
         if signed_in {
             let mgr = Arc::clone(self);
             self.runtime_handle.spawn(async move {
-                let _ = mgr.register_local_and_sync().await;
+                let _ = mgr.report_local_and_sync().await;
             });
         }
         Ok(())
@@ -982,7 +845,7 @@ impl AccountSyncManager {
         })
     }
 
-    /// 登录自建服务器账号：加密落盘 Token、同步中继地址、绑定本机设备并拉取账号设备清单。
+    /// 登录自建服务器账号：加密落盘 Token 后 trust/report+machines/report+拉取机器列表。
     pub async fn login(
         self: &Arc<Self>,
         server_url: &str,
@@ -995,7 +858,7 @@ impl AccountSyncManager {
             .await
     }
 
-    /// 在自建服务器注册新账号并直接完成登录、设备注册与同步。
+    /// 在自建服务器注册新账号并直接完成登录与机器同步。
     pub async fn register(
         self: &Arc<Self>,
         server_url: &str,
@@ -1011,14 +874,8 @@ impl AccountSyncManager {
             .await
     }
 
-    /// 退出登录（服务委派安全时序）：
-    /// 0. 先立即清空内存会话、推进代次并撤销动态同账号信任（即使 Vault 删除失败也不会保留权限）；
-    /// 1. 串行删除本地加密 Vault 会话凭据并在失败时写入注销墓碑，删除失败必须向上传播而非静默成功；
-    /// 2. 趁捕获的旧 Bearer 清理本机全部服务端设备记录（桌面 V + 委派服务 H）：带 alias 的
-    ///    服务端降级为无主行保留 ID 解析，其余真删；否则 H 行残留在账号列表里，主控端同步
-    ///    集每轮重建仍包含它，登出机器永远卡在「我的设备」回不到「其他设备」；
-    ///    服务清除必须重新持锁并核对注销代次，绝不能迟到的旧请求清空新登录；
-    /// 3. 最后调用一次 `/api/v1/auth/logout` 尽力吊销令牌（远端失败仅记录日志，不影响本地注销结果）。
+    /// 退出登录：先撤销本地会话/动态信任并停心跳（不再 report），再 DELETE trust
+    /// 撤销本机主控免密登记并通知服务清会话；不删本机机器行（alias/列表保留）。
     pub async fn logout(&self) -> Result<(), String> {
         let (active, expected_gen) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1027,50 +884,39 @@ impl AccountSyncManager {
                 self.session_generation.load(Ordering::SeqCst),
             )
         };
-        // 先完成本地内存与持久凭据撤销，避免远端网络耗时让旧会话继续持有动态信任。
         let clear_result = self.clear_local_session_if_generation(expected_gen).await;
-        // 清理成功或在持久化失败前已经完成内存撤销时，本次注销恰好把代次推进了一次；
-        // 后续远程等待期间若发生新登录，代次必然继续前进，旧注销必须放弃服务端清除。
         let logout_gen = expected_gen.wrapping_add(1);
         let may_clear_service = !matches!(&clear_result, Ok(false));
         if let Some(sess) = active {
-            // 清理本机全部服务端设备记录：桌面 V 与委派服务 H 都要删（带 alias 的服务端
-            // 降级无主行保留解析）。只删 V 时 H 行残留在账号列表，主控端同步集重建后
-            // 仍含该 endpoint，分组一直归「我的设备」。代次已推进说明新登录已发生，
-            // 旧注销放弃服务端清理，避免误删新会话刚登记的记录。
-            if may_clear_service && self.session_generation.load(Ordering::SeqCst) == logout_gen {
-                let mut self_ids = vec![self.endpoint.local_endpoint_id()];
-                if let Some(ref svc) = self.service_host {
-                    let host_id = svc.endpoint_id();
-                    if !self_ids.contains(&host_id) {
-                        self_ids.push(host_id);
+            if may_clear_service
+                && self.session_generation.load(Ordering::SeqCst) == logout_gen
+                && self.access_key_configured()
+                && let Err(err) = self
+                    .api
+                    .delete_trust(
+                        &sess.server_url,
+                        &sess.token,
+                        self.endpoint.local_endpoint_id().as_str(),
+                    )
+                    .await
+            {
+                warn!("退出登录撤销 trust 登记失败（继续注销）：{err}");
+            }
+            if let Some(ref svc) = self.service_host
+                && may_clear_service
+            {
+                let _op_guard = self.session_op_lock.lock().await;
+                if self.session_generation.load(Ordering::SeqCst) == logout_gen {
+                    if let Err(err) = svc.clear_cloud_session().await {
+                        debug!("通知系统服务清理云端会话失败（继续注销）：{err}");
                     }
-                }
-                for self_id in self_ids {
-                    if let Err(err) = self
-                        .api
-                        .delete_device(&sess.server_url, &sess.token, self_id.as_str())
-                        .await
-                    {
-                        debug!("退出登录清理本机服务端设备记录失败（继续注销）：{err}");
-                    }
+                } else {
+                    debug!("账号会话已在远程注销等待期间切换，跳过旧会话的服务端清除");
                 }
             }
-            if let Some(ref svc) = self.service_host {
-                if may_clear_service {
-                    // DELETE 可能跨越新登录。重新取得 `session_op_lock` 后再次核对代次，
-                    // 并在整个 IPC 期间持锁，确保清除只作用于本次已撤销的旧会话。
-                    let _op_guard = self.session_op_lock.lock().await;
-                    if self.session_generation.load(Ordering::SeqCst) == logout_gen {
-                        if let Err(err) = svc.clear_cloud_session().await {
-                            debug!("通知系统服务清理云端会话失败（继续注销）：{err}");
-                        }
-                    } else {
-                        debug!("账号会话已在远程注销等待期间切换，跳过旧会话的服务端清除");
-                    }
-                }
-            }
-            if let Err(err) = self.api.logout(&sess.server_url, &sess.token).await {
+            if self.access_key_configured()
+                && let Err(err) = self.api.logout(&sess.server_url, &sess.token).await
+            {
                 debug!("退出登录通知服务端吊销令牌失败（仍继续本地清理）：{err}");
             }
         }
@@ -1101,20 +947,43 @@ impl AccountSyncManager {
         svc.push_account_session_async(sess_json);
     }
 
-    /// 立即向服务端上报本机心跳并拉取同步账号设备列表，返回同步到的设备总数。
+    /// 立即同步一轮（trust/report+machines/report+GET machines），返回远程机器数。
     pub async fn sync_devices(&self) -> Result<usize, String> {
-        self.register_local_and_sync().await
+        self.report_local_and_sync().await
     }
 
-    /// 若当前处于登录态，将本地重命名/收藏变更异步同步到服务端（不阻断本地操作）。
-    ///
-    /// 安全约束：自动过滤占位设备名（如 `NNDesk-Host`、`Windows 设备`、`16552b…2ae7`），
-    /// 绝不将未命名的本地占位名反向 `PATCH` 覆写云端已有的真实主机名。
+    /// 按 endpoint 查同步集机器指纹（状态映射优先，本地设备簿兜底）。
+    async fn fingerprint_for_endpoint(&self, endpoint_id: &str) -> Option<String> {
+        if let Some(fp) = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .fingerprint_by_endpoint
+            .get(endpoint_id)
+            .cloned()
+        {
+            return Some(fp);
+        }
+        let ep = EndpointIdentity::parse(endpoint_id).ok()?;
+        use nndesk_application::ports::storage::DeviceRepository as _;
+        self.device_repo
+            .find_by_endpoint(&ep)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|dev| dev.machine_fingerprint)
+    }
+
+    /// 登录态下把本地改名/收藏/WoL 变更 PATCH 到服务端机器（按指纹寻址）。
+    /// 占位名过滤防反向覆写云端真实名；失败写 sync_error 界面展示，不吞。
+    #[allow(clippy::too_many_arguments)]
     pub fn sync_device_patch_best_effort(
         self: &Arc<Self>,
         endpoint_id: String,
         name: Option<String>,
         favorite: Option<bool>,
+        wol_mac: Option<Option<String>>,
+        wol_broadcast: Option<Option<String>>,
     ) {
         let filtered_name = name.and_then(|raw| {
             let trimmed = raw.trim();
@@ -1124,11 +993,14 @@ impl AccountSyncManager {
                 Some(trimmed.chars().take(64).collect())
             }
         });
-        if filtered_name.is_none() && favorite.is_none() {
+        if filtered_name.is_none()
+            && favorite.is_none()
+            && wol_mac.is_none()
+            && wol_broadcast.is_none()
+        {
             return;
         }
         if !self.access_key_configured() {
-            // 自动回写路径统一门控：未填密钥不发 PATCH 刷被拒日志，本地变更已落盘。
             return;
         }
         let Some(sess) = self
@@ -1140,28 +1012,32 @@ impl AccountSyncManager {
         else {
             return;
         };
-        let api = self.api.clone();
+        let mgr = Arc::clone(self);
         self.runtime_handle.spawn(async move {
-            let req = PatchDeviceRequest {
+            let Some(fingerprint) = mgr.fingerprint_for_endpoint(&endpoint_id).await else {
+                return;
+            };
+            let req = PatchMachineRequest {
                 name: filtered_name,
                 favorite,
-                ..Default::default()
+                wol_mac,
+                wol_broadcast,
             };
-            if let Err(err) = api
-                .patch_device(&sess.server_url, &sess.token, &endpoint_id, &req)
+            if let Err(err) = mgr
+                .api
+                .patch_machine(&sess.server_url, &sess.token, &fingerprint, &req)
                 .await
             {
-                debug!(%endpoint_id, "同步设备属性变更至自建服务器失败：{err}");
+                warn!(%endpoint_id, "同步机器属性变更失败：{err}");
+                mgr.record_sync_error(Some(err));
             }
         });
     }
 
-    /// 若当前处于登录态，将本地设备删除同步到服务端。
-    /// 这是用户 UI 删除设备路径，带 `?purge=true` 真删（ID 不可解析）；
-    /// 登出清理本机行走缺省 DELETE 降级无主行，不在此列。
+    /// 登录态下把本地删除同步到服务端：DELETE /machines/{fingerprint} 真删。
+    /// 仅账号同步集设备调用（「其他设备」只删本地）；失败写 sync_error 不吞。
     pub fn sync_device_delete_best_effort(self: &Arc<Self>, endpoint_id: String) {
         if !self.access_key_configured() {
-            // 自动回写路径统一门控：未填密钥不发 DELETE 刷被拒日志，本地删除已落盘。
             return;
         }
         let Some(sess) = self
@@ -1173,13 +1049,28 @@ impl AccountSyncManager {
         else {
             return;
         };
-        let api = self.api.clone();
+        let mgr = Arc::clone(self);
         self.runtime_handle.spawn(async move {
-            if let Err(err) = api
-                .delete_device_purge(&sess.server_url, &sess.token, &endpoint_id)
+            let Some(fingerprint) = mgr.fingerprint_for_endpoint(&endpoint_id).await else {
+                return;
+            };
+            match mgr
+                .api
+                .delete_machine(&sess.server_url, &sess.token, &fingerprint)
                 .await
             {
-                debug!(%endpoint_id, "同步删除设备至自建服务器失败：{err}");
+                Ok(()) => {
+                    let mut guard = mgr.state.lock().unwrap_or_else(|p| p.into_inner());
+                    guard
+                        .synced_endpoints
+                        .retain(|ep| ep.as_str() != endpoint_id);
+                    guard.fingerprint_by_endpoint.remove(&endpoint_id);
+                    guard.peer_hints.remove(&endpoint_id);
+                }
+                Err(err) => {
+                    warn!(%endpoint_id, "同步删除机器失败：{err}");
+                    mgr.record_sync_error(Some(err));
+                }
             }
         });
     }

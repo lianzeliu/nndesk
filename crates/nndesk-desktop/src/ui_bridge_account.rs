@@ -105,11 +105,12 @@ impl DesktopUiBridge {
             online: resolved.online,
             relay_url: resolved.relay_url,
             alias: resolved.alias,
-            latency_ms: resolved.latency_ms,
+            direct_addrs: resolved.direct_addrs,
+            last_seen_at: resolved.last_seen_at,
         })
     }
 
-    /// 设置本机自定义 ID：登录态 PATCH 服务端，未登录走 bind 接口凭访问密钥绑定。
+    /// 设置本机自定义 ID：PUT /machines/{本机指纹}/alias（需登录）。
     pub(super) fn set_custom_alias_impl(
         &self,
         alias: &str,
@@ -117,8 +118,7 @@ impl DesktopUiBridge {
         let sync = Arc::clone(&self.runtime.account_sync);
         let server_url = self.runtime.prefs.ui_preferences().server_url;
         let alias = alias.trim().to_owned();
-        // 服务端登记的是被控端身份（委派模式为系统服务 H），必须传 effective host id，
-        // 传桌面主控身份 V 会 PATCH 404、alias 存不进去。
+        // 指纹回退 ep:{host} 时须用被控端身份，与服务 report 的指纹一致。
         let host_endpoint_id = self.runtime.effective_host_endpoint_id();
         // await_off_gui 外层错误是 String，内层保留 409 结构化区分。
         await_off_gui(
@@ -133,7 +133,7 @@ impl DesktopUiBridge {
         .unwrap_or_else(|err| Err(nndesk_ui::SetCustomAliasError::Other(err)))
     }
 
-    /// 自定义 ID 被占用时凭服务器验证码强制更改，身份同样用被控端 effective host id。
+    /// 自定义 ID 被占用时凭服务器验证码（access key）强制更改。
     pub(super) fn force_set_custom_alias_impl(
         &self,
         alias: &str,
@@ -154,8 +154,8 @@ impl DesktopUiBridge {
         )
     }
 
-    /// 把经自定义 ID 连接的对端存入本地「其他设备」地址簿：同 alias（不区分大小写）只留一条，
-    /// 已有备注名/收藏保留，仅刷新 endpoint/os/在线态；纯本地保存，不要求同账号、不回写云端。
+    /// 把经自定义 ID 连接的对端存入本地「其他设备」：本地记录按 endpoint 认领，
+    /// 不跟 alias 合并（alias 换主人即新记录）；纯本地保存，不回写云端。
     pub(super) fn save_custom_alias_device_impl(
         &self,
         resolved: &ResolvedCustomId,
@@ -180,21 +180,13 @@ impl DesktopUiBridge {
                     return Ok(());
                 }
                 let now = chrono::Utc::now();
-                let existing = rt.cached_devices().into_iter().find(|dev| {
-                    dev.custom_alias
-                        .as_deref()
-                        .is_some_and(|alias| alias.eq_ignore_ascii_case(&resolved.alias))
-                        || dev.endpoint_id == ep
-                });
+                let existing = rt
+                    .cached_devices()
+                    .into_iter()
+                    .find(|dev| dev.endpoint_id == ep);
                 let os = crate::server_client::api_to_device_os(&resolved.os);
-                // 别名接管新 endpoint 时先记旧 endpoint，落盘后迁已保存密码。
-                let previous_endpoint = existing
-                    .as_ref()
-                    .map(|dev| dev.endpoint_id.as_str().to_owned())
-                    .filter(|old| old != ep.as_str());
                 let mut dev = match existing {
                     Some(mut dev) => {
-                        dev.endpoint_id = ep.clone();
                         dev.os = os;
                         dev
                     }
@@ -209,23 +201,15 @@ impl DesktopUiBridge {
                 };
                 dev.custom_alias = Some(resolved.alias.clone());
                 if resolved.online {
-                    dev.mark_online(dev.lan_addresses.clone(), now);
-                    dev.latency_ms = resolved.latency_ms;
+                    dev.mark_online(resolved.direct_addrs.clone(), now);
                 } else {
                     dev.mark_offline(now);
+                    dev.lan_addresses = resolved.direct_addrs.clone();
                 }
                 rt.device_repo
                     .save_device_details(&dev)
                     .await
                     .map_err(|err| format!("保存自定义 ID 设备失败：{err}"))?;
-                if let Some(old_endpoint) = previous_endpoint {
-                    crate::runtime::migrate_device_credential(
-                        &rt.vault,
-                        &old_endpoint,
-                        ep.as_str(),
-                    )
-                    .await;
-                }
                 if let Ok(fresh) = rt.directory.list_merged_devices().await {
                     rt.set_cached_devices(fresh);
                 }

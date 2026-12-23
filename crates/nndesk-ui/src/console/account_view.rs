@@ -309,6 +309,22 @@ pub fn render_account_panel(
                     .child(render_host_service_toggle(view, theme, cx)),
             );
     }
+    if let Some(err) = account.sync_error.clone() {
+        col = col.child(
+            div()
+                .text_size(theme.text_xs)
+                .text_color(theme.danger)
+                .child(format!("同步失败：{err}")),
+        );
+    }
+    if let Some(warning) = account.fingerprint_warning.clone() {
+        col = col.child(
+            div()
+                .text_size(theme.text_xs)
+                .text_color(theme.danger)
+                .child(warning),
+        );
+    }
     col.into_any_element()
 }
 

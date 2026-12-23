@@ -178,9 +178,10 @@ fn route_req(
             }
             ("200 OK", json!({ "ok": true }))
         }
-        ("POST", "/api/v1/devices/register") => (
+        ("POST", "/api/v1/machines/report") => (
             "200 OK",
-            json!({
+            json!({"machine": {
+                "fingerprint": body["fingerprint"].as_str().unwrap_or_default(),
                 "endpoint_id": body["endpoint_id"].as_str().unwrap_or_default(),
                 "name": body["name"].as_str().unwrap_or("Host"),
                 "os": body["os"].as_str().unwrap_or("windows"),
@@ -191,9 +192,13 @@ fn route_req(
                 "direct_addrs": body["direct_addrs"],
                 "last_seen_at": "2026-12-02T00:00:00Z",
                 "online": true
-            }),
+            }}),
         ),
-        ("GET", "/api/v1/devices") => ("200 OK", json!({ "devices": [] })),
+        ("POST", "/api/v1/trust/report") => ("200 OK", json!({ "ok": true })),
+        ("GET", "/api/v1/machines") => (
+            "200 OK",
+            json!({ "machines": [], "trusted_endpoint_ids": [] }),
+        ),
         _ => (
             "404 Not Found",
             json!({ "error": { "code": "not_found", "message": "未找到" } }),
@@ -253,6 +258,9 @@ fn login_never_switches_relay_to_advertised_and_apply_custom_relay_persists() {
         ))
         .expect("start desktop runtime");
     let bridge = desktop_rt.ui_bridge();
+    desktop_rt
+        .account_sync
+        .set_server_access_key(Some("test-access-key"));
 
     // 1. 初始默认为 默认自建服务器；探测健康接口回填 relay_url / relay_quic_port 并缓存 QAD 证书提示
     assert_eq!(bridge.settings().relay_policy, RelayPolicy::default());

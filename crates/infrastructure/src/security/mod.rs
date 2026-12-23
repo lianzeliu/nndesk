@@ -13,9 +13,11 @@ pub use file_access_guard::{
     MAX_OFFERED_CLIPBOARD_FILES, collect_default_forbidden_roots, is_path_within_root,
 };
 pub use identity::{
-    Argon2Params, MACHINE_FINGERPRINT_KEY, NODE_IDENTITY_SEED_KEY, NodeIdentityStore,
-    UNATTENDED_PASSWORD_HASH_KEY, UnattendedPasswordStore, current_machine_fingerprint, current_machine_fingerprint_hex,
-    hash_password_argon2id, parse_smbios_uuid, seed_fingerprint, verify_password_argon2id,
+    Argon2Params, MACHINE_FINGERPRINT_FALLBACK_WARNING, MACHINE_FINGERPRINT_KEY, MachineIdentity,
+    NODE_IDENTITY_SEED_KEY, NodeIdentityStore, UNATTENDED_PASSWORD_HASH_KEY,
+    UnattendedPasswordStore, current_machine_fingerprint, current_machine_fingerprint_hex,
+    hash_password_argon2id, local_machine_identity, parse_smbios_uuid, resolve_machine_identity,
+    seed_fingerprint, verify_password_argon2id,
 };
 #[cfg(feature = "desktop")]
 pub use key_provider::SystemKeyringMasterKeyProvider;

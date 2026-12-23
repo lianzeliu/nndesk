@@ -1,7 +1,6 @@
-//! 无头与系统服务被控端自建云端同步器（`HostCloudSyncManager`）：
-//! 复用 `nndesk_infrastructure::cloud::server_client::ServerApiClient`，负责在 `nnDesk.exe` 未打开
-//! 或电脑重启停留在 Windows 登录界面时，维持本机 `role = "host"` 的 30s 在线心跳、自建中继 QAD 挂载
-//! 以及同账号免 PIN 信任白名单（含入站握手前按需刷新）。
+//! 无头与系统服务被控端机器同步器（`HostCloudSyncManager`）：
+//! 本机身份=主板指纹；已登录走 machines/report+GET machines，未登录走
+//! machines/endpoint 刷新地址；trusted_endpoint_ids 注入免密白名单。
 //!
 //! @author kongweiguang
 
@@ -25,9 +24,8 @@ use nndesk_domain::{AccessMode, AccessPolicy, EndpointIdentity, TrustRecord};
 use nndesk_infrastructure::{
     EncryptedSecretVault,
     cloud::server_client::{
-        HeartbeatDeviceRequest, RegisterDeviceRequest, ServerApiClient, ServerDeviceView,
-        ServerDevicesListResponse, UnauthHeartbeatRequest, device_os_to_api,
-        is_controller_device_view,
+        MachineView, MachinesListResponse, ReportEndpointRequest, ReportMachineRequest,
+        ServerApiClient, device_os_to_api,
     },
 };
 use nndesk_transport::{CustomRelayHint, IrohTransportEndpoint};
@@ -51,12 +49,11 @@ const KNOWN_PEER_SYNC_DEBOUNCE: Duration = Duration::from_millis(500);
 struct CloudSyncState {
     session: Option<StoredHostAccountSession>,
     last_synced_instant: Option<Instant>,
-    synced_endpoints: Vec<EndpointIdentity>,
-    controller_endpoints: Vec<EndpointIdentity>,
-    /// 最近一次心跳/注册/设备列表响应里服务端认定的本机自定义 ID。
-    /// 删配置重生成后服务端同指纹接管转移旧 ID 时靠它经 IPC 回填桌面本机卡片，
-    /// 否则服务端已转移、本机仍显示未设置。`None` = 未绑定/尚未拿到响应。
+    trusted_endpoints: Vec<EndpointIdentity>,
+    /// 最近一次 report/机器列表响应里服务端认定的本机自定义 ID，经 IPC 回填桌面。
     local_custom_alias: Option<String>,
+    /// 上一次 machines/report 实测往返延迟，下一次上报带回。
+    last_latency_ms: Option<u32>,
 }
 
 /// 可合并去重的云端后台同步与中继热切换调度状态：同一时刻至多存在一个执行中的后台工作循环，
@@ -86,11 +83,10 @@ pub struct HostCloudSyncManager {
     /// 串行化有效访问策略重算与对 `orchestrator` 的发布，避免乱序覆盖。
     policy_apply_lock: Mutex<()>,
     heartbeat_cancel: AsyncMutex<Option<CancellationToken>>,
-    /// 自建服务器地址（未登录免登录心跳用）；启动时从服务偏好加载，
-    /// 服务单独重启、桌面未打开时也能立即发免登录心跳，不等桌面下发。
+    /// 自建服务器地址（未登录 machines/endpoint 心跳用）；启动时从服务偏好加载。
     server_url: Mutex<Option<String>>,
-    /// 免登录心跳立即触发信号：服务器地址热更新后不等下一个 15s 周期。
-    unauth_heartbeat_notify: Arc<Notify>,
+    /// 未登录心跳立即触发信号：地址/密钥热更新后不等下一个 15s 周期。
+    endpoint_heartbeat_notify: Arc<Notify>,
     coalesced_sync: Mutex<CoalescedCloudSync>,
     /// 单调递增的会话变更代次：每次外部/内部主动写入或清除会话时递增，
     /// 供启动异步 `restore_saved_session` 跨 `.await` 核验并发竞态（DEFECT-08）。
@@ -98,12 +94,21 @@ pub struct HostCloudSyncManager {
 }
 
 impl HostCloudSyncManager {
-    /// 热更新服务器访问密钥：后续 API 请求带 `X-Access-Key` 头（为空则不带）。
+    /// 热更新服务器访问密钥；变为非空时立即触发未登录心跳（已登录同步由配置事务调度）。
     pub fn set_server_access_key(&self, key: Option<&str>) {
+        let changed = !self.api.access_key_equals(key);
         self.api.set_access_key(key);
+        if changed && self.api.has_access_key() {
+            self.endpoint_heartbeat_notify.notify_one();
+        }
     }
 
-    /// 热更新自建服务器地址：未登录时免登录心跳发往该地址（为空则不发）。
+    /// 本机同步身份（主板指纹；SMBIOS 失败回退 ep:{endpoint} 并告警）。
+    fn local_identity(&self) -> nndesk_infrastructure::MachineIdentity {
+        nndesk_infrastructure::local_machine_identity(self.endpoint.local_endpoint_id().as_str())
+    }
+
+    /// 热更新自建服务器地址：未登录时 machines/endpoint 发往该地址（为空则不发）。
     pub fn set_server_url(&self, url: Option<&str>) {
         let normalized = url
             .map(str::trim)
@@ -122,7 +127,7 @@ impl HostCloudSyncManager {
                 .unwrap_or_else(|p| p.into_inner())
                 .local_custom_alias = None;
         }
-        self.unauth_heartbeat_notify.notify_one();
+        self.endpoint_heartbeat_notify.notify_one();
     }
 
     /// 构造云端同步器（尚未发起网络请求，调用 `restore_saved_session` 或 `apply_session` 启动心跳）。
@@ -185,11 +190,11 @@ impl HostCloudSyncManager {
                     .map(|url| url.trim().to_owned())
                     .filter(|url| !url.is_empty()),
             ),
-            unauth_heartbeat_notify: Arc::new(Notify::new()),
+            endpoint_heartbeat_notify: Arc::new(Notify::new()),
             coalesced_sync: Mutex::new(CoalescedCloudSync::default()),
             session_generation: AtomicU64::new(0),
         });
-        mgr.spawn_unauth_heartbeat_task();
+        mgr.spawn_endpoint_heartbeat_task();
         Ok(mgr)
     }
 
@@ -234,12 +239,10 @@ impl HostCloudSyncManager {
             let identity_changed = guard.session.as_ref().is_some_and(|prev| {
                 prev.server_url != stored.server_url || prev.username != stored.username
             });
-            let had_stale_endpoints =
-                !guard.synced_endpoints.is_empty() || !guard.controller_endpoints.is_empty();
+            let had_stale_endpoints = !guard.trusted_endpoints.is_empty();
             guard.session = Some(stored);
             if identity_changed || had_stale_endpoints {
-                guard.synced_endpoints.clear();
-                guard.controller_endpoints.clear();
+                guard.trusted_endpoints.clear();
                 guard.last_synced_instant = None;
             }
             if identity_changed {
@@ -353,9 +356,9 @@ impl HostCloudSyncManager {
                 if !do_sync || !mgr.has_session() {
                     continue;
                 }
-                if let Err(err) = mgr.register_and_sync_once().await {
-                    // 注册失败不能静默吞：host 行无主时设 ID/同步都会查无此设备。
-                    warn!("服务 host 身份注册/同步失败（下一轮心跳重试）：{err}");
+                if let Err(err) = mgr.report_and_sync_once().await {
+                    // 同步失败不能静默吞：机器行没上报成功时设 ID/列表都会缺本机。
+                    warn!("服务机器 report/同步失败（下一轮心跳重试）：{err}");
                 }
                 if restart_hb && mgr.has_session() {
                     mgr.restart_heartbeat_task().await;
@@ -373,9 +376,9 @@ impl HostCloudSyncManager {
             .clone()
     }
 
-    /// 记录心跳/注册响应里的本机 alias：仅认本机 endpoint 的响应，空值即服务端未绑定。
-    fn record_local_custom_alias(&self, view: &ServerDeviceView) {
-        if view.endpoint_id != self.endpoint.local_endpoint_id().as_str() {
+    /// 记录 report 响应里的本机 alias：仅认本机指纹的机器行，空值即未绑定。
+    fn record_local_custom_alias(&self, view: &MachineView) {
+        if view.fingerprint != self.local_identity().fingerprint {
             return;
         }
         self.state
@@ -393,12 +396,12 @@ impl HostCloudSyncManager {
             .is_some()
     }
 
-    /// 在中继策略与端点热切换就绪后立即执行一次本机设备注册/云端同步并重启 15s 心跳。
+    /// 在中继策略与端点热切换就绪后立即 report 本机机器并重启 15s 心跳。
     pub async fn sync_and_restart_heartbeat(self: &Arc<Self>) {
         if !self.has_session() {
             return;
         }
-        let _ = self.register_and_sync_once().await;
+        let _ = self.report_and_sync_once().await;
         self.restart_heartbeat_task().await;
     }
 
@@ -450,9 +453,8 @@ impl HostCloudSyncManager {
             self.session_generation.fetch_add(1, Ordering::SeqCst);
             guard.session = None;
             guard.last_synced_instant = None;
-            guard.synced_endpoints.clear();
-            guard.controller_endpoints.clear();
-            // 登出后等免登录心跳重新认定 alias，不拿旧账号响应回填。
+            guard.trusted_endpoints.clear();
+            // 登出后 alias 等下次登录 report/列表重新认定，不拿旧账号响应回填。
             guard.local_custom_alias = None;
         }
         self.shutdown().await;
@@ -561,6 +563,9 @@ impl HostCloudSyncManager {
 
     /// 入站连接握手前按需短超时刷新同账号信任白名单（兼顾新登录秒连与退出即时吊销）。
     pub async fn refresh_trust_for_incoming_peer(&self, peer: &EndpointIdentity) {
+        if !self.api.has_access_key() {
+            return;
+        }
         if *peer == self.endpoint.local_endpoint_id() {
             return;
         }
@@ -591,8 +596,7 @@ impl HostCloudSyncManager {
             let Some(sess) = guard.session.clone() else {
                 return;
             };
-            let known =
-                guard.synced_endpoints.contains(peer) || guard.controller_endpoints.contains(peer);
+            let known = guard.trusted_endpoints.contains(peer);
             let debounce = if known {
                 KNOWN_PEER_SYNC_DEBOUNCE
             } else {
@@ -608,7 +612,7 @@ impl HostCloudSyncManager {
         };
         match tokio::time::timeout(
             PRE_HANDSHAKE_SYNC_TIMEOUT,
-            self.api.list_devices(&sess.server_url, &sess.token),
+            self.api.list_machines(&sess.server_url, &sess.token),
         )
         .await
         {
@@ -633,8 +637,12 @@ impl HostCloudSyncManager {
         }
     }
 
-    /// 持同步锁向云端注册本机并拉取同账号设备列表，跨 HTTP `.await` 核对代次防止旧账号响应污染当前会话。
-    async fn register_and_sync_once(&self) -> Result<usize, String> {
+    /// 持同步锁 report 本机机器并拉取机器列表更新 trusted 白名单；
+    /// 空密钥不发请求；401 清会话；跨 await 核对代次防旧账号污染。
+    async fn report_and_sync_once(&self) -> Result<usize, String> {
+        if !self.api.has_access_key() {
+            return Err("未配置访问密钥，填好后自动同步".to_owned());
+        }
         let _guard = self.sync_lock.lock().await;
         let (expected_gen, sess) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -644,95 +652,74 @@ impl HostCloudSyncManager {
                 .ok_or_else(|| "服务未配置云端会话".to_owned())?;
             (self.session_generation.load(Ordering::SeqCst), sess)
         };
-
-        let local_id = self.endpoint.local_endpoint_id();
         let local_addr = self.endpoint.local_peer_address().ok();
-        let direct_addrs = local_addr
-            .as_ref()
-            .map(|a| a.direct_addrs.clone())
-            .unwrap_or_default();
-        let relay_url = local_addr
-            .as_ref()
-            .and_then(|a| a.relay_url.clone())
-            .or_else(|| sess.relay_url.clone());
-        let name = self
-            .device_name
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-
-        let reg_req = RegisterDeviceRequest {
-            endpoint_id: local_id.as_str().to_owned(),
-            name,
+        let req = ReportMachineRequest {
+            fingerprint: self.local_identity().fingerprint,
+            endpoint_id: self.endpoint.local_endpoint_id().as_str().to_owned(),
+            name: self
+                .device_name
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
             os: device_os_to_api(current_device_os()).to_owned(),
-            role: Some("host".to_owned()),
-            favorite: None,
-            wol_mac: None,
-            wol_broadcast: None,
-            relay_url,
-            direct_addrs,
-            machine_fingerprint: nndesk_infrastructure::current_machine_fingerprint_hex(),
+            relay_url: local_addr
+                .as_ref()
+                .and_then(|addr| addr.relay_url.clone())
+                .or_else(|| sess.relay_url.clone()),
+            direct_addrs: local_addr.map(|addr| addr.direct_addrs).unwrap_or_default(),
+            latency_ms: self
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .last_latency_ms,
         };
-        if !self.api.has_access_key() {
-            return Err("未配置访问密钥，已跳过设备注册".to_owned());
-        }
-        match self
-            .api
-            .register_device(&sess.server_url, &sess.token, &reg_req)
-            .await
-        {
-            Ok(view) => {
-                if self.session_generation.load(Ordering::SeqCst) == expected_gen {
-                    self.record_local_custom_alias(&view);
-                }
+        let sync_once: Result<usize, String> = async {
+            let (machine, measured_ms) = self
+                .api
+                .report_machine(&sess.server_url, &sess.token, &req)
+                .await?;
+            self.state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .last_latency_ms = Some(measured_ms);
+            if self.session_generation.load(Ordering::SeqCst) == expected_gen {
+                self.record_local_custom_alias(&machine);
             }
-            Err(err) => {
-                if err.contains("unauthorized") {
-                    drop(_guard);
-                    let _ = self.clear_session_if_generation(expected_gen).await;
-                }
-                return Err(err);
+            let list = self
+                .api
+                .list_machines(&sess.server_url, &sess.token)
+                .await?;
+            if !self.update_cloud_endpoints_if_generation(expected_gen, &list) {
+                return Ok(0);
             }
-        }
-        if self.session_generation.load(Ordering::SeqCst) != expected_gen {
-            return Ok(0);
-        }
-        let list = match self.api.list_devices(&sess.server_url, &sess.token).await {
-            Ok(list) => list,
-            Err(err) => {
-                if err.contains("unauthorized") {
-                    drop(_guard);
-                    let _ = self.clear_session_if_generation(expected_gen).await;
-                }
-                return Err(err);
+            if self.session_generation.load(Ordering::SeqCst) == expected_gen {
+                self.apply_effective_access_policy()?;
             }
-        };
-        if !self.update_cloud_endpoints_if_generation(expected_gen, &list) {
-            return Ok(0);
+            Ok(list.machines.len())
         }
-        if self.session_generation.load(Ordering::SeqCst) == expected_gen {
-            self.apply_effective_access_policy()?;
+        .await;
+        match sync_once {
+            Err(err) if err.contains("unauthorized") => {
+                drop(_guard);
+                let _ = self.clear_session_if_generation(expected_gen).await;
+                Err(err)
+            }
+            other => other,
         }
-        Ok(list.devices.len())
     }
 
-    /// 免登录心跳常驻任务：未登录账号时每 15s 凭 X-Access-Key 向服务端续期
-    /// 本机在线态（更新 last_seen），使他人 resolve 本机自定义 ID 时 online 准确；
-    /// 已登录时跳过（走原账号心跳，不重复）。服务端无此接口时静默失败。
-    fn spawn_unauth_heartbeat_task(self: &Arc<Self>) {
+    /// 未登录被控心跳常驻任务：每 15s 凭 access-key 走 machines/endpoint 刷新
+    /// 本机地址/在线态（服务端无行 no-op）；已登录跳过走 report；空密钥不发请求。
+    fn spawn_endpoint_heartbeat_task(self: &Arc<Self>) {
         let mgr = Arc::clone(self);
         self.runtime_handle.spawn(async move {
             let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
-            // 上一次心跳实测往返延迟，下一次心跳上报；首次为 None 不带。
-            let mut last_latency_ms: Option<u32> = None;
             loop {
-                // 首个 tick 立即触发；地址热更新经 Notify 立即再发一次，不等满 15s。
                 tokio::select! {
                     _ = interval.tick() => {}
-                    _ = mgr.unauth_heartbeat_notify.notified() => {}
+                    _ = mgr.endpoint_heartbeat_notify.notified() => {}
                 }
                 if mgr.has_session() || !mgr.api.has_access_key() {
-                    // 未填访问密钥不发免登录心跳，避免 token_len=0 刷服务端日志；填好后自动恢复。
                     continue;
                 }
                 let Some(server_url) = mgr
@@ -743,39 +730,21 @@ impl HostCloudSyncManager {
                 else {
                     continue;
                 };
-                let local_id = mgr.endpoint.local_endpoint_id();
                 let local_addr = mgr.endpoint.local_peer_address().ok();
-                let req = UnauthHeartbeatRequest {
-                    name: mgr
-                        .device_name
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .clone(),
-                    os: device_os_to_api(current_device_os()).to_owned(),
-                    relay_url: local_addr.as_ref().and_then(|a| a.relay_url.clone()),
-                    direct_addrs: local_addr.map(|a| a.direct_addrs).unwrap_or_default(),
-                    latency_ms: last_latency_ms,
-                    machine_fingerprint: nndesk_infrastructure::current_machine_fingerprint_hex(),
+                let req = ReportEndpointRequest {
+                    fingerprint: mgr.local_identity().fingerprint,
+                    endpoint_id: mgr.endpoint.local_endpoint_id().as_str().to_owned(),
+                    relay_url: local_addr.as_ref().and_then(|addr| addr.relay_url.clone()),
+                    direct_addrs: local_addr.map(|addr| addr.direct_addrs).unwrap_or_default(),
                 };
-                match mgr
-                    .api
-                    .unauth_heartbeat(&server_url, local_id.as_str(), &req)
-                    .await
-                {
-                    Ok((view, measured_ms)) => {
-                        last_latency_ms = Some(measured_ms);
-                        // 接管转移后的旧 ID 在响应 alias 里，保存供桌面回填本机卡片。
-                        mgr.record_local_custom_alias(&view);
-                    }
-                    Err(err) => {
-                        debug!("免登录心跳上报失败（旧服务端可能无此接口）：{err}");
-                    }
+                if let Err(err) = mgr.api.report_endpoint(&server_url, &req).await {
+                    debug!("未登录机器地址上报失败：{err}");
                 }
             }
         });
     }
 
-    /// 重启后台 30s 云端心跳任务，并在每次上报与拉取设备列表前后校验会话代次。
+    /// 重启 15s 已登录心跳任务：每周期 report 本机 + 拉列表更新白名单。
     async fn restart_heartbeat_task(self: &Arc<Self>) {
         let next_cancel = CancellationToken::new();
         {
@@ -790,86 +759,22 @@ impl HostCloudSyncManager {
         let mgr = Arc::clone(self);
         self.runtime_handle.spawn(async move {
             let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
-            // 上一次心跳实测往返延迟，下一次心跳上报；首次为 None 不带。
-            let mut last_latency_ms: Option<u32> = None;
             interval.tick().await;
             loop {
                 tokio::select! {
                     _ = next_cancel.cancelled() => break,
                     _ = interval.tick() => {
-                        let (expected_gen, sess) = {
-                            let guard = mgr.state.lock().unwrap_or_else(|p| p.into_inner());
-                            let Some(sess) = guard.session.clone() else {
-                                break;
-                            };
-                            (mgr.session_generation.load(Ordering::SeqCst), sess)
-                        };
+                        if !mgr.has_session() {
+                            break;
+                        }
                         if !mgr.api.has_access_key() {
                             continue;
                         }
-                        let local_id = mgr.endpoint.local_endpoint_id();
-                        let local_addr = mgr.endpoint.local_peer_address().ok();
-                        let hb_req = HeartbeatDeviceRequest {
-                            endpoint_id: local_id.as_str().to_owned(),
-                            relay_url: local_addr
-                                .as_ref()
-                                .and_then(|a| a.relay_url.clone())
-                                .or_else(|| sess.relay_url.clone()),
-                            direct_addrs: local_addr
-                                .map(|a| a.direct_addrs)
-                                .unwrap_or_default(),
-                            latency_ms: last_latency_ms,
-                            machine_fingerprint: nndesk_infrastructure::current_machine_fingerprint_hex(),
-                        };
-                        match mgr.api.heartbeat_device(&sess.server_url, &sess.token, &hb_req).await {
-                            Ok((view, measured_ms)) => {
-                                last_latency_ms = Some(measured_ms);
-                                if mgr.session_generation.load(Ordering::SeqCst) == expected_gen {
-                                    mgr.record_local_custom_alias(&view);
-                                }
+                        if let Err(err) = mgr.report_and_sync_once().await {
+                            if err.contains("unauthorized") || !mgr.has_session() {
+                                break;
                             }
-                            Err(err) if err.contains("unauthorized") => {
-                                warn!("服务 15s 心跳检测到账号令牌失效，清理会话：{err}");
-                                if mgr.clear_session_if_generation(expected_gen).await.unwrap_or(false)
-                                    || !mgr.has_session()
-                                {
-                                    break;
-                                }
-                                continue;
-                            }
-                            Err(err) if err.contains("not_found") => {
-                                if mgr.session_generation.load(Ordering::SeqCst) == expected_gen {
-                                    let _ = mgr.register_and_sync_once().await;
-                                }
-                                continue;
-                            }
-                            Err(err) => {
-                                debug!("服务 15s 心跳上报失败：{err}");
-                                continue;
-                            }
-                        }
-                        if mgr.session_generation.load(Ordering::SeqCst) != expected_gen {
-                            continue;
-                        }
-                        let _guard = mgr.sync_lock.lock().await;
-                        if mgr.session_generation.load(Ordering::SeqCst) != expected_gen {
-                            continue;
-                        }
-                        match mgr.api.list_devices(&sess.server_url, &sess.token).await {
-                            Ok(list) => {
-                                if mgr.update_cloud_endpoints_if_generation(expected_gen, &list) {
-                                    let _ = mgr.apply_effective_access_policy();
-                                }
-                            }
-                            Err(err) if err.contains("unauthorized") => {
-                                drop(_guard);
-                                if mgr.clear_session_if_generation(expected_gen).await.unwrap_or(false)
-                                    || !mgr.has_session()
-                                {
-                                    break;
-                                }
-                            }
-                            Err(_) => {}
+                            debug!("服务 15s 机器同步失败：{err}");
                         }
                     }
                 }
@@ -877,47 +782,27 @@ impl HostCloudSyncManager {
         });
     }
 
-    /// 仅当内存会话仍存在且代次匹配 `expected_gen` 时才更新云端同步端点白名单，返回是否已采纳。
+    /// 代次匹配时更新 trusted 白名单与本机 alias 回填，返回是否采纳。
     fn update_cloud_endpoints_if_generation(
         &self,
         expected_gen: u64,
-        cloud: &ServerDevicesListResponse,
+        cloud: &MachinesListResponse,
     ) -> bool {
         let local_id = self.endpoint.local_endpoint_id();
-        let mut controller_eps = Vec::new();
-        for raw in &cloud.controller_endpoint_ids {
+        let local_fingerprint = self.local_identity().fingerprint;
+        let mut trusted_eps = Vec::new();
+        for raw in &cloud.trusted_endpoint_ids {
             if let Ok(ep) = EndpointIdentity::parse(raw)
                 && ep != local_id
-                && !controller_eps.contains(&ep)
+                && !trusted_eps.contains(&ep)
             {
-                controller_eps.push(ep);
+                trusted_eps.push(ep);
             }
         }
-        let local_fingerprint = nndesk_infrastructure::current_machine_fingerprint_hex();
-        let mut synced_eps = Vec::new();
         let mut local_custom_alias: Option<Option<String>> = None;
-        for item in &cloud.devices {
-            let Ok(ep) = EndpointIdentity::parse(&item.endpoint_id) else {
-                continue;
-            };
-            if ep == local_id {
+        for item in &cloud.machines {
+            if item.fingerprint == local_fingerprint {
                 local_custom_alias = Some(normalize_local_custom_alias(item.alias.as_deref()));
-                continue;
-            }
-            // 同主板指纹、非本机 = 删配置前的旧身份（无论在线离线，关闭服务
-            // 未等离线时它还显示在线）：不进信任列表，也不抢本机 alias。
-            if local_fingerprint.is_some()
-                && item.machine_fingerprint.as_deref() == local_fingerprint.as_deref()
-            {
-                controller_eps.retain(|ctrl| ctrl != &ep);
-                continue;
-            }
-            if is_controller_device_view(item) {
-                if !controller_eps.contains(&ep) {
-                    controller_eps.push(ep);
-                }
-            } else if !synced_eps.contains(&ep) {
-                synced_eps.push(ep);
             }
         }
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -925,8 +810,7 @@ impl HostCloudSyncManager {
         {
             return false;
         }
-        guard.synced_endpoints = synced_eps;
-        guard.controller_endpoints = controller_eps;
+        guard.trusted_endpoints = trusted_eps;
         if let Some(alias) = local_custom_alias {
             guard.local_custom_alias = alias;
         }
@@ -934,7 +818,7 @@ impl HostCloudSyncManager {
         true
     }
 
-    /// 串行汇总基础访问策略与同账号免密端点并发布到 `HostSessionOrchestrator`。
+    /// 串行汇总基础访问策略与 trusted 免密白名单并发布到编排器。
     fn apply_effective_access_policy(&self) -> Result<(), String> {
         let _apply_guard = self
             .policy_apply_lock
@@ -945,30 +829,21 @@ impl HostCloudSyncManager {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
+        policy.trusted_peers.retain(|tp| {
+            tp.display_name != "同账号信任设备" && tp.display_name != "同账号信任移动设备"
+        });
         let allow_same = *self
             .allow_same_account
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let local_id = self.endpoint.local_endpoint_id();
-        let (signed_in, synced_eps, controller_eps) = {
+        let (signed_in, trusted_eps) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            (
-                guard.session.is_some(),
-                guard.synced_endpoints.clone(),
-                guard.controller_endpoints.clone(),
-            )
+            (guard.session.is_some(), guard.trusted_endpoints.clone())
         };
         if signed_in && allow_same {
             let now = Utc::now();
-            for (ep, label) in synced_eps
-                .into_iter()
-                .map(|ep| (ep, "同账号信任设备"))
-                .chain(
-                    controller_eps
-                        .into_iter()
-                        .map(|ep| (ep, "同账号信任主控端")),
-                )
-            {
+            for ep in trusted_eps {
                 if ep == local_id {
                     continue;
                 }
@@ -979,7 +854,7 @@ impl HostCloudSyncManager {
                 {
                     policy.trusted_peers.push(TrustRecord {
                         peer_endpoint: ep,
-                        display_name: label.to_owned(),
+                        display_name: "同账号信任设备".to_owned(),
                         granted_mode: AccessMode::FullControl,
                         trusted_at: now,
                         expires_at: None,
@@ -1001,7 +876,7 @@ fn normalize_local_custom_alias(alias: Option<&str>) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
-/// 逐字段比对云端账号会话是否完全一致，用于避免未变更会话触发冗余注册与中继重绑。
+/// 逐字段比对云端账号会话是否完全一致，用于避免未变更会话触发冗余同步与中继重绑。
 fn same_stored_session(a: &StoredHostAccountSession, b: &StoredHostAccountSession) -> bool {
     a.server_url == b.server_url
         && a.username == b.username

@@ -239,6 +239,10 @@ pub struct Device {
     /// 下发供卡片展示；离线或旧服务端未下发时为 `None`，不参与连接决策。
     #[serde(default)]
     pub latency_ms: Option<u32>,
+    /// 账号同步机器的主板指纹（同步主键）；「其他设备」本地记录为 `None`，
+    /// 分组/隐藏/改名删除回写一律按指纹或 endpoint 判定，不跟 alias 走。
+    #[serde(default)]
+    pub machine_fingerprint: Option<String>,
 }
 
 impl Device {
@@ -267,6 +271,7 @@ impl Device {
             notes: None,
             custom_alias: None,
             latency_ms: None,
+            machine_fingerprint: None,
         })
     }
 
