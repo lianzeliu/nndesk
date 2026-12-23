@@ -88,6 +88,29 @@ pub fn device_credential_vault_key(endpoint_id: &str) -> String {
     format!("nndesk/device-credential/v1/{endpoint_id}")
 }
 
+/// 别名接管/endpoint 变更时迁移已保存无人值守密码：新 endpoint 已有保存值则以新为准，
+/// 旧键随后删除不留孤儿；新键写入失败时保留旧键不丢密码。明文只在 Vault 密文间搬运。
+pub(crate) async fn migrate_device_credential(
+    vault: &EncryptedSecretVault,
+    old_endpoint_id: &str,
+    new_endpoint_id: &str,
+) {
+    if old_endpoint_id == new_endpoint_id {
+        return;
+    }
+    let old_key = device_credential_vault_key(old_endpoint_id);
+    let new_key = device_credential_vault_key(new_endpoint_id);
+    let Ok(Some(raw)) = vault.load_secret(&old_key).await else {
+        return;
+    };
+    let new_exists = matches!(vault.load_secret(&new_key).await, Ok(Some(_)));
+    if !new_exists && vault.store_secret(&new_key, &raw).await.is_err() {
+        tracing::warn!("迁移已保存设备密码到新 endpoint 失败，保留旧键待下次同步重试");
+        return;
+    }
+    let _ = vault.delete_secret(&old_key).await;
+}
+
 /// 未打开远程桌面窗口时按设备缓存的免视频轻量 Plane 0+3 连接句柄。
 pub(crate) struct CachedFileTransport {
     pub(crate) generation: u64,

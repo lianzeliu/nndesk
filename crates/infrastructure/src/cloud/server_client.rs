@@ -396,6 +396,16 @@ impl ServerApiClient {
         self.access_key_snapshot().is_some()
     }
 
+    /// 判断候选密钥（空白折叠为未配置）与当前已配置密钥是否相同，
+    /// 供上层只在密钥真正变更（尤其空→非空）时触发一次自动同步，避免重复保存反复注册。
+    pub fn access_key_equals(&self, candidate: Option<&str>) -> bool {
+        let normalized = candidate
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned);
+        self.access_key_snapshot() == normalized
+    }
+
     /// 读取当前访问密钥快照（仅供请求组装，不落日志）。
     fn access_key_snapshot(&self) -> Option<String> {
         self.access_key.read().ok().and_then(|guard| guard.clone())
@@ -715,18 +725,45 @@ impl ServerApiClient {
         })
     }
 
-    /// 调用 `DELETE /api/v1/devices/{endpoint_id}` 从当前账号解绑并删除指定设备。
+    /// 调用 `DELETE /api/v1/devices/{endpoint_id}`（缺省语义=登出清理）：
+    /// 带 alias 的行服务端降级为无主行保留 ID 可解析，其余真删。
+    /// 登出清理本机行走此路径；用户 UI 删除设备必须走 `delete_device_purge`。
     pub async fn delete_device(
         &self,
         server_url: &str,
         token: &str,
         endpoint_id: &str,
     ) -> Result<(), String> {
+        self.delete_device_impl(server_url, token, endpoint_id, false)
+            .await
+    }
+
+    /// 调用 `DELETE /api/v1/devices/{endpoint_id}?purge=true`（用户 UI 删除设备）：
+    /// 服务端真删整行，自定义 ID 随之不可解析，不降级无主行。
+    pub async fn delete_device_purge(
+        &self,
+        server_url: &str,
+        token: &str,
+        endpoint_id: &str,
+    ) -> Result<(), String> {
+        self.delete_device_impl(server_url, token, endpoint_id, true)
+            .await
+    }
+
+    /// DELETE 设备共享实现：`purge` 决定是否带 `?purge=true` 真删。
+    async fn delete_device_impl(
+        &self,
+        server_url: &str,
+        token: &str,
+        endpoint_id: &str,
+        purge: bool,
+    ) -> Result<(), String> {
         let base = Self::normalize_base_url(server_url)?;
+        let query = if purge { "?purge=true" } else { "" };
         let _: serde_json::Value = self
             .send_json::<(), _>(
                 Method::DELETE,
-                &format!("{base}/api/v1/devices/{endpoint_id}"),
+                &format!("{base}/api/v1/devices/{endpoint_id}{query}"),
                 Some(token),
                 None,
             )

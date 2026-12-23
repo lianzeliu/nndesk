@@ -86,6 +86,8 @@ async fn build_account_manager_with_service(
         service_host,
     })
     .expect("create AccountSyncManager");
+    // 空密钥门控下注册/同步不发请求；本文件 mock 均按已填密钥的正常同步路径编排。
+    manager.set_server_access_key(Some("test-access-key"));
     (manager, orchestrator)
 }
 

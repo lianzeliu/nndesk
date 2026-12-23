@@ -814,6 +814,11 @@ impl DesktopRuntime {
                     _ = interval.tick() => {}
                     _ = other_devices_refresh_notify().notified() => {}
                 }
+                if !rt.account_sync.access_key_configured() {
+                    // 自动周期 resolve 统一门控：未填密钥不逐台请求刷被拒日志；
+                    // 填好密钥保存偏好时会触发立即刷新，不等下一周期。
+                    continue;
+                }
                 let synced = rt.account_sync.snapshot().synced_endpoint_ids;
                 let targets: Vec<(DeviceId, String)> = rt
                     .cached_devices()
@@ -843,6 +848,15 @@ impl DesktopRuntime {
                     };
                     let before = dev.clone();
                     if let Ok(ep) = EndpointIdentity::parse(&resolved.endpoint_id) {
+                        if ep != dev.endpoint_id {
+                            // 别名接管新 endpoint：已保存密码迁到新键，不丢无人值守凭据。
+                            super::migrate_device_credential(
+                                &rt.vault,
+                                dev.endpoint_id.as_str(),
+                                ep.as_str(),
+                            )
+                            .await;
+                        }
                         dev.endpoint_id = ep;
                     }
                     let now = chrono::Utc::now();

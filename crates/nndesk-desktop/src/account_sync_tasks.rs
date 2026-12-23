@@ -118,7 +118,7 @@ impl AccountSyncManager {
             direct_addrs,
             machine_fingerprint: nndesk_infrastructure::current_machine_fingerprint_hex(),
         };
-        if !self.api.has_access_key() {
+        if !self.access_key_configured() {
             return Err("未配置访问密钥，已跳过设备注册（填好密钥后自动同步）".to_owned());
         }
         self.api
@@ -168,7 +168,7 @@ impl AccountSyncManager {
                             };
                             (sess, mgr.session_generation.load(Ordering::SeqCst))
                         };
-                        if !mgr.api.has_access_key() {
+                        if !mgr.access_key_configured() {
                             // 未填访问密钥：不发心跳，避免空密钥被服务端拒刷屏；填好后下一周期自动恢复。
                             continue;
                         }
@@ -397,7 +397,12 @@ impl AccountSyncManager {
             self.apply_health_hint(health).await;
         }
 
-        let _ = self.register_local_and_sync().await?;
+        // 注册/同步失败（没填密钥、服务端暂时拒绝等）不得阻断登录完成：会话已落盘，
+        // 若在此 return Err 会留下「已登录但没启动心跳」的僵尸态，后填密钥也不自动同步。
+        // 心跳照常启动周期重试，填好密钥时 set_server_access_key 立即再触发一轮。
+        if let Err(err) = self.register_local_and_sync().await {
+            warn!("登录已完成，设备注册/同步暂失败（心跳将周期重试）：{err}");
+        }
         // host 行绑账号+alias 同步在登录完成前落定，列表只剩新机、旧 ID 立即显示。
         self.ensure_service_host_row_in_account().await;
         if self.session_generation.load(Ordering::SeqCst) == installed_gen {

@@ -379,9 +379,39 @@ impl AccountSyncManager {
         }
     }
 
+    /// 自动路径（心跳/注册/同步/改名删除回写/入站预检/其他设备 resolve）统一门控：
+    /// 未配置访问密钥时一律不发请求，避免空密钥被服务端拒绝刷日志。
+    /// 用户显式动作（登录、手动连接解析、设 ID）不在此列，失败要给用户反馈。
+    pub(crate) fn access_key_configured(&self) -> bool {
+        self.api.has_access_key()
+    }
+
     /// 热更新服务器访问密钥：后续所有 API 请求带 `X-Access-Key` 头（为空则不带）。
-    pub fn set_server_access_key(&self, key: Option<&str>) {
+    /// 密钥真正变更且变为非空时，若已登录立即触发一轮注册同步（含 host 行绑账号），
+    /// 解决「登录时没填密钥、事后填好却要等心跳周期甚至永不同步」；同值重复保存不触发。
+    pub fn set_server_access_key(self: &Arc<Self>, key: Option<&str>) {
+        let changed = !self.api.access_key_equals(key);
         self.api.set_access_key(key);
+        if !changed || !self.access_key_configured() {
+            return;
+        }
+        let signed_in = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session
+            .is_some();
+        if signed_in {
+            let mgr = Arc::clone(self);
+            self.runtime_handle.spawn(async move {
+                if let Err(err) = mgr.register_local_and_sync().await {
+                    debug!("填好访问密钥后立即同步失败（等下一轮心跳重试）：{err}");
+                }
+                mgr.ensure_service_host_row_in_account().await;
+            });
+        } else {
+            self.trigger_unauth_heartbeat();
+        }
     }
 
     /// 热更新偏好服务器地址（未登录免登录心跳目标）。
@@ -467,6 +497,8 @@ impl AccountSyncManager {
     }
 
     /// 按自定义 ID 向自建服务器解析对端（无需登录）；服务器地址优先当前会话，其次调用方偏好值。
+    /// 本函数是用户显式连接路径，不做空密钥门控（失败要反馈给用户）；
+    /// 自动周期刷新调用方必须先查 `access_key_configured` 再调用。
     pub async fn resolve_custom_id(
         &self,
         preferred_server_url: &str,
@@ -555,6 +587,10 @@ impl AccountSyncManager {
         sess: &StoredAccountSession,
         host_endpoint_id: &EndpointIdentity,
     ) -> bool {
+        if !self.access_key_configured() {
+            // 未填密钥不轮询设备列表刷被拒日志；填好后密钥变更触发的同步会再确保。
+            return false;
+        }
         let host_in_list = |mgr: &Arc<Self>| {
             let api = mgr.api.clone();
             let server_url = sess.server_url.clone();
@@ -1091,6 +1127,10 @@ impl AccountSyncManager {
         if filtered_name.is_none() && favorite.is_none() {
             return;
         }
+        if !self.access_key_configured() {
+            // 自动回写路径统一门控：未填密钥不发 PATCH 刷被拒日志，本地变更已落盘。
+            return;
+        }
         let Some(sess) = self
             .state
             .lock()
@@ -1117,7 +1157,13 @@ impl AccountSyncManager {
     }
 
     /// 若当前处于登录态，将本地设备删除同步到服务端。
+    /// 这是用户 UI 删除设备路径，带 `?purge=true` 真删（ID 不可解析）；
+    /// 登出清理本机行走缺省 DELETE 降级无主行，不在此列。
     pub fn sync_device_delete_best_effort(self: &Arc<Self>, endpoint_id: String) {
+        if !self.access_key_configured() {
+            // 自动回写路径统一门控：未填密钥不发 DELETE 刷被拒日志，本地删除已落盘。
+            return;
+        }
         let Some(sess) = self
             .state
             .lock()
@@ -1130,7 +1176,7 @@ impl AccountSyncManager {
         let api = self.api.clone();
         self.runtime_handle.spawn(async move {
             if let Err(err) = api
-                .delete_device(&sess.server_url, &sess.token, &endpoint_id)
+                .delete_device_purge(&sess.server_url, &sess.token, &endpoint_id)
                 .await
             {
                 debug!(%endpoint_id, "同步删除设备至自建服务器失败：{err}");

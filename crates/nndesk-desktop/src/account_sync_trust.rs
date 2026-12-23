@@ -74,13 +74,25 @@ impl AccountSyncManager {
         // 上一轮账号同步集：本轮云端已消失的条目要连本地副本一起清掉，
         // 否则删配置重生成后旧本机会残留在「其他设备」里。手动保存的其他设备
         // 从未进过同步集，不受影响。
-        let previous_synced: Vec<EndpointIdentity> = {
+        let (previous_synced, previous_local_alias): (Vec<EndpointIdentity>, Option<String>) = {
             let guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            guard.synced_endpoints.clone()
+            (
+                guard.synced_endpoints.clone(),
+                guard.local_custom_alias.clone(),
+            )
         };
+        // 本轮云端 endpoint 全集：别名接管迁移只删「云端已不存在的旧本地行」，
+        // 旧行若仍在云端列表里是独立设备，删本地副本只会被下一轮同步重建。
+        let cloud_endpoint_ids: std::collections::HashSet<String> = cloud
+            .devices
+            .iter()
+            .map(|item| item.endpoint_id.trim().to_ascii_lowercase())
+            .collect();
         let local_fingerprint = nndesk_infrastructure::current_machine_fingerprint_hex();
         let mut peer_hints = HashMap::new();
-        let mut local_custom_alias: Option<String> = None;
+        // 本机 host 行暂缺（服务未注册/列表未含）时保留上一轮 alias 回填显示，
+        // 不误清本机 ID；只有 host 行存在且 alias 为空才认定 ID 已被清除。
+        let mut local_custom_alias: Option<String> = previous_local_alias;
         let mut synced_endpoints = Vec::new();
         let mut remote_count = 0usize;
         for item in &cloud.devices {
@@ -92,8 +104,19 @@ impl AccountSyncManager {
             };
             if self.is_self_endpoint(&ep) {
                 // 本机设备 alias 同步回主页显示（绑定在被控端 H 上，V 条目一般无 alias）。
-                if item.alias.is_some() {
-                    local_custom_alias = item.alias.clone();
+                // 区分「host 行存在但 alias 空」（ID 已清除，清掉）与「host 行暂缺」
+                // （保留上一轮回填）：纯主控 V 行出现不算 host 行，绝不据此误清；
+                // 任一本机行带 alias 则以服务端值为准刷新。
+                let item_alias = item
+                    .alias
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|alias| !alias.is_empty())
+                    .map(|alias| alias.to_ascii_lowercase());
+                if item_alias.is_some() {
+                    local_custom_alias = item_alias;
+                } else if !is_controller_device_view(item) {
+                    local_custom_alias = None;
                 }
                 // 心跳拉取时若发现云端本机条目仍为历史占位名（如旧版 NNDesk-Host 或截断短码），
                 // 而本机已解析出真实计算机名，则主动异步回补云端，无需等待重启。
@@ -170,6 +193,48 @@ impl AccountSyncManager {
                     }
                 }
             };
+            // 别名接管合并：同一 alias 的旧 endpoint 本地行（云端已不存在）与新行并存时，
+            // 把收藏/备注迁移到新行、保存密码随后迁键，旧行在新行落盘后删除，
+            // 不留重复设备。旧行仍在云端列表则不动（独立设备，见 cloud_endpoint_ids）。
+            let item_alias_norm = item
+                .alias
+                .as_deref()
+                .map(str::trim)
+                .filter(|alias| !alias.is_empty())
+                .map(|alias| alias.to_ascii_lowercase());
+            let mut alias_takeover_old_rows: Vec<Device> = Vec::new();
+            if let Some(alias_norm) = &item_alias_norm {
+                let old_keys: Vec<String> = by_ep
+                    .iter()
+                    .filter(|(old_ep, old_dev)| {
+                        old_ep.as_str() != ep.as_str()
+                            && !cloud_endpoint_ids.contains(old_ep.as_str())
+                            && old_dev.custom_alias.as_deref().is_some_and(|old_alias| {
+                                old_alias.trim().eq_ignore_ascii_case(alias_norm)
+                            })
+                    })
+                    .map(|(old_ep, _)| old_ep.clone())
+                    .collect();
+                for old_key in old_keys {
+                    if let Some(old_dev) = by_ep.remove(&old_key) {
+                        alias_takeover_old_rows.push(old_dev);
+                    }
+                }
+                if alias_takeover_old_rows.iter().any(|old| old.favorite) {
+                    dev.favorite = true;
+                }
+                if dev
+                    .notes
+                    .as_deref()
+                    .is_none_or(|notes| notes.trim().is_empty())
+                    && let Some(notes) = alias_takeover_old_rows
+                        .iter()
+                        .find_map(|old| old.notes.clone())
+                        .filter(|notes| !notes.trim().is_empty())
+                {
+                    dev.notes = Some(notes);
+                }
+            }
             // 同步服务端自定义 ID 到本地记录，侧栏/详情据此显示 ID。
             // 本循环只处理账号同步集内的设备，alias 以服务端为准：服务端为空
             // （ID 已被清除）时本地旧 ID 一并清掉，避免另一端仍显示旧 ID。
@@ -203,12 +268,27 @@ impl AccountSyncManager {
             if !self.session_generation_matches(expected_gen) {
                 return Ok(false);
             }
-            if let Err(err) = self
+            match self
                 .device_repo
                 .save_cloud_synced_device_details(&dev)
                 .await
             {
-                warn!(endpoint = %ep.short_label(), "写入云端同步设备至本地 SQLite 失败：{err}");
+                Ok(()) => {
+                    // 新行已落盘（含迁移的收藏/备注）才删旧行并迁保存密码，
+                    // 任一步失败旧行/旧键保留，下轮同步重试，不丢数据。
+                    for old_dev in &alias_takeover_old_rows {
+                        crate::runtime::migrate_device_credential(
+                            &self.vault,
+                            old_dev.endpoint_id.as_str(),
+                            ep.as_str(),
+                        )
+                        .await;
+                        let _ = self.device_repo.delete_device(old_dev.id).await;
+                    }
+                }
+                Err(err) => {
+                    warn!(endpoint = %ep.short_label(), "写入云端同步设备至本地 SQLite 失败：{err}");
+                }
             }
         }
 
@@ -352,7 +432,8 @@ impl AccountSyncManager {
             .unwrap_or_else(|p| p.into_inner())
             .session
             .is_some();
-        if !signed_in {
+        if !signed_in || !self.access_key_configured() {
+            // 入站预检是自动路径：未填密钥不拉设备列表刷被拒日志，沿用缓存信任。
             return;
         }
 
@@ -419,6 +500,10 @@ impl AccountSyncManager {
 
     /// 当云端设备名仍为占位值而本地已知真实设备名时，异步将真实设备名回补至云端。
     fn spawn_cloud_name_repair(&self, endpoint_id: String, known_real_name: String) {
+        if !self.access_key_configured() {
+            // 自动回补路径统一门控：未填密钥不发 PATCH 刷被拒日志。
+            return;
+        }
         let Some(sess) = self
             .state
             .lock()

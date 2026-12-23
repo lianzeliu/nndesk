@@ -187,9 +187,14 @@ impl DesktopUiBridge {
                         || dev.endpoint_id == ep
                 });
                 let os = crate::server_client::api_to_device_os(&resolved.os);
+                // 别名接管新 endpoint 时先记旧 endpoint，落盘后迁已保存密码。
+                let previous_endpoint = existing
+                    .as_ref()
+                    .map(|dev| dev.endpoint_id.as_str().to_owned())
+                    .filter(|old| old != ep.as_str());
                 let mut dev = match existing {
                     Some(mut dev) => {
-                        dev.endpoint_id = ep;
+                        dev.endpoint_id = ep.clone();
                         dev.os = os;
                         dev
                     }
@@ -199,7 +204,7 @@ impl DesktopUiBridge {
                         } else {
                             resolved.name.clone()
                         };
-                        Device::new(name, ep, os, now).map_err(|err| err.to_string())?
+                        Device::new(name, ep.clone(), os, now).map_err(|err| err.to_string())?
                     }
                 };
                 dev.custom_alias = Some(resolved.alias.clone());
@@ -213,6 +218,14 @@ impl DesktopUiBridge {
                     .save_device_details(&dev)
                     .await
                     .map_err(|err| format!("保存自定义 ID 设备失败：{err}"))?;
+                if let Some(old_endpoint) = previous_endpoint {
+                    crate::runtime::migrate_device_credential(
+                        &rt.vault,
+                        &old_endpoint,
+                        ep.as_str(),
+                    )
+                    .await;
+                }
                 if let Ok(fresh) = rt.directory.list_merged_devices().await {
                     rt.set_cached_devices(fresh);
                 }
