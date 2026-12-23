@@ -68,12 +68,8 @@ pub trait UiAppBridge: Send + Sync {
     fn transfers(&self) -> Vec<TransferProgressItem>;
     /// 读取当前持久化设置模型。
     fn settings(&self) -> AppSettings;
-    /// 按乐观 `expected_revision` 门禁保存设置；冲突或 I/O 失败必须返回可读中文原因。
-    fn save_settings(
-        &self,
-        draft: AppSettings,
-        expected_revision: u64,
-    ) -> Result<AppSettings, String>;
+    /// 保存设置：与磁盘最新值合并后落盘，无版本冲突；I/O 失败返回可读中文原因。
+    fn save_settings(&self, draft: AppSettings) -> Result<AppSettings, String>;
     /// 修改本机对外显示的设备名称（同步更新设置、被控编排器与云端注册）。
     fn rename_local_device(&self, new_name: String) -> Result<AppSettings, String> {
         let trimmed = new_name.trim();
@@ -81,9 +77,8 @@ pub trait UiAppBridge: Send + Sync {
             return Err("本机名称不能为空".to_owned());
         }
         let mut draft = self.settings();
-        let rev = draft.revision;
         draft.device_name = trimmed.chars().take(64).collect();
-        self.save_settings(draft, rev)
+        self.save_settings(draft)
     }
     /// 启动独立远程桌面会话窗口。
     fn open_session(&self, request: SessionLaunchRequest) -> Result<(), String>;
@@ -321,10 +316,9 @@ pub trait UiAppBridge: Send + Sync {
             return Err("自建中继地址不能为空".to_owned());
         }
         let mut next = self.settings();
-        let expected_revision = next.revision;
         next.relay_policy =
             nndesk_application::ports::transport::RelayPolicy::Custom(vec![trimmed.to_owned()]);
-        self.save_settings(next, expected_revision)
+        self.save_settings(next)
     }
 
     /// 读取本机操作系统的录屏/输入注入/系统音频权限巡检状态。

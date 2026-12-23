@@ -199,9 +199,8 @@ impl SessionCommandBridge for DesktopSessionBridge {
         if let Some(ui_bridge) = &self.ui_bridge {
             let mut draft = ui_bridge.settings();
             if draft.default_profile != profile {
-                let revision = draft.revision;
                 draft.default_profile = profile.clone();
-                if let Err(err) = ui_bridge.save_settings(draft, revision) {
+                if let Err(err) = ui_bridge.save_settings(draft) {
                     warn!("保存画质设置失败：{err}");
                 }
             }

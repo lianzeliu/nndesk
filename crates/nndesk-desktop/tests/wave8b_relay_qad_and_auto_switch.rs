@@ -316,7 +316,7 @@ fn login_never_switches_relay_to_advertised_and_apply_custom_relay_persists() {
     let user_relay = RelayPolicy::Custom(vec!["https://my-relay.example.com".to_owned()]);
     user_draft.relay_policy = user_relay.clone();
     let saved_user = bridge
-        .save_settings(user_draft, persisted.revision)
+        .save_settings(user_draft)
         .expect("save user relay policy");
     assert_eq!(saved_user.relay_policy, user_relay);
     bridge.logout_account().expect("logout");

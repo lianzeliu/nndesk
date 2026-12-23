@@ -147,7 +147,7 @@ fn unattended_password_persists_across_desktop_runtime_restart_and_authenticates
     let mut settings = host_bridge1.settings();
     settings.access_policy.allow_unattended = true;
     host_bridge1
-        .save_settings(settings, host_bridge1.settings().revision)
+        .save_settings(settings)
         .expect("enable unattended policy");
     host_bridge1
         .set_unattended_password("UltraSafe#2026")

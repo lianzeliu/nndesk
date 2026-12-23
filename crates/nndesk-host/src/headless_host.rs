@@ -142,12 +142,9 @@ impl HeadlessHostRuntime {
         let mut settings: AppSettings = settings_store.load().await?;
         let effective_name = resolve_effective_device_name(&settings.device_name);
         if settings.revision > 0 && settings.device_name != effective_name {
-            let expected_rev = settings.revision;
+            let base = settings.clone();
             settings.device_name = effective_name.clone();
-            if let Ok(saved) = settings_store
-                .save_if_revision_matches(&settings, expected_rev)
-                .await
-            {
+            if let Ok(saved) = settings_store.save_merged(&base, &settings).await {
                 settings = saved;
             }
         } else {

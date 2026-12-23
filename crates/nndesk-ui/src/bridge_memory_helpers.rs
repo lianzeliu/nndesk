@@ -140,26 +140,19 @@ impl InMemoryUiBridge {
         })
     }
 
-    /// 执行 `AppSettings` 乐观锁保存与自定义中继非空校验。
+    /// 执行 `AppSettings` 保存与自定义中继非空校验（内存桥接无版本冲突）。
     pub(super) fn save_settings_checked(
         &self,
         mut draft: AppSettings,
-        expected_revision: u64,
     ) -> Result<AppSettings, String> {
         self.with_mut(|guard| {
             if let Some(err) = guard.fail_next_settings_save.take() {
                 return Err(err);
             }
-            if guard.settings.revision != expected_revision {
-                return Err(format!(
-                    "配置版本冲突（期望 {}，当前 {}），请重试",
-                    expected_revision, guard.settings.revision
-                ));
-            }
             if matches!(&draft.relay_policy, RelayPolicy::Custom(urls) if urls.is_empty()) {
                 return Err("自定义私有中继列表不能为空".to_owned());
             }
-            draft.revision = expected_revision.saturating_add(1);
+            draft.revision = guard.settings.revision.saturating_add(1);
             guard.settings = draft.clone();
             Ok(draft)
         })

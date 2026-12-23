@@ -38,10 +38,7 @@ impl MainConsoleView {
         let mut next = self.settings_draft.clone();
         mutator(&mut next);
         self.settings_draft = next.clone();
-        let ok = match self
-            .bridge
-            .save_settings(next, self.settings_committed_revision)
-        {
+        let ok = match self.bridge.save_settings(next) {
             Ok(saved) => {
                 self.settings_committed_revision = saved.revision;
                 self.settings_draft = saved;

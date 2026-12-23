@@ -53,7 +53,12 @@ async fn settings_roundtrip_and_revision_increment() -> TestResult {
         revoked: false,
     });
 
-    let saved = store.save_if_revision_matches(&updated, 0).await?;
+    let saved = store
+        .save_merged(
+            &nndesk_application::ports::storage::AppSettings::default(),
+            &updated,
+        )
+        .await?;
     assert_eq!(saved.revision, 1);
 
     let reloaded = store.load().await?;
@@ -72,29 +77,39 @@ async fn settings_roundtrip_and_revision_increment() -> TestResult {
     Ok(())
 }
 
-/// 验证过期 `expected_revision` 被门禁拒绝并返回 `AppError::Conflict`，绝不覆写磁盘较新版本。
+/// 验证两进程共用配置时合并保存：磁盘已被另一进程推进，旧基线草稿只盖自己改过的字段，
+/// 不报版本冲突、不覆盖对方字段。
 #[tokio::test]
-async fn settings_rejects_stale_revision_without_clobbering_disk() -> TestResult {
+async fn settings_merge_save_preserves_other_writer_fields() -> TestResult {
     let dir = tempdir()?;
     let store = TomlSettingsStore::in_root(dir.path())?;
 
-    let mut first = store.load().await?;
+    let base = store.load().await?;
+    let mut first = base.clone();
     first.device_name = "Revision-1-Host".to_owned();
-    let v1 = store.save_if_revision_matches(&first, 0).await?;
+    let v1 = store.save_merged(&base, &first).await?;
     assert_eq!(v1.revision, 1);
 
-    let mut stale_writer = v1.clone();
-    stale_writer.device_name = "Stale-Writer".to_owned();
-    let conflict = store
-        .save_if_revision_matches(&stale_writer, 0)
-        .await
-        .err()
-        .ok_or("过期 revision 写入必须返回冲突")?;
-    assert!(matches!(conflict, AppError::Conflict(_)));
+    // 另一进程改主题推进磁盘；本进程仍拿旧基线改设备名。
+    let mut other = v1.clone();
+    other.theme = nndesk_application::ports::storage::ThemePreference::Dark;
+    let v2 = store.save_merged(&v1, &other).await?;
+    assert_eq!(v2.revision, 2);
 
-    let after = store.load().await?;
-    assert_eq!(after.revision, 1);
-    assert_eq!(after.device_name, "Revision-1-Host");
+    let mut stale_writer = base.clone();
+    stale_writer.device_name = "Merged-Host".to_owned();
+    let merged = store.save_merged(&base, &stale_writer).await?;
+    assert_eq!(merged.revision, 3);
+    assert_eq!(merged.device_name, "Merged-Host");
+    assert_eq!(
+        merged.theme,
+        nndesk_application::ports::storage::ThemePreference::Dark,
+        "对方改过的主题不得被旧基线草稿覆盖"
+    );
+
+    // 无实际变更的合并保存不写盘、不递增内部序号。
+    let noop = store.save_merged(&merged, &merged).await?;
+    assert_eq!(noop.revision, 3);
     Ok(())
 }
 
@@ -118,7 +133,7 @@ async fn settings_corrupt_file_enters_recovery_and_preserves_original() -> TestR
     assert!(store.load().await.is_err());
     assert!(
         store
-            .save_if_revision_matches(&AppSettings::default(), 0)
+            .save_merged(&AppSettings::default(), &AppSettings::default())
             .await
             .is_err()
     );
@@ -154,7 +169,7 @@ async fn settings_future_schema_version_fails_closed_without_overwrite() -> Test
 
     assert!(
         store
-            .save_if_revision_matches(&AppSettings::default(), 42)
+            .save_merged(&AppSettings::default(), &AppSettings::default())
             .await
             .is_err()
     );
@@ -190,7 +205,7 @@ async fn legacy_disabled_relay_migrates_to_default_server() -> TestResult {
     let dir = tempdir()?;
     let store = TomlSettingsStore::in_root(dir.path())?;
     let saved = store
-        .save_if_revision_matches(&AppSettings::default(), 0)
+        .save_merged(&AppSettings::default(), &AppSettings::default())
         .await?;
     assert_eq!(saved.relay_policy, RelayPolicy::default());
 
@@ -218,7 +233,10 @@ async fn legacy_disabled_relay_migrates_to_default_server() -> TestResult {
 
     // 再次落盘后不得写回 disabled。
     let resaved = store
-        .save_if_revision_matches(&migrated, migrated.revision)
+        .save_merged(
+            &nndesk_application::ports::storage::AppSettings::default(),
+            &migrated,
+        )
         .await?;
     assert_eq!(resaved.relay_policy, RelayPolicy::default());
     let raw_after = fs::read_to_string(&settings_path)?;

@@ -17,7 +17,10 @@ async fn headless_host_unattended_vault_auth_host_info_virtual_display_and_acks(
     let mut settings = AppSettings::default();
     settings.access_policy.allow_unattended = true;
     settings_store
-        .save_if_revision_matches(&settings, 0)
+        .save_merged(
+            &nndesk_application::ports::storage::AppSettings::default(),
+            &settings,
+        )
         .await?;
 
     let vault = EncryptedSecretVault::new(layout.vault_path(), master_key.clone());

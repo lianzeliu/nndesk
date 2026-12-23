@@ -138,7 +138,7 @@ async fn gui_rapid_sequential_saves_persist_in_exact_order_and_recover_on_failur
             let mut draft = rt_gui.cached_settings();
             draft.device_name = format!("Rapid-Host-{step}");
             let saved = bridge_gui
-                .save_settings(draft, expected_rev)
+                .save_settings(draft)
                 .expect("optimistic GUI save succeeds");
             assert_eq!(saved.revision, expected_rev + 1);
             assert_eq!(saved.device_name, format!("Rapid-Host-{step}"));
@@ -162,7 +162,10 @@ async fn gui_rapid_sequential_saves_persist_in_exact_order_and_recover_on_failur
     let mut external_draft = disk_after_rapid.clone();
     external_draft.device_name = "External-Authoritative".to_owned();
     let external_saved = external_store
-        .save_if_revision_matches(&external_draft, disk_after_rapid.revision)
+        .save_merged(
+            &nndesk_application::ports::storage::AppSettings::default(),
+            &external_draft,
+        )
         .await
         .expect("external store bumps disk revision");
     assert_eq!(external_saved.revision, final_expected_rev + 1);
@@ -170,18 +173,17 @@ async fn gui_rapid_sequential_saves_persist_in_exact_order_and_recover_on_failur
     // 清空历史窗口命令，准备捕获失败自愈后的 RefreshConsoleSnapshots。
     while cmd_rx.try_recv().is_ok() {}
 
-    // GUI 线程仍以旧 cached revision 发起保存：乐观返回成功但后台落盘因磁盘版本领先而失败，
-    // 必须自动重读磁盘权威配置 "External-Authoritative" 并下发 RefreshConsoleSnapshots。
+    // GUI 线程仍以旧缓存为基线发起保存：后台落盘与磁盘最新值合并，
+    // 本次改过的设备名生效、无版本冲突报错，并下发 RefreshConsoleSnapshots。
     let rt_gui_fail = Arc::clone(&rt);
     let bridge_gui_fail = Arc::clone(&bridge);
     let fail_thread = std::thread::spawn(move || {
         record_gui_thread();
         assert!(is_real_gui_thread(), "失败自愈测试必须走 GUI 路径");
         let mut stale_draft = rt_gui_fail.cached_settings();
-        let stale_rev = stale_draft.revision;
         stale_draft.device_name = "Stale-Optimistic-Fail".to_owned();
         let _ = bridge_gui_fail
-            .save_settings(stale_draft, stale_rev)
+            .save_settings(stale_draft)
             .expect("optimistic GUI save enqueues");
     });
     fail_thread.join().expect("join GUI fail thread");
@@ -189,8 +191,8 @@ async fn gui_rapid_sequential_saves_persist_in_exact_order_and_recover_on_failur
     rt.wait_for_settings_saves_idle().await;
 
     let healed_cached = rt.cached_settings();
-    assert_eq!(healed_cached.revision, external_saved.revision);
-    assert_eq!(healed_cached.device_name, "External-Authoritative");
+    assert_eq!(healed_cached.revision, external_saved.revision + 1);
+    assert_eq!(healed_cached.device_name, "Stale-Optimistic-Fail");
 
     let mut saw_refresh = false;
     while let Ok(cmd) = cmd_rx.try_recv() {
@@ -200,7 +202,7 @@ async fn gui_rapid_sequential_saves_persist_in_exact_order_and_recover_on_failur
     }
     assert!(
         saw_refresh,
-        "设置落盘失败恢复后必须发送 RefreshConsoleSnapshots 通知 UI"
+        "合并落盘后必须发送 RefreshConsoleSnapshots 通知 UI"
     );
 
     // 恢复后的 revision 必须能立刻再次正常保存成功（无假 revision 死锁）。
@@ -210,10 +212,9 @@ async fn gui_rapid_sequential_saves_persist_in_exact_order_and_recover_on_failur
         record_gui_thread();
         assert!(is_real_gui_thread(), "恢复后保存必须走 GUI 路径");
         let mut next = rt_gui_recover.cached_settings();
-        let expected = next.revision;
         next.device_name = "Recovered-After-Failure".to_owned();
         bridge_gui_recover
-            .save_settings(next, expected)
+            .save_settings(next)
             .expect("recovered GUI save succeeds")
     });
     let recovered_opt = recover_thread.join().expect("join GUI recover thread");
@@ -253,9 +254,7 @@ async fn gui_optimistic_and_queue_failure_clears_dirty_jobs_and_keeps_revision_c
         let mut draft = rt_init.cached_settings();
         let rev = draft.revision;
         draft.device_name = "Baseline-Host".to_owned();
-        let saved = bridge_init
-            .save_settings(draft, rev)
-            .expect("baseline GUI save");
+        let saved = bridge_init.save_settings(draft).expect("baseline GUI save");
         assert_eq!(saved.revision, rev + 1);
     })
     .join()
@@ -265,25 +264,17 @@ async fn gui_optimistic_and_queue_failure_clears_dirty_jobs_and_keeps_revision_c
     assert_eq!(baseline.revision, 1);
     assert_eq!(baseline.device_name, "Baseline-Host");
 
-    // 1. GUI 乐观保存路径前置失败（修订冲突与无效中继校验失败）：不得入队脏任务或污染 cached_settings。
+    // 1. GUI 乐观保存路径前置失败（无效中继校验失败）：不得入队脏任务或污染 cached_settings。
     let rt_rej = Arc::clone(&rt);
     let bridge_rej = Arc::clone(&bridge);
     std::thread::spawn(move || {
         record_gui_thread();
         assert!(is_real_gui_thread(), "乐观前置校验拒绝测试应走 GUI 路径");
-        let mut wrong_rev_draft = rt_rej.cached_settings();
-        wrong_rev_draft.device_name = "Dirty-Wrong-Rev".to_owned();
-        assert!(
-            bridge_rej.save_settings(wrong_rev_draft, 99).is_err(),
-            "修订号不匹配时 GUI 乐观保存必须同步拒绝"
-        );
-
         let mut invalid_relay_draft = rt_rej.cached_settings();
-        let rev = invalid_relay_draft.revision;
         invalid_relay_draft.device_name = "Dirty-Invalid-Relay".to_owned();
         invalid_relay_draft.relay_policy = RelayPolicy::Custom(Vec::new());
         assert!(
-            bridge_rej.save_settings(invalid_relay_draft, rev).is_err(),
+            bridge_rej.save_settings(invalid_relay_draft).is_err(),
             "非法自定义中继必须在入队前被同步拦截"
         );
     })
@@ -301,18 +292,24 @@ async fn gui_optimistic_and_queue_failure_clears_dirty_jobs_and_keeps_revision_c
     assert_eq!(disk_after_rej.device_name, "Baseline-Host");
 
     // 2. 外部进程连续将磁盘推进到 rev = 3，GUI 仍基于缓存 rev = 1 连续提交两笔任务；
-    //    队列首个任务落盘冲突后，必须清空剩余待写队列并从磁盘重读 rev = 3 自愈，绝不覆写外部配置。
+    //    两笔均与磁盘最新值合并落盘（改过的设备名生效），无版本冲突报错。
     let external_store = TomlSettingsStore::from_layout(&layout);
     let mut ext1 = disk_after_rej.clone();
     ext1.device_name = "External-Rev-2".to_owned();
     let ext1_saved = external_store
-        .save_if_revision_matches(&ext1, 1)
+        .save_merged(
+            &nndesk_application::ports::storage::AppSettings::default(),
+            &ext1,
+        )
         .await
         .expect("external bump to rev 2");
     let mut ext2 = ext1_saved.clone();
     ext2.device_name = "External-Rev-3".to_owned();
     let ext2_saved = external_store
-        .save_if_revision_matches(&ext2, 2)
+        .save_merged(
+            &nndesk_application::ports::storage::AppSettings::default(),
+            &ext2,
+        )
         .await
         .expect("external bump to rev 3");
     assert_eq!(ext2_saved.revision, 3);
@@ -326,14 +323,13 @@ async fn gui_optimistic_and_queue_failure_clears_dirty_jobs_and_keeps_revision_c
         let mut d1 = rt_conflict.cached_settings();
         d1.device_name = "Dirty-Queue-1".to_owned();
         bridge_conflict
-            .save_settings(d1, 1)
+            .save_settings(d1)
             .expect("optimistic enqueue #1");
 
-        // 若后台任务尚未排空，d2 会入队（expected_revision = 2 < 磁盘 3）；
-        // 若后台已先行自愈为 rev 3，则此处也会因修订冲突被安全拒绝。
+        // d2 基于 d1 乐观缓存继续改名，合并落盘后为最终值。
         let mut d2 = rt_conflict.cached_settings();
         d2.device_name = "Dirty-Queue-2".to_owned();
-        let _ = bridge_conflict.save_settings(d2, 2);
+        let _ = bridge_conflict.save_settings(d2);
     })
     .join()
     .expect("join GUI conflict thread");
@@ -344,15 +340,15 @@ async fn gui_optimistic_and_queue_failure_clears_dirty_jobs_and_keeps_revision_c
         .load()
         .await
         .expect("load disk after conflict");
-    assert_eq!(disk_after_conflict.revision, 3);
-    assert_eq!(disk_after_conflict.device_name, "External-Rev-3");
-    assert_eq!(rt.cached_settings().revision, 3);
-    assert_eq!(rt.cached_settings().device_name, "External-Rev-3");
+    assert_eq!(disk_after_conflict.revision, 5);
+    assert_eq!(disk_after_conflict.device_name, "Dirty-Queue-2");
+    assert_eq!(rt.cached_settings().revision, 5);
+    assert_eq!(rt.cached_settings().device_name, "Dirty-Queue-2");
     assert!(
         cmd_rx
             .try_iter()
             .any(|cmd| matches!(cmd, WindowCommand::RefreshConsoleSnapshots)),
-        "队列冲突自愈后必须通知 UI 刷新快照"
+        "合并落盘后必须通知 UI 刷新快照"
     );
 
     // 非 GUI 线程正常保存（内部先调用 drain_settings_save_queue_locked）不得受脏任务干扰。
@@ -363,16 +359,16 @@ async fn gui_optimistic_and_queue_failure_clears_dirty_jobs_and_keeps_revision_c
     let mut normal_draft = rt.cached_settings();
     normal_draft.device_name = "Normal-After-Conflict".to_owned();
     let normal_saved = bridge
-        .save_settings(normal_draft, 3)
+        .save_settings(normal_draft)
         .expect("off-GUI normal save after conflict");
-    assert_eq!(normal_saved.revision, 4);
+    assert_eq!(normal_saved.revision, 6);
     assert_eq!(normal_saved.device_name, "Normal-After-Conflict");
-    let disk_rev4 = rt.settings_store.load().await.expect("load rev 4");
-    assert_eq!(disk_rev4.revision, 4);
+    let disk_rev4 = rt.settings_store.load().await.expect("load rev 6");
+    assert_eq!(disk_rev4.revision, 6);
     assert_eq!(disk_rev4.device_name, "Normal-After-Conflict");
 
     // 3. 模拟磁盘落盘与重读同时发生 I/O 异常（将 settings.toml 临时替换为目录）：
-    //    必须清空 settings_save_queue 并将 cached_settings.revision 回退到失败任务期望的修订号 4。
+    //    必须清空 settings_save_queue 并将 cached_settings.revision 回退到磁盘修订号 6。
     let settings_path = layout.settings_path();
     let backup_toml = std::fs::read(&settings_path).expect("backup settings.toml");
     std::fs::remove_file(&settings_path).expect("remove settings.toml");
@@ -387,25 +383,25 @@ async fn gui_optimistic_and_queue_failure_clears_dirty_jobs_and_keeps_revision_c
         let mut d1 = rt_io_fail.cached_settings();
         d1.device_name = "Dirty-IO-1".to_owned();
         bridge_io_fail
-            .save_settings(d1, 4)
+            .save_settings(d1)
             .expect("optimistic enqueue during IO failure");
 
         let mut d2 = rt_io_fail.cached_settings();
         d2.device_name = "Dirty-IO-2".to_owned();
-        let _ = bridge_io_fail.save_settings(d2, 5);
+        let _ = bridge_io_fail.save_settings(d2);
     })
     .join()
     .expect("join GUI IO fail thread");
     rt.wait_for_settings_saves_idle().await;
 
-    // 解除磁盘阻塞并恢复原 settings.toml（rev = 4）。
+    // 解除磁盘阻塞并恢复原 settings.toml（rev = 6）。
     std::fs::remove_dir(&settings_path).expect("remove blocking dir");
     std::fs::write(&settings_path, &backup_toml).expect("restore settings.toml");
 
     assert_eq!(
         rt.cached_settings().revision,
-        4,
-        "落盘与重读均失败时 cached_settings.revision 必须回退到与磁盘一致的 #4"
+        6,
+        "落盘与重读均失败时 cached_settings.revision 必须回退到与磁盘一致的 #6"
     );
     assert!(
         cmd_rx
@@ -423,17 +419,17 @@ async fn gui_optimistic_and_queue_failure_clears_dirty_jobs_and_keeps_revision_c
         .settings_store
         .load()
         .await
-        .expect("reload restored rev 4");
+        .expect("reload restored rev 6");
     clean_after_io.theme = ThemePreference::Dark;
     let saved_after_io = bridge
-        .save_settings(clean_after_io, 4)
+        .save_settings(clean_after_io)
         .expect("normal save succeeds after IO recovery");
-    assert_eq!(saved_after_io.revision, 5);
+    assert_eq!(saved_after_io.revision, 7);
     assert_eq!(saved_after_io.device_name, "Normal-After-Conflict");
     assert_eq!(saved_after_io.theme, ThemePreference::Dark);
 
     let disk_final = rt.settings_store.load().await.expect("load final settings");
-    assert_eq!(disk_final.revision, 5);
+    assert_eq!(disk_final.revision, 7);
     assert_eq!(disk_final.device_name, "Normal-After-Conflict");
     assert_eq!(disk_final.theme, ThemePreference::Dark);
     assert_eq!(rt.cached_settings(), disk_final);
@@ -471,7 +467,7 @@ async fn theme_only_save_emits_theme_refresh_without_autostart_blocking() {
         let rev = draft.revision;
         draft.theme = ThemePreference::Dark;
         bridge_gui
-            .save_settings(draft, rev)
+            .save_settings(draft)
             .expect("GUI theme-only save succeeds")
     })
     .join()
@@ -511,7 +507,7 @@ async fn theme_only_save_emits_theme_refresh_without_autostart_blocking() {
     let expected_rev = off_gui_draft.revision;
     off_gui_draft.theme = ThemePreference::Light;
     let saved_off_gui = bridge
-        .save_settings(off_gui_draft, expected_rev)
+        .save_settings(off_gui_draft)
         .expect("off-GUI theme-only save succeeds without autostart blocking");
     assert_eq!(saved_off_gui.revision, expected_rev + 1);
     assert_eq!(saved_off_gui.theme, ThemePreference::Light);
@@ -558,7 +554,7 @@ async fn theme_pre_apply_failure_cancels_queued_allow_incoming_without_runtime_d
     baseline.theme = ThemePreference::Light;
     baseline.launch_on_startup = false;
     let baseline_saved = bridge
-        .save_settings(baseline, 0)
+        .save_settings(baseline)
         .expect("baseline save succeeds");
     assert_eq!(baseline_saved.revision, 1);
     assert!(!rt.host_orchestrator.access_policy().allow_incoming);
@@ -579,7 +575,7 @@ async fn theme_pre_apply_failure_cancels_queued_allow_incoming_without_runtime_d
         theme_draft.theme = ThemePreference::Dark;
         theme_draft.launch_on_startup = true;
         let opt_theme = bridge_gui
-            .save_settings(theme_draft, 1)
+            .save_settings(theme_draft)
             .expect("optimistic GUI theme + autostart save enqueues");
         assert_eq!(opt_theme.revision, 2);
 
@@ -590,7 +586,7 @@ async fn theme_pre_apply_failure_cancels_queued_allow_incoming_without_runtime_d
         let mut allow_draft = rt_gui.cached_settings();
         allow_draft.access_policy.allow_incoming = true;
         let opt_allow = bridge_gui
-            .save_settings(allow_draft, 2)
+            .save_settings(allow_draft)
             .expect("queued allow_incoming = true save enqueues");
         assert_eq!(opt_allow.revision, 3);
         assert!(
@@ -658,7 +654,7 @@ async fn autostart_failure_does_not_steal_revision_for_subsequent_allow_incoming
     let mut base = rt.cached_settings();
     base.access_policy.allow_incoming = true;
     base.launch_on_startup = false;
-    let base_saved = bridge.save_settings(base, 0).expect("baseline rev 1");
+    let base_saved = bridge.save_settings(base).expect("baseline rev 1");
     assert_eq!(base_saved.revision, 1);
 
     rt.prefs
@@ -672,7 +668,7 @@ async fn autostart_failure_does_not_steal_revision_for_subsequent_allow_incoming
     let mut fail_off_gui = rt.cached_settings();
     fail_off_gui.launch_on_startup = true;
     let err = bridge
-        .save_settings(fail_off_gui, 1)
+        .save_settings(fail_off_gui)
         .expect_err("apply_auto_start failure must abort save before bumping revision");
     assert!(err.contains("simulated auto_start failure"), "{err}");
     assert_eq!(rt.cached_settings().revision, 1);
@@ -688,7 +684,7 @@ async fn autostart_failure_does_not_steal_revision_for_subsequent_allow_incoming
     let mut deny_off_gui = rt.cached_settings();
     deny_off_gui.access_policy.allow_incoming = false;
     let saved_rev2 = bridge
-        .save_settings(deny_off_gui, 1)
+        .save_settings(deny_off_gui)
         .expect("subsequent allow_incoming = false save succeeds on rev 1");
     assert_eq!(saved_rev2.revision, 2);
     assert!(!saved_rev2.access_policy.allow_incoming);
@@ -698,7 +694,7 @@ async fn autostart_failure_does_not_steal_revision_for_subsequent_allow_incoming
     let mut reset_allow = rt.cached_settings();
     reset_allow.access_policy.allow_incoming = true;
     let saved_rev3 = bridge
-        .save_settings(reset_allow, 2)
+        .save_settings(reset_allow)
         .expect("reset allow_incoming = true to rev 3");
     assert_eq!(saved_rev3.revision, 3);
 
@@ -711,7 +707,7 @@ async fn autostart_failure_does_not_steal_revision_for_subsequent_allow_incoming
         let mut draft = rt_gui_fail.cached_settings();
         draft.launch_on_startup = true;
         let opt = bridge_gui_fail
-            .save_settings(draft, 3)
+            .save_settings(draft)
             .expect("optimistic GUI save enqueues");
         assert_eq!(opt.revision, 4);
     })
@@ -744,7 +740,7 @@ async fn autostart_failure_does_not_steal_revision_for_subsequent_allow_incoming
         let mut draft = rt_gui_deny.cached_settings();
         draft.access_policy.allow_incoming = false;
         let opt = bridge_gui_deny
-            .save_settings(draft, 3)
+            .save_settings(draft)
             .expect("subsequent GUI allow_incoming = false succeeds on rev 3");
         assert_eq!(opt.revision, 4);
     })
@@ -992,9 +988,7 @@ async fn login_never_switches_relay_to_advertised() {
     let configured = RelayPolicy::Custom(vec!["https://my-relay.example.com".to_owned()]);
     let mut draft = rt.cached_settings();
     draft.relay_policy = configured.clone();
-    let saved = bridge
-        .save_settings(draft, 0)
-        .expect("save configured relay");
+    let saved = bridge.save_settings(draft).expect("save configured relay");
     assert_eq!(saved.revision, 1);
 
     let listener = TcpListener::bind("127.0.0.1:0")
@@ -1104,9 +1098,7 @@ async fn double_persistence_failure_rolls_back_cache_and_runtime_to_last_confirm
     base.access_policy.allow_incoming = false;
     base.theme = ThemePreference::Light;
     base.launch_on_startup = false;
-    let base_saved = bridge
-        .save_settings(base, 0)
-        .expect("baseline save succeeds");
+    let base_saved = bridge.save_settings(base).expect("baseline save succeeds");
     assert_eq!(base_saved.revision, 1);
     let confirmed = rt.cached_settings();
     assert_eq!(confirmed.revision, 1);
@@ -1125,7 +1117,7 @@ async fn double_persistence_failure_rolls_back_cache_and_runtime_to_last_confirm
     blocker_draft.launch_on_startup = true;
     let blocker_thread = std::thread::spawn(move || {
         assert!(!is_real_gui_thread());
-        bridge_blocker.save_settings(blocker_draft, 1)
+        bridge_blocker.save_settings(blocker_draft)
     });
     entered_rx
         .recv_timeout(Duration::from_secs(5))
@@ -1148,7 +1140,7 @@ async fn double_persistence_failure_rolls_back_cache_and_runtime_to_last_confirm
         draft.access_policy.allow_incoming = true;
         draft.theme = ThemePreference::Dark;
         let optimistic = bridge_gui
-            .save_settings(draft, 1)
+            .save_settings(draft)
             .expect("optimistic GUI save enqueues");
         assert_eq!(optimistic.revision, 2);
     })
@@ -1218,7 +1210,7 @@ async fn double_persistence_failure_rolls_back_cache_and_runtime_to_last_confirm
     assert_eq!(next.revision, 1);
     next.theme = ThemePreference::Dark;
     let after_failure = bridge
-        .save_settings(next, 1)
+        .save_settings(next)
         .expect("subsequent save succeeds after full rollback");
     assert_eq!(after_failure.revision, 2);
     assert_eq!(after_failure.device_name, "Confirmed-Host");
@@ -1257,7 +1249,7 @@ async fn concurrent_rollback_and_gui_retry_never_resurrect_rejected_access_polic
     baseline.access_policy.allow_incoming = true;
     baseline.launch_on_startup = false;
     let baseline_saved = bridge
-        .save_settings(baseline, 0)
+        .save_settings(baseline)
         .expect("baseline save succeeds");
     assert_eq!(baseline_saved.revision, 1);
 
@@ -1270,7 +1262,10 @@ async fn concurrent_rollback_and_gui_retry_never_resurrect_rejected_access_polic
     rejected_draft.device_name = "Rejected-Host".to_owned();
     rejected_draft.access_policy.allow_incoming = false;
     let rejected = external_store
-        .save_if_revision_matches(&rejected_draft, 1)
+        .save_merged(
+            &nndesk_application::ports::storage::AppSettings::default(),
+            &rejected_draft,
+        )
         .await
         .expect("external authoritative rejection");
     assert_eq!(rejected.revision, 2);
@@ -1285,7 +1280,7 @@ async fn concurrent_rollback_and_gui_retry_never_resurrect_rejected_access_polic
     blocker_draft.launch_on_startup = true;
     let blocker_thread = std::thread::spawn(move || {
         assert!(!is_real_gui_thread());
-        bridge_blocker.save_settings(blocker_draft, 1)
+        bridge_blocker.save_settings(blocker_draft)
     });
     entered_rx
         .recv_timeout(Duration::from_secs(5))
@@ -1312,7 +1307,7 @@ async fn concurrent_rollback_and_gui_retry_never_resurrect_rejected_access_polic
         assert_eq!(draft.revision, 1);
         draft.device_name = "Gui-Draft-Host".to_owned();
         draft.access_policy.allow_incoming = true;
-        bridge_gui.save_settings(draft, 1)
+        bridge_gui.save_settings(draft)
     })
     .join()
     .expect("join GUI optimistic transaction");
@@ -1336,7 +1331,7 @@ async fn concurrent_rollback_and_gui_retry_never_resurrect_rejected_access_polic
         let mut draft = rt_retry.cached_settings();
         draft.device_name = "Stale-Retry-Host".to_owned();
         draft.access_policy.allow_incoming = true;
-        bridge_retry.save_settings(draft, 1)
+        bridge_retry.save_settings(draft)
     })
     .join()
     .expect("join GUI conflict retry");

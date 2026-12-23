@@ -150,7 +150,7 @@ pub struct DesktopRuntime {
     pub account_sync: Arc<AccountSyncManager>,
     allow_file_transfer: Arc<AtomicBool>,
     pub(super) cached_settings: Arc<Mutex<AppSettings>>,
-    /// 串行化 GUI 与后台设置持久化，避免并发 `save_if_revision_matches` 乱序竞态与假冲突。
+    /// 串行化 GUI 与后台设置持久化，避免并发设置落盘乱序。
     pub(super) settings_save_lock: Arc<tokio::sync::Mutex<()>>,
     /// 按提交顺序保存待落盘草稿的 FIFO 队列，确保连续修改按提交先后逐修订落盘。
     pub(super) settings_save_queue: Arc<Mutex<VecDeque<types::PendingSettingsSave>>>,
@@ -231,12 +231,9 @@ impl DesktopRuntime {
         let mut settings = settings_store.load().await?;
         let effective_name = resolve_effective_device_name(&settings.device_name);
         if settings.revision > 0 && settings.device_name != effective_name {
-            let expected_rev = settings.revision;
+            let base = settings.clone();
             settings.device_name = effective_name.clone();
-            if let Ok(saved) = settings_store
-                .save_if_revision_matches(&settings, expected_rev)
-                .await
-            {
+            if let Ok(saved) = settings_store.save_merged(&base, &settings).await {
                 settings = saved;
             }
         } else {

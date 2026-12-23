@@ -1,7 +1,7 @@
 //! 基于 TOML 的原子配置存储：独立 DTO 转换、乐观 `revision` 并发门禁与只读损坏恢复保护。
 //!
 //! 关键不变量：
-//! - 仅当磁盘当前 `revision == expected_revision` 时递增版本并原子落盘，否则返回 `AppError::Conflict`；
+//! - 跨进程锁内读磁盘最新值并三方合并本次变更后原子落盘，无版本冲突；
 //! - 配置文件损坏或出现未知未来 `schema_version` 时进入可读恢复错误态，绝不静默覆盖用户原文件；
 //! - 通过 `NNDESK_CONFIG_ROOT` 支持隔离测试目录与正式 `~/.nndesk` / 开发 `~/.nndesk-dev` 目录。
 //!
@@ -16,7 +16,7 @@ use std::{
 
 use nndesk_application::{
     AppError,
-    ports::storage::{AppSettings, SettingsStore},
+    ports::storage::{AppSettings, SettingsStore, merge_settings_changes},
 };
 use tokio::task;
 
@@ -39,7 +39,7 @@ const MAX_SETTINGS_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// 配置文件健康与恢复诊断状态，供启动引导与设置页展示可读修复指引。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SettingsRecoveryState {
-    /// 首次运行尚无 `settings.toml`，加载将返回默认值且允许以 `expected_revision = 0` 创建。
+    /// 首次运行尚无 `settings.toml`，加载将返回默认值且允许合并保存创建。
     NotInitialized,
     /// 配置文件格式与版本均有效，处于正常可读写状态。
     Healthy { revision: u64 },
@@ -135,39 +135,33 @@ impl TomlSettingsStore {
         Ok(self.read_existing_settings_sync()?.unwrap_or_default())
     }
 
-    /// 在进程互斥门禁内执行 `expected_revision` CAS 校验、版本递增与同目录原子替换。
-    fn save_if_revision_matches_sync(
+    /// 在进程互斥与跨进程文件锁内读磁盘最新值、三方合并本次变更并原子写回。
+    ///
+    /// 桌面与服务两进程共用同一配置：合并以磁盘为准、只盖本次改过的字段，
+    /// 不再有版本冲突；合并结果与磁盘一致时不写盘。文件损坏或未来版本仍拒绝覆盖。
+    fn save_merged_sync(
         &self,
-        settings: &AppSettings,
-        expected_revision: u64,
+        base: &AppSettings,
+        draft: &AppSettings,
     ) -> Result<AppSettings, InfraError> {
-        validate_app_settings(settings)?;
+        validate_app_settings(draft)?;
         let _guard = self.lock_write_gate()?;
         let _cross = lock_sibling(&self.settings_path)?;
 
-        // 先尝试读取并校验磁盘现状：若原文件已损坏或属于未知未来版本，必须拒绝覆盖以保护用户数据。
-        let current_revision = match self.read_existing_settings_sync()? {
-            Some(existing) => existing.revision,
-            None => 0,
-        };
-        if current_revision != expected_revision {
-            return Err(InfraError::Conflict {
-                reason: format!(
-                    "设置版本冲突：期望 revision={expected_revision}，当前磁盘 revision={current_revision}，请重新加载后再保存"
-                ),
-            });
+        let disk = self.read_existing_settings_sync()?.unwrap_or_default();
+        let mut merged = merge_settings_changes(base, draft, &disk);
+        merged.device_name = merged.device_name.trim().to_owned();
+        let mut disk_cmp = disk.clone();
+        disk_cmp.device_name = disk_cmp.device_name.trim().to_owned();
+        if merged == disk_cmp {
+            return Ok(disk);
         }
-
-        let next_revision = expected_revision.checked_add(1).ok_or_else(|| {
-            InfraError::invalid_input("revision", "设置版本号已达到 u64 上限，无法继续递增")
-        })?;
-        let rendered = encode_settings_toml(settings, next_revision)?;
+        validate_app_settings(&merged)?;
+        let next_revision = disk.revision.saturating_add(1);
+        let rendered = encode_settings_toml(&merged, next_revision)?;
         atomic_write_file(&self.settings_path, rendered.as_bytes())?;
-
-        let mut saved = settings.clone();
-        saved.device_name = saved.device_name.trim().to_owned();
-        saved.revision = next_revision;
-        Ok(saved)
+        merged.revision = next_revision;
+        Ok(merged)
     }
 
     /// 读取磁盘已有 `settings.toml` 并按 DTO 边界解析；文件不存在返回 `Ok(None)`。
@@ -233,21 +227,20 @@ impl SettingsStore for TomlSettingsStore {
             .map_err(AppError::from)
     }
 
-    /// 异步执行乐观 `revision` 校验与原子写入；冲突时返回 `AppError::Conflict`。
-    async fn save_if_revision_matches(
+    /// 异步执行锁内读-合并-原子写入，永不因版本不一致报错。
+    async fn save_merged(
         &self,
-        settings: &AppSettings,
-        expected_revision: u64,
+        base: &AppSettings,
+        draft: &AppSettings,
     ) -> Result<AppSettings, AppError> {
         let store = self.clone();
-        let settings = settings.clone();
-        task::spawn_blocking(move || {
-            store.save_if_revision_matches_sync(&settings, expected_revision)
-        })
-        .await
-        .map_err(|err| InfraError::TaskJoin {
-            reason: format!("保存应用设置：{err}"),
-        })?
-        .map_err(AppError::from)
+        let base = base.clone();
+        let draft = draft.clone();
+        task::spawn_blocking(move || store.save_merged_sync(&base, &draft))
+            .await
+            .map_err(|err| InfraError::TaskJoin {
+                reason: format!("保存应用设置：{err}"),
+            })?
+            .map_err(AppError::from)
     }
 }

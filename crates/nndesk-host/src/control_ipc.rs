@@ -295,10 +295,7 @@ pub fn build_snapshot(host: &HeadlessHostRuntime) -> HostServiceSnapshot {
     let config_revision = revision::current(host);
     // 独立短作用域读取 `runtime_prefs`，严格避免与 `hardware_codec_status` 或其他锁重叠持锁。
     let (allow_same_account, server_access_key_configured) = {
-        let prefs = host
-            .runtime_prefs
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let prefs = host.runtime_prefs.lock().unwrap_or_else(|p| p.into_inner());
         // 以已落盘的权威偏好为准：中继 auth_token 是异步重绑注入的，
         // 刚填密钥时端点 hint 可能还没更新，按 hint 回读会误判未配置。
         (
@@ -446,7 +443,6 @@ async fn apply_config_patch_inner(
         .load()
         .await
         .map_err(|err| format!("加载服务配置失败：{err}"))?;
-    let expected_rev = prev_settings.revision;
     let prev_relay_policy = prev_settings.relay_policy.clone();
     let mut candidate_settings = prev_settings.clone();
     let mut settings_dirty = false;
@@ -768,7 +764,7 @@ async fn apply_config_patch_inner(
     let settings = if settings_dirty {
         match host
             .settings_store
-            .save_if_revision_matches(&candidate_settings, expected_rev)
+            .save_merged(&prev_settings, &candidate_settings)
             .await
         {
             Ok(saved) => saved,

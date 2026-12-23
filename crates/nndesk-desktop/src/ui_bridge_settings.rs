@@ -24,12 +24,11 @@ impl DesktopUiBridge {
     /// 确认快照基线、乐观策略投影、缓存更新与 FIFO 入队，后台任务在 `settings_save_lock` 串行锁保护下按序落盘；
     /// 这样失败回滚不可能穿插进乐观事务并用旧快照覆盖新策略。仅当磁盘保存成功时回写缓存并推进已确认快照，
     /// 写入失败则优先从磁盘重读权威配置自愈，双失败时按 `last_confirmed` 原子回滚完整缓存与运行期投影。
-    pub(super) fn save_settings_impl(
-        &self,
-        mut draft: AppSettings,
-        expected_revision: u64,
-    ) -> Result<AppSettings, String> {
+    pub(super) fn save_settings_impl(&self, mut draft: AppSettings) -> Result<AppSettings, String> {
         draft.device_name = resolve_effective_device_name(&draft.device_name);
+        // 验证方式固定两者均可：桌面草稿与服务对齐 allow_unattended，
+        // 避免桌面写 false、服务下发时翻 true 来回写盘推高内部序号。
+        draft.access_policy.allow_unattended = true;
         validate_relay_policy(&draft.relay_policy).map_err(|err| err.to_string())?;
         draft
             .access_policy
@@ -55,12 +54,6 @@ impl DesktopUiBridge {
                         .cached_settings
                         .lock()
                         .unwrap_or_else(|p| p.into_inner());
-                    if cached.revision != expected_revision {
-                        return Err(format!(
-                            "设置修订号冲突：期望 #{expected_revision}，当前 #{}",
-                            cached.revision
-                        ));
-                    }
                     cached.clone()
                 };
                 self.runtime.run_gui_optimistic_transaction_hook_for_test();
@@ -94,7 +87,7 @@ impl DesktopUiBridge {
                     return Err(err);
                 }
                 let mut optimistic = draft.clone();
-                optimistic.revision = expected_revision.saturating_add(1);
+                optimistic.revision = prev_cached.revision.saturating_add(1);
                 let mut cached = self
                     .runtime
                     .cached_settings
@@ -102,8 +95,8 @@ impl DesktopUiBridge {
                     .unwrap_or_else(|p| p.into_inner());
                 *cached = optimistic.clone();
                 queue.push_back(PendingSettingsSave {
+                    base: prev_cached.clone(),
                     draft,
-                    expected_revision,
                     prev_launch_on_startup: prev_cached.launch_on_startup,
                 });
                 optimistic
@@ -124,7 +117,8 @@ impl DesktopUiBridge {
             async move {
                 let _save_guard = rt.settings_save_lock.lock().await;
                 rt.drain_settings_save_queue_locked().await;
-                let prev_auto_start = rt.cached_settings().launch_on_startup;
+                let base = rt.cached_settings();
+                let prev_auto_start = base.launch_on_startup;
                 let auto_start_changed = prev_auto_start != draft.launch_on_startup;
                 if auto_start_changed {
                     let prefs = Arc::clone(&rt.prefs);
@@ -133,11 +127,7 @@ impl DesktopUiBridge {
                         .await
                         .map_err(|err| format!("后台执行开机自启同步任务异常：{err}"))??;
                 }
-                let saved = match rt
-                    .settings_store
-                    .save_if_revision_matches(&draft, expected_revision)
-                    .await
-                {
+                let saved = match rt.settings_store.save_merged(&base, &draft).await {
                     Ok(saved) => saved,
                     Err(err) => {
                         if auto_start_changed {
@@ -188,10 +178,8 @@ impl DesktopUiBridge {
         let trimmed = relay_url.trim().trim_end_matches('/').to_owned();
         let policy = RelayPolicy::Custom(vec![trimmed]);
         validate_relay_policy(&policy).map_err(|err| err.to_string())?;
-        let current = self.runtime.cached_settings();
-        let expected_rev = current.revision;
-        let mut next = current;
+        let mut next = self.runtime.cached_settings();
         next.relay_policy = policy;
-        self.save_settings_impl(next, expected_rev)
+        self.save_settings_impl(next)
     }
 }

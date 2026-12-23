@@ -310,7 +310,10 @@ async fn legacy_ui_preferences_without_assist_auth_mode_preserves_explicit_flag_
         ..AppSettings::default()
     };
     settings_store
-        .save_if_revision_matches(&settings, 0)
+        .save_merged(
+            &nndesk_application::ports::storage::AppSettings::default(),
+            &settings,
+        )
         .await
         .expect("seed settings with allow_unattended = true");
 

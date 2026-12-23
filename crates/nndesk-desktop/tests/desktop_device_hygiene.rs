@@ -41,7 +41,10 @@ async fn settings_toml_placeholder_migrates_on_startup_when_revision_positive() 
         ..AppSettings::default()
     };
     let saved_legacy = store
-        .save_if_revision_matches(&legacy, 0)
+        .save_merged(
+            &nndesk_application::ports::storage::AppSettings::default(),
+            &legacy,
+        )
         .await
         .expect("persist legacy NNDesk-Host");
     assert_eq!(saved_legacy.revision, 1);
@@ -244,7 +247,10 @@ async fn ghost_old_key_self_device_zero_false_positive_and_sqlite_purge() {
         ..AppSettings::default()
     };
     store
-        .save_if_revision_matches(&offline_cfg, 0)
+        .save_merged(
+            &nndesk_application::ports::storage::AppSettings::default(),
+            &offline_cfg,
+        )
         .await
         .expect("save offline settings");
 

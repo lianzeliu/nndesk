@@ -37,8 +37,9 @@ fn other_devices_refresh_notify() -> &'static tokio::sync::Notify {
 
 /// 待按提交顺序串行落盘的核心设置任务；在 GUI 主线程同步入队以保证严格 FIFO 顺序。
 pub(crate) struct PendingSettingsSave {
+    /// 草稿派生自的缓存快照，落盘时与磁盘最新值三方合并的基线。
+    pub(crate) base: AppSettings,
     pub(crate) draft: AppSettings,
-    pub(crate) expected_revision: u64,
     pub(crate) prev_launch_on_startup: bool,
 }
 
@@ -490,11 +491,7 @@ impl DesktopRuntime {
                         .map_err(|err| format!("后台执行开机自启写入任务异常：{err}"))??;
                     auto_start_applied = true;
                 }
-                match self
-                    .settings_store
-                    .save_if_revision_matches(&job.draft, job.expected_revision)
-                    .await
-                {
+                match self.settings_store.save_merged(&job.base, &job.draft).await {
                     Ok(saved) => Ok(saved),
                     Err(err) => {
                         if auto_start_applied {

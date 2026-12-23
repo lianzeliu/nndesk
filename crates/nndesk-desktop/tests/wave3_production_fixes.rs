@@ -271,7 +271,10 @@ async fn desktop_runtime_filters_self_device_and_resolves_real_hostname_while_pr
     let mut custom = settings_store.load().await.expect("load settings");
     custom.device_name = "自定义控制台主机".to_owned();
     settings_store
-        .save_if_revision_matches(&custom, custom.revision)
+        .save_merged(
+            &nndesk_application::ports::storage::AppSettings::default(),
+            &custom,
+        )
         .await
         .expect("save custom device name");
 

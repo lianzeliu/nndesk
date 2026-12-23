@@ -166,17 +166,49 @@ pub trait DeviceRepository: Send + Sync {
     async fn delete_device(&self, id: DeviceId) -> Result<bool, AppError>;
 }
 
-/// 原子配置存储端口（TOML 原子替换 + revision 并发门禁）。
+/// 三方合并设置变更：以磁盘最新值为底，仅把 `draft` 相对 `base` 改过的字段盖上去。
+///
+/// 桌面与服务共用同一份本地配置、两进程都可能写；合并保证一方保存不覆盖另一方
+/// 刚写入的字段，本地配置不再有版本冲突报错。`revision` 仅作内部单调序号保留。
+pub fn merge_settings_changes(
+    base: &AppSettings,
+    draft: &AppSettings,
+    disk: &AppSettings,
+) -> AppSettings {
+    let mut merged = disk.clone();
+    if draft.theme != base.theme {
+        merged.theme = draft.theme;
+    }
+    if draft.device_name != base.device_name {
+        merged.device_name = draft.device_name.clone();
+    }
+    if draft.relay_policy != base.relay_policy {
+        merged.relay_policy = draft.relay_policy.clone();
+    }
+    if draft.default_profile != base.default_profile {
+        merged.default_profile = draft.default_profile.clone();
+    }
+    if draft.access_policy != base.access_policy {
+        merged.access_policy = draft.access_policy.clone();
+    }
+    if draft.launch_on_startup != base.launch_on_startup {
+        merged.launch_on_startup = draft.launch_on_startup;
+    }
+    merged
+}
+
+/// 原子配置存储端口（TOML 原子替换 + 跨进程文件锁内读-合并-写）。
 #[async_trait::async_trait]
 pub trait SettingsStore: Send + Sync {
     /// 加载当前已持久化设置，首次运行不存在文件时返回默认值。
     async fn load(&self) -> Result<AppSettings, AppError>;
 
-    /// 仅当磁盘当前 `revision == expected_revision` 时原子写入并递增 `revision`，否则返回 `AppError::Conflict`。
-    async fn save_if_revision_matches(
+    /// 在跨进程锁内读磁盘最新值，把 `draft` 相对 `base` 的变更合并后原子写回；
+    /// 无实际变更时不写盘、不递增内部序号。永不因版本不一致报错。
+    async fn save_merged(
         &self,
-        settings: &AppSettings,
-        expected_revision: u64,
+        base: &AppSettings,
+        draft: &AppSettings,
     ) -> Result<AppSettings, AppError>;
 }
 

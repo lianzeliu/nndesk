@@ -119,12 +119,8 @@ impl UiAppBridge for DesktopUiBridge {
         self.runtime.cached_settings()
     }
 
-    fn save_settings(
-        &self,
-        draft: AppSettings,
-        expected_revision: u64,
-    ) -> Result<AppSettings, String> {
-        self.save_settings_impl(draft, expected_revision)
+    fn save_settings(&self, draft: AppSettings) -> Result<AppSettings, String> {
+        self.save_settings_impl(draft)
     }
 
     fn open_session(&self, mut request: SessionLaunchRequest) -> Result<(), String> {

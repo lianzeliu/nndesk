@@ -98,12 +98,8 @@ impl UiAppBridge for InMemoryUiBridge {
         self.read_or_default(|g| g.settings.clone())
     }
 
-    fn save_settings(
-        &self,
-        draft: AppSettings,
-        expected_revision: u64,
-    ) -> Result<AppSettings, String> {
-        self.save_settings_checked(draft, expected_revision)
+    fn save_settings(&self, draft: AppSettings) -> Result<AppSettings, String> {
+        self.save_settings_checked(draft)
     }
 
     fn open_session(&self, request: SessionLaunchRequest) -> Result<(), String> {
