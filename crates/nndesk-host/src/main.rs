@@ -43,7 +43,7 @@ fn main() -> ExitCode {
 
 /// 初始化日志：默认 `info`（支持 `RUST_LOG` 覆写），同时落文件到
 /// 服务数据根 `logs/nndesk-host.log`（服务进程无控制台，采集诊断
-/// 必须可导出；超过 5MB 启动时轮转一份 `.old`），失败回退控制台。
+/// 必须可导出；追加写入不截断上一轮，超过 5MB 启动时轮转保留 `.old`/`.old.1` 两代），失败回退控制台。
 fn init_tracing() {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let log_path = nndesk_infrastructure::DataDirLayout::resolve_default()
@@ -53,6 +53,7 @@ fn init_tracing() {
         let dir = path.parent()?;
         std::fs::create_dir_all(dir).ok()?;
         if std::fs::metadata(path).is_ok_and(|m| m.len() > 5 * 1024 * 1024) {
+            let _ = std::fs::rename(dir.join("nndesk-host.log.old"), dir.join("nndesk-host.log.old.1"));
             let _ = std::fs::rename(path, dir.join("nndesk-host.log.old"));
         }
         std::fs::OpenOptions::new()

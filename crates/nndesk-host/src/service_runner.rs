@@ -90,16 +90,19 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
             Ok(())
         }
         HostRunMode::UninstallService => {
+            info!(service = %options.service_name, "提权助手收到卸载被控服务请求");
             uninstall_windows_service(&options.service_name)?;
             info!(service = %options.service_name, "Windows 宿主服务已卸载");
             Ok(())
         }
         HostRunMode::StartService => {
+            info!(service = %options.service_name, "提权助手收到启动被控服务请求");
             start_windows_service(&options.service_name)?;
             info!(service = %options.service_name, "Windows 宿主服务已启动");
             Ok(())
         }
         HostRunMode::StopService => {
+            info!(service = %options.service_name, "提权助手收到停止被控服务请求");
             stop_windows_service(&options.service_name)?;
             info!(service = %options.service_name, "Windows 宿主服务已停止");
             Ok(())
@@ -327,6 +330,7 @@ fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
 
     let hooks = ServiceDispatchHooks {
         on_stop: Arc::new(move || {
+            info!("收到 SCM 停止/关机控制，开始停止被控服务");
             stop_trigger.cancel();
         }),
         on_session_change: Arc::new(move |event_type| {
@@ -343,11 +347,12 @@ fn run_windows_service_mode(options: HostCliOptions) -> Result<(), AppError> {
                 field: "tokio_runtime",
                 reason: err.to_string(),
             })?;
-            rt.block_on(async move { supervisor_for_body.run(stop_cancel).await })
-                .map_err(|err| InfraError::InvalidInput {
-                    field: "session0_supervisor",
-                    reason: err.to_string(),
-                })
+            let result = rt.block_on(async move { supervisor_for_body.run(stop_cancel).await });
+            info!("Session 0 监管器已退出，被控服务停止流程完成");
+            result.map_err(|err| InfraError::InvalidInput {
+                field: "session0_supervisor",
+                reason: err.to_string(),
+            })
         }),
     };
 

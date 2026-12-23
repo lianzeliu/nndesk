@@ -21,7 +21,7 @@ use nndesk_ui::{
     HardwareCodecMode, HardwareCodecStatusSnapshot, HostServiceStatusSnapshot,
     bridge::HardwareCodecSettingError,
 };
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::DesktopUiBridge;
 use crate::{
@@ -257,6 +257,7 @@ impl DesktopUiBridge {
     /// 若服务已在运行而当前实例尚未切入委派态（如用户从外部启动了服务），免提权直接重启生效；
     /// 若已委派但控制通道暂未就绪，在 5s 预算内退避重连，仍未就绪则返回可操作提示而非粗暴自重启桌面端。
     pub(super) fn enable_host_service_impl(&self) -> Result<String, String> {
+        info!("桌面端发起启用被控服务（安装并启动）");
         let delegated = self.runtime.is_service_delegated();
         let initial_ipc_online = self
             .runtime
@@ -541,6 +542,7 @@ impl DesktopUiBridge {
     /// 蓝块下方单按键启动被控服务：已注册只启动（不重装），未注册走安装并启动；
     /// 启动后若当前实例尚未委派，重启主界面接管服务 IPC（与启用流程一致）。
     pub(super) fn start_host_service_impl(&self) -> Result<String, String> {
+        info!("桌面端发起启动被控服务");
         let delegated = self.runtime.is_service_delegated();
         let ipc_online = self
             .runtime
@@ -592,6 +594,7 @@ impl DesktopUiBridge {
     /// 蓝块下方单按键停止被控服务：只停止不卸载，主界面不重启、不切回内嵌被控
     /// （内嵌被控已删除，停了就是别人连不进来）。
     pub(super) fn stop_host_service_impl(&self) -> Result<String, String> {
+        info!("桌面端发起停止被控服务");
         let delegated = self.runtime.is_service_delegated();
         let ipc_online = self
             .runtime
@@ -625,6 +628,7 @@ impl DesktopUiBridge {
 
     /// 受控 UAC 提权停用并卸载 Windows 后台系统服务（未安装时跳过 UAC），回读 SCM 确认已停止后自动重启桌面端切回普通单进程模式。
     pub(super) fn disable_host_service_impl(&self) -> Result<String, String> {
+        info!("桌面端发起停用被控服务（停止并卸载）");
         let delegated = self.runtime.is_service_delegated();
         let ipc_online = self
             .runtime

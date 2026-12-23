@@ -153,6 +153,7 @@ impl Session0Supervisor {
             }
         }
 
+        info!("监管主循环收到停止信号，开始终止 Worker 并还原虚拟屏/麦克风");
         let deadline = ShutdownDeadline::from_timeout(self.config.shutdown_budget);
         if let Some(mut worker) = active_worker.take() {
             let stop_budget = deadline.remaining().min(self.config.worker_stop_timeout);

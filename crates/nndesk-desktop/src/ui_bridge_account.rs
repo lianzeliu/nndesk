@@ -118,6 +118,7 @@ impl DesktopUiBridge {
         let sync = Arc::clone(&self.runtime.account_sync);
         let server_url = self.runtime.prefs.ui_preferences().server_url;
         let alias = alias.trim().to_owned();
+        tracing::info!(cleared = alias.is_empty(), "桌面端发起设置/清除本机自定义 ID（只改服务端 alias，不启停被控服务）");
         // 指纹回退 ep:{host} 时须用被控端身份，与服务 report 的指纹一致。
         let host_endpoint_id = self.runtime.effective_host_endpoint_id();
         // await_off_gui 外层错误是 String，内层保留 409 结构化区分。
