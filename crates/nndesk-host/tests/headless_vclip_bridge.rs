@@ -33,7 +33,7 @@ use nndesk_host::{
         VirtualClipboardCollectContext, VirtualClipboardCollectOutcome,
         WindowedBulkVirtualFileSource, build_tree_virtual_descriptors,
         collect_virtual_clipboard_tree_offer, collect_virtual_clipboard_tree_offer_since,
-        commit_file_offer_sent,
+        collect_virtual_clipboard_tree_offer_since_with_rollback, commit_file_offer_sent,
     },
 };
 use nndesk_infrastructure::{
@@ -589,4 +589,114 @@ fn collect_virtual_clipboard_tree_offer_since_covers_outcomes_and_dedup_reset() 
         VirtualClipboardCollectOutcome::Empty
     ));
     assert_eq!(cursor, Some(4));
+}
+
+/// 验证宿主目录树采集在候选 B 发送前漂移或发送失败时，仅撤销 B 的货架条目并按修订号回滚白名单，
+/// 连续失败 6 次也不得误清或挤出历史有效快照 A。
+#[test]
+fn vclip_collect_drift_and_send_failure_revoke_only_candidate_b() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cfg_root = temp.path().join("cfg");
+    let downloads = cfg_root.join("downloads");
+    let work = temp.path().join("work");
+    std::fs::create_dir_all(&downloads).expect("mkdir downloads");
+    std::fs::create_dir_all(&work).expect("mkdir work");
+    let file_a = work.join("a.txt");
+    let file_b = work.join("b.txt");
+    std::fs::write(&file_a, b"alpha").expect("write a");
+    std::fs::write(&file_b, b"bravo").expect("write b");
+    // `collect_virtual_clipboard_tree_offer_since_with_rollback` 内部经 `prepare_clipboard_offered_files` 规范化路径，
+    // Windows 下 `canonicalize` 带 `\\?\` 前缀，货架鉴权键须与规范化后的 `remote_path` 对齐。
+    let canonical_a = std::fs::canonicalize(&file_a).expect("canonical a");
+    let canonical_b = std::fs::canonicalize(&file_b).expect("canonical b");
+
+    let backend = Arc::new(ConfigurableFilesBackend::new(1, vec![file_a.clone()]));
+    let clipboard = SystemClipboardPort::with_backend(backend.clone());
+    let file_guard = build_headless_file_access_guard(
+        Some(&cfg_root),
+        &downloads,
+        false,
+        AuthMethod::TemporaryPin,
+        false,
+    );
+    let shelf = VirtualClipboardShelf::new();
+    let peer_caps = PeerCapabilitiesExtInfo {
+        feature_bits: FEAT_BIDIR_VIRTUAL_FILE_TREE,
+        hw_encode: false,
+        capture_backend: String::new(),
+    };
+    let mut cursor = None;
+
+    // 1. 成功供给 A 并提交游标。
+    let ctx_a = VirtualClipboardCollectContext {
+        clipboard: &clipboard,
+        file_guard: &file_guard,
+        shelf: &shelf,
+        peer_caps: &peer_caps,
+        expected_seq: Some(1),
+    };
+    let (outcome_a, offer_a, _rb_a) = collect_virtual_clipboard_tree_offer_since_with_rollback(
+        &ctx_a,
+        &mut cursor,
+        || true,
+        |op| Some(op()),
+    );
+    assert!(matches!(
+        outcome_a,
+        VirtualClipboardCollectOutcome::Offer(_)
+    ));
+    assert!(offer_a.is_some());
+    assert!(
+        file_guard
+            .authorize(&file_a, FileAccessOperation::ReadDownload)
+            .is_ok()
+    );
+
+    // 2. 连续 6 次采集候选 B 后模拟漂移/发送失败并回滚：B 被拒绝，A 仍在货架与白名单中。
+    backend.set_files(vec![file_b.clone()]);
+    for round in 2..8_u64 {
+        backend.set_seq(round);
+        let mut candidate_cursor = cursor;
+        let ctx_b = VirtualClipboardCollectContext {
+            clipboard: &clipboard,
+            file_guard: &file_guard,
+            shelf: &shelf,
+            peer_caps: &peer_caps,
+            expected_seq: Some(round),
+        };
+        let (outcome_b, offer_b, rb_b) = collect_virtual_clipboard_tree_offer_since_with_rollback(
+            &ctx_b,
+            &mut candidate_cursor,
+            || true,
+            |op| Some(op()),
+        );
+        assert!(matches!(
+            outcome_b,
+            VirtualClipboardCollectOutcome::Offer(_)
+        ));
+        let offer_id_b = offer_b.expect("offer id for B");
+        let rollback_b = rb_b.expect("rollback token for B");
+        assert!(shelf.revoke_offer(offer_id_b));
+        assert!(file_guard.rollback_clipboard_offered_files(rollback_b));
+        assert!(
+            file_guard
+                .authorize(&file_b, FileAccessOperation::ReadDownload)
+                .is_err()
+        );
+        assert!(
+            shelf
+                .authorize_stream_source(&canonical_b.to_string_lossy())
+                .is_err()
+        );
+        assert!(
+            file_guard
+                .authorize(&file_a, FileAccessOperation::ReadDownload)
+                .is_ok()
+        );
+        assert!(
+            shelf
+                .authorize_stream_source(&canonical_a.to_string_lossy())
+                .is_ok()
+        );
+    }
 }

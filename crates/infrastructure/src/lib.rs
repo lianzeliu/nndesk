@@ -33,7 +33,7 @@ pub use security::file_access_guard::{
     normalize_display_path, resolve_authorized_root_directory,
 };
 pub use security::{
-    Argon2Params, EncryptedSecretVault, FileAccessOperation, FileSessionTrust, HostFileAccessGuard,
+    Argon2Params, ClipboardOfferRollback, EncryptedSecretVault, FileAccessOperation, FileSessionTrust, HostFileAccessGuard,
     HostFileAccessPolicy, HybridMasterKeyProvider, LocalSealedKeyFileProvider,
     MACHINE_FINGERPRINT_FALLBACK_WARNING, MACHINE_FINGERPRINT_KEY, MAX_OFFERED_CLIPBOARD_FILES,
     MachineIdentity, MasterKeyProvider, MemoryMasterKeyProvider, NODE_IDENTITY_SEED_KEY,

@@ -105,6 +105,121 @@ pub fn commit_file_offer_sent(
     *last_sent = None;
 }
 
+/// 附带单批 `offer_id` 与白名单回滚令牌的两阶段目录树采集；兼容旧签名的 `collect_virtual_clipboard_tree_offer_since` 薄包装本函数。
+///
+/// 设计原因：当候选 B 在发送前发生序列号漂移或发送失败时，调用方必须仅撤销 B 的货架条目并按修订号回滚白名单，
+/// 既保留仍在分段拉流的历史快照 A，又避免重试重复占用 4 槽货架挤出 A。
+pub fn collect_virtual_clipboard_tree_offer_since_with_rollback(
+    ctx: &VirtualClipboardCollectContext<'_>,
+    cursor: &mut Option<u64>,
+    can_commit: impl FnOnce() -> bool,
+    in_commit_lock: impl FnOnce(
+        &mut dyn FnMut() -> VirtualClipboardCollectOutcome,
+    ) -> Option<VirtualClipboardCollectOutcome>,
+) -> (
+    VirtualClipboardCollectOutcome,
+    Option<u64>,
+    Option<nndesk_infrastructure::ClipboardOfferRollback>,
+) {
+    let prev_cursor = *cursor;
+    let seq_before = ctx.expected_seq.or_else(|| ctx.clipboard.change_sequence());
+    let raw_paths: Vec<PathBuf> = match ctx.clipboard.poll_changed_files_since(cursor) {
+        Ok(Some(paths)) if !paths.is_empty() => paths,
+        Ok(_) => {
+            if !can_commit() {
+                *cursor = prev_cursor;
+                return (VirtualClipboardCollectOutcome::Cancelled, None, None);
+            }
+            if ctx.clipboard.change_sequence() != seq_before {
+                *cursor = prev_cursor;
+                return (VirtualClipboardCollectOutcome::RetryLater, None, None);
+            }
+            return (VirtualClipboardCollectOutcome::Empty, None, None);
+        }
+        Err(err) => {
+            *cursor = prev_cursor;
+            tracing::warn!(%err, "无头被控端读取剪贴板文件列表失败，等待下一拍重试");
+            return (VirtualClipboardCollectOutcome::RetryLater, None, None);
+        }
+    };
+
+    // 慢速规范化、符号链接与敏感黑名单校验以及 1.5s 目录树枚举全部在 `ClipGate` 锁外执行。
+    let prepared_paths = ctx.file_guard.prepare_clipboard_offered_files(&raw_paths);
+    let prepared_offer =
+        (!prepared_paths.is_empty()).then(|| ctx.shelf.prepare_offer_paths(&prepared_paths));
+
+    if !can_commit() {
+        *cursor = prev_cursor;
+        return (VirtualClipboardCollectOutcome::Cancelled, None, None);
+    }
+    if ctx.clipboard.change_sequence() != seq_before {
+        *cursor = prev_cursor;
+        return (VirtualClipboardCollectOutcome::RetryLater, None, None);
+    }
+    if ctx.file_guard.verify_console_identity().is_err() {
+        *cursor = prev_cursor;
+        let mut clear_only = || {
+            ctx.file_guard.commit_clipboard_offered_files(&[]);
+            VirtualClipboardCollectOutcome::Cancelled
+        };
+        let _ = in_commit_lock(&mut clear_only);
+        return (VirtualClipboardCollectOutcome::Cancelled, None, None);
+    }
+
+    let raw_count = raw_paths.len();
+    let mut pending_paths = Some(prepared_paths);
+    let mut pending_offer = Some(prepared_offer);
+    let mut captured_offer_id = None;
+    let mut captured_rollback = None;
+    let mut commit_fn = || {
+        let Some(safe_paths) = pending_paths.take() else {
+            return VirtualClipboardCollectOutcome::Cancelled;
+        };
+        let offer_opt = pending_offer.take().flatten();
+        if safe_paths.is_empty() {
+            // 同步清空旧白名单，避免复制敏感文件后旧授权仍残留可下载；若外层代次已取消则不会执行本闭包。
+            ctx.file_guard.commit_clipboard_offered_files(&[]);
+            tracing::warn!(
+                raw_count,
+                "无头被控端剪贴板文件全部被安全策略过滤或无法规范化"
+            );
+            return VirtualClipboardCollectOutcome::Empty;
+        }
+        let rollback = ctx
+            .file_guard
+            .commit_clipboard_offered_files_with_rollback(&safe_paths);
+        let Some(prepared) = offer_opt else {
+            if let Some(rollback) = rollback {
+                ctx.file_guard.rollback_clipboard_offered_files(rollback);
+            }
+            return VirtualClipboardCollectOutcome::Empty;
+        };
+        let snapshot = ctx.shelf.commit_prepared_offer(prepared);
+        let offer_id = snapshot.offer_id;
+        match snapshot.to_control_message_for_peer(ctx.peer_caps, true) {
+            Some(msg) => {
+                captured_offer_id = Some(offer_id);
+                captured_rollback = rollback;
+                VirtualClipboardCollectOutcome::Offer(msg)
+            }
+            None => {
+                ctx.shelf.revoke_offer(offer_id);
+                if let Some(rollback) = rollback {
+                    ctx.file_guard.rollback_clipboard_offered_files(rollback);
+                }
+                VirtualClipboardCollectOutcome::Empty
+            }
+        }
+    };
+    match in_commit_lock(&mut commit_fn) {
+        Some(outcome) => (outcome, captured_offer_id, captured_rollback),
+        None => {
+            *cursor = prev_cursor;
+            (VirtualClipboardCollectOutcome::Cancelled, None, None)
+        }
+    }
+}
+
 /// 在锁外完成读取、规范化、黑名单校验与目录树枚举，仅在 `in_commit_lock` 短临界区内提交白名单与货架。
 ///
 /// 设计原因与约束：
@@ -120,88 +235,13 @@ pub fn collect_virtual_clipboard_tree_offer_since(
         &mut dyn FnMut() -> VirtualClipboardCollectOutcome,
     ) -> Option<VirtualClipboardCollectOutcome>,
 ) -> VirtualClipboardCollectOutcome {
-    let prev_cursor = *cursor;
-    let seq_before = ctx.expected_seq.or_else(|| ctx.clipboard.change_sequence());
-    let raw_paths: Vec<PathBuf> = match ctx.clipboard.poll_changed_files_since(cursor) {
-        Ok(Some(paths)) if !paths.is_empty() => paths,
-        Ok(_) => {
-            if !can_commit() {
-                *cursor = prev_cursor;
-                return VirtualClipboardCollectOutcome::Cancelled;
-            }
-            if ctx.clipboard.change_sequence() != seq_before {
-                *cursor = prev_cursor;
-                return VirtualClipboardCollectOutcome::RetryLater;
-            }
-            return VirtualClipboardCollectOutcome::Empty;
-        }
-        Err(err) => {
-            *cursor = prev_cursor;
-            tracing::warn!(%err, "无头被控端读取剪贴板文件列表失败，等待下一拍重试");
-            return VirtualClipboardCollectOutcome::RetryLater;
-        }
-    };
-
-    // 慢速规范化、符号链接与敏感黑名单校验以及 1.5s 目录树枚举全部在 `ClipGate` 锁外执行。
-    let prepared_paths = ctx.file_guard.prepare_clipboard_offered_files(&raw_paths);
-    let prepared_offer =
-        (!prepared_paths.is_empty()).then(|| ctx.shelf.prepare_offer_paths(&prepared_paths));
-
-    if !can_commit() {
-        *cursor = prev_cursor;
-        return VirtualClipboardCollectOutcome::Cancelled;
-    }
-    if ctx.clipboard.change_sequence() != seq_before {
-        *cursor = prev_cursor;
-        return VirtualClipboardCollectOutcome::RetryLater;
-    }
-    if ctx.file_guard.verify_console_identity().is_err() {
-        *cursor = prev_cursor;
-        let mut clear_only = || {
-            ctx.file_guard.commit_clipboard_offered_files(&[]);
-            VirtualClipboardCollectOutcome::Cancelled
-        };
-        let _ = in_commit_lock(&mut clear_only);
-        return VirtualClipboardCollectOutcome::Cancelled;
-    }
-
-    let raw_count = raw_paths.len();
-    let mut pending_paths = Some(prepared_paths);
-    let mut pending_offer = Some(prepared_offer);
-    let mut commit_fn = || {
-        let Some(safe_paths) = pending_paths.take() else {
-            return VirtualClipboardCollectOutcome::Cancelled;
-        };
-        let offer_opt = pending_offer.take().flatten();
-        if safe_paths.is_empty() {
-            // 同步清空旧白名单，避免复制敏感文件后旧授权仍残留可下载；若外层代次已取消则不会执行本闭包。
-            ctx.file_guard.commit_clipboard_offered_files(&[]);
-            tracing::warn!(
-                raw_count,
-                "无头被控端剪贴板文件全部被安全策略过滤或无法规范化"
-            );
-            return VirtualClipboardCollectOutcome::Empty;
-        }
-        ctx.file_guard.commit_clipboard_offered_files(&safe_paths);
-        let Some(prepared) = offer_opt else {
-            return VirtualClipboardCollectOutcome::Empty;
-        };
-        match ctx
-            .shelf
-            .commit_prepared_offer(prepared)
-            .to_control_message_for_peer(ctx.peer_caps, true)
-        {
-            Some(msg) => VirtualClipboardCollectOutcome::Offer(msg),
-            None => VirtualClipboardCollectOutcome::Empty,
-        }
-    };
-    match in_commit_lock(&mut commit_fn) {
-        Some(outcome) => outcome,
-        None => {
-            *cursor = prev_cursor;
-            VirtualClipboardCollectOutcome::Cancelled
-        }
-    }
+    collect_virtual_clipboard_tree_offer_since_with_rollback(
+        ctx,
+        cursor,
+        can_commit,
+        in_commit_lock,
+    )
+    .0
 }
 
 /// 在阻塞线程中采集被控端本机复制的文件/文件夹路径（兼容旧签名：以临时游标薄包装 `collect_virtual_clipboard_tree_offer_since`）。

@@ -227,9 +227,17 @@ impl PreparedLegacyClipboardFiles {
 
     /// 仅在状态复核通过后执行纯内存白名单原子提交。
     pub fn commit_whitelist(&self, file_guard: Option<&HostFileAccessGuard>) {
-        if let Some(guard) = file_guard {
-            guard.commit_clipboard_offered_files(&self.prepared_paths);
-        }
+        let _ = self.commit_whitelist_with_rollback(file_guard);
+    }
+
+    /// 执行纯内存白名单提交并返回修订号绑定的回滚令牌，供发送前漂移或发送失败时精确撤销候选。
+    pub fn commit_whitelist_with_rollback(
+        &self,
+        file_guard: Option<&HostFileAccessGuard>,
+    ) -> Option<nndesk_infrastructure::ClipboardOfferRollback> {
+        file_guard.and_then(|guard| {
+            guard.commit_clipboard_offered_files_with_rollback(&self.prepared_paths)
+        })
     }
 }
 

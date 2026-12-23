@@ -120,6 +120,18 @@ impl VirtualClipboardShelf {
         self.commit_prepared_offer(prepared)
     }
 
+    /// 仅按 `offer_id` 精确撤销单条未发出或已失效的候选快照，保留货架中仍被远端分段读取的历史快照。
+    ///
+    /// 设计约束：
+    /// - 仅在 `snapshots` 短锁内按 `snap.offer_id == offer_id` 移除对应条目，不递增也不回退 `next_offer_id`；
+    /// - 避免候选批次因序列号漂移或发送失败而误清历史有效快照，或重试重复占位挤出 4 槽货架中的有效条目。
+    pub fn revoke_offer(&self, offer_id: u64) -> bool {
+        let mut guard = self.snapshots.lock().unwrap_or_else(|p| p.into_inner());
+        let before = guard.len();
+        guard.retain(|(_, snap)| snap.offer_id != offer_id);
+        guard.len() != before
+    }
+
     /// 清空本地货架并返回新一代撤回 `offer_id`（用于发送 `withdrawn = true` 控制消息）。
     ///
     /// 并发约束：与 `commit_prepared_offer` 在同一把 `snapshots` 锁内递增编号，保证撤回与新供给全序一致。

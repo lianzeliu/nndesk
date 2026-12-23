@@ -84,6 +84,24 @@ pub struct HostFileAccessPolicy {
     pub allow_assist_file_transfer: bool,
 }
 
+#[derive(Default)]
+struct OfferedClipboardWhitelist {
+    /// 当前已授权的规范化路径键集合（供 `authorize` 零分配快速查表）。
+    keys: BTreeSet<String>,
+    /// 单调递增修订号：每次提交、回滚或清空均递增，防止过期回滚误覆盖清空/新批次授权。
+    revision: u64,
+}
+
+/// 待发送剪贴板白名单提交的回滚令牌；仅当修订号仍匹配本次提交时才恢复上一有效快照。
+///
+/// 设计约束：避免候选 B 因序列号漂移或发送失败而误清仍有效的历史白名单 A，同时绝不在会话禁用/清空后
+/// 复活旧授权（若期间发生任何新提交或清空，修订号失配使回滚退化为安全无操作）。
+#[derive(Clone, Debug)]
+pub struct ClipboardOfferRollback {
+    expected_revision: u64,
+    previous_keys: BTreeSet<String>,
+}
+
 /// 线程安全的被控端文件访问安全边界验证器（支持动态刷新剪贴板显式 Offer 文件白名单）。
 #[derive(Clone)]
 pub struct HostFileAccessGuard {
@@ -101,7 +119,7 @@ pub struct HostFileAccessGuard {
     session_trust: FileSessionTrust,
     allow_assist_file_transfer: bool,
     dynamic_assist_toggle: Option<Arc<AtomicBool>>,
-    offered_files: Arc<Mutex<BTreeSet<String>>>,
+    offered_files: Arc<Mutex<OfferedClipboardWhitelist>>,
 }
 
 impl fmt::Debug for HostFileAccessGuard {
@@ -137,7 +155,7 @@ impl HostFileAccessGuard {
             session_trust: policy.session_trust,
             allow_assist_file_transfer: policy.allow_assist_file_transfer,
             dynamic_assist_toggle: None,
-            offered_files: Arc::new(Mutex::new(BTreeSet::new())),
+            offered_files: Arc::new(Mutex::new(OfferedClipboardWhitelist::default())),
         }
     }
 
@@ -366,6 +384,16 @@ impl HostFileAccessGuard {
     /// 安全约束：仍执行纯内存语法与绝对黑名单复核并限制上限，既保证锁内提交毫秒级完成，
     /// 又防止外部误传未过滤或超长路径列表突破安全边界。
     pub fn commit_clipboard_offered_files(&self, prepared_canonical: &[PathBuf]) {
+        let _ = self.commit_clipboard_offered_files_with_rollback(prepared_canonical);
+    }
+
+    /// 用已规范化的候选路径替换白名单并返回修订号绑定的回滚令牌，供发送前漂移或发送失败时精确撤销候选。
+    ///
+    /// 安全约束：不复活任何在期间被 `clear_clipboard_offered_files` 或更新批次覆盖过的旧授权。
+    pub fn commit_clipboard_offered_files_with_rollback(
+        &self,
+        prepared_canonical: &[PathBuf],
+    ) -> Option<ClipboardOfferRollback> {
         let mut accepted_keys = BTreeSet::new();
         for path in prepared_canonical.iter().take(MAX_OFFERED_CLIPBOARD_FILES) {
             if validate_raw_path_syntax(path).is_err() {
@@ -376,9 +404,26 @@ impl HostFileAccessGuard {
                 accepted_keys.insert(key);
             }
         }
-        if let Ok(mut guard) = self.offered_files.lock() {
-            *guard = accepted_keys;
+        let mut guard = self.offered_files.lock().ok()?;
+        let previous_keys = std::mem::replace(&mut guard.keys, accepted_keys);
+        guard.revision = guard.revision.wrapping_add(1);
+        Some(ClipboardOfferRollback {
+            expected_revision: guard.revision,
+            previous_keys,
+        })
+    }
+
+    /// 仅当修订号仍与本次候选提交一致时恢复上一有效白名单快照；否则安全忽略，绝不复活已被清空的授权。
+    pub fn rollback_clipboard_offered_files(&self, rollback: ClipboardOfferRollback) -> bool {
+        let Ok(mut guard) = self.offered_files.lock() else {
+            return false;
+        };
+        if guard.revision != rollback.expected_revision {
+            return false;
         }
+        guard.keys = rollback.previous_keys;
+        guard.revision = guard.revision.wrapping_add(1);
+        true
     }
 
     /// 登记本轮被控端用户剪贴板复制后通过 `RemoteFilesOffered` 显式授权下载的文件路径集合。
@@ -393,7 +438,8 @@ impl HostFileAccessGuard {
     /// 清空剪贴板显式 Offer 文件白名单（当剪贴板被新文本/图片覆盖或会话断开时调用）。
     pub fn clear_clipboard_offered_files(&self) {
         if let Ok(mut guard) = self.offered_files.lock() {
-            guard.clear();
+            guard.keys.clear();
+            guard.revision = guard.revision.wrapping_add(1);
         }
     }
 
@@ -412,7 +458,7 @@ impl HostFileAccessGuard {
                 .offered_files
                 .lock()
                 .ok()
-                .is_some_and(|set| set.contains(&key))
+                .is_some_and(|state| state.keys.contains(&key))
     }
 
     /// 绑定运行期动态可变的协助文件传输开关（被控端在设置中切换后对活跃 `AssistPin` 会话立即生效）。
@@ -455,7 +501,7 @@ impl HostFileAccessGuard {
                     .offered_files
                     .lock()
                     .ok()
-                    .is_some_and(|set| !set.is_empty());
+                    .is_some_and(|state| !state.keys.is_empty());
             if !may_match_offer {
                 return Err(InfraError::PermissionDenied {
                     action: "file_access",
@@ -486,7 +532,7 @@ impl HostFileAccessGuard {
                 .offered_files
                 .lock()
                 .ok()
-                .is_some_and(|set| set.contains(&key))
+                .is_some_and(|state| state.keys.contains(&key))
         {
             return Ok(canonical);
         }

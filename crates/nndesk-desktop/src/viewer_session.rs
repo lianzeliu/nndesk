@@ -183,6 +183,9 @@ pub struct LiveViewerSession {
     pub(crate) force_relay: Arc<AtomicBool>,
     pub(crate) diag_router: DiagProbeRouter,
     pub(crate) last_synced_clipboard_seq: AtomicU64,
+    /// 当前会话最近一次成功向对端供给文件时的剪贴板序列号（`0` 表示无活跃文件供给序列）。
+    /// 用于拦截混合格式剪贴板在粘贴前抢同步时重发同序列文本并撤回对端挂载。
+    pub(crate) last_offered_file_seq: AtomicU64,
     /// 出站剪贴板摘要去重代次：远端覆写本机剪贴板后必须作废旧摘要，否则 `A → B → A` 的第二次 `A` 会被误判为已发送。
     pub(crate) clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard,
     pub(crate) offered_remote_files: Mutex<Option<(u64, Vec<OfferedRemoteFile>)>>,
@@ -338,6 +341,7 @@ impl LiveViewerSession {
             force_relay,
             diag_router: DiagProbeRouter::new(),
             last_synced_clipboard_seq: AtomicU64::new(0),
+            last_offered_file_seq: AtomicU64::new(0),
             clipboard_outbound: nndesk_infrastructure::ClipboardOutboundGuard::new(),
             offered_remote_files: Mutex::new(None),
             uac_warning: AtomicBool::new(false),
@@ -451,5 +455,16 @@ impl LiveViewerSession {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    /// 只读查询对端已协商的扩展能力位（供集成测试确定性等待握手完成，不暴露内部编排器）。
+    pub fn remote_capabilities_ext(&self) -> Option<nndesk_protocol::PeerCapabilitiesExtInfo> {
+        self.orchestrator.remote_capabilities_ext()
+    }
+
+    /// 只读查询当前会话最近一次成功供给文件的剪贴板序列号（`0` 表示无活跃文件供给序列）。
+    pub fn last_offered_file_seq(&self) -> u64 {
+        self.last_offered_file_seq
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 }

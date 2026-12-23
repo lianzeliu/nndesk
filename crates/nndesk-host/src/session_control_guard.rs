@@ -239,10 +239,35 @@ pub(crate) struct ClipboardTxArgs {
 
 /// 旧版 `FEAT_REMOTE_FILE_OFFER` 两阶段准备与提交后的单步裁决结果。
 enum LegacyOfferStep {
-    Offered(Vec<nndesk_protocol::OfferedRemoteFile>),
+    Offered(
+        Vec<nndesk_protocol::OfferedRemoteFile>,
+        Option<nndesk_infrastructure::ClipboardOfferRollback>,
+    ),
     Empty,
     RetryLater,
     Cancelled,
+}
+
+/// 在当前启用代次内按修订号回滚失败/漂移候选的白名单提交；若代次已取消则放弃回滚，绝不复活旧授权。
+fn rollback_file_guard_if_live(
+    file_guard: &nndesk_infrastructure::HostFileAccessGuard,
+    gate: Option<&Arc<crate::session_pumps::clip_bulk::ClipGate>>,
+    epoch: Option<&CancellationToken>,
+    rollback: Option<nndesk_infrastructure::ClipboardOfferRollback>,
+) {
+    let Some(rollback) = rollback else {
+        return;
+    };
+    match (gate, epoch) {
+        (Some(gate), Some(token)) => {
+            let _ = gate.with_epoch(token, || {
+                file_guard.rollback_clipboard_offered_files(rollback)
+            });
+        }
+        _ => {
+            let _ = file_guard.rollback_clipboard_offered_files(rollback);
+        }
+    }
 }
 
 /// 复核无头被控端当前剪贴板同步实时状态；文件供给分支额外要求 `allow_file_transfer` 仍开启。
@@ -305,7 +330,7 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             let join = tokio::task::spawn_blocking(move || {
                                 use crate::session_vclip_bridge::{
                                     VirtualClipboardCollectContext,
-                                    collect_virtual_clipboard_tree_offer_since,
+                                    collect_virtual_clipboard_tree_offer_since_with_rollback,
                                 };
                                 let mut cursor = files_cursor;
                                 let ctx = VirtualClipboardCollectContext {
@@ -322,22 +347,40 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         && allow_ft_bg
                                         && offer_epoch.as_ref().is_none_or(|t| !t.is_cancelled())
                                 };
-                                let outcome = collect_virtual_clipboard_tree_offer_since(
-                                    &ctx,
-                                    &mut cursor,
-                                    can_commit,
-                                    |commit_op| Some(commit_op()),
-                                );
-                                (cursor, outcome)
+                                let (outcome, offer_id, rollback) =
+                                    collect_virtual_clipboard_tree_offer_since_with_rollback(
+                                        &ctx,
+                                        &mut cursor,
+                                        can_commit,
+                                        |commit_op| Some(commit_op()),
+                                    );
+                                (cursor, outcome, offer_id, rollback)
                             })
                             .await;
                             match join {
-                                Ok((cursor, crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Offer(offer_msg))) => {
-                                    if !host_clipboard_live(&args, epoch.as_ref(), true)
-                                        || args.clipboard.change_sequence() != seq_before
-                                    {
+                                Ok((
+                                    cursor,
+                                    crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Offer(
+                                        offer_msg,
+                                    ),
+                                    offer_id,
+                                    rollback,
+                                )) => {
+                                    if !host_clipboard_live(&args, epoch.as_ref(), true) {
                                         args.virtual_clip_shelf.clear_and_withdraw();
                                         args.file_guard.clear_clipboard_offered_files();
+                                        continue;
+                                    }
+                                    if args.clipboard.change_sequence() != seq_before {
+                                        if let Some(offer_id) = offer_id {
+                                            args.virtual_clip_shelf.revoke_offer(offer_id);
+                                        }
+                                        rollback_file_guard_if_live(
+                                            &args.file_guard,
+                                            args.clip_gate.as_ref(),
+                                            epoch.as_ref(),
+                                            rollback,
+                                        );
                                         continue;
                                     }
                                     if args
@@ -346,8 +389,17 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         .await
                                         .is_err()
                                     {
-                                        // 瞬时拥塞/超时不得让剪贴板同步永久停摆，保留两级游标等待下一拍重试。
-                                        tracing::warn!("发送被控端剪贴板文件供给失败，保留轮询等待下一拍重试");
+                                        // 发送失败仅撤销本次候选，避免重试占用 4 槽货架挤出历史有效快照。
+                                        if let Some(offer_id) = offer_id {
+                                            args.virtual_clip_shelf.revoke_offer(offer_id);
+                                        }
+                                        rollback_file_guard_if_live(
+                                            &args.file_guard,
+                                            args.clip_gate.as_ref(),
+                                            epoch.as_ref(),
+                                            rollback,
+                                        );
+                                        tracing::warn!("发送被控端剪贴板文件供给失败，已撤销候选快照并保留轮询等待下一拍重试");
                                         continue;
                                     }
                                     crate::session_vclip_bridge::commit_file_offer_sent(
@@ -359,11 +411,11 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                     );
                                     continue;
                                 }
-                                Ok((_, crate::session_vclip_bridge::VirtualClipboardCollectOutcome::RetryLater | crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Cancelled)) => {
+                                Ok((_, crate::session_vclip_bridge::VirtualClipboardCollectOutcome::RetryLater | crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Cancelled, _, _)) => {
                                     // 瞬时剪贴板锁冲突或代次已取消：不推进两级游标，也不落入文本分支。
                                     continue;
                                 }
-                                Ok((cursor, crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Empty)) => {
+                                Ok((cursor, crate::session_vclip_bridge::VirtualClipboardCollectOutcome::Empty, _, _)) => {
                                     if !host_clipboard_live(&args, epoch.as_ref(), true)
                                         || args.clipboard.change_sequence() != seq_before
                                     {
@@ -416,12 +468,15 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                             return (files_cursor, LegacyOfferStep::Cancelled);
                                         }
                                         let commit_op = || {
-                                            prep.commit_whitelist(Some(&fg));
-                                            prep.into_files()
+                                            let rollback =
+                                                prep.commit_whitelist_with_rollback(Some(&fg));
+                                            (prep.into_files(), rollback)
                                         };
                                         let committed = Some(commit_op());
                                         match committed {
-                                            Some(files) => (cursor, LegacyOfferStep::Offered(files)),
+                                            Some((files, rollback)) => {
+                                                (cursor, LegacyOfferStep::Offered(files, rollback))
+                                            }
                                             None => (files_cursor, LegacyOfferStep::Cancelled),
                                         }
                                     }
@@ -444,11 +499,18 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                             })
                             .await;
                             match join {
-                                Ok((cursor, LegacyOfferStep::Offered(files))) => {
-                                    if !host_clipboard_live(&args, epoch.as_ref(), true)
-                                        || args.clipboard.change_sequence() != seq_before
-                                    {
+                                Ok((cursor, LegacyOfferStep::Offered(files, rollback))) => {
+                                    if !host_clipboard_live(&args, epoch.as_ref(), true) {
                                         args.file_guard.clear_clipboard_offered_files();
+                                        continue;
+                                    }
+                                    if args.clipboard.change_sequence() != seq_before {
+                                        rollback_file_guard_if_live(
+                                            &args.file_guard,
+                                            args.clip_gate.as_ref(),
+                                            epoch.as_ref(),
+                                            rollback,
+                                        );
                                         continue;
                                     }
                                     let offer_id = next_offer_id;
@@ -462,7 +524,13 @@ pub(crate) fn spawn_clipboard_tx_task(args: ClipboardTxArgs) -> JoinHandle<()> {
                                         .await
                                         .is_err()
                                     {
-                                        tracing::warn!("发送被控端普通文件供给失败，保留轮询等待下一拍重试");
+                                        rollback_file_guard_if_live(
+                                            &args.file_guard,
+                                            args.clip_gate.as_ref(),
+                                            epoch.as_ref(),
+                                            rollback,
+                                        );
+                                        tracing::warn!("发送被控端普通文件供给失败，已回滚候选白名单并保留轮询等待下一拍重试");
                                         continue;
                                     }
                                     crate::session_vclip_bridge::commit_file_offer_sent(

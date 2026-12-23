@@ -482,6 +482,8 @@ pub(crate) async fn start_viewer_pipelines(
         let t_clip = Arc::clone(&transport);
         let c_clip = cancel.clone();
         let sess_clip = Arc::clone(session);
+        // 新连接启动时清空旧连接可能残留的文件供给序列号，避免误拦新会话首轮粘贴前抢同步。
+        sess_clip.last_offered_file_seq.store(0, Ordering::Release);
         tasks.push(tokio::spawn(async move {
             let mut interval = tokio::time::interval(Duration::from_millis(250));
             let mut last_polled_seq: Option<u64> = None;
@@ -555,10 +557,14 @@ pub(crate) async fn start_viewer_pipelines(
                                 {
                                     return (prev_cursor, None, true);
                                 }
-                                let message = sh
-                                    .commit_prepared_offer(prepared)
-                                    .to_control_message_for_peer(&ext_for_msg, false);
-                                (cursor, message, false)
+                                let snapshot = sh.commit_prepared_offer(prepared);
+                                let offer_id = snapshot.offer_id;
+                                let message =
+                                    snapshot.to_control_message_for_peer(&ext_for_msg, false);
+                                if message.is_none() {
+                                    sh.revoke_offer(offer_id);
+                                }
+                                (cursor, message.map(|msg| (offer_id, msg)), false)
                             })
                             .await;
                             let (cursor, message, skip_tick) = match offer {
@@ -571,14 +577,20 @@ pub(crate) async fn start_viewer_pipelines(
                             if skip_tick {
                                 continue;
                             }
-                            if let Some(offer_msg) = message {
+                            if let Some((offer_id, offer_msg)) = message {
                                 if c_clip.is_cancelled()
                                     || !sess_clip.clipboard_sync.load(Ordering::Acquire)
                                     || sess_clip.closed_by_user.load(Ordering::Acquire)
-                                    || sys_clip.change_sequence() != sys_seq_before
-                                    || clipboard.change_sequence() != seq_before
                                 {
                                     local_clip_shelf.clear_and_withdraw();
+                                    sess_clip.last_offered_file_seq.store(0, Ordering::Release);
+                                    continue;
+                                }
+                                if sys_clip.change_sequence() != sys_seq_before
+                                    || clipboard.change_sequence() != seq_before
+                                {
+                                    // 仅候选失效：精确撤销本批候选快照，保留货架中仍在拉流的历史快照。
+                                    local_clip_shelf.revoke_offer(offer_id);
                                     continue;
                                 }
                                 tracing::debug!("主控端检测到本地剪贴板文件，正在下发 ClipboardVirtualFilesOffer");
@@ -591,10 +603,23 @@ pub(crate) async fn start_viewer_pipelines(
                                         if let Some(seq) = seq_before {
                                             sess_clip.last_synced_clipboard_seq.store(seq, Ordering::Release);
                                         }
+                                        sess_clip.last_offered_file_seq.store(
+                                            sys_seq_before
+                                                .or(seq_before)
+                                                .filter(|&seq| seq != 0)
+                                                .unwrap_or(0),
+                                            Ordering::Release,
+                                        );
                                         continue;
                                     }
-                                    nndesk_application::ClipboardDelivery::Failed => continue,
-                                    nndesk_application::ClipboardDelivery::Cancelled => break,
+                                    nndesk_application::ClipboardDelivery::Failed => {
+                                        local_clip_shelf.revoke_offer(offer_id);
+                                        continue;
+                                    }
+                                    nndesk_application::ClipboardDelivery::Cancelled => {
+                                        local_clip_shelf.revoke_offer(offer_id);
+                                        break;
+                                    }
                                 }
                             }
                             if c_clip.is_cancelled()
@@ -617,6 +642,7 @@ pub(crate) async fn start_viewer_pipelines(
                                     continue;
                                 }
                                 local_clip_shelf.clear_and_withdraw();
+                                sess_clip.last_offered_file_seq.store(0, Ordering::Release);
                                 if !nndesk_infrastructure::clipboard_payload_fits_control_frame(&payload) {
                                     // 超限载荷必须在入队前拦截：让异步组帧失败会把整条轮询链路打死。
                                     tracing::warn!(

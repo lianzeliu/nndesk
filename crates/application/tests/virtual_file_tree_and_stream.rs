@@ -524,6 +524,62 @@ async fn cancelling_a_blocked_request_does_not_append_a_cancel_frame() {
     );
 }
 
+/// 校验 `revoke_offer` 只移除目标候选快照而不误清或挤出 4 槽货架中的历史有效快照。
+#[test]
+fn revoke_offer_removes_only_target_candidate_and_preserves_historical_offer() {
+    let tmp = ScopedTempDir::new("revoke");
+    let file_a = tmp.path().join("alpha.bin");
+    let file_b = tmp.path().join("bravo.bin");
+    fs::write(&file_a, b"alpha-data").expect("write alpha");
+    fs::write(&file_b, b"bravo-data").expect("write bravo");
+
+    let shelf = VirtualClipboardShelf::new();
+    let snap_a = shelf.offer_paths(std::slice::from_ref(&file_a));
+    assert!(
+        shelf
+            .authorize_stream_source(&file_a.to_string_lossy())
+            .is_ok()
+    );
+
+    // 供给 A → 提交 B → 剪贴板漂移至 C → 仅撤销 B：B 必须失效，A 仍保持可授权读取。
+    let snap_b = shelf.offer_paths(std::slice::from_ref(&file_b));
+    assert_ne!(snap_a.offer_id, snap_b.offer_id);
+    assert!(shelf.revoke_offer(snap_b.offer_id));
+    assert!(!shelf.revoke_offer(snap_b.offer_id));
+    assert!(!shelf.revoke_offer(0));
+    assert!(
+        shelf
+            .authorize_stream_source(&file_b.to_string_lossy())
+            .is_err(),
+        "被撤销的候选 B 不得继续授权拉流"
+    );
+    assert!(
+        shelf
+            .authorize_stream_source(&file_a.to_string_lossy())
+            .is_ok(),
+        "撤销候选 B 时不得误清仍在读取的历史快照 A"
+    );
+
+    // 连续 6 次“提交失败候选并 revoke_offer”，绝不能挤出 4 槽货架中的 A。
+    for idx in 0..6 {
+        let retry_path = tmp.path().join(format!("retry_{idx}.bin"));
+        fs::write(&retry_path, format!("retry-{idx}")).expect("write retry");
+        let candidate = shelf.offer_paths(std::slice::from_ref(&retry_path));
+        assert!(shelf.revoke_offer(candidate.offer_id));
+        assert!(
+            shelf
+                .authorize_stream_source(&retry_path.to_string_lossy())
+                .is_err()
+        );
+        assert!(
+            shelf
+                .authorize_stream_source(&file_a.to_string_lossy())
+                .is_ok(),
+            "第 {idx} 次撤销候选后历史快照 A 仍必须留在货架中"
+        );
+    }
+}
+
 /// 在测试目录下构造目录符号链接（Unix）或无需管理员权限的 NTFS 目录联接（Windows `mklink /J`）。
 fn create_dir_link_or_junction(target_dir: &Path, link_path: &Path) -> bool {
     #[cfg(unix)]

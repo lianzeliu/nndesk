@@ -285,6 +285,13 @@ impl crate::session_bridge::DesktopSessionBridge {
             .as_ref()
             .and_then(|sc| sc.peek_change_sequence())
             .or_else(|| self.session.clipboard.as_ref()?.change_sequence());
+        let offered_file_seq = self.session.last_offered_file_seq.load(Ordering::Acquire);
+        if crate::net_diag::should_skip_pre_paste_for_offered_files(
+            current_seq,
+            offered_file_seq,
+        ) {
+            return;
+        }
 
         // 统一绝对截止时间：读取超限就不发送任何内容，且不会再有任何后台任务补发。
         let maybe_payload = match sys_clip {
@@ -329,6 +336,15 @@ impl crate::session_bridge::DesktopSessionBridge {
             self.session
                 .last_synced_clipboard_seq
                 .store(seq, Ordering::Release);
+            // 仅用 CAS 清零已观察到的旧文件供给序列号，避免并发新文件供给的序列号被覆盖。
+            if offered_file_seq != 0 && offered_file_seq != seq {
+                let _ = self.session.last_offered_file_seq.compare_exchange(
+                    offered_file_seq,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
         }
     }
 

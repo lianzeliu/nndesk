@@ -9,8 +9,9 @@ pub mod passphrase_key;
 pub mod vault;
 
 pub use file_access_guard::{
-    FileAccessOperation, FileSessionTrust, HostFileAccessGuard, HostFileAccessPolicy,
-    MAX_OFFERED_CLIPBOARD_FILES, collect_default_forbidden_roots, is_path_within_root,
+    ClipboardOfferRollback, FileAccessOperation, FileSessionTrust, HostFileAccessGuard,
+    HostFileAccessPolicy, MAX_OFFERED_CLIPBOARD_FILES, collect_default_forbidden_roots,
+    is_path_within_root,
 };
 pub use identity::{
     Argon2Params, MACHINE_FINGERPRINT_FALLBACK_WARNING, MACHINE_FINGERPRINT_KEY, MachineIdentity,

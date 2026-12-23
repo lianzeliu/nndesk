@@ -187,3 +187,19 @@ pub async fn refresh_local_net_probe_full() -> LocalNetProbeSnapshot {
 pub async fn refresh_local_net_env_full() -> PeerNetEnvSnapshot {
     refresh_local_net_probe_full().await.env
 }
+
+/// 判断当前轮询序列号是否已被同会话消费（如已成功供给文件），避免混合格式剪贴板重放同序列文本。
+pub fn should_skip_poll_for_same_seq(
+    seq_before: Option<u64>,
+    last_polled_seq: Option<u64>,
+) -> bool {
+    matches!(seq_before, Some(seq) if seq != 0 && last_polled_seq == Some(seq))
+}
+
+/// 判断当前剪贴板序列号是否命中已成功供给文件的批次；命中时跳过粘贴前抢同步，避免同序列混合文本撤回对端挂载。
+pub fn should_skip_pre_paste_for_offered_files(
+    current_seq: Option<u64>,
+    last_offered_file_seq: u64,
+) -> bool {
+    matches!(current_seq, Some(seq) if seq != 0 && last_offered_file_seq == seq)
+}
