@@ -150,6 +150,24 @@ impl ArboardSingleThreadDriver {
     }
 }
 
+/// 判断文件剪贴板读取失败后是否值得重新附着活动输入桌面并立即重读。
+///
+/// 设计原因：`read_cf_hdrop_inner` 在打开剪贴板前已同步一次活动输入桌面，而探针超时/退出
+/// 或 OLE/COM HRESULT 错误与 `arboard` 桌面句柄无关；若在同一拍无条件重读，
+/// 会在单个剪贴板工作线程上连续消耗两次 2.5s 探针预算。
+fn should_retry_files_after_desktop_sync(err: &InfraError) -> bool {
+    match err {
+        InfraError::Clipboard { reason } => {
+            !reason.contains("探针")
+                && !reason.contains("HRESULT=")
+                && !reason.contains("OleInitialize")
+                && !reason.contains("OleGetClipboard")
+                && !reason.contains("IDataObject::GetData")
+        }
+        _ => false,
+    }
+}
+
 impl SingleThreadClipboardDriver for ArboardSingleThreadDriver {
     /// 在单线程驱动上同步当前输入桌面并读取一次文本或图像。
     fn read(&mut self) -> Result<Option<ClipboardPayload>, InfraError> {
@@ -188,11 +206,16 @@ impl SingleThreadClipboardDriver for ArboardSingleThreadDriver {
     }
 
     /// 在剪贴板专用线程（已附着活动输入桌面）上读取 `CF_HDROP` 本地文件列表。
+    ///
+    /// 设计取舍：仅对桌面句柄可能陈旧的失败（如 `OpenClipboard` 失败）尝试重连活动输入桌面后重读一次，
+    /// 探针与 OLE/COM 错误直接向上返回，避免同一拍双倍阻塞剪贴板线程。
     fn read_files(&mut self) -> Result<Vec<PathBuf>, InfraError> {
         match read_system_clipboard_files() {
             Ok(files) => Ok(files),
             Err(first_err) => {
-                if self.sync_desktop_and_reopen() {
+                if should_retry_files_after_desktop_sync(&first_err)
+                    && self.sync_desktop_and_reopen()
+                {
                     read_system_clipboard_files()
                 } else {
                     Err(first_err)

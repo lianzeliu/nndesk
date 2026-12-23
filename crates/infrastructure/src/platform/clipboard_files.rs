@@ -28,6 +28,149 @@ use crate::{
 const FILES_DIGEST_DOMAIN: &[u8] = b"nndesk:clipboard:files:v1:";
 const MAX_CLIPBOARD_FILES_COUNT: usize = 4096;
 
+/// 剪贴板文件探针专用命名管道前缀（完整契约为 `<前缀><32 位 ASCII 十六进制字符>`）。
+#[doc(hidden)]
+pub const PROBE_PIPE_PREFIX: &str = r"\\.\pipe\nndesk-vclip-probe-";
+/// 剪贴板文件探针单次 JSON 响应硬上限（256 KiB）。
+#[doc(hidden)]
+pub const MAX_PROBE_RESPONSE_BYTES: usize = 256 * 1024;
+
+// 以下跨平台 HRESULT 常量与 Win32 SDK / `windows::Win32::Foundation::*` 逐位一致；
+// Windows 编译目标上由 `clipboard_files_win.rs` 的编译期断言保证零漂移。
+#[doc(hidden)]
+pub const HRESULT_DV_E_FORMATETC: i32 = 0x8004_0064_u32 as i32;
+#[doc(hidden)]
+pub const HRESULT_DV_E_LINDEX: i32 = 0x8004_0068_u32 as i32;
+#[doc(hidden)]
+pub const HRESULT_DV_E_TYMED: i32 = 0x8004_0069_u32 as i32;
+#[doc(hidden)]
+pub const HRESULT_DV_E_DVASPECT: i32 = 0x8004_006B_u32 as i32;
+#[doc(hidden)]
+pub const HRESULT_CLIPBRD_E_CANT_OPEN: i32 = 0x8004_01D0_u32 as i32;
+#[doc(hidden)]
+pub const HRESULT_CLIPBRD_E_BAD_DATA: i32 = 0x8004_01D3_u32 as i32;
+#[doc(hidden)]
+pub const HRESULT_RPC_E_CHANGED_MODE: i32 = 0x8001_0106_u32 as i32;
+
+/// `IDataObject::GetData(CF_HDROP)` 失败后的精确分类结果。
+///
+/// 设计原因：仅当系统未宣告 `CF_HDROP` 且 OLE 明确返回格式/介质/切面/索引不支持 HRESULT 时，
+/// 才能确认为空列表；剪贴板占用、数据损坏、COM 单元模式冲突或系统已宣告 `CF_HDROP` 却读取失败时，
+/// 必须保留原始 HRESULT 上抛错误，触发上层 `RetryLater` 而非静默吞空推进轮询游标。
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OleGetDataDisposition {
+    /// 已确认当前剪贴板不含 `CF_HDROP` 文件列表，可安全返回空结果。
+    EmptyConfirmed,
+    /// 瞬时故障、COM 状态异常或格式宣告与读取矛盾，必须向上传播错误以触发重试。
+    RetryableError { hr_code: i32 },
+}
+
+/// 根据 `IDataObject::GetData(CF_HDROP)` 的 HRESULT 与 `IsClipboardFormatAvailable(CF_HDROP)` 结果裁决分类。
+///
+/// 约束：采用跨平台 `i32` 表示 HRESULT，便于非 Windows CI 直接单测全部错误分支；
+/// Windows 端由编译期断言确保常量与 `windows::Win32::Foundation::*` 精确相等。
+#[doc(hidden)]
+pub fn classify_ole_getdata_hresult(hr_code: i32, hdrop_available: bool) -> OleGetDataDisposition {
+    let format_unsupported = matches!(
+        hr_code,
+        HRESULT_DV_E_FORMATETC | HRESULT_DV_E_TYMED | HRESULT_DV_E_DVASPECT | HRESULT_DV_E_LINDEX
+    );
+    if format_unsupported && !hdrop_available {
+        OleGetDataDisposition::EmptyConfirmed
+    } else {
+        OleGetDataDisposition::RetryableError { hr_code }
+    }
+}
+
+/// 当直接 `GetClipboardData(CF_HDROP)` 未返回句柄时的兜底路径裁决。
+///
+/// 设计原因：文件与文本混合剪贴板一旦由系统宣告 `CF_HDROP`，必须无视 `CF_UNICODETEXT` 继续走
+/// 用户令牌探针或本地 OLE 读取；仅当系统未宣告 `CF_HDROP` 时，才以 `!has_unicode_text` 保护纯文本高频路径。
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ClipboardFileFallback {
+    /// 无需进一步探针或 OLE 读取，直接返回空列表。
+    Skip,
+    /// 需要走用户令牌探针或本地 `OleGetClipboard` 兜底读取。
+    ProbeOrOle { hdrop_available: bool },
+}
+
+/// 计算直接读取 `CF_HDROP` 未命中后的兜底决策（纯函数，便于跨平台验证混合格式边界）。
+#[doc(hidden)]
+pub fn decide_clipboard_file_fallback(
+    hdrop_available: bool,
+    has_data_object: bool,
+    has_unicode_text: bool,
+) -> ClipboardFileFallback {
+    if hdrop_available {
+        ClipboardFileFallback::ProbeOrOle {
+            hdrop_available: true,
+        }
+    } else if has_data_object && !has_unicode_text {
+        ClipboardFileFallback::ProbeOrOle {
+            hdrop_available: false,
+        }
+    } else {
+        ClipboardFileFallback::Skip
+    }
+}
+
+/// 校验探针子进程接收的命名管道路径是否严格符合本机独占探针契约。
+///
+/// 安全约束：仅允许 `\\.\pipe\nndesk-vclip-probe-<32 位 ASCII 十六进制字符>`（匹配 `Uuid::new_v4().simple()`），
+/// 彻底阻断任意本地文件写入、路径穿越、额外路径段或非法字符注入。
+#[doc(hidden)]
+pub fn validate_probe_pipe_name(pipe_name: &str) -> bool {
+    let Some(suffix) = pipe_name.strip_prefix(PROBE_PIPE_PREFIX) else {
+        return false;
+    };
+    suffix.len() == 32 && suffix.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 将文件路径列表逐项序列化为严格不超过 `max_bytes` 字节的合法 JSON 数组字节流。
+///
+/// 设计原因：单次 `serde_json::to_vec(&paths)` 在 4096 条长路径下可能突破 256 KiB 响应上限，
+/// 导致父进程硬拒收并在下一轮询反复拉起探针形成无限重试风暴；逐项预留逗号与收尾 `]` 后
+/// 在安全边界处有界截断并保持前缀顺序，可确保父进程始终拿到合法 JSON 数组。
+#[doc(hidden)]
+pub fn encode_probe_paths_bounded(paths: &[PathBuf], max_bytes: usize) -> Vec<u8> {
+    if max_bytes < 2 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(max_bytes.min(4096));
+    out.push(b'[');
+    let mut included = 0usize;
+    for path in paths {
+        let encoded = match serde_json::to_vec(path) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(error = %err, "跳过无法序列化为 UTF-8 JSON 的剪贴板文件路径");
+                continue;
+            }
+        };
+        let comma = usize::from(included > 0);
+        // 预留逗号（若非首项）与数组闭合符 `]` 的空间，避免追加后突破上限。
+        let needed = comma.saturating_add(encoded.len()).saturating_add(1);
+        if out.len().saturating_add(needed) > max_bytes {
+            tracing::warn!(
+                included,
+                total = paths.len(),
+                max_bytes,
+                "剪贴板探针文件路径 JSON 超出字节上限，已在合法数组边界截断以防重试风暴"
+            );
+            break;
+        }
+        if comma == 1 {
+            out.push(b',');
+        }
+        out.extend_from_slice(&encoded);
+        included += 1;
+    }
+    out.push(b']');
+    out
+}
+
 /// 剪贴板底层平台读写抽象（支持文本、PNG 图像与可选的文件路径列表）。
 pub trait ClipboardBackend: Send + Sync {
     /// 读取底层剪贴板原始内容（文本或 PNG 图像）；为空时返回 `Ok(None)`。
@@ -363,15 +506,41 @@ pub fn enable_windows_service_clipboard_probe() {
     }
 }
 
-/// 若当前进程以 `--read-clipboard-files` 探针参数启动，在用户主令牌下读取 `CF_HDROP` 并输出 JSON 后立即退出。
+/// 若当前进程以 `--read-clipboard-files` 探针参数启动，在用户主令牌下读取 `CF_HDROP` 并经独占命名管道输出 JSON 后立即退出。
+///
+/// 设计约束：改用 `args_os()` 检查首参数，避免非法非 UTF-8 命令行参数触发 panic，
+/// 参数数量与管道名契约校验统一交由 `run_clipboard_files_probe_child` 执行。
 pub fn maybe_run_clipboard_files_probe_from_args() -> Option<std::process::ExitCode> {
     #[cfg(windows)]
     {
-        if std::env::args().nth(1).as_deref() == Some(win_hdrop::CLIPBOARD_FILES_PROBE_ARG) {
+        if std::env::args_os().nth(1).as_deref()
+            == Some(std::ffi::OsStr::new(win_hdrop::CLIPBOARD_FILES_PROBE_ARG))
+        {
             return Some(win_hdrop::run_clipboard_files_probe_child());
         }
     }
     None
+}
+
+/// 仅供外置回归测试检查当前进程是否具备自派生用户令牌探针的资格。
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn is_clipboard_probe_eligible_for_test() -> bool {
+    win_hdrop::is_eligible_for_user_token_probe()
+}
+
+/// 仅供外置回归测试复用生产级独占命名管道、`WaitForMultipleObjects`、PID 校验与分块读取逻辑。
+#[cfg(windows)]
+#[doc(hidden)]
+pub fn run_probe_pipe_exchange_for_test<F>(
+    sddl: &str,
+    timeout: std::time::Duration,
+    launcher: F,
+) -> Result<Vec<PathBuf>, InfraError>
+where
+    F: FnOnce(&str) -> Result<std::process::Child, InfraError>,
+{
+    win_hdrop::run_probe_pipe_exchange_for_test(sddl, timeout, launcher)
 }
 
 /// 读取当前宿主系统剪贴板中的本地文件列表；若检测到 `NNDeskVirtualClipboardOrigin` 或自有序号则直接跳过防回环。
