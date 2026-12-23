@@ -8,7 +8,7 @@ mod fatal;
 mod media;
 #[path = "session_pumps_running.rs"]
 mod running;
-#[path = "../../nndesk-desktop/src/host_cursor.rs"]
+#[path = "host_cursor_shared.rs"]
 pub(crate) mod session_cursor;
 #[path = "session_pumps_subordinate.rs"]
 pub(crate) mod subordinate;

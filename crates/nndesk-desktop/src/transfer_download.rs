@@ -5,7 +5,11 @@
 //!
 //! @author kongweiguang
 
-use std::{io::SeekFrom, path::Path, sync::atomic::Ordering};
+use std::{
+    io::SeekFrom,
+    path::{Component, Path},
+    sync::atomic::Ordering,
+};
 
 use chrono::Utc;
 use nndesk_application::{AppError, ports::transport::BulkStream};
@@ -17,7 +21,63 @@ use tokio::{
 };
 
 use super::{STREAMING_UPLOAD_CHUNK_BYTES, TransferFlowControl, upload::wait_if_paused};
-use crate::host_bulk::sanitize_safe_file_name;
+
+const MAX_SAFE_FILENAME_LEN: usize = 255;
+const WINDOWS_RESERVED_STEMS: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+];
+
+/// 校验远端传入的文件名仅包含单一普通文件名组件，杜绝路径穿越、Windows 盘符前缀与 NTFS ADS 冒号注入。
+pub(super) fn sanitize_safe_file_name(file_name: &str) -> Result<String, AppError> {
+    if file_name.is_empty()
+        || file_name.len() > MAX_SAFE_FILENAME_LEN
+        || file_name.trim().is_empty()
+        || file_name == "."
+        || file_name == ".."
+    {
+        return Err(AppError::PermissionDenied(
+            "非法或空文件名被拒绝".to_owned(),
+        ));
+    }
+    if file_name.ends_with(' ') || file_name.ends_with('.') {
+        return Err(AppError::PermissionDenied(format!(
+            "文件名不得以空格或点号结尾：{file_name}"
+        )));
+    }
+    if file_name.chars().any(|ch| {
+        ch.is_control() || matches!(ch, ':' | '<' | '>' | '"' | '/' | '\\' | '|' | '?' | '*')
+    }) {
+        return Err(AppError::PermissionDenied(format!(
+            "文件名包含非法或平台保留字符：{file_name}"
+        )));
+    }
+
+    let mut components = Path::new(file_name).components();
+    match (components.next(), components.next()) {
+        (Some(Component::Normal(normal)), None) if normal.to_str() == Some(file_name) => {}
+        _ => {
+            return Err(AppError::PermissionDenied(format!(
+                "文件名必须为单一普通路径组件：{file_name}"
+            )));
+        }
+    }
+
+    let stem = file_name
+        .split('.')
+        .next()
+        .unwrap_or(file_name)
+        .to_ascii_uppercase();
+    if WINDOWS_RESERVED_STEMS.contains(&stem.as_str()) {
+        return Err(AppError::PermissionDenied(format!(
+            "文件名命中系统保留设备名：{file_name}"
+        )));
+    }
+
+    Ok(file_name.to_owned())
+}
+
+/// 生成单会话 Plane 3 批量子流接收任务。
 
 /// 64 KiB 分块流式下载远端文件：发送携带真实断点偏移的 `DownloadRequest`、支持合作式暂停/取消、增量 BLAKE3 校验与原子落盘。
 pub async fn download_file_streaming_controlled<F>(

@@ -16,7 +16,7 @@ use nndesk_transport::{LinkDiagExecConfig, run_live_session_diagnostics};
 use nndesk_ui::{ConsoleLinkDiagOutcome, LocalNetProbeSnapshot};
 
 use crate::{
-    host_net_diag::{
+    net_diag::{
         default_platform_capture_backend_label, read_local_net_env_fast, read_local_net_probe_fast,
         refresh_local_net_probe_full,
     },

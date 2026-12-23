@@ -11,7 +11,6 @@ mod tasks;
 pub use relay::extract_startup_custom_relay_hint;
 #[path = "account_sync_trust.rs"]
 mod trust;
-pub(crate) use trust::strip_dynamic_same_account_trusted_peers;
 
 use std::{
     collections::HashMap,
@@ -388,7 +387,8 @@ impl AccountSyncManager {
     /// 免登录心跳常驻任务（仅单进程模式；服务委派模式由被控服务自己发）：
     /// 未登录时每 15s 凭 X-Access-Key 续期本机在线态，已登录跳过走原账号心跳。
     fn spawn_unauth_heartbeat_task(self: &Arc<Self>) {
-        if self.service_host.is_some() {
+        // 主界面只做主控，免登录被控心跳只由系统服务发送，桌面永不冒用被控身份上线。
+        if true {
             return;
         }
         let mgr = Arc::clone(self);

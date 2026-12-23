@@ -12,7 +12,8 @@ use nndesk_infrastructure::{
     SystemVirtualDisplayPort, WindowsServiceConfig, WindowsSessionSupervisorBackend,
     create_audio_endpoint_port, find_bundled_vdd_dir, install_or_update_windows_service,
     run_windows_service_dispatcher, setup_bundled_vdd_driver, setup_steam_virtual_audio,
-    uninstall_managed_vdd_driver, uninstall_windows_service, virtual_display_state_path,
+    start_windows_service, stop_windows_service, uninstall_managed_vdd_driver,
+    uninstall_windows_service, virtual_display_state_path,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::{error, info, warn};
@@ -91,6 +92,16 @@ pub fn execute_cli(options: HostCliOptions) -> Result<(), AppError> {
         HostRunMode::UninstallService => {
             uninstall_windows_service(&options.service_name)?;
             info!(service = %options.service_name, "Windows 宿主服务已卸载");
+            Ok(())
+        }
+        HostRunMode::StartService => {
+            start_windows_service(&options.service_name)?;
+            info!(service = %options.service_name, "Windows 宿主服务已启动");
+            Ok(())
+        }
+        HostRunMode::StopService => {
+            stop_windows_service(&options.service_name)?;
+            info!(service = %options.service_name, "Windows 宿主服务已停止");
             Ok(())
         }
         HostRunMode::SetupVdd { driver_dir } => {

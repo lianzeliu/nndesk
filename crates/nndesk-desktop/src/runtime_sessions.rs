@@ -10,11 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use chrono::Utc;
 use nndesk_application::{
     AppError, ApplicationTaskExecutor, AuthMethod, ShutdownDeadline, ViewerConnectRequest,
     ports::{
-        media::VirtualDisplayPort,
         system::ClipboardPort,
         transport::{PeerAddress, PeerTransport, RelayPolicy, TransportEndpoint},
     },
@@ -29,9 +27,7 @@ use super::{
     primary_local_display_spec, resolve_launch_auth_strategy,
 };
 use crate::{
-    shared_peer::{
-        SelfLoopbackPeerTransport, SharedPeerTransport, current_device_os, generate_pin_entropy,
-    },
+    shared_peer::{SelfLoopbackPeerTransport, SharedPeerTransport, current_device_os},
     viewer_session::{LiveViewerSession, ViewerSessionInit},
 };
 
@@ -209,34 +205,19 @@ impl DesktopRuntime {
         }
     }
 
-    /// 返回当前有效的 6 位临时访问 PIN；委派模式直接 0ms 读取系统服务缓存快照，单进程模式自动续签。
+    /// 返回当前有效的 6 位临时访问 PIN；只读系统服务快照，服务未运行时显示占位符。
     pub fn temporary_pin(&self) -> String {
-        if let Some(ref svc) = self.service_host {
-            return svc.temporary_pin();
-        }
-        if let Ok(entropy) = generate_pin_entropy()
-            && let Ok(pin) = self
-                .host_orchestrator
-                .ensure_fresh_temporary_pin(entropy, Utc::now())
-        {
-            let code = pin.code().to_owned();
-            *self.current_pin.lock().unwrap_or_else(|p| p.into_inner()) = code.clone();
-            return code;
-        }
-        self.current_pin
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.service_host
+            .as_ref()
+            .map(|svc| svc.temporary_pin())
+            .unwrap_or_else(|| "------".to_owned())
     }
 
-    /// 刷新 6 位临时访问 PIN。
+    /// 刷新 6 位临时访问 PIN（仅系统服务可轮换，桌面无内嵌被控）。
     pub fn rotate_pin(&self) -> Result<String, AppError> {
-        let pin = self
-            .host_orchestrator
-            .rotate_temporary_pin_with_policy(generate_pin_entropy()?, Utc::now())?;
-        let code = pin.code().to_owned();
-        *self.current_pin.lock().unwrap_or_else(|p| p.into_inner()) = code.clone();
-        Ok(code)
+        Err(AppError::Internal(
+            "被控服务未运行，无法刷新临时验证码，请先启动服务".to_owned(),
+        ))
     }
 
     /// 启动一条新的主控端实时会话并通知 GPUI 前台打开独立原生会话窗口，
@@ -475,14 +456,12 @@ impl DesktopRuntime {
         {
             warn!("停机时排空设置保存队列超时，可能存在未落盘设置");
         }
-        self.pin_watchdog_cancel.cancel();
         if let Some(ref svc) = self.service_host {
             svc.shutdown();
         }
         self.account_sync.shutdown().await;
         self.port_forward_runtime.shutdown_all().await;
         self.prefs.reset_sleep_state();
-        let _ = self.audio_endpoint.restore_original_default_mic();
         let cached_files: Vec<CachedFileTransport> = self
             .file_transports
             .lock()
@@ -506,9 +485,7 @@ impl DesktopRuntime {
         for session in sessions {
             let _ = session.disconnect_and_stop("app exit", deadline).await;
         }
-        let _ = self.host_service.shutdown(deadline).await;
         let _ = self.endpoint.shutdown(deadline.as_instant()).await;
-        let _ = self.virtual_display.restore_all();
         self.executor.shutdown(deadline).await
     }
 }

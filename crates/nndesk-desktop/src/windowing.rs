@@ -3,8 +3,6 @@
 //!
 //! @author kongweiguang
 
-#[path = "windowing_acceptance.rs"]
-mod acceptance;
 #[path = "windowing_controlled.rs"]
 mod controlled;
 #[path = "windowing_macos_menu.rs"]
@@ -26,17 +24,14 @@ use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, TitlebarOptions, WeakEntity, WindowBounds,
     WindowOptions, component::TitleBar, px, size,
 };
-use nndesk_domain::{AccessMode, DeviceId, SessionId, StreamProfile};
+use nndesk_domain::{DeviceId, SessionId};
 use nndesk_ui::LocalShortcutAction;
 use nndesk_ui::{
     FileTransferView, HostControlledBannerView, MainConsoleView, RemoteSessionView,
-    SessionLaunchRequest, application_title,
+    application_title,
 };
 use tracing::warn;
 
-use acceptance::{
-    AcceptanceLoopbackHost, prepare_acceptance_fixture, resolve_isolated_acceptance_mode,
-};
 use controlled::sync_incoming_host_banner;
 use sessions::{
     open_or_focus_file_transfer_window, open_remote_session_window, refresh_all_transfer_windows,
@@ -82,21 +77,9 @@ pub fn run_native_windows(
 ) {
     record_gui_thread();
     crate::win_taskbar_identity::apply_process_taskbar_identity();
-    let acceptance_mode = resolve_isolated_acceptance_mode();
-    let loopback_host = if acceptance_mode.as_deref() == Some("session-loopback") {
-        AcceptanceLoopbackHost::start(&desktop_runtime)
-    } else {
-        None
-    };
-    if let Some(mode) = acceptance_mode.as_deref() {
-        prepare_acceptance_fixture(&desktop_runtime, mode, loopback_host.as_ref());
-    }
-    let loopback_launch = loopback_host
-        .as_ref()
-        .map(|h| (h.share_ticket.clone(), h.pin.clone()));
     let runtime_for_cleanup = desktop_runtime.runtime_handle.clone();
 
-    let enable_tray = acceptance_mode.is_none();
+    let enable_tray = true;
     let reopen_cmd_tx = desktop_runtime.window_command_sender();
     let application = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
     application.on_reopen(move |_cx| {
@@ -214,26 +197,9 @@ pub fn run_native_windows(
             }
         })
         .detach();
-
-        if let Some((share_ticket, pin)) = loopback_launch {
-            let rt_for_loopback = Arc::clone(&desktop_runtime);
-            let req = SessionLaunchRequest {
-                device_id: None,
-                target_input: share_ticket,
-                credential: Some(pin),
-                access_mode: AccessMode::FullControl,
-                profile: StreamProfile::balanced(),
-                preferred_display_id: Some(0),
-            };
-            if let Err(err) = rt_for_loopback.launch_viewer_session(req) {
-                warn!("验收回环会话自动启动失败：{err}");
-            }
-        }
     });
 
-    if let Some(host) = loopback_host {
-        host.shutdown(&runtime_for_cleanup);
-    }
+    let _ = runtime_for_cleanup;
 }
 
 /// 打开主控制台窗口并绑定关闭拦截与周期性后台增量刷新。

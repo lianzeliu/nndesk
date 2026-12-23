@@ -493,6 +493,14 @@ pub trait UiAppBridge: Send + Sync {
     fn disable_host_service(&self) -> Result<String, String> {
         Err("当前平台暂不支持 Windows 后台系统服务".to_owned())
     }
+    /// 启动被控服务（已注册只启动，未注册走安装并启动；不卸载）。
+    fn start_host_service(&self) -> Result<String, String> {
+        self.enable_host_service()
+    }
+    /// 停止被控服务（只停止不卸载，主界面保持打开）。
+    fn stop_host_service(&self) -> Result<String, String> {
+        self.disable_host_service()
+    }
     /// 委派已启用但 IPC 断开时立即触发一次可等待重连与快照刷新（默认直接返回当前状态）。
     fn retry_host_service_connection(&self) -> Result<HostServiceStatusSnapshot, String> {
         Ok(self.host_service_status())

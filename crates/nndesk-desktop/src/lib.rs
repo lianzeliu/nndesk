@@ -1,27 +1,17 @@
-//! NNDesk 桌面端唯一组合根库模块：对外暴露 `DesktopRuntime`、`HostRuntimeService`、
+//! NNDesk 桌面端唯一组合根库模块：对外暴露 `DesktopRuntime`、
 //! `LiveViewerSession` 与桌面主启动入口 `run()`，兼顾可执行程序与真实 E2E 环回集成测试。
 //!
 //! @author kongweiguang
 
-pub mod acceptance_capturer;
 pub mod account_sync;
 pub mod desktop_prefs;
 mod desktop_shortcut;
 pub mod device_hygiene;
 pub mod file_browser_client;
-pub mod host_bulk;
-pub mod host_control;
-pub mod host_control_os;
-pub mod host_ext_handlers;
-pub mod host_file_security;
-pub mod host_file_transfer_io;
-pub mod host_fs_browser;
-pub mod host_net_diag;
-pub mod host_pumps;
-pub mod host_service;
 pub mod link_diagnostics_bridge;
 #[cfg(target_os = "macos")]
 mod mac_window_ops;
+pub mod net_diag;
 pub mod port_forward_runtime;
 pub mod runtime;
 pub mod server_client;

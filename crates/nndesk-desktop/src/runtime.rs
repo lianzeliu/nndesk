@@ -41,50 +41,41 @@ use nndesk_application::{
     AppError, DefaultHostAuthVerifier, DeviceDirectoryService, FileTransferService,
     HostSessionConfig, HostSessionOrchestrator, PortForwardService, TokioTaskExecutor,
     ports::{
-        audio::AudioEndpointPort,
-        media::{DisplayInfo, VirtualDisplayPort},
+        media::DisplayInfo,
         storage::{AppSettings, DeviceRepository, SecretVault, SettingsStore},
-        system::{HostPowerControlPort, PlatformPermissionPort, WakeOnLanPort},
+        system::{PlatformPermissionPort, WakeOnLanPort},
         transport::PeerTransport,
     },
 };
 use nndesk_domain::{Device, DeviceId, EndpointIdentity};
 use nndesk_infrastructure::{
     DataDirLayout, DriverHealthReport, EncryptedSecretVault, LocalSealedKeyFileProvider,
-    NodeIdentityStore, SqliteDeviceRepository, SystemClipboardPort, SystemVirtualDisplayPort,
-    TomlSettingsStore, UdpWakeOnLanPort, UnattendedPasswordStore, create_audio_endpoint_port,
-    create_permission_checker, virtual_display_state_path,
+    NodeIdentityStore, SqliteDeviceRepository, SystemClipboardPort, TomlSettingsStore,
+    UdpWakeOnLanPort, UnattendedPasswordStore, create_permission_checker,
 };
 use nndesk_media::{CaptureFactory, CodecProbeReport};
 use nndesk_transport::IrohTransportEndpoint;
 use nndesk_ui::{HardwareCodecStatusSnapshot, HostServiceStatusSnapshot, PeripheralDriverSnapshot};
 use tokio_util::sync::CancellationToken;
-use tracing::{info, warn};
+use tracing::info;
 use uuid::Uuid;
 
 use bootstrap::{
-    HostServiceStartParams, ServiceHostBootstrapArgs, build_and_start_host_service,
-    build_startup_endpoint_config, connect_service_host_and_select_seed,
+    ServiceHostBootstrapArgs, build_startup_endpoint_config, connect_service_host_and_select_seed,
     init_transfer_and_port_forward, probe_drivers_and_apply_host_capabilities,
-    spawn_temporary_pin_watchdog,
 };
 
 use crate::{
     account_sync::{AccountSyncInit, AccountSyncManager},
     desktop_prefs::DesktopPrefsManager,
-    host_service::HostRuntimeService,
     port_forward_runtime::PortForwardRuntime,
     service_host_client::ServiceHostClient,
-    shared_peer::{
-        current_device_os, display_infos_to_descriptors, generate_pin_entropy,
-        resolve_effective_device_name,
-    },
+    shared_peer::{current_device_os, display_infos_to_descriptors, resolve_effective_device_name},
     transfer_manager::TransferManager,
     viewer_session::LiveViewerSession,
 };
 
 pub(crate) const VIEWER_CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
-pub(super) const PIN_WATCHDOG_INTERVAL: Duration = Duration::from_secs(10);
 
 /// 加密 Vault 中持久化无人值守挑战响应密钥的命名键。
 pub const UNATTENDED_CHALLENGE_SECRET_VAULT_KEY: &str = "nndesk/unattended/challenge-secret/v1";
@@ -121,11 +112,8 @@ pub struct DesktopRuntime {
     pub password_store: UnattendedPasswordStore,
     pub prefs: Arc<DesktopPrefsManager>,
     pub permission_checker: Arc<dyn PlatformPermissionPort>,
-    pub power_control: Arc<dyn HostPowerControlPort>,
     pub clipboard: Arc<SystemClipboardPort>,
     pub wol: Arc<UdpWakeOnLanPort>,
-    pub virtual_display: Arc<SystemVirtualDisplayPort>,
-    pub audio_endpoint: Arc<dyn AudioEndpointPort>,
     pub endpoint: Arc<IrohTransportEndpoint>,
     pub directory: Arc<DeviceDirectoryService>,
     pub file_transfer: Arc<FileTransferService>,
@@ -133,12 +121,11 @@ pub struct DesktopRuntime {
     pub port_forward: Arc<PortForwardService>,
     pub port_forward_runtime: Arc<PortForwardRuntime>,
     pub host_orchestrator: Arc<HostSessionOrchestrator>,
-    pub host_service: Arc<HostRuntimeService>,
+    /// 本机被控身份（由 host_seed 推导，服务未运行时供改 ID/票据使用，桌面不以此上线）。
+    pub host_endpoint_id: EndpointIdentity,
     pub service_host: Option<Arc<ServiceHostClient>>,
     pub account_sync: Arc<AccountSyncManager>,
     allow_file_transfer: Arc<AtomicBool>,
-    pub(crate) current_pin: Arc<Mutex<String>>,
-    pub(crate) pin_watchdog_cancel: CancellationToken,
     pub(super) cached_settings: Arc<Mutex<AppSettings>>,
     /// 串行化 GUI 与后台设置持久化，避免并发 `save_if_revision_matches` 乱序竞态与假冲突。
     pub(super) settings_save_lock: Arc<tokio::sync::Mutex<()>>,
@@ -215,7 +202,6 @@ impl DesktopRuntime {
         override_service_host: Option<Arc<ServiceHostClient>>,
     ) -> Result<Arc<Self>, AppError> {
         let startup_started_at = Instant::now();
-        crate::host_service::ensure_physical_input_executor_installed()?;
         let executor = Arc::new(TokioTaskExecutor::new(runtime_handle.clone()));
         let device_repo = Arc::new(SqliteDeviceRepository::open(layout.devices_db_path())?);
         let settings_store = Arc::new(TomlSettingsStore::from_layout(&layout));
@@ -282,10 +268,8 @@ impl DesktopRuntime {
                     hw_user_pref,
                     false,
                 );
-                let raw_displays = CaptureFactory::enumerate_displays().unwrap_or_default();
-                let (displays, fallback) =
-                    Self::probe_acceptance_host_capture_fallback(raw_displays);
-                (outcome, displays, fallback)
+                let displays = CaptureFactory::enumerate_displays().unwrap_or_default();
+                (outcome, displays)
             })
         };
 
@@ -299,6 +283,8 @@ impl DesktopRuntime {
             )
         };
 
+        let host_endpoint_id = nndesk_infrastructure::endpoint_id_from_ed25519_seed(&host_seed)
+            .unwrap_or_else(|_| EndpointIdentity::parse("unknown").expect("占位身份可解析"));
         let (detected_service_host, endpoint_seed) =
             connect_service_host_and_select_seed(ServiceHostBootstrapArgs {
                 runtime_handle: &runtime_handle,
@@ -317,24 +303,10 @@ impl DesktopRuntime {
         let service_host = override_service_host.or(detected_service_host);
 
         let permission_checker = create_permission_checker();
-        let (power_control, viewport_fit_controller) =
-            crate::host_file_security::create_desktop_power_and_viewport_control(
-                layout.root(),
-                isolated_env,
-            );
+        // 电源/虚拟屏/音频端点均归系统服务托管，主界面不再构造与还原，避免误拆服务状态。
+        let power_control = nndesk_infrastructure::create_host_power_control();
         let clipboard = Arc::new(SystemClipboardPort::system());
         let wol = Arc::new(UdpWakeOnLanPort::new());
-        let virtual_display = Arc::new(SystemVirtualDisplayPort::with_state_file(
-            virtual_display_state_path(layout.root()),
-        ));
-        virtual_display.set_preferred_driver(ui_prefs.preferred_virtual_display_driver.clone());
-        if let Err(err) = virtual_display.startup_self_heal() {
-            warn!("启动自检还原历史虚拟显示器状态失败：{err}");
-        }
-        let audio_endpoint = create_audio_endpoint_port(layout.root());
-        if !loopback_only && let Err(err) = audio_endpoint.recover_stale_endpoint_on_startup() {
-            warn!("启动自检还原历史默认麦克风端点失败：{err}");
-        }
 
         let mut ep_config = build_startup_endpoint_config(
             loopback_only,
@@ -361,7 +333,7 @@ impl DesktopRuntime {
 
         // 探针已在启动早期并行 spawn（见 codec_probe_task），此处才收结果：
         // Vault/服务连接/endpoint bind/设备列表的耗时已与探针重叠。
-        let (codec_outcome, displays, use_acceptance_capturer) = codec_probe_task
+        let (codec_outcome, displays) = codec_probe_task
             .await
             .map_err(|err| AppError::Internal(format!("后台探测本机媒体能力失败：{err}")))?;
         let codec_report = codec_outcome.report;
@@ -400,13 +372,12 @@ impl DesktopRuntime {
             displays: display_descriptors,
             default_profile: settings.default_profile.clone(),
         };
-        let vdisp_port: Arc<dyn VirtualDisplayPort> = virtual_display.clone();
         let host_orchestrator = Arc::new(
             HostSessionOrchestrator::new(
                 settings.access_policy.clone(),
                 host_config,
                 Arc::new(DefaultHostAuthVerifier),
-                Some(vdisp_port),
+                None,
             )?
             .with_clock(Arc::new(Utc::now))
             .with_interactive_desktop(bootstrap::interactive_app_desktop),
@@ -436,35 +407,8 @@ impl DesktopRuntime {
         host_orchestrator.set_assist_auth_mode(effective_auth_mode);
         host_orchestrator
             .set_keep_virtual_displays_on_disconnect(ui_prefs.keep_virtual_displays_on_disconnect);
-        let initial_pin = host_orchestrator
-            .rotate_temporary_pin_with_policy(generate_pin_entropy()?, Utc::now())?;
-
         let allow_file_transfer = Arc::new(AtomicBool::new(ui_prefs.allow_assist_file_transfer));
         let cached_settings = Arc::new(Mutex::new(settings.clone()));
-        let host_service = build_and_start_host_service(HostServiceStartParams {
-            config_root: layout.root().to_path_buf(),
-            virtual_display: Arc::clone(&virtual_display),
-            viewport_fit_controller,
-            runtime_handle: runtime_handle.clone(),
-            loopback_only,
-            isolated_env,
-            use_acceptance_capturer,
-            is_service_delegated: service_host.is_some(),
-            preferred_virtual_audio: ui_prefs.preferred_virtual_audio_driver.clone(),
-            endpoint: Arc::clone(&endpoint),
-            host_orchestrator: Arc::clone(&host_orchestrator),
-            file_transfer: Arc::clone(&file_transfer),
-            clipboard: Arc::clone(&clipboard),
-            power_control: Arc::clone(&power_control),
-            audio_endpoint: Arc::clone(&audio_endpoint),
-            prefs: Arc::clone(&prefs),
-            vault: Arc::clone(&vault),
-            cached_settings: Arc::clone(&cached_settings),
-            displays: displays.clone(),
-            allow_file_transfer: Arc::clone(&allow_file_transfer),
-            window_cmd_tx: window_cmd_tx.clone(),
-        });
-
         let settings_save_lock = Arc::new(tokio::sync::Mutex::new(()));
         let account_sync = AccountSyncManager::new(AccountSyncInit {
             runtime_handle: runtime_handle.clone(),
@@ -483,16 +427,6 @@ impl DesktopRuntime {
         account_sync.set_server_access_key(Some(&ui_prefs.server_access_key));
         account_sync.set_preferred_server_url(Some(&ui_prefs.server_url));
 
-        if service_host.is_none() {
-            let sync_for_hook = Arc::clone(&account_sync);
-            host_service.set_pre_handshake_hook(Arc::new(move |peer_ep| {
-                let sync = Arc::clone(&sync_for_hook);
-                Box::pin(async move {
-                    sync.refresh_trust_for_incoming_peer(&peer_ep).await;
-                })
-            }));
-        }
-
         // 无论是否处于 `isolated_env`，`self.vault` 均已按当前 `layout` 严格隔离：
         // - 空临时目录中无账号记录时 `restore_saved_session` 立即返回零网络副作用；
         // - 显式登录写入当前 `layout` 加密 Vault 的会话（含测试环回服与自定义 `NNDESK_CONFIG_DIR`）重启后必须正常恢复。
@@ -500,17 +434,6 @@ impl DesktopRuntime {
         runtime_handle.spawn(async move {
             sync_restore.restore_saved_session().await;
         });
-
-        let current_pin = Arc::new(Mutex::new(initial_pin.code().to_owned()));
-        let pin_watchdog_cancel = CancellationToken::new();
-        if service_host.is_none() {
-            spawn_temporary_pin_watchdog(
-                &runtime_handle,
-                Arc::clone(&host_orchestrator),
-                Arc::clone(&current_pin),
-                pin_watchdog_cancel.clone(),
-            );
-        }
 
         let initial_host_service_status = if isolated_env {
             HostServiceStatusSnapshot::default()
@@ -533,11 +456,8 @@ impl DesktopRuntime {
             password_store,
             prefs,
             permission_checker,
-            power_control,
             clipboard,
             wol,
-            virtual_display,
-            audio_endpoint,
             endpoint,
             directory,
             file_transfer,
@@ -545,12 +465,10 @@ impl DesktopRuntime {
             port_forward,
             port_forward_runtime,
             host_orchestrator,
-            host_service,
+            host_endpoint_id,
             service_host,
             account_sync,
             allow_file_transfer,
-            current_pin,
-            pin_watchdog_cancel,
             cached_settings,
             settings_save_lock,
             settings_save_queue: Arc::new(Mutex::new(VecDeque::new())),

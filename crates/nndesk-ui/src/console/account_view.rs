@@ -110,7 +110,7 @@ pub fn render_account_panel(
                                     .child(soft_tag(theme, "已登录")),
                             ),
                     )
-                    .child(render_controlled_block_column(controllers, theme, cx)),
+                    .child(render_controlled_block_column(view, controllers, theme, cx)),
             )
             .child(
                 div()
@@ -133,7 +133,7 @@ pub fn render_account_panel(
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_end()
                     .gap(px(8.0))
                     .child(
                         Button::new("account-sync-now")
@@ -224,7 +224,9 @@ pub fn render_account_panel(
                                 })
                                 .detach();
                             })),
-                    ),
+                    )
+                    .child(div().flex_1())
+                    .child(render_host_service_toggle(view, theme, cx)),
             );
     } else {
         let register_mode = view.account_register_mode;
@@ -246,7 +248,7 @@ pub fn render_account_panel(
                                 "账号登录"
                             }),
                     )
-                    .child(render_controlled_block_column(controllers, theme, cx)),
+                    .child(render_controlled_block_column(view, controllers, theme, cx)),
             )
             .child(Input::new(&view.account_username_input))
             .child(Input::new(&view.account_password_input))
@@ -261,7 +263,7 @@ pub fn render_account_panel(
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_end()
                     .gap(px(8.0))
                     .child(
                         Button::new("account-submit-auth")
@@ -298,7 +300,9 @@ pub fn render_account_panel(
                                 view.account_error = None;
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .child(div().flex_1())
+                    .child(render_host_service_toggle(view, theme, cx)),
             );
     }
     col.into_any_element()
@@ -379,12 +383,69 @@ pub(crate) fn submit_account_auth(
     .detach();
 }
 
+/// 被控服务单个启停按键（与被控蓝块同宽 110）：放在同步/登录按钮行最右侧，
+/// 底边与「立即同步」按钮对齐；运行中红色「停止服务」，停止时蓝色「启动服务」。
+fn render_host_service_toggle(
+    view: &MainConsoleView,
+    theme: ThemeTokens,
+    cx: &mut Context<MainConsoleView>,
+) -> AnyElement {
+    let svc = &view.host_service_status;
+    if !svc.supported {
+        return div()
+            .flex_shrink_0()
+            .w(px(110.0))
+            .h(px(32.0))
+            .into_any_element();
+    }
+    let busy = view.host_service_busy.is_some();
+    let running = svc.running;
+    let label = if busy {
+        if running {
+            "停止中…"
+        } else {
+            "启动中…"
+        }
+    } else if running {
+        "停止服务"
+    } else {
+        "启动服务"
+    };
+    div()
+        .id("home-host-service-toggle")
+        .flex_shrink_0()
+        .w(px(110.0))
+        .h(px(32.0))
+        .rounded(theme.radius_panel)
+        .bg(if running { theme.danger } else { theme.accent })
+        .text_color(theme.primary_foreground)
+        .when(!busy, |d| d.cursor_pointer().hover(|s| s.opacity(0.92)))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(theme.text_sm)
+        .font_weight(FontWeight::BOLD)
+        .on_click(cx.listener(move |view, _, window, cx| {
+            if view.host_service_busy.is_some() {
+                return;
+            }
+            if view.host_service_status.running {
+                view.stop_host_service_async(window, cx);
+            } else {
+                view.start_host_service_async(window, cx);
+            }
+        }))
+        .child(label)
+        .into_any_element()
+}
+
 /// 账号区最右侧被控列（宽 190）：蓝块 110×50 靠右（绿点在上、「被控中」
 /// 三字在下，点击跳转详情），下方逐台列出控制者（机名完整 + 各自时长，
 /// 右对齐，最多 3 台、超出写「等N台」），利用同步回显右侧的空白高度。
 /// 列高超出账号行预留的 86px 部分用负下边距抵消，列表溢进空白区而不撑卡片；
 /// 未被控时整列留空占位，出现/消失不跳动；时长随快照刷新（connected_secs）。
 fn render_controlled_block_column(
+    view: &MainConsoleView,
     controllers: &[IncomingControllerSession],
     theme: ThemeTokens,
     cx: &mut Context<MainConsoleView>,
@@ -396,9 +457,6 @@ fn render_controlled_block_column(
         .flex_col()
         .items_end()
         .gap(px(4.0));
-    if controllers.is_empty() {
-        return column.h(px(86.0)).into_any_element();
-    }
     // 同一设备多会话只列一台（取连接最久的），按时长降序逐台列出。
     let mut devices: Vec<&IncomingControllerSession> = Vec::new();
     for item in controllers {
@@ -433,13 +491,21 @@ fn render_controlled_block_column(
     if devices.len() > 3 {
         lines.push(format!("等{}台", devices.len() - 3));
     }
-    // 蓝块 50 + 间距 4 + 每行 16；超出预留 86 的部分负边距抵消不撑高。
+    // 蓝块槽位 50 + 间距 4 + 控制者每行 16；超出预留 86 的部分负边距抵消不撑卡。
     let total_h = 54.0 + lines.len() as f32 * 16.0;
     let excess = (total_h - 86.0).max(0.0);
+    let _ = view;
     column
         .h(px(total_h.max(86.0)))
         .mb(px(-excess))
-        .child(
+        .child(if controllers.is_empty() {
+            // 未被控时蓝块槽位留空占位，下方按键位置不变。
+            div()
+                .flex_shrink_0()
+                .w(px(110.0))
+                .h(px(50.0))
+                .into_any_element()
+        } else {
             div()
                 .id("home-controlled-block")
                 .flex_shrink_0()
@@ -464,8 +530,9 @@ fn render_controlled_block_column(
                         .text_size(theme.text_sm)
                         .font_weight(FontWeight::BOLD)
                         .child("被控中"),
-                ),
-        )
+                )
+                .into_any_element()
+        })
         .child(
             div()
                 .w_full()

@@ -43,6 +43,8 @@ pub enum HostServiceTone {
 pub enum HostServiceActionKind {
     Enable,
     Disable,
+    Start,
+    Stop,
     RetryConnect,
 }
 
@@ -221,6 +223,8 @@ fn render_host_service_action_button(
     let button_id = match action.kind {
         HostServiceActionKind::Enable => "settings-host-service-enable",
         HostServiceActionKind::Disable => "settings-host-service-disable",
+        HostServiceActionKind::Start => "settings-host-service-start",
+        HostServiceActionKind::Stop => "settings-host-service-stop",
         HostServiceActionKind::RetryConnect => "settings-host-service-retry-connect",
     };
     let mut button = Button::new(button_id)
@@ -245,6 +249,16 @@ fn render_host_service_action_button(
                 } else {
                     view.disable_host_service_async(window, cx);
                 }
+            }))
+            .into_any_element(),
+        HostServiceActionKind::Start => button
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.start_host_service_async(window, cx);
+            }))
+            .into_any_element(),
+        HostServiceActionKind::Stop => button
+            .on_click(cx.listener(|view, _, window, cx| {
+                view.stop_host_service_async(window, cx);
             }))
             .into_any_element(),
         HostServiceActionKind::RetryConnect => button

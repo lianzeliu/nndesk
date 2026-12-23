@@ -44,7 +44,7 @@ use nndesk_ui::{
     UiAppBridge, UiExtraPreferences,
 };
 pub use ports::build_service_config_patch_for_ui_preferences;
-pub(crate) use service::{await_off_gui, is_isolated_runtime, schedule_self_relaunch_and_quit};
+pub(crate) use service::{await_off_gui, is_isolated_runtime};
 pub use service::{map_host_service_state_to_snapshot, probe_host_service_snapshot};
 use uuid::Uuid;
 
@@ -507,6 +507,12 @@ impl UiAppBridge for DesktopUiBridge {
     }
     fn disable_host_service(&self) -> Result<String, String> {
         self.disable_host_service_impl()
+    }
+    fn start_host_service(&self) -> Result<String, String> {
+        self.start_host_service_impl()
+    }
+    fn stop_host_service(&self) -> Result<String, String> {
+        self.stop_host_service_impl()
     }
     fn retry_host_service_connection(&self) -> Result<HostServiceStatusSnapshot, String> {
         self.retry_host_service_connection_impl()

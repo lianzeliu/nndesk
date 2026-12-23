@@ -10,29 +10,20 @@
 //! @author kongweiguang
 
 use std::{
-    path::PathBuf,
     sync::{
-        Arc, OnceLock, RwLock,
+        OnceLock, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use chrono::Local;
-use nndesk_application::ports::transport::PeerTransport;
 use nndesk_domain::{NatTopologyKind, PeerNetEnvSnapshot};
-use nndesk_infrastructure::HostFileAccessGuard;
 use nndesk_media::CaptureBackendKind;
-use nndesk_protocol::ControlMessage;
-use nndesk_transport::{
-    IrohPeerTransport, build_diag_probe_response, detect_local_interface_env,
-    detect_local_network_env, probe_stun_topology,
-};
+use nndesk_transport::{detect_local_interface_env, detect_local_network_env, probe_stun_topology};
 use nndesk_ui::LocalNetProbeSnapshot;
 
-use crate::host_ext_handlers::WebRtcSessionSlot;
-
-/// 桌面内嵌被控端对外声明支持的扩展特性位全集（退役的独立应用/目录位已不在 `KNOWN_FEATURE_BITS` 内）。
+/// 被控端对外声明支持的扩展特性位全集（供能力展示复用）。
 pub const HOST_EXT_FEATURE_BITS: u64 =
     nndesk_protocol::KNOWN_FEATURE_BITS | nndesk_protocol::FEAT_CURSOR_PRESENTATION;
 
@@ -104,15 +95,6 @@ pub fn default_platform_capture_backend_label() -> &'static str {
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         "Stub"
-    }
-}
-
-/// 构造被控端握手完成后或软硬编热切后向主控端发送的权威 `ControlMessage::PeerCapabilitiesExt`。
-pub fn build_host_peer_capabilities_ext(hw_encode: bool, capture_backend: &str) -> ControlMessage {
-    ControlMessage::PeerCapabilitiesExt {
-        feature_bits: HOST_EXT_FEATURE_BITS,
-        hw_encode,
-        capture_backend: capture_backend.to_owned(),
     }
 }
 
@@ -204,87 +186,4 @@ pub async fn refresh_local_net_probe_full() -> LocalNetProbeSnapshot {
 /// 执行完整本机网络环境探测并返回 `PeerNetEnvSnapshot`（兼容既有调用点）。
 pub async fn refresh_local_net_env_full() -> PeerNetEnvSnapshot {
     refresh_local_net_probe_full().await.env
-}
-
-/// `DiagProbeRequest` 被控端回包参数包。
-pub(crate) struct DiagProbeReplyArgs<'a> {
-    pub probe_id: u64,
-    pub client_send_us: u64,
-    pub echo_bytes: u32,
-    pub hw_encode: bool,
-    pub capture_backend: &'a str,
-    pub missing_permissions: Vec<String>,
-}
-
-/// 被控端收到 `ControlMessage::DiagProbeRequest` 时零阻塞填充 `host_env` 并经 QUIC 控制面回传。
-pub(crate) fn reply_diag_probe_request(
-    peer: &Arc<IrohPeerTransport>,
-    webrtc_slot: Option<&WebRtcSessionSlot>,
-    args: DiagProbeReplyArgs<'_>,
-) {
-    if let Ok(current) = tokio::runtime::Handle::try_current() {
-        warm_local_net_env_async(&current);
-    }
-    let mut host_env = read_local_net_env_fast(None);
-    host_env.hw_encode = args.hw_encode;
-    host_env.capture_backend = args.capture_backend.to_owned();
-    host_env.missing_permissions = args.missing_permissions;
-    let resp = build_diag_probe_response(
-        args.probe_id,
-        args.client_send_us,
-        args.echo_bytes,
-        host_env,
-    );
-    if !peer.try_enqueue_control(resp.clone()) {
-        let peer_async = Arc::clone(peer);
-        let slot_async = webrtc_slot.cloned();
-        tokio::spawn(async move {
-            if let Some(slot) = slot_async {
-                let _ = slot.send_control_prefer_p2p(&peer_async, &resp).await;
-            } else {
-                let _ = peer_async.send_control(&resp).await;
-            }
-        });
-    }
-}
-
-/// 从被控端系统剪贴板增量提取可供主控端按需拉取的普通文件列表（上限 64 个，经 `HostFileAccessGuard` 登记白名单并剔除敏感路径）。
-pub fn collect_offered_clipboard_files(
-    clipboard: &nndesk_infrastructure::SystemClipboardPort,
-    file_guard: Option<&HostFileAccessGuard>,
-) -> Option<Vec<nndesk_protocol::OfferedRemoteFile>> {
-    let raw_paths: Vec<PathBuf> = clipboard
-        .poll_changed_files()
-        .ok()
-        .flatten()?
-        .into_iter()
-        .take(64)
-        .collect();
-    let allowed_paths = match file_guard {
-        Some(guard) => guard.replace_clipboard_offered_files(&raw_paths),
-        None => raw_paths,
-    };
-    let mut offered = Vec::new();
-    for path in allowed_paths {
-        let Some(name) = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::trim)
-            .filter(|n| !n.is_empty())
-        else {
-            continue;
-        };
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
-        };
-        if !meta.is_file() {
-            continue;
-        }
-        offered.push(nndesk_protocol::OfferedRemoteFile {
-            file_name: name.to_owned(),
-            remote_path: path.to_string_lossy().into_owned(),
-            size_bytes: meta.len(),
-        });
-    }
-    (!offered.is_empty()).then_some(offered)
 }

@@ -358,13 +358,7 @@ impl DesktopUiBridge {
         self.runtime
             .host_orchestrator
             .set_keep_virtual_displays_on_disconnect(applied.keep_virtual_displays_on_disconnect);
-        if keep_vdd_changed && !applied.keep_virtual_displays_on_disconnect {
-            let _enter = self.runtime.runtime_handle.enter();
-            let _ = self
-                .runtime
-                .host_service
-                .reclaim_deferred_headless_display_if_idle();
-        }
+        // 虚拟屏回收归系统服务，配置下发后由服务执行。
         self.runtime
             .set_allow_file_transfer(applied.allow_assist_file_transfer);
         // 访问密钥热生效：API 请求头立即更新，中继 auth_token 后台重绑。

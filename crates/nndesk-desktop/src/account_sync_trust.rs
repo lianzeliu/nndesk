@@ -35,15 +35,6 @@ const UNKNOWN_PEER_SYNC_DEBOUNCE: Duration = Duration::from_millis(300);
 /// 已知云端信任节点入站复核吊销状态的最小去抖间隔（合并同手机并发打开的多条轻量/桌面流）。
 const KNOWN_PEER_SYNC_DEBOUNCE: Duration = Duration::from_millis(500);
 
-/// 从运行时 `AccessPolicy` 中剔除由云端同账号同步动态注入的免密信任节点，
-/// 防止跨进程移交策略时将动态条目污染为静态持久化白名单。
-pub(crate) fn strip_dynamic_same_account_trusted_peers(mut policy: AccessPolicy) -> AccessPolicy {
-    policy.trusted_peers.retain(|tp| {
-        tp.display_name != "同账号信任设备" && tp.display_name != "同账号信任移动设备"
-    });
-    policy
-}
-
 impl AccountSyncManager {
     /// 将服务端返回的受控主机列表合并入本地 SQLite 设备簿，并提取同账号移动端主控白名单（绝不将手机写入设备簿）。
     /// 设计约束：所有写入前与提交时均校验 `expected_gen`，旧账号迟到的成功响应必须返回 `false` 且不得污染设备簿或动态信任。

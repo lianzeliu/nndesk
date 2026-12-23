@@ -232,6 +232,150 @@ pub fn uninstall_windows_service(service_name: &str) -> Result<(), InfraError> {
     Ok(())
 }
 
+/// 启动已注册的 Windows 服务并有界等待进入运行态（需要管理员权限，不重装不改注册）。
+/// 已在运行时幂等返回成功；服务未注册时返回明确错误，由调用方走安装流程。
+#[cfg(windows)]
+pub fn start_windows_service(service_name: &str) -> Result<(), InfraError> {
+    use std::time::{Duration, Instant};
+    use windows::Win32::{
+        Foundation::{ERROR_SERVICE_ALREADY_RUNNING, GetLastError},
+        System::Services::{
+            OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_MANAGER_CONNECT,
+            SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING,
+            SERVICE_STATUS, SERVICE_STOPPED, StartServiceW,
+        },
+    };
+    use windows::core::PCWSTR;
+
+    validate_service_name(service_name)?;
+    let service_name_w = to_wide_null(service_name);
+    // SAFETY: 打开本机 SCM 并用 RAII 守卫确保句柄关闭。
+    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+        .map_err(|err| InfraError::InvalidInput {
+            field: "scm",
+            reason: format!("打开 Windows 服务管理器失败（请使用管理员权限运行）：{err}"),
+        })?;
+    let _scm_guard = ScHandleGuard(scm);
+    // SAFETY: `service_name_w` 以 NUL 结尾，仅申请启动与查询权限。
+    let service = unsafe {
+        OpenServiceW(
+            scm,
+            PCWSTR(service_name_w.as_ptr()),
+            SERVICE_START | SERVICE_QUERY_STATUS,
+        )
+    }
+    .map_err(|err| InfraError::InvalidInput {
+        field: "service",
+        reason: format!("打开 Windows 服务 {service_name} 失败（可能尚未安装）：{err}"),
+    })?;
+    let _svc_guard = ScHandleGuard(service);
+    // SAFETY: 句柄持有 SERVICE_START 权限且受守卫管理；无启动参数。
+    if let Err(err) = unsafe { StartServiceW(service, None) } {
+        let last = unsafe { GetLastError() };
+        if err.code() != ERROR_SERVICE_ALREADY_RUNNING.to_hresult()
+            && last != ERROR_SERVICE_ALREADY_RUNNING
+        {
+            return Err(InfraError::InvalidInput {
+                field: "service_start",
+                reason: format!("启动 Windows 服务 {service_name} 失败：{err}"),
+            });
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_pending = false;
+    while Instant::now() < deadline {
+        let mut status = SERVICE_STATUS::default();
+        // SAFETY: `status` 已有效初始化。
+        if unsafe { QueryServiceStatus(service, &mut status) }.is_ok() {
+            if status.dwCurrentState == SERVICE_RUNNING {
+                return Ok(());
+            }
+            if status.dwCurrentState == SERVICE_START_PENDING {
+                saw_pending = true;
+            } else if status.dwCurrentState == SERVICE_STOPPED && saw_pending {
+                return Err(InfraError::InvalidInput {
+                    field: "service_start",
+                    reason: format!(
+                        "Windows 服务 {service_name} 启动后意外停止（win32_exit={}）",
+                        status.dwWin32ExitCode
+                    ),
+                });
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    Err(InfraError::InvalidInput {
+        field: "service_start",
+        reason: format!("等待 Windows 服务 {service_name} 进入运行态超时"),
+    })
+}
+
+/// 停止 Windows 服务并有界等待停止完成（需要管理员权限，不卸载注册）。
+/// 服务未注册或已停止时幂等返回成功。
+#[cfg(windows)]
+pub fn stop_windows_service(service_name: &str) -> Result<(), InfraError> {
+    use windows::Win32::{
+        Foundation::{ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE, GetLastError},
+        System::Services::{
+            ControlService, OpenSCManagerW, OpenServiceW, SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP,
+            SERVICE_QUERY_STATUS, SERVICE_STATUS, SERVICE_STOP,
+        },
+    };
+    use windows::core::PCWSTR;
+
+    validate_service_name(service_name)?;
+    let service_name_w = to_wide_null(service_name);
+    // SAFETY: 打开本机 SCM 并用 RAII 守卫确保句柄关闭。
+    let scm = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
+        .map_err(|err| InfraError::InvalidInput {
+            field: "scm",
+            reason: format!("打开 Windows 服务管理器失败（请使用管理员权限运行）：{err}"),
+        })?;
+    let _scm_guard = ScHandleGuard(scm);
+    // SAFETY: `service_name_w` 以 NUL 结尾，仅申请停止与查询权限。
+    let service = match unsafe {
+        OpenServiceW(
+            scm,
+            PCWSTR(service_name_w.as_ptr()),
+            SERVICE_STOP | SERVICE_QUERY_STATUS,
+        )
+    } {
+        Ok(handle) => handle,
+        Err(err) => {
+            let last = unsafe { GetLastError() };
+            if err.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult()
+                || last == ERROR_SERVICE_DOES_NOT_EXIST
+            {
+                return Ok(());
+            }
+            return Err(InfraError::InvalidInput {
+                field: "service",
+                reason: format!("打开 Windows 服务 {service_name} 失败：{err}"),
+            });
+        }
+    };
+    let _svc_guard = ScHandleGuard(service);
+    let mut status = SERVICE_STATUS::default();
+    // SAFETY: `status` 已有效初始化；已停止时 SCM 返回 NOT_ACTIVE，按幂等成功处理。
+    if let Err(err) = unsafe { ControlService(service, SERVICE_CONTROL_STOP, &mut status) } {
+        let last = unsafe { GetLastError() };
+        if err.code() == ERROR_SERVICE_NOT_ACTIVE.to_hresult() || last == ERROR_SERVICE_NOT_ACTIVE {
+            return Ok(());
+        }
+        return Err(InfraError::InvalidInput {
+            field: "service_stop",
+            reason: format!("停止 Windows 服务 {service_name} 失败：{err}"),
+        });
+    }
+    if !ops::wait_service_stopped_bounded(service) {
+        return Err(InfraError::InvalidInput {
+            field: "service_stop",
+            reason: "等待 Windows 服务停止超时，请稍后重试".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 /// 连接 Windows SCM 控制分发器并进入 `ServiceMain`；非 SCM 启动环境将返回清晰 Win32 错误。
 #[cfg(windows)]
 pub fn run_windows_service_dispatcher(
@@ -313,6 +457,26 @@ pub fn uninstall_windows_service(service_name: &str) -> Result<(), InfraError> {
     Err(InfraError::invalid_input(
         "platform",
         "当前平台非 Windows，不支持 SCM 服务卸载",
+    ))
+}
+
+/// 非 Windows 平台对 SCM 启动返回明确未支持提示。
+#[cfg(not(windows))]
+pub fn start_windows_service(service_name: &str) -> Result<(), InfraError> {
+    validate_service_name(service_name)?;
+    Err(InfraError::invalid_input(
+        "platform",
+        "当前平台非 Windows，不支持 SCM 服务启动",
+    ))
+}
+
+/// 非 Windows 平台对 SCM 停止返回明确未支持提示。
+#[cfg(not(windows))]
+pub fn stop_windows_service(service_name: &str) -> Result<(), InfraError> {
+    validate_service_name(service_name)?;
+    Err(InfraError::invalid_input(
+        "platform",
+        "当前平台非 Windows，不支持 SCM 服务停止",
     ))
 }
 

@@ -110,7 +110,7 @@ impl AccountSyncManager {
             os: device_os_to_api(current_device_os()).to_owned(),
             // 系统服务委派模式下，桌面端以 `role = "controller"` 注册纯主控身份（不污染其他设备的主机列表，
             // 同时自动进入同账号 `controller_endpoint_ids` 免密白名单）；由系统服务独立以 `role = "host"` 注册。
-            role: self.service_host.as_ref().map(|_| "controller".to_owned()),
+            role: Some("controller".to_owned()),
             favorite: None,
             wol_mac: None,
             wol_broadcast: None,

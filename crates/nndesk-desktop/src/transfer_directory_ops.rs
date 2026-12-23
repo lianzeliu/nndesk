@@ -20,13 +20,11 @@ use tracing::warn;
 
 use super::{
     STREAMING_UPLOAD_CHUNK_BYTES, TransferFlowControl, TransferManager, TransferRuntimeMeta,
-    download::download_file_streaming_controlled, upload::upload_file_streaming_controlled,
+    download::{download_file_streaming_controlled, sanitize_safe_file_name},
+    upload::upload_file_streaming_controlled,
 };
-use crate::{
-    file_browser_client::{
-        join_remote_path, remote_create_dir, remote_list_dir, remote_path_basename,
-    },
-    host_bulk::sanitize_safe_file_name,
+use crate::file_browser_client::{
+    join_remote_path, remote_create_dir, remote_list_dir, remote_path_basename,
 };
 
 /// 登记递归目录上传失败记录的参数集合。

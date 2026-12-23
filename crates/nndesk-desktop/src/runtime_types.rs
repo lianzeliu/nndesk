@@ -226,12 +226,13 @@ impl DesktopRuntime {
         self.service_host
             .as_ref()
             .map(|svc| svc.endpoint_id())
-            .unwrap_or_else(|| self.endpoint.local_endpoint_id())
+            .unwrap_or_else(|| self.host_endpoint_id.clone())
     }
 
     /// 判断指定 `EndpointIdentity` 是否归属本机自身（涵盖桌面主控端 `V` 与委派系统服务被控端 `H`）。
     pub fn is_local_self_endpoint(&self, ep: &EndpointIdentity) -> bool {
         *ep == self.endpoint.local_endpoint_id()
+            || *ep == self.host_endpoint_id
             || self
                 .service_host
                 .as_ref()
@@ -240,10 +241,11 @@ impl DesktopRuntime {
 
     /// 0ms 读取当前全部正在远控/观看本机的活跃入站主控会话（委派模式读取系统服务快照，否则读取内置宿主）。
     pub fn incoming_controller_snapshots(&self) -> Vec<nndesk_ui::IncomingControllerSession> {
-        if let Some(ref svc) = self.service_host {
-            return svc.incoming_controllers();
-        }
-        self.host_service.incoming_controller_snapshots()
+        // 被控只走系统服务；服务未运行时无入站会话。
+        self.service_host
+            .as_ref()
+            .map(|svc| svc.incoming_controllers())
+            .unwrap_or_default()
     }
 
     /// 构造注入 `MainConsoleView` 的真实 `UiAppBridge` 句柄。
@@ -590,10 +592,7 @@ impl DesktopRuntime {
         preferred_audio: Option<String>,
         push_to_service: bool,
     ) {
-        self.virtual_display
-            .set_preferred_driver(preferred_display.clone());
-        self.host_service
-            .set_preferred_virtual_mic(preferred_audio.clone());
+        // 首选驱动只经配置下发给系统服务，主界面不持有虚拟屏/虚拟麦克风运行时。
         if push_to_service && let Some(ref svc) = self.service_host {
             svc.push_config_async(nndesk_infrastructure::HostServiceConfigPatch {
                 preferred_virtual_display: nndesk_infrastructure::PatchValue::from_clearable(

@@ -12,7 +12,6 @@ use nndesk_application::{
     ports::{
         storage::DeviceRepository,
         system::{ClipboardPayload, ClipboardPort},
-        transport::TransportEndpoint,
     },
 };
 use nndesk_domain::{Device, DeviceOs, SessionId};
@@ -36,14 +35,8 @@ impl DesktopUiBridge {
                 .generate_share_ticket(addr, Some(settings.device_name), Some(current_device_os()))
                 .unwrap_or(fallback);
         }
-        match self.runtime.endpoint.local_peer_address() {
-            Ok(addr) => self
-                .runtime
-                .directory
-                .generate_share_ticket(addr, Some(settings.device_name), Some(current_device_os()))
-                .unwrap_or_else(|_| self.runtime.endpoint.local_endpoint_id().to_string()),
-            Err(_) => self.runtime.endpoint.local_endpoint_id().to_string(),
-        }
+        // 服务未运行时只给被控身份标识，不冒用主控端点生成可连票据。
+        self.runtime.host_endpoint_id.to_string()
     }
 
     /// 写入系统剪贴板文本（GPUI 主线程异步派发零阻塞，后台线程有界等待）。
@@ -104,47 +97,7 @@ impl DesktopUiBridge {
             );
         }
 
-        if is_real_gui_thread() {
-            if !self
-                .runtime
-                .host_service
-                .mark_session_disconnecting(session_id)
-            {
-                return Err("当前无匹配的入站远控会话可断开".to_owned());
-            }
-            let _ = self
-                .runtime
-                .window_cmd_tx
-                .send(WindowCommand::SyncIncomingHostState);
-            let rt = Arc::clone(&self.runtime);
-            self.runtime.runtime_handle.spawn(async move {
-                let _ = rt
-                    .host_service
-                    .disconnect_incoming_session(session_id, "被控端用户主动断开远控连接")
-                    .await;
-                let _ = rt.window_cmd_tx.send(WindowCommand::SyncIncomingHostState);
-            });
-            return Ok(());
-        }
-
-        let rt = Arc::clone(&self.runtime);
-        await_off_gui(
-            &self.runtime.runtime_handle,
-            Duration::from_secs(6),
-            async move {
-                let removed = rt
-                    .host_service
-                    .disconnect_incoming_session(session_id, "被控端用户主动断开远控连接")
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let _ = rt.window_cmd_tx.send(WindowCommand::SyncIncomingHostState);
-                if removed {
-                    Ok(())
-                } else {
-                    Err("当前无匹配的入站远控会话可断开".to_owned())
-                }
-            },
-        )
+        Err("被控服务未运行，无入站远控会话可断开".to_owned())
     }
 
     /// 主动断开全部正在远控本机的入站会话（GPUI 线程同步标记全部活跃桌面会话进入断开中状态）。
@@ -177,37 +130,7 @@ impl DesktopUiBridge {
             );
         }
 
-        if is_real_gui_thread() {
-            let _ = self.runtime.host_service.mark_all_sessions_disconnecting();
-            let _ = self
-                .runtime
-                .window_cmd_tx
-                .send(WindowCommand::SyncIncomingHostState);
-            let rt = Arc::clone(&self.runtime);
-            self.runtime.runtime_handle.spawn(async move {
-                let _ = rt
-                    .host_service
-                    .disconnect_all_incoming_sessions("被控端用户主动断开全部远控连接")
-                    .await;
-                let _ = rt.window_cmd_tx.send(WindowCommand::SyncIncomingHostState);
-            });
-            return Ok(());
-        }
-
-        let rt = Arc::clone(&self.runtime);
-        await_off_gui(
-            &self.runtime.runtime_handle,
-            Duration::from_secs(6),
-            async move {
-                rt.host_service
-                    .disconnect_all_incoming_sessions("被控端用户主动断开全部远控连接")
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())?;
-                let _ = rt.window_cmd_tx.send(WindowCommand::SyncIncomingHostState);
-                Ok(())
-            },
-        )
+        Err("被控服务未运行，无入站远控会话可断开".to_owned())
     }
 
     /// 将「最近连接」中的票据或 `EndpointId` 加入或取消收藏设备簿（尚未存在时新建 `favorite = true` 持久化设备）。

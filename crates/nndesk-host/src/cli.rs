@@ -29,6 +29,10 @@ pub enum HostRunMode {
     InstallService,
     /// 停止并卸载已注册的 Windows 宿主服务。
     UninstallService,
+    /// 启动已注册的 Windows 宿主服务（不重装）。
+    StartService,
+    /// 停止 Windows 宿主服务（不卸载）。
+    StopService,
     /// 安装或修复随包虚拟显示器驱动，并为配置目录赋予本地标准用户写权限。
     SetupVdd { driver_dir: Option<PathBuf> },
     /// 仅卸载由 NNDesk 托管安装的虚拟显示器驱动（不误删用户自有第三方驱动）。
@@ -69,6 +73,8 @@ enum PendingModeTag {
     RunWorker,
     InstallService,
     UninstallService,
+    StartService,
+    StopService,
     SetupVdd,
     UninstallVdd,
     SetupSteamAudio,
@@ -101,6 +107,12 @@ where
             }
             "--uninstall-service" => {
                 set_exclusive_tag(&mut mode_tag, PendingModeTag::UninstallService)?;
+            }
+            "--start-service" => {
+                set_exclusive_tag(&mut mode_tag, PendingModeTag::StartService)?;
+            }
+            "--stop-service" => {
+                set_exclusive_tag(&mut mode_tag, PendingModeTag::StopService)?;
             }
             "--setup-vdd" => {
                 set_exclusive_tag(&mut mode_tag, PendingModeTag::SetupVdd)?;
@@ -187,6 +199,8 @@ where
                 PendingModeTag::RunService => HostRunMode::RunService,
                 PendingModeTag::InstallService => HostRunMode::InstallService,
                 PendingModeTag::UninstallService => HostRunMode::UninstallService,
+                PendingModeTag::StartService => HostRunMode::StartService,
+                PendingModeTag::StopService => HostRunMode::StopService,
                 PendingModeTag::SetupVdd => HostRunMode::SetupVdd { driver_dir },
                 PendingModeTag::UninstallVdd => HostRunMode::UninstallVdd,
                 PendingModeTag::SetupSteamAudio => HostRunMode::SetupSteamAudio,
@@ -213,6 +227,8 @@ pub fn format_usage() -> &'static str {
   nndesk-host --worker [--session-id <ID>] [--desktop <NAME>] [--config-root <DIR>] [--disable-hw-codec]\n\
   nndesk-host --install-service [--service-name <NAME>] [--config-root <DIR>]\n\
   nndesk-host --uninstall-service [--service-name <NAME>]\n\
+  nndesk-host --start-service [--service-name <NAME>]\n\
+  nndesk-host --stop-service [--service-name <NAME>]\n\
   nndesk-host --setup-vdd [--driver-dir <DIR>]\n\
   nndesk-host --uninstall-vdd\n\
   nndesk-host --setup-steam-audio\n\

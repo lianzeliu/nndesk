@@ -99,7 +99,7 @@ impl CursorPublisher {
     }
 }
 
-include!("../../nndesk-host/src/session_cursor_capacity.rs");
+include!("session_cursor_capacity.rs");
 
 /// 运行器替换时迁移的真实邮箱、同步边界 FIFO 和 Move不变身份。
 #[derive(Clone)]
@@ -502,8 +502,8 @@ impl HostCursorRegistry {
     }
 }
 
-include!("../../nndesk-host/src/session_cursor_reconciliation.rs");
-include!("../../nndesk-host/src/session_cursor_publication.rs");
-include!("../../nndesk-host/src/session_cursor_wire.rs");
-include!("../../nndesk-host/src/session_cursor.rs");
-include!("../../nndesk-host/src/session_cursor_primary_attach.rs");
+include!("session_cursor_reconciliation.rs");
+include!("session_cursor_publication.rs");
+include!("session_cursor_wire.rs");
+include!("session_cursor.rs");
+include!("session_cursor_primary_attach.rs");

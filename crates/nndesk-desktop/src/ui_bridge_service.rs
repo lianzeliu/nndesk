@@ -538,6 +538,91 @@ impl DesktopUiBridge {
         Ok(self.host_service_status_impl())
     }
 
+    /// 蓝块下方单按键启动被控服务：已注册只启动（不重装），未注册走安装并启动；
+    /// 启动后若当前实例尚未委派，重启主界面接管服务 IPC（与启用流程一致）。
+    pub(super) fn start_host_service_impl(&self) -> Result<String, String> {
+        let delegated = self.runtime.is_service_delegated();
+        let ipc_online = self
+            .runtime
+            .service_host
+            .as_ref()
+            .is_some_and(|svc| svc.is_online());
+        let current = probe_host_service_snapshot_with_ipc(delegated, ipc_online)?;
+        if current.running && !current.starting && !current.stopping {
+            return self.enable_host_service_impl();
+        }
+        if !current.installed {
+            return self.enable_host_service_impl();
+        }
+        launch_elevated_host_driver_setup(DriverSetupAction::StartHostService)
+            .map_err(|err| format!("启动被控服务失败：{err}"))?;
+        let fresh = probe_host_service_snapshot_with_ipc(delegated, ipc_online)
+            .map_err(|err| format!("启动后查询被控服务状态失败：{err}"))?;
+        *self
+            .runtime
+            .cached_host_service_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = fresh.clone();
+        if !fresh.running {
+            return Err("被控服务未能进入运行态，请检查系统事件日志或以管理员身份重试".to_owned());
+        }
+        if !delegated && !is_isolated_runtime() {
+            if schedule_self_relaunch_and_quit(&self.runtime.window_cmd_tx) {
+                return Ok("被控服务已启动，正在重启应用切换至服务托管模式…".to_owned());
+            }
+            return Err(
+                "被控服务已启动，但自动重启未成功；请手动重启 nnDesk 以切换至服务托管模式"
+                    .to_owned(),
+            );
+        }
+        if let Some(svc) = self.runtime.service_host.as_ref() {
+            let _ = wait_and_retry_service_ipc(
+                svc,
+                &self.runtime.runtime_handle,
+                Duration::from_secs(5),
+            );
+        }
+        let _ = self
+            .runtime
+            .window_cmd_tx
+            .send(WindowCommand::RefreshConsoleSnapshots);
+        Ok("被控服务已启动".to_owned())
+    }
+
+    /// 蓝块下方单按键停止被控服务：只停止不卸载，主界面不重启、不切回内嵌被控
+    /// （内嵌被控已删除，停了就是别人连不进来）。
+    pub(super) fn stop_host_service_impl(&self) -> Result<String, String> {
+        let delegated = self.runtime.is_service_delegated();
+        let ipc_online = self
+            .runtime
+            .service_host
+            .as_ref()
+            .is_some_and(|svc| svc.is_online());
+        let current = probe_host_service_snapshot_with_ipc(delegated, ipc_online)?;
+        if current.installed && (current.running || current.starting) {
+            launch_elevated_host_driver_setup(DriverSetupAction::StopHostService)
+                .map_err(|err| format!("停止被控服务失败：{err}"))?;
+        }
+        let fresh = probe_host_service_snapshot_with_ipc(delegated, false)
+            .map_err(|err| format!("停止后查询被控服务状态失败：{err}"))?;
+        *self
+            .runtime
+            .cached_host_service_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = fresh.clone();
+        if fresh.running || fresh.stopping {
+            return Err("被控服务仍在停止中或未能停止，请稍后重试".to_owned());
+        }
+        if let Some(ref svc) = self.runtime.service_host {
+            svc.transition_connected_online(false);
+        }
+        let _ = self
+            .runtime
+            .window_cmd_tx
+            .send(WindowCommand::RefreshConsoleSnapshots);
+        Ok("被控服务已停止，别人暂时连不进本机".to_owned())
+    }
+
     /// 受控 UAC 提权停用并卸载 Windows 后台系统服务（未安装时跳过 UAC），回读 SCM 确认已停止后自动重启桌面端切回普通单进程模式。
     pub(super) fn disable_host_service_impl(&self) -> Result<String, String> {
         let delegated = self.runtime.is_service_delegated();

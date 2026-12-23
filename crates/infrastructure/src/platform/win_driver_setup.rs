@@ -59,6 +59,12 @@ pub const HOST_INSTALL_SERVICE_ARG: &str = "--install-service";
 /// 受控提权运维白名单参数：停止并卸载 NNDesk Windows 后台系统服务。
 pub const HOST_UNINSTALL_SERVICE_ARG: &str = "--uninstall-service";
 
+/// 受控提权运维白名单参数：启动已注册的 NNDesk Windows 后台系统服务（不重装）。
+pub const HOST_START_SERVICE_ARG: &str = "--start-service";
+
+/// 受控提权运维白名单参数：停止 NNDesk Windows 后台系统服务（不卸载）。
+pub const HOST_STOP_SERVICE_ARG: &str = "--stop-service";
+
 /// 托管标记文件当前 schema 版本号。
 pub const MANAGED_VDD_MARKER_SCHEMA_VERSION: u32 = 1;
 
@@ -140,6 +146,10 @@ pub enum DriverSetupAction {
     InstallHostService,
     /// 停止并卸载 `NNDeskHostService` 后台系统服务。
     UninstallHostService,
+    /// 启动已注册的 `NNDeskHostService` 后台系统服务（不重装）。
+    StartHostService,
+    /// 停止 `NNDeskHostService` 后台系统服务（不卸载）。
+    StopHostService,
 }
 
 impl DriverSetupAction {
@@ -150,6 +160,8 @@ impl DriverSetupAction {
             Self::SetupSteamAudio => HOST_SETUP_STEAM_AUDIO_ARG,
             Self::InstallHostService => HOST_INSTALL_SERVICE_ARG,
             Self::UninstallHostService => HOST_UNINSTALL_SERVICE_ARG,
+            Self::StartHostService => HOST_START_SERVICE_ARG,
+            Self::StopHostService => HOST_STOP_SERVICE_ARG,
         }
     }
 }

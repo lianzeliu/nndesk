@@ -177,6 +177,26 @@ impl MainConsoleView {
         );
     }
 
+    /// 蓝块下方单按键：启动被控服务（后台执行受控 UAC 提权）。
+    pub(crate) fn start_host_service_async(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_host_service_async(
+            HostServiceActionKind::Start,
+            SettingsSyncOperation::EnableHostService,
+            window,
+            cx,
+        );
+    }
+
+    /// 蓝块下方单按键：停止被控服务（只停止不卸载，主界面不重启）。
+    pub(crate) fn stop_host_service_async(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_host_service_async(
+            HostServiceActionKind::Stop,
+            SettingsSyncOperation::DisableHostService,
+            window,
+            cx,
+        );
+    }
+
     /// 启用/停用 Windows 后台系统服务的共用后台调度：用户取消 UAC 仅展示温和提示而不写入持久化同步横幅。
     fn toggle_host_service_async(
         &mut self,
@@ -199,6 +219,8 @@ impl MainConsoleView {
                     match action_kind {
                         HostServiceActionKind::Enable => bridge.enable_host_service(),
                         HostServiceActionKind::Disable => bridge.disable_host_service(),
+                        HostServiceActionKind::Start => bridge.start_host_service(),
+                        HostServiceActionKind::Stop => bridge.stop_host_service(),
                         HostServiceActionKind::RetryConnect => {
                             Err("无效的系统服务切换动作".to_owned())
                         }
