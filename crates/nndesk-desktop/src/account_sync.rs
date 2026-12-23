@@ -466,6 +466,9 @@ impl AccountSyncManager {
                 }
                 mgr.restart_heartbeat_task().await;
             });
+        } else {
+            // 未登录填好密钥：立即查本机老 ID 显示，不等重启。
+            self.refresh_signed_out_local_alias();
         }
     }
 
@@ -479,6 +482,42 @@ impl AccountSyncManager {
             .preferred_server_url
             .lock()
             .unwrap_or_else(|p| p.into_inner()) = normalized;
+    }
+
+    /// 未登录时凭访问密钥+主板指纹查服务端指向本机的自定义 ID 并回填显示：
+    /// 删配置重开后老 ID 实际还能连，界面不能显示未设置。空密钥、指纹
+    /// 读不到、已登录（同步结果为准）都不查；查不到才显示未设置。
+    /// 只读查询，改/清 ID 仍须登录。
+    pub fn refresh_signed_out_local_alias(self: &Arc<Self>) {
+        if !self.access_key_configured() || !self.smbios_ok {
+            return;
+        }
+        let signed_in = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .session
+            .is_some();
+        if signed_in {
+            return;
+        }
+        let mgr = Arc::clone(self);
+        self.runtime_handle.spawn(async move {
+            let fingerprint = mgr.local_identity().fingerprint;
+            let server_url = mgr.server_url_or_preferred("");
+            match mgr.api.machine_alias(&server_url, &fingerprint).await {
+                Ok(alias) => {
+                    let mut guard = mgr.state.lock().unwrap_or_else(|p| p.into_inner());
+                    // 查询期间已登录则以账号同步为准，不覆盖。
+                    if guard.session.is_none() {
+                        guard.local_custom_alias = alias;
+                    }
+                }
+                Err(err) => {
+                    debug!("未登录查本机自定义 ID 失败（保持原显示）：{err}");
+                }
+            }
+        });
     }
 
     /// 按自定义 ID 向自建服务器解析对端（access-key，无需登录）；服务器地址优先当前会话，其次偏好值。

@@ -675,6 +675,34 @@ impl ServerApiClient {
         Ok(resp.machine)
     }
 
+    /// 调用 `GET /api/v1/machines/{fingerprint}/alias`（仅 access-key，只读）：
+    /// 查指向本机指纹的自定义 ID。删配置未登录时界面据此显示老 ID
+    /// （老 ID 实际还能连）；无 ID 返回 `None`。
+    pub async fn machine_alias(
+        &self,
+        server_url: &str,
+        fingerprint: &str,
+    ) -> Result<Option<String>, String> {
+        let base = Self::normalize_base_url(server_url)?;
+        let fp = encode_path_segment(fingerprint);
+        #[derive(Deserialize)]
+        struct AliasResponse {
+            alias: Option<String>,
+        }
+        let resp: AliasResponse = self
+            .send_json::<(), _>(
+                Method::GET,
+                &format!("{base}/api/v1/machines/{fp}/alias"),
+                None,
+                None,
+            )
+            .await?;
+        Ok(resp
+            .alias
+            .map(|alias| alias.trim().to_ascii_lowercase())
+            .filter(|alias| !alias.is_empty()))
+    }
+
     /// 调用 `GET /api/v1/resolve/{alias}` 按自定义 ID 解析目标机器（access-key）。
     /// 解析失败明确报错（404 不存在、401/403 密钥错误），调用方不得死磕缓存 endpoint。
     pub async fn resolve_alias(

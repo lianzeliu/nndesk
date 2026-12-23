@@ -368,6 +368,8 @@ impl DesktopUiBridge {
         self.runtime
             .account_sync
             .set_preferred_server_url(Some(&applied.server_url));
+        // 服务器地址/密钥变更后未登录本机 ID 按新配置重查。
+        self.runtime.account_sync.refresh_signed_out_local_alias();
         // 密钥/地址变更后其他设备在线态立即按新配置刷新一轮（空密钥时刷新任务内门控跳过）。
         crate::runtime::DesktopRuntime::trigger_other_devices_status_refresh();
         {

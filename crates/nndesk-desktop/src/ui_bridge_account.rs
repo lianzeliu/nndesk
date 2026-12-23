@@ -53,11 +53,14 @@ impl DesktopUiBridge {
 
     pub(super) fn logout_account_impl(&self) -> Result<(), String> {
         let sync = Arc::clone(&self.runtime.account_sync);
-        await_off_gui(
+        let res = await_off_gui(
             &self.runtime.runtime_handle,
             Duration::from_secs(10),
             async move { sync.logout().await },
-        )
+        );
+        // 退出后本机 ID 仍有效（进其他设备靠它），回填显示不显示未设置。
+        self.runtime.account_sync.refresh_signed_out_local_alias();
+        res
     }
 
     pub(super) fn sync_account_devices_impl(&self) -> Result<usize, String> {

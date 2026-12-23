@@ -450,6 +450,8 @@ impl DesktopRuntime {
         let sync_restore = Arc::clone(&account_sync);
         runtime_handle.spawn(async move {
             sync_restore.restore_saved_session().await;
+            // 未登录（含删配置重开）：查服务端本机老 ID 显示，与实际可连一致。
+            sync_restore.refresh_signed_out_local_alias();
         });
 
         let initial_host_service_status = if isolated_env {
