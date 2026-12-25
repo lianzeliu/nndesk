@@ -540,9 +540,16 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                         sync_state.pending_delivery(&drift_sync.orchestrator, drift_sync.session_id)
                     {
                         if need_inj_sync {
+                            let involves_virtual = descriptors.iter().any(|d| d.is_virtual)
+                                || cached_displays.iter().any(|d| d.is_virtual);
                             let mut injector = drift_sync.injector.lock().unwrap_or_else(|p| p.into_inner());
                             if !cancel.is_cancelled() && drift_sync.orchestrator.session_has_topology(drift_sync.session_id, cur_gen) {
-                                injector.update_displays(descriptors_to_display_infos(&descriptors));
+                                let infos = descriptors_to_display_infos(&descriptors);
+                                if involves_virtual {
+                                    injector.reset_display_topology(infos);
+                                } else {
+                                    injector.update_displays(infos);
+                                }
                                 sync_state.mark_injector_synced(cur_gen);
                             }
                         }
