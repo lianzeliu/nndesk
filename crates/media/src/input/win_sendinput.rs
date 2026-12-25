@@ -572,6 +572,11 @@ impl InputInjector for WinSendInputInjector {
         self.apply_display_topology(displays);
     }
 
+    fn reset_display_topology(&mut self, displays: Vec<DisplayInfo>) {
+        self.topology.reset_and_update_displays(displays);
+        self.last_probe = None;
+    }
+
     fn take_topology_resync_requested(&mut self) -> bool {
         self.topology.take_needs_resync()
     }

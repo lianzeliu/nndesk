@@ -38,6 +38,25 @@ pub(crate) use crate::pipeline::still_keepalive::{
     target_frame_interval, track_captured_dimensions,
 };
 
+/// 独占超级屏或物理显示器热插拔切换期间，DXGI 旧输出消失后等待 `SwitchDisplay` 指令到达的最大退避次数（60 × 50ms = 3s）。
+#[cfg(windows)]
+pub(crate) const MAX_MISSING_DISPLAY_TRANSITION_RETRIES: u32 = 60;
+#[cfg(windows)]
+pub(crate) const MISSING_DISPLAY_TRANSITION_POLL: Duration = Duration::from_millis(50);
+
+/// 判断当前 `AppError::NotFound` 是否仍在拓扑切换宽限窗口内（纯函数供确定性单测锁死边界）。
+#[cfg(windows)]
+pub(crate) fn should_retry_missing_display_transition(err: &AppError, retries: &mut u32) -> bool {
+    if !matches!(err, AppError::NotFound(_)) {
+        return false;
+    }
+    if *retries >= MAX_MISSING_DISPLAY_TRANSITION_RETRIES {
+        return false;
+    }
+    *retries += 1;
+    true
+}
+
 /// 进程内单调递增的 runner 实例 ID，热替换后可为切屏重试建立独立预算。
 static NEXT_HOST_RUNNER_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -897,6 +916,10 @@ struct HostLoopState {
     encoder_failure_tracker: EncoderFailureTracker,
     output_starved_since: Option<Instant>,
     accepted_without_output: u32,
+    #[cfg(windows)]
+    missing_display_retries: u32,
+    #[cfg(windows)]
+    missing_display_fallback_used: bool,
 }
 
 impl HostLoopState {
@@ -1406,6 +1429,10 @@ impl HostLoopState {
                 }
                 HostPipelineCommand::SwitchDisplay(display_id) => {
                     cancel_pending_display_switch(&mut self.pending_display_switch);
+                    #[cfg(windows)]
+                    {
+                        self.missing_display_retries = 0;
+                    }
                     if let Err(err) = self.confirm_display_switch(display_id) {
                         warn!("切换采集显示器 #{display_id} 失败：{err}");
                     }
@@ -1417,6 +1444,10 @@ impl HostLoopState {
                     deadline,
                     cancelled,
                 } => {
+                    #[cfg(windows)]
+                    {
+                        self.missing_display_retries = 0;
+                    }
                     let previous_display_id = self.active_display_id;
                     let result = self.prepare_confirmed_display_switch(display_id);
                     let pending = PendingDisplaySwitch {
@@ -1479,6 +1510,10 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
         encoder_failure_tracker: EncoderFailureTracker::new(),
         output_starved_since: None,
         accepted_without_output: 0,
+        #[cfg(windows)]
+        missing_display_retries: 0,
+        #[cfg(windows)]
+        missing_display_fallback_used: false,
     };
     // 新会话首帧必须为 IDR，即使外部启动补发请求在调度前丢失或首帧恰逢静止。
     state.arm_idr_reencode();
@@ -1528,6 +1563,11 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
         }
         match capture_result {
             Ok(CaptureOutcome::Unchanged) => {
+                #[cfg(windows)]
+                {
+                    state.missing_display_retries = 0;
+                    state.missing_display_fallback_used = false;
+                }
                 state
                     .counters
                     .unchanged_polls
@@ -1563,6 +1603,11 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
                 thread::sleep(Duration::from_millis(20));
             }
             Ok(CaptureOutcome::Frame(mut frame)) => {
+                #[cfg(windows)]
+                {
+                    state.missing_display_retries = 0;
+                    state.missing_display_fallback_used = false;
+                }
                 if !state.complete_confirmed_display_switch(frame.display_id) {
                     if let Some(pool) = &state.recycle_pool {
                         pool.recycle(frame.data);
@@ -1629,6 +1674,41 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
                 );
             }
             Err(err) => {
+                #[cfg(windows)]
+                if state.capturer.backend_label() == Some("DXGI") {
+                    state.clear_still_frame();
+                    if should_retry_missing_display_transition(
+                        &err,
+                        &mut state.missing_display_retries,
+                    ) {
+                        if state.drain_commands(&ctx.cmd_rx) {
+                            break;
+                        }
+                        state.arm_idr_reencode();
+                        sleep_for_frame_pacing(
+                            Instant::now(),
+                            MISSING_DISPLAY_TRANSITION_POLL,
+                            &ctx.stop_flag,
+                            &ctx.cmd_rx,
+                        );
+                        continue;
+                    }
+                    if matches!(err, AppError::NotFound(_))
+                        && !state.missing_display_fallback_used
+                        && state.pending_display_switch.is_none()
+                        && let Ok(displays) = state.capturer.displays()
+                        && let Some(fallback) = displays
+                            .iter()
+                            .find(|d| d.is_primary)
+                            .or_else(|| displays.first())
+                        && state.capturer.select_display(fallback.id).is_ok()
+                    {
+                        state.missing_display_retries = 0;
+                        state.missing_display_fallback_used = true;
+                        state.reset_display_switch_state();
+                        continue;
+                    }
+                }
                 if state.recover_capture_failure_to_gdi(&err) {
                     continue;
                 }

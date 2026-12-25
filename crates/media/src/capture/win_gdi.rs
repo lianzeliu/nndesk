@@ -396,6 +396,11 @@ impl WinGdiScreenCapturer {
         })
     }
 
+    /// 返回当前 GDI 采集器实际绑定的显示器 ID，供 VRAM 降级回退同步初始显示状态。
+    pub fn selected_display_id(&self) -> u16 {
+        self.selected_display.id
+    }
+
     /// 轻量刷新当前绑定显示器的实时坐标与分辨率，远端改分辨率时自动清理旧表面与静屏缓存。
     fn refresh_selected_geometry_if_due(&mut self, force: bool) {
         if !force && self.last_geometry_check_at.elapsed() < GDI_GEOMETRY_REFRESH_INTERVAL {

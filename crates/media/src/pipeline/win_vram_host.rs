@@ -41,8 +41,9 @@ use crate::{
         host_recovery::HostEncoderFailure,
         host_runner::{
             HostBudgetGate, HostLoopContext, HostMediaConfig, HostMediaRunner, HostPipelineCommand,
-            is_degradable_dxgi_capture_failure, run_host_loop, sleep_for_frame_pacing,
-            target_frame_interval, track_captured_dimensions,
+            MISSING_DISPLAY_TRANSITION_POLL, is_degradable_dxgi_capture_failure, run_host_loop,
+            should_retry_missing_display_transition, sleep_for_frame_pacing, target_frame_interval,
+            track_captured_dimensions,
         },
         still_keepalive::{SharedHostCounters, StillPacingTracker},
     },
@@ -299,6 +300,8 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
         hardware_reset_used: false,
         output_starved_since: None,
         accepted_without_output: 0,
+        missing_display_retries: 0,
+        missing_display_fallback_used: false,
     };
     // 新会话首帧必须为 IDR，确保即使首个外部 RequestIdr 丢失或首帧静止也立即出画。
     state.arm_idr_reencode();
@@ -338,6 +341,8 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
         }
         match capture_result {
             Ok(GpuCaptureOutcome::Unchanged) => {
+                state.missing_display_retries = 0;
+                state.missing_display_fallback_used = false;
                 state.counters.record_capture_healthy();
                 state
                     .counters
@@ -360,6 +365,8 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                 thread::sleep(Duration::from_millis(20));
             }
             Ok(GpuCaptureOutcome::Frame(frame)) => {
+                state.missing_display_retries = 0;
+                state.missing_display_fallback_used = false;
                 if !state.complete_confirmed_display_switch(frame.display_id) {
                     continue;
                 }
@@ -438,23 +445,61 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
             }
             Err(err) => {
                 state.clear_still_cache();
+                if should_retry_missing_display_transition(&err, &mut state.missing_display_retries)
+                {
+                    if state.drain_commands(&ctx.cmd_rx) {
+                        break;
+                    }
+                    state.arm_idr_reencode();
+                    sleep_for_frame_pacing(
+                        Instant::now(),
+                        MISSING_DISPLAY_TRANSITION_POLL,
+                        &ctx.stop_flag,
+                        &ctx.cmd_rx,
+                    );
+                    continue;
+                }
                 let display_id = state.capturer.selected_display_info().id;
+                if matches!(err, AppError::NotFound(_))
+                    && !state.missing_display_fallback_used
+                    && state.pending_display_switch.is_none()
+                    && let Ok(displays) = state.capturer.displays()
+                    && let Some(fallback) = displays
+                        .iter()
+                        .find(|d| d.is_primary)
+                        .or_else(|| displays.first())
+                    && state.capturer.select_display(fallback.id).is_ok()
+                {
+                    state.missing_display_retries = 0;
+                    state.missing_display_fallback_used = true;
+                    state.reset_display_switch_state();
+                    continue;
+                }
                 let pool = FrameBufferPool::new(4, crate::frame_pool::DEFAULT_FRAME_POOL_MAX_BYTES);
                 let gdi = try_degrade_vram_capture_failure(
                     &err,
                     display_id,
                     &ctx.capture_backend_label,
                     &ctx.fatal_exit,
-                    |id| crate::capture::win_gdi::WinGdiScreenCapturer::new(Some(id), pool.clone()),
+                    |id| {
+                        crate::capture::win_gdi::WinGdiScreenCapturer::new(Some(id), pool.clone())
+                            .or_else(|_| {
+                                crate::capture::win_gdi::WinGdiScreenCapturer::new(
+                                    None,
+                                    pool.clone(),
+                                )
+                            })
+                    },
                 );
                 let Some(gdi) = gdi else {
                     break;
                 };
+                let gdi_display_id = gdi.selected_display_id();
                 ctx.cursor_mailbox.reset();
                 ctx.cursor_mode
                     .commit_forced_transition(CursorCaptureMode::Excluded, state.frame_seq.max(1));
                 let mut fallback_config = ctx.config;
-                fallback_config.initial_display_id = display_id;
+                fallback_config.initial_display_id = gdi_display_id;
                 fallback_config.initial_frame_seq = state.frame_seq.max(1);
                 fallback_config.cursor_capture_mode = CursorCaptureMode::Excluded;
                 let fallback_ctx = HostLoopContext {

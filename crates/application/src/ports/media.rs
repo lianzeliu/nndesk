@@ -519,6 +519,11 @@ pub trait InputInjector: Send {
     /// 热更新被控端显示器拓扑（切屏、DPI 变更、虚拟显示器激活或物理恢复后同步坐标映射基准）。
     fn update_displays(&mut self, _displays: Vec<DisplayInfo>) {}
 
+    /// 显式切换虚拟屏/独占超级屏或恢复物理屏后重置拓扑身份映射，允许新屏幕合法接管被重排的 `display_id`。
+    fn reset_display_topology(&mut self, displays: Vec<DisplayInfo>) {
+        self.update_displays(displays);
+    }
+
     /// 消费并重置输入注入器在定位核验期间发出的「拓扑需要重新同步」标志（默认 `false`）。
     fn take_topology_resync_requested(&mut self) -> bool {
         false

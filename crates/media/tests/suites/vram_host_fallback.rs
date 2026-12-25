@@ -8,7 +8,8 @@ use std::sync::Mutex;
 use nndesk_application::AppError;
 use tokio::sync::watch;
 
-use super::try_degrade_vram_capture_failure;
+use super::{should_retry_missing_display_transition, try_degrade_vram_capture_failure};
+use crate::pipeline::host_runner::MAX_MISSING_DISPLAY_TRANSITION_RETRIES;
 
 /// 验证确定性 DXGI 不支持错误可透明降级 GDI：更新后端标签且不发送 `fatal_exit`，
 /// 确保媒体线程继续 GDI 管线而不会触发宿主 `SessionClosing`。
@@ -103,4 +104,97 @@ fn vram_non_degradable_error_skips_gdi_fallback_and_notifies_safely() {
         !reason.contains("0x80070005") && !reason.contains("ACCESS_DENIED"),
         "原始错误必须只进入 tracing: {reason}"
     );
+}
+
+/// 验证独占超级屏切屏期间旧物理显示器消失（`AppError::NotFound`）享有有界重试窗口，
+/// 非 `NotFound` 错误不会误入该退避分支，且耗尽预算后返回 `false` 交给上层收敛。
+#[test]
+fn vram_missing_display_transition_retries_are_bounded_and_scoped_to_not_found() {
+    let mut retries = 0;
+    let not_found = AppError::NotFound("未找到 DXGI 显示器 #0".to_owned());
+    let access_denied = AppError::Media("DXGI_ERROR_ACCESS_DENIED (0x80070005)".to_owned());
+
+    assert!(!should_retry_missing_display_transition(
+        &access_denied,
+        &mut retries
+    ));
+    assert_eq!(retries, 0);
+
+    for expected in 1..=MAX_MISSING_DISPLAY_TRANSITION_RETRIES {
+        assert!(should_retry_missing_display_transition(
+            &not_found,
+            &mut retries
+        ));
+        assert_eq!(retries, expected);
+    }
+    assert!(
+        !should_retry_missing_display_transition(&not_found, &mut retries),
+        "耗尽拓扑切换重试预算后必须停止退避并交由上层收敛"
+    );
+}
+
+/// 验证显式切换独占虚拟屏时，`reset_and_update_displays` 允许新虚拟屏合法接管重排后的 `display_id = 0`；
+/// 而未重置的普通 `update_displays` 仍保持原有冲突隔离语义，防止意外漂移误点。
+#[test]
+fn explicit_topology_reset_allows_exclusive_virtual_display_to_reuse_display_id_zero() {
+    use nndesk_application::ports::media::DisplayInfo;
+
+    use crate::input::{DesktopRect, DisplayInputTopologyCache, VirtualDesktopBounds};
+
+    let phys = DisplayInfo {
+        id: 0,
+        name: r"\\.\DISPLAY1".to_owned(),
+        model_name: None,
+        width: 3840,
+        height: 2160,
+        refresh_hz: 60,
+        x: 0,
+        y: 0,
+        is_primary: true,
+        is_virtual: false,
+        scale_percent: 150,
+        dpi_scale_percent: 150,
+    };
+    let virt = DisplayInfo {
+        id: 0,
+        name: r"\\.\DISPLAY5".to_owned(),
+        model_name: Some("MttVDD".to_owned()),
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60,
+        x: 0,
+        y: 0,
+        is_primary: true,
+        is_virtual: true,
+        scale_percent: 100,
+        dpi_scale_percent: 100,
+    };
+    let virt_bounds = VirtualDesktopBounds {
+        left: 0,
+        top: 0,
+        width: 1920,
+        height: 1080,
+    };
+
+    // 普通 update_displays 遇到同 ID 不同设备名仍维持冲突隔离。
+    let mut cache = DisplayInputTopologyCache::default();
+    cache.update_displays(vec![phys.clone()]);
+    cache.update_displays(vec![virt.clone()]);
+    assert_eq!(cache.resolve_input_target(0, virt_bounds), None);
+
+    // 显式虚拟屏/独占切换使用 reset_and_update_displays 后，display_id = 0 立即恢复合法坐标解析。
+    cache.reset_and_update_displays(vec![virt]);
+    assert_eq!(
+        cache.resolve_input_target(0, virt_bounds),
+        Some(DesktopRect {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        })
+    );
+
+    // 重置后再次遇到普通 update_displays 的未预期设备名切换，仍必须触发冲突隔离，不能永久失效。
+    cache.update_displays(vec![phys]);
+    assert_eq!(cache.resolve_input_target(0, virt_bounds), None);
 }

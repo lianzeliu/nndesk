@@ -169,13 +169,6 @@ pub(super) async fn apply_runner_and_broadcast_topology(
     ctx.subordinate_runners
         .prune_removed_displays(&active_ids)
         .await;
-    {
-        let mut injector = ctx.injector.lock().unwrap_or_else(|p| p.into_inner());
-        if !current() {
-            return TopologyApply::committed();
-        }
-        injector.update_displays(refreshed);
-    }
     if let Some(display_id) = switch_to_display {
         if !active_ids.contains(&display_id) {
             return TopologyApply::committed();
@@ -191,6 +184,24 @@ pub(super) async fn apply_runner_and_broadcast_topology(
         {
             tracing::debug!(%error, "确认拓扑切屏失败，保留旧绑定");
             return TopologyApply::committed();
+        }
+    }
+    let allow_topology_reset = matches!(
+        action,
+        SystemControlKind::VirtualDisplay
+            | SystemControlKind::DetachVirtualDisplay
+            | SystemControlKind::RestoreDisplays
+    ) || (action == SystemControlKind::DisplayMode
+        && attachment.is_some());
+    {
+        let mut injector = ctx.injector.lock().unwrap_or_else(|p| p.into_inner());
+        if !current() {
+            return TopologyApply::committed();
+        }
+        if allow_topology_reset {
+            injector.reset_display_topology(refreshed);
+        } else {
+            injector.update_displays(refreshed);
         }
     }
     let message = ControlMessage::DisplayTopology(descriptors);

@@ -169,6 +169,13 @@ pub struct DisplayInputTopologyCache {
 }
 
 impl DisplayInputTopologyCache {
+    /// 显式切换独占虚拟屏/恢复物理屏后重置历史设备名绑定，避免新屏接管旧 `display_id` 被误判为冲突。
+    pub fn reset_and_update_displays(&mut self, displays: Vec<DisplayInfo>) {
+        self.published_names.clear();
+        self.needs_resync = false;
+        self.update_displays(displays);
+    }
+
     /// 两条广播路径都在发送前调用。失败、重发和本地发送成功均不能排除旧输入，故冲突记为不可逆的 None。
     pub fn update_displays(&mut self, displays: Vec<DisplayInfo>) {
         self.targets.clear();
