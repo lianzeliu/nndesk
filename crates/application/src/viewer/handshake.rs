@@ -190,11 +190,16 @@ pub async fn execute_viewer_stream_negotiation(
                 ..
             } => {
                 let reason = reason.unwrap_or_else(|| "主机拒绝会话".into());
-                return Err(if reason.contains("SessionConflict") {
-                    AppError::Conflict(reason)
-                } else {
-                    AppError::PermissionDenied(reason)
-                });
+                return Err(
+                    if reason.contains("SessionConflict")
+                        || reason.contains("旧连接已失效")
+                        || reason.contains("已被其他设备占用")
+                    {
+                        AppError::Conflict(reason)
+                    } else {
+                        AppError::PermissionDenied(reason)
+                    },
+                );
             }
             ControlMessage::NegotiateStream(negotiation) => break negotiation,
             ControlMessage::SessionClosing { reason } => {

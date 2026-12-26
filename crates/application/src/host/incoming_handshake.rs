@@ -219,6 +219,10 @@ impl HostSessionOrchestrator {
             }
         };
 
+        if desktop_video {
+            // 暂存虚拟屏清理可能耗时，放在准入锁外，避免多主控同时连接时串行阻塞。
+            self.cleanup_retained_virtual_displays_if_disabled();
+        }
         let admission = if interactive {
             Some(
                 tokio::time::timeout(deadline.remaining(), self.admission.lock())
@@ -240,9 +244,6 @@ impl HostSessionOrchestrator {
         } else {
             None
         };
-        if desktop_video {
-            self.cleanup_retained_virtual_displays_if_disabled();
-        }
         let (displays, host_caps, host_os, host_name, platform_capabilities) = {
             let guard = self.state.lock().expect("host state mutex poisoned");
             let displays = guard.displays_for_admission(replaced);
@@ -255,12 +256,23 @@ impl HostSessionOrchestrator {
             )
         };
 
-        let negotiated = negotiate_stream_parameters(
+        let mut negotiated = negotiate_stream_parameters(
             &requested_profile,
             &hello.capabilities,
             &host_caps,
             &displays,
         );
+        // 多主控同连时每会话独立采集编码，第二及以上会话限帧率/初始码率保首会话流畅；
+        // 共享采集分发未做前这是短期上限，ABR 仍可在上限内自适应。
+        let other_desktop_sessions = self
+            .active_sessions()
+            .iter()
+            .filter(|record| record.owns_interactive_slot() && Some(record.session_id) != replaced)
+            .count();
+        if other_desktop_sessions > 0 {
+            negotiated.target_fps = negotiated.target_fps.min(60);
+            negotiated.initial_bitrate_kbps = negotiated.initial_bitrate_kbps.min(8_000);
+        }
 
         send_control_with_deadline(
             &transport,

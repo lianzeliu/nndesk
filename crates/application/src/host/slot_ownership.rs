@@ -477,8 +477,8 @@ impl HostSessionOrchestrator {
         }
     }
 
-    /// 同一已验证对端的桌面重连只能凭同一逻辑编号的更高代次原子顶替；
-    /// 其他对端的桌面视频会话可并存，但不得借用他人逻辑编号冒领重连。
+    /// 多主控并存准入：不同对端桌面会话互不顶掉；同一对端已鉴权新连接直接接管自己旧会话
+    /// （重开窗口/重试不再拒绝），仅同逻辑编号旧代次回滚与冒用他人逻辑编号才拒绝。
     pub(crate) fn check_slot_owner(
         &self,
         peer_id: &EndpointIdentity,
@@ -494,23 +494,33 @@ impl HostSessionOrchestrator {
         {
             if owner.peer_endpoint == *peer_id {
                 if claim.is_some_and(|(id, generation)| {
-                    id == owner.logical_session_id && generation > owner.session_generation
+                    id == owner.logical_session_id && generation <= owner.session_generation
                 }) {
-                    replaced = Some(owner.session_id);
-                    continue;
+                    eprintln!(
+                        "准入拒绝 peer={} 已有会话={} 代次={} 原因=旧代次回滚",
+                        peer_id.short_label(),
+                        owner.session_id,
+                        owner.session_generation
+                    );
+                    return Err(AppError::Conflict(
+                        "已有更新的连接，旧连接已失效，请使用最新窗口".to_owned(),
+                    ));
                 }
-                return Err(AppError::Conflict(
-                    "SessionConflict { active_kind: Desktop }".to_owned(),
-                ));
-            }
-            if owner.is_desktop_video_session()
-                && claim.is_none_or(|(id, _)| id != owner.logical_session_id)
-            {
+                replaced = Some(owner.session_id);
                 continue;
             }
-            return Err(AppError::Conflict(
-                "SessionConflict { active_kind: Desktop }".to_owned(),
-            ));
+            if claim.is_some_and(|(id, _)| id == owner.logical_session_id) {
+                eprintln!(
+                    "准入拒绝 peer={} 已有会话={} 占用方={} 原因=逻辑编号被其他设备占用",
+                    peer_id.short_label(),
+                    owner.session_id,
+                    owner.peer_endpoint.short_label()
+                );
+                return Err(AppError::Conflict(
+                    "会话标识已被其他设备占用，请重新连接".to_owned(),
+                ));
+            }
+            // 不同对端桌面会话并存，互不顶掉。
         }
         Ok(replaced)
     }

@@ -127,7 +127,8 @@ async fn handshake(
                         ..
                     } => {
                         let reason = reason.unwrap();
-                        if reason.contains("SessionConflict") {
+                        if reason.contains("旧连接已失效") || reason.contains("已被其他设备占用")
+                        {
                             break Err(AppError::Conflict(reason));
                         }
                         assert!(reason.contains("撤权"));
@@ -505,9 +506,36 @@ async fn clipboard_ownership_requires_full_control_session() {
     assert!(host.active_sessions().is_empty());
 }
 
-/// 同对端桌面重连仍须更高代次顶替；其他对端不得借用他人逻辑编号冒领。
+/// 多主控并存：手机+多台电脑不同 peer 桌面会话同时准入，互不顶掉。
 #[tokio::test]
-async fn same_peer_reconnect_requires_higher_generation_and_other_peer_cannot_claim() {
+async fn three_different_peers_coexist() {
+    let host = build_host(SpyVirtualDisplayPort::new());
+    let pin = host
+        .rotate_temporary_pin([3; 8], Utc::now(), 600, false)
+        .unwrap();
+    let mut ids = Vec::new();
+    for name in ["phone_peer", "pc_peer_a", "pc_peer_b"] {
+        let (record, _) = handshake(
+            &host,
+            endpoint_id(name),
+            pin.code(),
+            AccessMode::FullControl,
+            None,
+        )
+        .await
+        .unwrap();
+        ids.push(record.session_id);
+    }
+    let active = host.active_sessions();
+    assert_eq!(active.len(), 3);
+    for id in ids {
+        assert!(active.iter().any(|record| record.session_id == id));
+    }
+}
+
+/// 同一主控重开窗口/重试直接接管自己旧会话；旧代次回滚与冒用他人逻辑编号才拒绝（中文文案）。
+#[tokio::test]
+async fn same_peer_new_connection_takes_over_old_session() {
     let host = build_host(SpyVirtualDisplayPort::new());
     let pin = host
         .rotate_temporary_pin([2; 8], Utc::now(), 600, false)
@@ -523,47 +551,55 @@ async fn same_peer_reconnect_requires_higher_generation_and_other_peer_cannot_cl
     .await
     .unwrap();
     let identity = owner.logical_session_id;
-    for claim in [
-        None,
-        Some((identity, owner.session_generation)),
-        Some((uuid::Uuid::new_v4(), 2)),
-    ] {
-        let result = handshake(
-            &host,
-            peer.clone(),
-            pin.code(),
-            AccessMode::FullControl,
-            claim,
-        )
-        .await;
-        assert!(matches!(result, Err(AppError::Conflict(_))));
-        assert_eq!(host.active_sessions().len(), 1);
-        assert_eq!(host.active_sessions()[0].session_id, owner.session_id);
-    }
 
-    let intruder = endpoint_id("cross_purpose_intruder");
+    // 旧代次回滚拒绝，文案中文不露英文枚举。
+    let stale = handshake(
+        &host,
+        peer.clone(),
+        pin.code(),
+        AccessMode::FullControl,
+        Some((identity, owner.session_generation)),
+    )
+    .await;
+    assert!(matches!(stale, Err(AppError::Conflict(_))));
+    assert_eq!(host.active_sessions()[0].session_id, owner.session_id);
+
+    // 其他 peer 冒用逻辑编号拒绝。
     let cross = handshake(
         &host,
-        intruder,
+        endpoint_id("cross_purpose_intruder"),
         pin.code(),
         AccessMode::FullControl,
         Some((identity, owner.session_generation + 1)),
     )
     .await;
     assert!(matches!(cross, Err(AppError::Conflict(_))));
-    assert_eq!(host.active_sessions().len(), 1);
 
-    let (next, _) = handshake(
+    // 重开窗口（无 claim / 新逻辑编号）直接接管旧会话，不再拒绝。
+    let (reopened, _) = handshake(
+        &host,
+        peer.clone(),
+        pin.code(),
+        AccessMode::FullControl,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_ne!(reopened.session_id, owner.session_id);
+    assert_eq!(host.active_sessions().len(), 1);
+    assert_eq!(host.active_sessions()[0].session_id, reopened.session_id);
+
+    let (again, _) = handshake(
         &host,
         peer,
         pin.code(),
         AccessMode::FullControl,
-        Some((identity, owner.session_generation + 1)),
+        Some((uuid::Uuid::new_v4(), 2)),
     )
     .await
     .unwrap();
-    assert_eq!(next.session_generation, owner.session_generation + 1);
-    assert_ne!(owner.session_id, next.session_id);
+    assert_eq!(host.active_sessions().len(), 1);
+    assert_eq!(host.active_sessions()[0].session_id, again.session_id);
 }
 
 #[tokio::test]
