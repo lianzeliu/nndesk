@@ -15,6 +15,9 @@ use std::time::{Duration, Instant};
 
 /// Win32 `E_ACCESSDENIED` (`0x80070005`)：常见于锁屏安全桌面、UAC 或显示器刚熄屏 DWM 暂停合成。
 pub const HRESULT_E_ACCESSDENIED: i32 = 0x8007_0005_u32 as i32;
+/// Win32 `E_INVALIDARG` (`0x80070057`)：`DuplicateOutput` 在显示拓扑切换未落定（独占虚拟屏挂载/物理屏移除中）
+/// 或旧复制租约未完全释放时返回，重新枚举输出后通常自愈；持续返回则属确定性不支持，应降级 GDI 而非断会话。
+pub const HRESULT_E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
 /// Win32 `DXGI_ERROR_ACCESS_LOST` (`0x887A0026`)：桌面切换、模式变化或锁屏/解锁导致的复制句柄失效。
 pub const HRESULT_DXGI_ERROR_ACCESS_LOST: i32 = 0x887A_0026_u32 as i32;
 /// Win32 `DXGI_ERROR_INVALID_CALL` (`0x887A0001`)：切屏或桌面切换瞬间的短暂句柄状态错位。
@@ -50,6 +53,13 @@ pub const fn is_transient_dxgi_capture_hresult(hresult: i32) -> bool {
             | HRESULT_DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
             | HRESULT_DXGI_ERROR_SESSION_DISCONNECTED
     )
+}
+
+/// 纯函数：判断启动期 `DuplicateOutput` 失败是否值得在有界预算内重新枚举输出重试。
+/// 包含瞬态桌面访问错误与拓扑切换期的 `E_INVALIDARG`；预算耗尽后 `E_INVALIDARG` 不进延迟恢复态，
+/// 交由上层按确定性不支持降级 GDI，避免运行期无限空转黑屏。
+pub const fn is_dxgi_startup_retryable_hresult(hresult: i32) -> bool {
+    is_transient_dxgi_capture_hresult(hresult) || hresult == HRESULT_E_INVALIDARG
 }
 
 /// 纯函数：判断给定 `HRESULT` 是否属于确定性不支持/适配器或功能级别不兼容错误，

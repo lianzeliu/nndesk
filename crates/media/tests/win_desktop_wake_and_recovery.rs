@@ -23,8 +23,9 @@ use nndesk_domain::VideoCodecKind;
 use nndesk_media::{
     HRESULT_DXGI_ERROR_ACCESS_LOST, HRESULT_DXGI_ERROR_INVALID_CALL,
     HRESULT_DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, HRESULT_DXGI_ERROR_SESSION_DISCONNECTED,
-    HRESULT_DXGI_ERROR_UNSUPPORTED, HRESULT_E_ACCESSDENIED, HostMediaConfig, HostMediaRunner,
-    is_recoverable_dxgi_capture_hresult, should_trigger_wake_pulse, startup_capture_retry_budget,
+    HRESULT_DXGI_ERROR_UNSUPPORTED, HRESULT_E_ACCESSDENIED, HRESULT_E_INVALIDARG, HostMediaConfig,
+    HostMediaRunner, is_dxgi_startup_retryable_hresult, is_recoverable_dxgi_capture_hresult,
+    should_trigger_wake_pulse, startup_capture_retry_budget,
 };
 
 struct ThreadCheckedCapturer;
@@ -97,6 +98,12 @@ fn recoverable_dxgi_hresults_cover_access_denied_and_desktop_transitions() {
     assert!(!is_recoverable_dxgi_capture_hresult(0));
     assert!(!is_recoverable_dxgi_capture_hresult(0x8007_000E_u32 as i32)); // E_OUTOFMEMORY
     assert!(!is_recoverable_dxgi_capture_hresult(0x8007_0057_u32 as i32)); // E_INVALIDARG
+    // 拓扑切换期 E_INVALIDARG 启动期可有界重试重新枚举，但不进运行期无限恢复。
+    assert!(is_dxgi_startup_retryable_hresult(HRESULT_E_INVALIDARG));
+    assert!(is_dxgi_startup_retryable_hresult(HRESULT_E_ACCESSDENIED));
+    assert!(!is_dxgi_startup_retryable_hresult(
+        HRESULT_DXGI_ERROR_UNSUPPORTED
+    ));
 }
 
 /// 验证 `SYSTEM` 服务模式拥有更宽容的息屏唤醒重试窗口，普通用户模式快速失败暴露清晰引导。

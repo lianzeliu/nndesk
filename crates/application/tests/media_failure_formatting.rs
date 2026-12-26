@@ -45,6 +45,13 @@ fn format_host_media_start_failure_classifies_known_root_causes() {
     let formatted_headless = format_host_media_start_failure(&no_display);
     assert!(formatted_headless.contains("虚拟屏"));
 
+    // 拓扑切换后 DuplicateOutput 持续 E_INVALIDARG 必须归类为可回退标准路径/GDI，不得直接断会话。
+    let invalid_arg = AppError::Media("DuplicateOutput 失败：参数错误。(0x80070057)".to_owned());
+    assert!(is_graphics_capture_unsupported_reason(
+        &invalid_arg.to_string()
+    ));
+    assert!(!is_windows_access_denied_reason(&invalid_arg.to_string()));
+
     let generic = AppError::Media("编码器队列已满".to_owned());
     let formatted_generic = format_host_media_start_failure(&generic);
     assert_eq!(formatted_generic, "被控端媒体管线启动失败：编码器队列已满");

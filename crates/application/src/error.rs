@@ -75,10 +75,13 @@ pub fn is_windows_access_denied_reason(reason: &str) -> bool {
         || reason.contains("安全桌面")
 }
 
-/// 判断错误文本是否属于 D3D11 / DXGI 图形接口或特性级别不受支持（`0x887A0004`）引发的采集故障。
+/// 判断错误文本是否属于 D3D11 / DXGI 图形接口或特性级别不受支持（`0x887A0004`）引发的采集故障，
+/// 或 `DuplicateOutput` 在拓扑切换后持续返回 `E_INVALIDARG`（`0x80070057`）：两者都应让零拷贝管线
+/// 回退标准采集路径（DXGI 再失败则降级 GDI），而不是直接终止会话。
 pub fn is_graphics_capture_unsupported_reason(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
-    lower.contains("0x887a0004")
+    (lower.contains("duplicateoutput") && lower.contains("0x80070057"))
+        || lower.contains("0x887a0004")
         || lower.contains("dxgi_error_unsupported")
         || lower.contains("d3d11createdevice")
         || lower.contains("feature level is not supported")

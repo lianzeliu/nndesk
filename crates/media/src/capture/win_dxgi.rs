@@ -42,7 +42,8 @@ use crate::{
         rotation::{DisplayRotation, resolve_dxgi_rotation, rotate_bgra_cpu, rotated_dimensions},
         win_desktop_wake::{
             is_current_process_system_privilege, is_deterministic_dxgi_unsupported_hresult,
-            is_transient_dxgi_capture_hresult, should_trigger_wake_pulse,
+            is_dxgi_startup_retryable_hresult, is_transient_dxgi_capture_hresult,
+            should_trigger_wake_pulse,
             startup_capture_retry_budget, sync_current_thread_to_input_desktop,
             wake_windows_display,
         },
@@ -114,13 +115,14 @@ impl From<AppError> for DuplicationInitError {
 
 impl From<DxgiDuplicateFailure> for DuplicationInitError {
     fn from(failure: DxgiDuplicateFailure) -> Self {
-        // 仅瞬态桌面访问/切换错误允许启动重试；`DXGI_ERROR_UNSUPPORTED` 等确定性错误立即失败交由上层降级 GDI。
+        // 瞬态桌面访问/切换错误与拓扑切换期 `E_INVALIDARG` 允许启动期有界重试（每轮重新枚举输出）；
+        // `DXGI_ERROR_UNSUPPORTED` 等确定性错误立即失败，`E_INVALIDARG` 重试耗尽后同样交由上层降级 GDI。
         Self {
             error: failure.error,
             hresult: failure.hresult,
             recoverable: failure
                 .hresult
-                .is_some_and(is_transient_dxgi_capture_hresult),
+                .is_some_and(is_dxgi_startup_retryable_hresult),
         }
     }
 }

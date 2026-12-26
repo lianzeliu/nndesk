@@ -59,8 +59,9 @@ pub use capture::mac_sck::{
 pub use capture::win_desktop_wake::{
     CaptureRetryBudget, HRESULT_DXGI_ERROR_ACCESS_LOST, HRESULT_DXGI_ERROR_INVALID_CALL,
     HRESULT_DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, HRESULT_DXGI_ERROR_SESSION_DISCONNECTED,
-    HRESULT_DXGI_ERROR_UNSUPPORTED, HRESULT_E_ACCESSDENIED,
-    is_deterministic_dxgi_unsupported_hresult, is_recoverable_dxgi_capture_hresult,
+    HRESULT_DXGI_ERROR_UNSUPPORTED, HRESULT_E_ACCESSDENIED, HRESULT_E_INVALIDARG,
+    is_deterministic_dxgi_unsupported_hresult, is_dxgi_startup_retryable_hresult,
+    is_recoverable_dxgi_capture_hresult,
     is_transient_dxgi_capture_hresult, is_windows_remote_session, should_trigger_wake_pulse,
     startup_capture_retry_budget, sync_current_thread_to_input_desktop, wake_windows_display,
 };
