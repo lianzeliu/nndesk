@@ -41,9 +41,9 @@ use crate::{
         host_recovery::HostEncoderFailure,
         host_runner::{
             HostBudgetGate, HostLoopContext, HostMediaConfig, HostMediaRunner, HostPipelineCommand,
-            MISSING_DISPLAY_TRANSITION_POLL, is_degradable_dxgi_capture_failure, run_host_loop,
-            should_retry_missing_display_transition, sleep_for_frame_pacing, target_frame_interval,
-            track_captured_dimensions,
+            LeaseWaitOutcome, MISSING_DISPLAY_TRANSITION_POLL, is_degradable_dxgi_capture_failure,
+            run_host_loop, should_retry_missing_display_transition, sleep_for_frame_pacing,
+            target_frame_interval, track_captured_dimensions, wait_while_lease_suspended,
         },
         still_keepalive::{SharedHostCounters, StillPacingTracker},
     },
@@ -303,6 +303,7 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
         missing_display_retries: 0,
         missing_display_retry_since: None,
         missing_display_fallback_used: false,
+        capture_lease_suspended: false,
     };
     // 新会话首帧必须为 IDR，确保即使首个外部 RequestIdr 丢失或首帧静止也立即出画。
     state.arm_idr_reencode();
@@ -312,9 +313,39 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
         if state.rollback_expired_display_switch() {
             continue;
         }
-        let should_stop = state.drain_commands(&ctx.cmd_rx);
+        let should_stop = state.drain_commands(&ctx.cmd_rx, &ctx.fatal_exit);
         if should_stop {
             break;
+        }
+        if state.capture_lease_suspended {
+            let outcome = {
+                let VramLoopState {
+                    capturer,
+                    encoder,
+                    pending_idr_reencode,
+                    idr_reencode_non_keyframe_attempts,
+                    ..
+                } = &mut state;
+                wait_while_lease_suspended(
+                    &ctx.cmd_rx,
+                    &ctx.stop_flag,
+                    &ctx.fatal_exit,
+                    &ctx.pending_idr,
+                    || capturer.resume_capture_lease(),
+                    || {
+                        encoder.request_keyframe();
+                        *pending_idr_reencode = true;
+                        *idr_reencode_non_keyframe_attempts = 0;
+                    },
+                )
+            };
+            match outcome {
+                LeaseWaitOutcome::Resumed => {
+                    state.capture_lease_suspended = false;
+                    continue;
+                }
+                LeaseWaitOutcome::Stop | LeaseWaitOutcome::ResumeFailed => break,
+            }
         }
         if ctx.pending_idr.swap(false, Ordering::AcqRel) {
             state.arm_idr_reencode();
@@ -454,8 +485,11 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                     &mut state.missing_display_retry_since,
                     Instant::now(),
                 ) {
-                    if state.drain_commands(&ctx.cmd_rx) {
+                    if state.drain_commands(&ctx.cmd_rx, &ctx.fatal_exit) {
                         break;
+                    }
+                    if state.capture_lease_suspended {
+                        continue;
                     }
                     state.arm_idr_reencode();
                     sleep_for_frame_pacing(

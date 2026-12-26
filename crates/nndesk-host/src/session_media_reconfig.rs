@@ -32,14 +32,14 @@ use nndesk_media::{
     HostMediaConfig, HostMediaRunner,
 };
 use nndesk_protocol::SystemControlKind;
-use tracing::warn;
+use tracing::{error, warn};
 
 use crate::{
     host_net_diag::build_host_peer_capabilities_ext,
     session_control::{ControlContext, enforce_software_codec_clamp, send_system_control_ack},
     session_pumps::{
-        SubscribeDisplayRequest, SyncSubordinatesRequest, spawn_runner_bridges,
-        start_host_media_runner_with_request,
+        SubscribeDisplayRequest, SyncSubordinatesRequest, prepare_host_media_encoder,
+        spawn_prepared_host_media_runner, spawn_runner_bridges,
     },
 };
 
@@ -270,6 +270,7 @@ pub(crate) fn spawn_hardware_codec_toggle_op(ctx: Arc<ControlContext>, enabled: 
             display_id,
             None,
             None,
+            enabled,
         )
         .await
         {
@@ -452,7 +453,8 @@ async fn apply_hot_profile_update(ctx: &Arc<ControlContext>, update: &HostProfil
         (prev_codec, prev_chroma, prev_depth, next_cfg, next_abr)
     };
 
-    if clamped.selected_codec != prev_codec {
+    let color_format_changed = clamped.chroma != prev_chroma || clamped.color_depth != prev_depth;
+    if clamped.selected_codec != prev_codec || color_format_changed {
         match rebuild_media_runner(
             ctx,
             clamped.selected_codec,
@@ -460,6 +462,7 @@ async fn apply_hot_profile_update(ctx: &Arc<ControlContext>, update: &HostProfil
             clamped.display_id,
             cursor_change_requested.then_some(profile.cursor_mode),
             Some(update.clone()),
+            false,
         )
         .await
         {
@@ -578,6 +581,7 @@ async fn rebuild_media_runner(
     display_id: u16,
     cursor_mode: Option<CursorMode>,
     profile_fence: Option<HostProfileUpdate>,
+    require_hardware_admission: bool,
 ) -> Result<nndesk_application::StreamNegotiation, AppError> {
     let prefer_hw = ctx
         .control_state
@@ -590,12 +594,58 @@ async fn rebuild_media_runner(
         ctx.peer_capabilities.supported_codecs.clone(),
         resolve_h264_profile_hint(&ctx.peer_capabilities),
     );
-    rebuild_media_runner_with_request(ctx, request, display_id, false, cursor_mode, profile_fence)
-        .await
+    rebuild_media_runner_with_request(
+        ctx,
+        request,
+        display_id,
+        false,
+        cursor_mode,
+        profile_fence,
+        require_hardware_admission,
+    )
+    .await
 }
 
-/// 按完整候选请求重建主屏运行器，并提交实际生效配置作为唯一协商真值。
-/// 新运行器写回共享槽位后立即失效旧 applied 缓存，避免旧实例的配置比较阻止新主屏收预算。
+/// 异步回收未提交成功的候选运行器，确保先释放新 DXGI 租约再尝试恢复旧运行器。
+async fn shutdown_candidate_runner(mut runner: HostMediaRunner) {
+    let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = runner.shutdown(stop_deadline);
+    })
+    .await;
+}
+
+/// 在暂停失败或候选回滚后异步恢复旧采集租约；若恢复失败则显式告警，交由旧运行器 `fatal_exit` 上报终态。
+async fn resume_old_capture_lease(
+    old_lease: Option<nndesk_media::HostCaptureLeaseHandle>,
+    session_id: nndesk_domain::SessionId,
+) {
+    let Some(lease) = old_lease else {
+        return;
+    };
+    match tokio::task::spawn_blocking(move || lease.resume_capture_lease(Duration::from_secs(2)))
+        .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            error!(
+                session_id = %session_id,
+                error = %err,
+                "热重建回滚后恢复旧采集租约失败，媒体线程将通过 fatal_exit 终止会话"
+            );
+        }
+        Err(join_err) => {
+            error!(
+                session_id = %session_id,
+                error = %join_err,
+                "热重建回滚后恢复旧采集租约任务异常终止"
+            );
+        }
+    }
+}
+
+/// 按分阶段采集租约交接协议重建无头主屏运行器，并提交实际生效配置作为唯一协商真值：
+/// Stage 1 先构造候选编码器 -> 暂停旧运行器采集租约 -> Stage 3 打开新采集句柄 -> 提交后零 `.await` 切换 -> 关闭旧实例。
 async fn rebuild_media_runner_with_request(
     ctx: &Arc<ControlContext>,
     mut request: EncoderSelectionRequest,
@@ -603,28 +653,11 @@ async fn rebuild_media_runner_with_request(
     runtime_recovered: bool,
     cursor_mode: Option<CursorMode>,
     profile_fence: Option<HostProfileUpdate>,
+    require_hardware_admission: bool,
 ) -> Result<nndesk_application::StreamNegotiation, AppError> {
-    // 先构建替代运行器，失败时保留原健康媒体管线可直接继续出帧；
-    // carry_seq 仅读取旧运行器当前序列，真正切换前不取消旧桥接也不关闭旧编码器。
-    let carry_seq = ctx
-        .media_runner
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .as_ref()
-        .map_or(1, HostMediaRunner::next_frame_seq);
     if ctx.cancel.is_cancelled() {
         return Err(AppError::Cancelled("会话已断开".to_owned()));
     }
-
-    let requested_codec = request.codec;
-    let requested_chroma = request.config.chroma;
-    let requested_depth = request.config.color_depth;
-    let prefer_hw = request.prefer_hardware;
-    let connection_cfg = request.config.clone();
-    let mut effective_deps = ctx.deps.clone();
-    effective_deps.prefer_hardware_encoder = prefer_hw;
-    effective_deps.prefer_vram_zero_copy = effective_deps.prefer_vram_zero_copy && prefer_hw;
-
     let fallback_record = ctx
         .orchestrator
         .active_sessions()
@@ -637,14 +670,88 @@ async fn rebuild_media_runner_with_request(
         .committed_host_media_profile(ctx.session_id)
         .map(|snapshot| snapshot.profile)
         .ok_or_else(|| AppError::NotFound(format!("未找到会话 {}", ctx.session_id)))?;
+    let expected_session_generation = fallback_record.session_generation;
+    if let Some(update) = &profile_fence
+        && fallback_record.session_generation != update.generation
+    {
+        return Err(AppError::Conflict("重建前会话代次已变化".to_owned()));
+    }
+    if !ctx
+        .subordinate_runners
+        .can_attach_primary_runner(display_id)
+    {
+        return Err(AppError::Conflict(
+            "主屏光标初始呈现槽仍被上一替换占用，拒绝提前暂停当前运行器".to_owned(),
+        ));
+    }
+
+    let requested_codec = request.codec;
+    let requested_chroma = request.config.chroma;
+    let requested_depth = request.config.color_depth;
+    let prefer_hw = request.prefer_hardware;
+    let connection_cfg = request.config.clone();
+    let mut effective_deps = ctx.deps.clone();
+    effective_deps.prefer_hardware_encoder = prefer_hw;
+    effective_deps.prefer_vram_zero_copy = effective_deps.prefer_vram_zero_copy && prefer_hw;
     request.config = ctx.subordinate_runners.primary_config(request.config);
+    let target_fps = request.config.target_fps;
     let cursor_capture_mode = cursor_mode.map_or_else(
         || ctx.subordinate_runners.primary_cursor_capture_mode(),
         |mode| ctx.subordinate_runners.plan_primary_cursor_mode_for(mode),
     );
+
+    // Stage 1：先完成候选编码器构造，失败时旧运行器从未暂停。
+    let prepared =
+        prepare_host_media_encoder(&effective_deps, request, require_hardware_admission).await?;
+    if ctx.cancel.is_cancelled() {
+        return Err(AppError::Cancelled("会话已断开".to_owned()));
+    }
+    if !ctx
+        .subordinate_runners
+        .can_attach_primary_runner(display_id)
+    {
+        return Err(AppError::Conflict(
+            "主屏光标初始呈现槽仍被上一替换占用，拒绝提前暂停当前运行器".to_owned(),
+        ));
+    }
+
+    // Stage 2：仅对持有独占 DXGI 租约的运行器暂停采集租约，避免对 GDI/SCK/PipeWire 或阻塞态非 DXGI 采集器做无效等待。
+    let old_lease = ctx
+        .media_runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .filter(|runner| runner.capture_backend_label() == Some("DXGI"))
+        .map(HostMediaRunner::capture_lease_handle);
+    if let Some(lease) = old_lease.clone() {
+        let suspend_result = tokio::task::spawn_blocking(move || {
+            lease.suspend_capture_lease(Duration::from_secs(2))
+        })
+        .await;
+        match suspend_result {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                resume_old_capture_lease(old_lease, ctx.session_id).await;
+                return Err(err);
+            }
+            Err(join_err) => {
+                resume_old_capture_lease(old_lease, ctx.session_id).await;
+                return Err(AppError::Internal(format!(
+                    "暂停旧采集租约任务异常终止：{join_err}"
+                )));
+            }
+        }
+    }
+
+    let carry_seq = ctx
+        .media_runner
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map_or(1, HostMediaRunner::next_frame_seq);
     let media_config = HostMediaConfig {
         initial_display_id: display_id,
-        target_fps: request.config.target_fps,
+        target_fps,
         capture_timeout_ms: 16,
         encoded_queue_depth: 4,
         cursor_queue_depth: 16,
@@ -653,21 +760,34 @@ async fn rebuild_media_runner_with_request(
     .with_initial_frame_seq(carry_seq)
     .with_cursor_capture_mode(cursor_capture_mode)
     .with_backpressure_token(ctx.peer.video_send_backpressure_token(display_id));
-    let expected_session_generation = fallback_record.session_generation;
     let pool = FrameBufferPool::new(4, nndesk_media::DEFAULT_FRAME_POOL_MAX_BYTES);
-    let mut started =
-        start_host_media_runner_with_request(&effective_deps, request, media_config, pool).await?;
+
+    // Stage 3：消费 Stage 1 编码器并打开独占采集句柄；失败即恢复旧租约。
+    let started =
+        match spawn_prepared_host_media_runner(&effective_deps, prepared, media_config, pool).await
+        {
+            Ok(started) => started,
+            Err(err) => {
+                resume_old_capture_lease(old_lease, ctx.session_id).await;
+                return Err(err);
+            }
+        };
+
     if ctx.cancel.is_cancelled() {
-        let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = started.runner.shutdown(stop_deadline);
-        })
-        .await;
+        shutdown_candidate_runner(started.runner).await;
+        resume_old_capture_lease(old_lease, ctx.session_id).await;
         return Err(AppError::Cancelled("会话已断开".to_owned()));
     }
-    // 在任何共享 runner、Profile 或 cursor 状态变化前提交权威流配置；失败只回收候选。
+    if require_hardware_admission && !started.effective_hw_allowed {
+        shutdown_candidate_runner(started.runner).await;
+        resume_old_capture_lease(old_lease, ctx.session_id).await;
+        let reason = nndesk_media::hardware_codec_block_reason().unwrap_or_else(|| {
+            "被控端硬件编码准入在启动边界已失效，已保留原有编码配置".to_string()
+        });
+        return Err(AppError::Media(reason));
+    }
+    // 在任何共享 runner、Profile 或 cursor 状态变化前提交权威流配置；失败先关闭候选再恢复旧租约。
     let record = if profile_fence.is_some() {
-        // Profile 候选必须基于自己派遣时的协商快照，不能读取后到候选 C 的状态。
         fallback_record.clone()
     } else {
         ctx.orchestrator
@@ -677,22 +797,16 @@ async fn rebuild_media_runner_with_request(
             .unwrap_or(fallback_record)
     };
     if record.session_generation != expected_session_generation {
-        let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = started.runner.shutdown(stop_deadline);
-        })
-        .await;
+        shutdown_candidate_runner(started.runner).await;
+        resume_old_capture_lease(old_lease, ctx.session_id).await;
         return Err(AppError::Conflict("重建期间会话代次已变化".to_owned()));
     }
     if !ctx
         .subordinate_runners
         .can_attach_primary_runner(display_id)
     {
-        let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = started.runner.shutdown(stop_deadline);
-        })
-        .await;
+        shutdown_candidate_runner(started.runner).await;
+        resume_old_capture_lease(old_lease, ctx.session_id).await;
         return Err(AppError::Conflict(
             "主屏光标初始呈现槽仍被上一替换占用，拒绝提前提交替换配置".to_owned(),
         ));
@@ -721,21 +835,23 @@ async fn rebuild_media_runner_with_request(
     let negotiation = match commit_result {
         Ok(committed) => committed,
         Err(err) => {
-            let stop_deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = started.runner.shutdown(stop_deadline);
-            })
-            .await;
+            shutdown_candidate_runner(started.runner).await;
+            resume_old_capture_lease(old_lease, ctx.session_id).await;
             return Err(err);
         }
     };
+    let Some(primary_generation) = ctx
+        .subordinate_runners
+        .attach_primary_runner(&started.runner, display_id)
+    else {
+        shutdown_candidate_runner(started.runner).await;
+        resume_old_capture_lease(old_lease, ctx.session_id).await;
+        return Err(AppError::Conflict("主屏 runner 在提交时已过期".to_owned()));
+    };
+    // 权威提交后零 `.await` 立即完成桥接切换与共享运行器替换。
     if let Some(mode) = cursor_mode {
         ctx.subordinate_runners.set_cursor_requested_mode(mode);
     }
-    let primary_generation = ctx
-        .subordinate_runners
-        .attach_primary_runner(&started.runner, display_id)
-        .ok_or_else(|| AppError::Conflict("主屏 runner 在提交时已过期".to_owned()))?;
     drop(crate::session_pumps::spawn_host_media_fatal_watcher(
         started.runner.fatal_exit_receiver(),
         Arc::clone(&ctx.peer),
@@ -764,8 +880,8 @@ async fn rebuild_media_runner_with_request(
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .take();
-    // 先写入新运行器并立即重放，再等待旧实例关闭与能力回包，最后才启动新视频桥。
     *ctx.media_runner.lock().unwrap_or_else(|p| p.into_inner()) = Some(started.runner);
+    drop(old_lease);
     ctx.subordinate_runners
         .reconcile_cursor_capture_modes()
         .await;
@@ -906,6 +1022,7 @@ pub(crate) fn spawn_primary_encoder_recovery_watcher(
                     true,
                     None,
                     None,
+                    false,
                 )
                 .await
                 {
@@ -943,6 +1060,9 @@ pub(crate) fn spawn_primary_encoder_recovery_watcher(
     })
 }
 
+#[cfg(test)]
+#[path = "../tests/units/capture_lease_handoff.rs"]
+mod capture_lease_handoff_tests;
 #[cfg(test)]
 #[path = "../tests/units/hot_profile_relay.rs"]
 mod hot_profile_relay_tests;

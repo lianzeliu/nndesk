@@ -249,6 +249,13 @@ pub fn negotiate_stream_for_display(
         client_caps,
         host_caps,
     );
+    if selected_codec != requested.preferred_codec {
+        arbitration.reasons.push(format!(
+            "当前连接双端未共同支持 {}，已自动回退为 {}",
+            codec_label(requested.preferred_codec),
+            codec_label(selected_codec)
+        ));
+    }
 
     let chosen_display = target_display_id
         .and_then(|id| displays.iter().find(|item| item.id == id))
@@ -350,6 +357,15 @@ pub fn generate_challenge_nonce() -> [u8; 32] {
     nonce[..16].copy_from_slice(Uuid::new_v4().as_bytes());
     nonce[16..].copy_from_slice(Uuid::new_v4().as_bytes());
     nonce
+}
+
+/// 返回面向用户提示的视频编码标准可读名称。
+const fn codec_label(codec: VideoCodecKind) -> &'static str {
+    match codec {
+        VideoCodecKind::H264 => "H.264",
+        VideoCodecKind::Hevc => "HEVC",
+        VideoCodecKind::Av1 => "AV1",
+    }
 }
 
 /// 按首选编解码器优先、其次 HEVC → H.264 → AV1 的稳定顺序选择共同支持的视频编码格式。

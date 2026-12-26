@@ -76,6 +76,14 @@ impl VramEncoderBackend {
         }
     }
 
+    /// 返回底层硬件编码器实际协商落地的配置，供 VRAM 路径诚实上报色度与位深。
+    pub(crate) fn negotiated_config(&self) -> Option<EncoderConfig> {
+        match self {
+            Self::Mf(e) => VideoEncoder::negotiated_config(e.as_ref()),
+            Self::NativeNvenc(e) => VideoEncoder::negotiated_config(e.as_ref()),
+        }
+    }
+
     /// 连续编码异常或 GPU 设备重置后重建全新硬件编码会话（含 D3D11 上下文），恢复推流。
     pub(crate) fn reset_session(&mut self) -> Result<(), AppError> {
         match self {
@@ -126,6 +134,11 @@ impl VideoEncoder for VramEncoderBackend {
             Self::Mf(e) => VideoEncoder::set_h264_profile_hint(e.as_mut(), hint),
             Self::NativeNvenc(e) => VideoEncoder::set_h264_profile_hint(e.as_mut(), hint),
         }
+    }
+
+    /// 转发底层硬件编码器实际协商落地的配置，避免降级为 NV12 后仍向上层谎报 4:4:4/10-bit。
+    fn negotiated_config(&self) -> Option<EncoderConfig> {
+        VramEncoderBackend::negotiated_config(self)
     }
 
     /// 转发关键帧请求，保证 GDI 降级后的首帧携带完整参数集。

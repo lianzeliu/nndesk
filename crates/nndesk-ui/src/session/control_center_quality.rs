@@ -11,8 +11,10 @@ use nndesk_domain::{ChromaSubsampling, ColorDepth, VideoCodecKind};
 #[path = "quality_model.rs"]
 mod model;
 pub use model::{
-    BitrateChoice, SOFTWARE_CODEC_LIMIT_NOTE, guard_software_codec_profile_change,
+    BitrateChoice, PendingQualityCodecChange, QualityCodecSettlement, SOFTWARE_CODEC_LIMIT_NOTE,
+    effective_quality_format, guard_software_codec_profile_change, hevc_pill_disabled_reason,
     resolve_bitrate_slider_event, resolve_chroma_hdr_transition,
+    settle_pending_quality_codec_change,
 };
 
 use crate::{
@@ -194,17 +196,27 @@ pub(crate) fn render_quality_tab(
     let control_ack = view.control_ack_snapshot();
     let hw_enabled = control_ack.hardware_codec_enabled;
     let hw_pending = control_ack.pending_hardware_codec.is_some();
+    let format_pending = view.pending_quality_codec_change.is_some();
+    let (raw_codec, raw_chroma, raw_depth) =
+        effective_quality_format(profile, view.snapshot.negotiated.as_ref());
     let eff_chroma = if hw_enabled {
-        profile.chroma
+        raw_chroma
     } else {
         ChromaSubsampling::Yuv420
     };
     let eff_codec = if hw_enabled {
-        profile.preferred_codec
+        raw_codec
     } else {
         VideoCodecKind::H264
     };
-    let eff_hdr = hw_enabled && profile.color_depth == ColorDepth::Bit10;
+    let eff_hdr = hw_enabled && raw_depth == ColorDepth::Bit10;
+    let hevc_disabled_reason = hevc_pill_disabled_reason(
+        hw_enabled,
+        view.snapshot.local_supports_hevc,
+        format_pending,
+    );
+    let h264_disabled_reason =
+        format_pending.then(|| "正在切换编码器…");
 
     let color_codec_card = apple_group_card(theme)
         .child(apple_section_header(theme, "色彩与编码", None))
@@ -214,25 +226,34 @@ pub(crate) fn render_quality_tab(
                     "cc-q-chroma-420",
                     "常规 4:2:0",
                     eff_chroma == ChromaSubsampling::Yuv420,
-                    false,
+                    format_pending,
                     theme,
                     cx.listener(|view, _, _, cx| {
-                        let (next, note) = resolve_chroma_hdr_transition(
-                            &view.snapshot.profile,
+                        let base = effective_profile_snapshot(view);
+                        let (next, _) = resolve_chroma_hdr_transition(
+                            &base,
                             Some(ChromaSubsampling::Yuv420),
                             None,
                             true,
                         );
-                        view.apply_profile_with_note(next, note, cx);
+                        view.apply_quality_format_profile_change(next, false, cx);
                     }),
                 ))
                 .child(apple_segment_item(
                     "cc-q-chroma-444",
                     "锐利 4:4:4",
                     eff_chroma == ChromaSubsampling::Yuv444,
-                    !hw_enabled,
+                    !hw_enabled || format_pending,
                     theme,
                     cx.listener(|view, _, _, cx| {
+                        if view.pending_quality_codec_change.is_some() {
+                            view.apply_quality_format_profile_change(
+                                view.snapshot.profile.clone(),
+                                false,
+                                cx,
+                            );
+                            return;
+                        }
                         if let Some(reason) = guard_software_codec_profile_change(
                             view.control_ack_snapshot().hardware_codec_enabled,
                             None,
@@ -242,13 +263,14 @@ pub(crate) fn render_quality_tab(
                             view.show_banner_with_tone(BannerTone::Info, reason, cx);
                             return;
                         }
-                        let (next, note) = resolve_chroma_hdr_transition(
-                            &view.snapshot.profile,
+                        let base = effective_profile_snapshot(view);
+                        let (next, _) = resolve_chroma_hdr_transition(
+                            &base,
                             Some(ChromaSubsampling::Yuv444),
                             None,
                             true,
                         );
-                        view.apply_profile_with_note(next, note, cx);
+                        view.apply_quality_format_profile_change(next, false, cx);
                     }),
                 )),
         )
@@ -259,7 +281,7 @@ pub(crate) fn render_quality_tab(
                     "HEVC",
                     VideoCodecKind::Hevc,
                     eff_codec,
-                    !hw_enabled,
+                    hevc_disabled_reason,
                     theme,
                     cx,
                 ))
@@ -268,7 +290,7 @@ pub(crate) fn render_quality_tab(
                     "H.264",
                     VideoCodecKind::H264,
                     eff_codec,
-                    false,
+                    h264_disabled_reason,
                     theme,
                     cx,
                 )),
@@ -279,7 +301,7 @@ pub(crate) fn render_quality_tab(
                 label: SharedString::from("10-bit HDR"),
                 subtitle: (!hw_enabled).then(|| SharedString::from("需开启硬件编解码加速")),
                 checked: eff_hdr,
-                disabled: !hw_enabled,
+                disabled: !hw_enabled || format_pending,
                 disabled_badge: None,
             },
             theme,
@@ -293,16 +315,17 @@ pub(crate) fn render_quality_tab(
                     view.show_banner_with_tone(BannerTone::Info, reason, cx);
                     return;
                 }
-                let (next, note) = resolve_chroma_hdr_transition(
-                    &view.snapshot.profile,
-                    None,
-                    Some(*checked),
-                    true,
-                );
-                view.apply_profile_with_note(next, note, cx);
+                let base = effective_profile_snapshot(view);
+                let (next, _) = resolve_chroma_hdr_transition(&base, None, Some(*checked), true);
+                view.apply_quality_format_profile_change(next, false, cx);
             }),
             Some(Box::new(cx.listener(|view, _, _, cx| {
-                view.show_banner_with_tone(BannerTone::Info, SOFTWARE_CODEC_LIMIT_NOTE, cx);
+                let msg = if view.pending_quality_codec_change.is_some() {
+                    "正在切换编码器…"
+                } else {
+                    "软编解码模式仅支持 H.264 常规 4:2:0 (8-bit)，请先开启「硬件编解码加速」"
+                };
+                view.show_banner_with_tone(BannerTone::Info, msg, cx);
             }))),
         ))
         .child(apple_switch_row(
@@ -406,13 +429,24 @@ fn fps_pill(
     )
 }
 
-/// 渲染视频编码器分段胶囊按钮；切回 H.264 时同步关闭锐利 4:4:4 与 10-bit HDR 并提示。
+/// 生成以权威协商格式（缺失时回退 `profile`）为基线的配置副本，避免基于未生效请求值计算降级联动。
+fn effective_profile_snapshot(view: &RemoteSessionView) -> nndesk_domain::StreamProfile {
+    let mut base = view.snapshot.profile.clone();
+    let (codec, chroma, depth) =
+        effective_quality_format(&view.snapshot.profile, view.snapshot.negotiated.as_ref());
+    base.preferred_codec = codec;
+    base.chroma = chroma;
+    base.color_depth = depth;
+    base
+}
+
+/// 渲染视频编码器分段胶囊按钮；统一经单飞等待态提交并在切回 H.264 时按真实基线标记降级说明。
 fn codec_pill(
     id: &'static str,
     label: &'static str,
     codec: VideoCodecKind,
     current: VideoCodecKind,
-    disabled: bool,
+    disabled_reason: Option<&'static str>,
     theme: ThemeTokens,
     cx: &mut Context<RemoteSessionView>,
 ) -> AnyElement {
@@ -420,31 +454,23 @@ fn codec_pill(
         id,
         label,
         current == codec,
-        disabled,
+        disabled_reason.is_some(),
         theme,
         cx.listener(move |view, _, _, cx| {
-            if let Some(reason) = guard_software_codec_profile_change(
-                view.control_ack_snapshot().hardware_codec_enabled,
-                Some(codec),
-                None,
-                None,
-            ) {
+            if let Some(reason) = disabled_reason {
                 view.show_banner_with_tone(BannerTone::Info, reason, cx);
                 return;
             }
-            let mut next = view.snapshot.profile.clone();
+            let mut next = effective_profile_snapshot(view);
+            let downgraded = codec == VideoCodecKind::H264
+                && (next.chroma == ChromaSubsampling::Yuv444
+                    || next.color_depth == ColorDepth::Bit10);
             next.preferred_codec = codec;
-            let mut note = "编码器已热切换生效";
             if codec == VideoCodecKind::H264 {
-                let downgraded = next.chroma == ChromaSubsampling::Yuv444
-                    || next.color_depth == ColorDepth::Bit10;
                 next.chroma = ChromaSubsampling::Yuv420;
                 next.color_depth = ColorDepth::Bit8;
-                if downgraded {
-                    note = "已切换为 H.264，锐利 4:4:4 与 10-bit HDR 已自动关闭";
-                }
             }
-            view.apply_profile_with_note(next, note, cx);
+            view.apply_quality_format_profile_change(next, downgraded, cx);
         }),
     )
 }

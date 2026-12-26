@@ -16,7 +16,7 @@ use nndesk_application::{
     ports::media::{CursorInfo, EncodedFrame, ScreenCapturer},
 };
 use tokio::sync::watch;
-use tracing::{debug, warn};
+use tracing::{debug, error, warn};
 use windows::{
     Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D},
     core::Interface,
@@ -35,8 +35,8 @@ use crate::{
         host_recovery::{EncoderFailureKind, HostEncoderFailure},
         host_runner::{
             EncoderPipelineShape, HostBudgetGate, HostPipelineCommand,
-            pin_reconfigure_to_captured_dimensions, target_frame_interval,
-            track_captured_dimensions,
+            commit_suspend_capture_lease, pin_reconfigure_to_captured_dimensions,
+            target_frame_interval, track_captured_dimensions,
         },
         is_pending_display_switch_expired, register_pending_display_switch,
         still_keepalive::{
@@ -88,6 +88,7 @@ pub(crate) struct VramLoopState {
     pub(crate) missing_display_retries: u32,
     pub(crate) missing_display_retry_since: Option<Instant>,
     pub(crate) missing_display_fallback_used: bool,
+    pub(crate) capture_lease_suspended: bool,
 }
 
 impl VramLoopState {
@@ -502,7 +503,11 @@ impl VramLoopState {
     }
 
     /// 排空控制面下发的全部热更新指令（强制 IDR、码率/帧率重配、切屏或停机）。
-    pub(crate) fn drain_commands(&mut self, cmd_rx: &Receiver<HostPipelineCommand>) -> bool {
+    pub(crate) fn drain_commands(
+        &mut self,
+        cmd_rx: &Receiver<HostPipelineCommand>,
+        fatal_exit: &watch::Sender<Option<String>>,
+    ) -> bool {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 HostPipelineCommand::RequestIdr => self.arm_idr_reencode(),
@@ -607,6 +612,67 @@ impl VramLoopState {
                         pending,
                         result,
                     );
+                }
+                HostPipelineCommand::SuspendCaptureLease(ack) => {
+                    if self.capture_lease_suspended {
+                        let _ = ack.send(Ok(()));
+                    } else {
+                        match self.capturer.suspend_capture_lease() {
+                            Ok(()) => {
+                                let VramLoopState {
+                                    capturer,
+                                    encoder,
+                                    pending_idr_reencode,
+                                    idr_reencode_non_keyframe_attempts,
+                                    capture_lease_suspended,
+                                    ..
+                                } = self;
+                                let should_stop = commit_suspend_capture_lease(
+                                    ack,
+                                    capture_lease_suspended,
+                                    fatal_exit,
+                                    || capturer.resume_capture_lease(),
+                                    || {
+                                        encoder.request_keyframe();
+                                        *pending_idr_reencode = true;
+                                        *idr_reencode_non_keyframe_attempts = 0;
+                                    },
+                                );
+                                if should_stop {
+                                    return true;
+                                }
+                                if self.capture_lease_suspended {
+                                    // 立即交还主循环进入暂停等待，防止同轮继续抓取或误触发编码恢复。
+                                    return false;
+                                }
+                            }
+                            Err(err) => {
+                                let _ = ack.send(Err(err));
+                            }
+                        }
+                    }
+                }
+                HostPipelineCommand::ResumeCaptureLease(ack) => {
+                    if !self.capture_lease_suspended {
+                        let _ = ack.send(Ok(()));
+                    } else {
+                        match self.capturer.resume_capture_lease() {
+                            Ok(()) => {
+                                self.capture_lease_suspended = false;
+                                self.arm_idr_reencode();
+                                let _ = ack.send(Ok(()));
+                            }
+                            Err(err) => {
+                                error!(error = %err, "VRAM 媒体线程恢复采集租约失败，发送致命退出通知并终止线程");
+                                let _ = ack.send(Err(err));
+                                let _ = fatal_exit.send(Some(
+                                    "被控端恢复屏幕采集失败，无法继续共享画面，请重新连接；若问题持续，请检查显卡驱动或系统显示状态"
+                                        .to_owned(),
+                                ));
+                                return true;
+                            }
+                        }
+                    }
                 }
                 HostPipelineCommand::Stop => return true,
             }

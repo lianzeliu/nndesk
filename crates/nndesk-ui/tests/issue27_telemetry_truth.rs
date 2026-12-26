@@ -193,6 +193,8 @@ fn recovered_session_never_shows_connection_failed_overlay() {
         access_mode: AccessMode::FullControl,
         profile: StreamProfile::balanced(),
         negotiated: Some(stale_hevc_negotiation()),
+        negotiation_revision: 0,
+        local_supports_hevc: true,
         displays: Vec::new(),
         active_display_id: Some(0),
         subscribed_displays: vec![0],

@@ -3461,5 +3461,253 @@ async fn stale_rebuild_failure_preserves_latest_inplace_configuration() {
         .await;
 }
 
+/// 副屏热重建同样遵循独占采集租约分阶段交接，并发布编码器真实 `negotiated_config()` 的降级色度。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subordinate_display_rebuild_uses_exclusive_lease_handoff() {
+    struct LeaseCapturer {
+        display_id: u16,
+        held: bool,
+        sent_frame: bool,
+        state: Arc<Mutex<(std::collections::HashSet<u16>, Vec<String>)>>,
+    }
+    impl Drop for LeaseCapturer {
+        fn drop(&mut self) {
+            if self.held {
+                self.held = false;
+                let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                g.0.remove(&self.display_id);
+                g.1.push(format!("drop:{}", self.display_id));
+            }
+        }
+    }
+    impl ScreenCapturer for LeaseCapturer {
+        fn displays(&self) -> Result<Vec<DisplayInfo>, AppError> {
+            Ok(vec![DisplayInfo {
+                id: self.display_id,
+                ..DisplayInfo::default()
+            }])
+        }
+        fn select_display(&mut self, _display_id: u16) -> Result<(), AppError> {
+            Ok(())
+        }
+        fn capture_next(&mut self, _timeout_ms: u32) -> Result<CaptureOutcome, AppError> {
+            if self.sent_frame {
+                return Ok(CaptureOutcome::Unchanged);
+            }
+            self.sent_frame = true;
+            Ok(CaptureOutcome::Frame(CapturedFrame {
+                display_id: self.display_id,
+                width: 160,
+                height: 90,
+                stride: 160 * 4,
+                pixel_format: PixelFormat::Bgra8,
+                capture_timestamp_us: 1_000,
+                dirty_rects: Vec::new(),
+                data: vec![64; 160 * 90 * 4],
+                cursor: None,
+            }))
+        }
+        fn backend_label(&self) -> Option<&'static str> {
+            Some("DXGI")
+        }
+        fn suspend_capture_lease(&mut self) -> Result<(), AppError> {
+            if self.held {
+                self.held = false;
+                let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                g.0.remove(&self.display_id);
+                g.1.push(format!("suspend:{}", self.display_id));
+            }
+            Ok(())
+        }
+        fn resume_capture_lease(&mut self) -> Result<(), AppError> {
+            if !self.held {
+                let mut g = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                if !g.0.insert(self.display_id) {
+                    g.1.push(format!("open_denied:{}", self.display_id));
+                    return Err(AppError::Media(
+                        "DXGI_ERROR_ACCESS_DENIED (0x80070005)".to_owned(),
+                    ));
+                }
+                g.1.push(format!("open:{}", self.display_id));
+                self.held = true;
+                self.sent_frame = false;
+            }
+            Ok(())
+        }
+    }
+    struct DowngradingEncoder {
+        codec: VideoCodecKind,
+        hw: bool,
+        cfg: EncoderConfig,
+        chroma: ChromaSubsampling,
+        kf: bool,
+    }
+    impl VideoEncoder for DowngradingEncoder {
+        fn kind(&self) -> VideoCodecKind {
+            self.codec
+        }
+        fn is_hardware(&self) -> bool {
+            self.hw
+        }
+        fn reconfigure(&mut self, cfg: &EncoderConfig) -> Result<(), AppError> {
+            self.cfg = cfg.clone();
+            Ok(())
+        }
+        fn negotiated_config(&self) -> Option<EncoderConfig> {
+            let mut cfg = self.cfg.clone();
+            cfg.chroma = self.chroma;
+            cfg.color_depth = ColorDepth::Bit8;
+            Some(cfg)
+        }
+        fn request_keyframe(&mut self) {
+            self.kf = true;
+        }
+        fn encode(
+            &mut self,
+            _frame: &CapturedFrame,
+            out: &mut Vec<u8>,
+        ) -> Result<EncodedPacketMeta, AppError> {
+            let is_keyframe = self.kf;
+            self.kf = false;
+            out.clear();
+            if self.codec == VideoCodecKind::Hevc && is_keyframe {
+                out.extend_from_slice(&[
+                    0, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x42, 0x01, 0, 0, 0, 1, 0x44, 0x01, 0, 0,
+                    0, 1, 0x26, 0x01,
+                ]);
+            } else if is_keyframe {
+                out.extend_from_slice(&[
+                    0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce, 0, 0, 0, 1, 0x65, 0x88,
+                ]);
+            } else {
+                out.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x9a]);
+            }
+            Ok(EncodedPacketMeta {
+                is_keyframe,
+                encode_time_us: 1,
+                is_hdr10: false,
+                is_chroma_444: self.chroma == ChromaSubsampling::Yuv444,
+            })
+        }
+    }
+
+    let peers = loopback_peers().await;
+    let lease_state = Arc::new(Mutex::new((
+        std::collections::HashSet::<u16>::new(),
+        Vec::<String>::new(),
+    )));
+    let downgrade = Arc::new(AtomicBool::new(false));
+    let downgrade_ov = Arc::clone(&downgrade);
+    let override_ctor: EncoderSelectionOverride = Arc::new(move |candidate| {
+        let is_hw = candidate.backend == EncoderBackendChoice::Hardware;
+        let backend = if is_hw {
+            CodecBackendKind::MfGenericHardware
+        } else {
+            CodecBackendKind::OpenH264Software
+        };
+        let chroma = if downgrade_ov.load(Ordering::SeqCst) {
+            ChromaSubsampling::Yuv420
+        } else {
+            candidate.config.chroma
+        };
+        Ok((
+            backend,
+            Box::new(DowngradingEncoder {
+                codec: candidate.codec,
+                hw: is_hw,
+                cfg: candidate.config.clone(),
+                chroma,
+                kf: true,
+            }),
+        ))
+    });
+    let mut deps = host_deps(
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(Mutex::new((160, 90))),
+        override_ctor,
+    );
+    deps.prefer_hardware_encoder = true;
+    deps.prefer_vram_zero_copy = false;
+    let lease_cap = Arc::clone(&lease_state);
+    deps.capturer_factory = Arc::new(move |display_id, _| {
+        let mut g = lease_cap.lock().unwrap_or_else(|p| p.into_inner());
+        if !g.0.insert(display_id) {
+            g.1.push(format!("open_denied:{display_id}"));
+            return Err(AppError::Media(
+                "DXGI_ERROR_ACCESS_DENIED (0x80070005)".to_owned(),
+            ));
+        }
+        g.1.push(format!("open:{display_id}"));
+        Ok(Box::new(LeaseCapturer {
+            display_id,
+            held: true,
+            sent_frame: false,
+            state: Arc::clone(&lease_cap),
+        }))
+    });
+    let map = test_map();
+    let cancel = CancellationToken::new();
+    let mut caps = wave8_peer_caps();
+    caps.supported_codecs = vec![VideoCodecKind::Hevc, VideoCodecKind::H264];
+    caps.supports_yuv444 = true;
+    let displays = vec![test_descriptor(1, 160, 90)];
+    let initial_cfg = test_config(12_000);
+    map.subscribe_display(
+        &deps,
+        &peers.host,
+        &cancel,
+        SubscribeDisplayRequest {
+            display_id: 1,
+            codec: VideoCodecKind::H264,
+            base_cfg: &initial_cfg,
+            peer_caps: &caps,
+            displays: &displays,
+            prefer_hw: true,
+        },
+    )
+    .await
+    .expect("subscribe subordinate display 1");
+
+    downgrade.store(true, Ordering::SeqCst);
+    let mut next_cfg = initial_cfg.clone();
+    next_cfg.chroma = ChromaSubsampling::Yuv444;
+    map.sync_all_runners(
+        &deps,
+        &peers.host,
+        &cancel,
+        SyncSubordinatesRequest {
+            codec: VideoCodecKind::Hevc,
+            base_cfg: &next_cfg,
+            peer_caps: &caps,
+            displays: &displays,
+            prefer_hw: true,
+        },
+    )
+    .await;
+
+    {
+        let g = lease_state.lock().unwrap_or_else(|p| p.into_inner());
+        assert!(!g.1.iter().any(|e| e.starts_with("open_denied:")));
+        let suspend_pos = g.1.iter().position(|e| e == "suspend:1").unwrap();
+        let second_open_pos =
+            g.1.iter()
+                .enumerate()
+                .filter_map(|(i, e)| (e == "open:1").then_some(i))
+                .nth(1)
+                .unwrap();
+        assert!(suspend_pos < second_open_pos);
+    }
+    {
+        let entries = map.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = entries.get(&1).expect("subordinate display 1");
+        assert_eq!(entry.codec, VideoCodecKind::Hevc);
+        assert_eq!(entry.effective.chroma, ChromaSubsampling::Yuv420);
+    }
+    cancel.cancel();
+    map.shutdown_all(ShutdownDeadline::from_timeout(Duration::from_secs(2)))
+        .await;
+    peers.close().await;
+}
+
 #[path = "../shared/cursor_wave13_unit_shared.rs"]
 mod wave13_contract;

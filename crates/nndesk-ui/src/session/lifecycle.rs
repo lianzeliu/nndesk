@@ -17,7 +17,7 @@ use nndesk_application::{
 use nndesk_domain::{AccessMode, SessionPhase};
 
 pub(crate) use snapshot_eq::resolve_window_local_display_spec;
-use snapshot_eq::viewer_snapshot_visibly_equal;
+pub use snapshot_eq::viewer_snapshot_visibly_equal;
 
 use crate::{
     bridge::SystemControlAck,
@@ -515,9 +515,63 @@ impl RemoteSessionView {
         if self.sync_waiting_first_frame_timer(cx) {
             ui_changed = true;
         }
+        let codec_toast = if gen_changed || next_phase.is_terminal() {
+            if self.pending_quality_codec_change.take().is_some() {
+                ui_changed = true;
+            }
+            None
+        } else if let Some(pending) = &self.pending_quality_codec_change {
+            use crate::session::control_center_quality::{
+                QualityCodecSettlement, settle_pending_quality_codec_change,
+            };
+            let settlement = settle_pending_quality_codec_change(
+                pending,
+                self.snapshot.negotiation_revision,
+                self.snapshot.negotiated.as_ref(),
+                adjustment_toast.is_some(),
+            );
+            match settlement {
+                QualityCodecSettlement::StillPending => None,
+                QualityCodecSettlement::Applied { h264_downgraded } => {
+                    self.pending_quality_codec_change = None;
+                    ui_changed = true;
+                    let msg = if h264_downgraded {
+                        "已切换为 H.264，锐利 4:4:4 与 10-bit HDR 已自动关闭"
+                    } else {
+                        "编码器切换已生效"
+                    };
+                    Some((BannerTone::Success, msg))
+                }
+                QualityCodecSettlement::AdjustedByHostReason => {
+                    self.pending_quality_codec_change = None;
+                    ui_changed = true;
+                    None
+                }
+                QualityCodecSettlement::Failed => {
+                    self.pending_quality_codec_change = None;
+                    ui_changed = true;
+                    Some((
+                        BannerTone::Error,
+                        "编码器切换失败，已恢复原设置",
+                    ))
+                }
+                QualityCodecSettlement::Clamped => {
+                    self.pending_quality_codec_change = None;
+                    ui_changed = true;
+                    Some((
+                        BannerTone::Info,
+                        "设备不支持所选编码格式，已使用可用格式",
+                    ))
+                }
+            }
+        } else {
+            None
+        };
         if let Some((all_reasons, reasons)) = adjustment_toast {
             self.last_negotiation_reasons = all_reasons;
             self.show_banner_with_tone(BannerTone::Info, reasons.join("；"), cx);
+        } else if let Some((tone, msg)) = codec_toast {
+            self.show_banner_with_tone(tone, msg, cx);
         } else if ui_changed {
             cx.notify();
         }

@@ -46,6 +46,18 @@ impl RemoteSessionView {
     /// 由回执状态机按各自期限清理挂起请求，其他控制超时不能取消正在等待拓扑的挂载。
     /// 若虚拟麦克风或语音对讲超时，同步通知底层重置 `mic_requested` / `voice_intercom_requested`。
     pub(crate) fn expire_stale_pending_acks(&mut self, cx: &mut Context<Self>) {
+        if self
+            .pending_quality_codec_change
+            .as_ref()
+            .is_some_and(|pending| pending.submitted_at.elapsed() >= SYSTEM_CONTROL_ACK_TIMEOUT)
+        {
+            self.pending_quality_codec_change = None;
+            self.show_banner_with_tone(
+                BannerTone::Error,
+                "编码器切换失败，已恢复原设置",
+                cx,
+            );
+        }
         let before = self.control_ack_snapshot();
         if !before.has_any_pending() {
             return;
@@ -70,6 +82,59 @@ impl RemoteSessionView {
         }
         for outcome in expired {
             self.show_banner_with_tone(outcome.tone, outcome.message, cx);
+        }
+    }
+
+    /// 提交编码/色度/HDR 切换请求并进入单飞等待态：
+    /// 绝不在 `update_profile` 仅被本地受理时乐观覆写 `snapshot.profile` 或弹「已生效」，
+    /// 统一等待被控端回发新的 `negotiation_revision` 后再由 `apply_snapshot` 结算真实结果。
+    pub(crate) fn apply_quality_format_profile_change(
+        &mut self,
+        next: StreamProfile,
+        expect_h264_downgrade_note: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.pending_quality_codec_change.is_some() {
+            self.show_banner_with_tone(
+                BannerTone::Info,
+                "正在切换编码器…",
+                cx,
+            );
+            return;
+        }
+        let (baseline_codec, baseline_chroma, baseline_depth) =
+            crate::session::control_center_quality::effective_quality_format(
+                &self.snapshot.profile,
+                self.snapshot.negotiated.as_ref(),
+            );
+        if (next.preferred_codec, next.chroma, next.color_depth)
+            == (baseline_codec, baseline_chroma, baseline_depth)
+        {
+            return;
+        }
+        match self.bridge.update_profile(next.clone()) {
+            Ok(()) => {
+                self.pending_quality_codec_change = Some(
+                    crate::session::control_center_quality::PendingQualityCodecChange {
+                        requested_codec: next.preferred_codec,
+                        requested_chroma: next.chroma,
+                        requested_depth: next.color_depth,
+                        baseline_codec,
+                        baseline_chroma,
+                        baseline_depth,
+                        baseline_negotiation_revision: self.snapshot.negotiation_revision,
+                        expect_h264_downgrade_note,
+                        submitted_at: Instant::now(),
+                    },
+                );
+                self.schedule_pending_ack_timeout_check(cx);
+                self.show_banner_with_tone(
+                    BannerTone::Info,
+                    "正在切换编码器…",
+                    cx,
+                );
+            }
+            Err(err) => self.show_error_banner(err, cx),
         }
     }
 

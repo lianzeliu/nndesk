@@ -392,6 +392,16 @@ pub trait ScreenCapturer: Send {
     ) -> Result<CursorCaptureMode, AppError> {
         Ok(self.cursor_capture_mode())
     }
+
+    /// 临时暂停采集租约（如 Windows DXGI 释放 `IDXGIOutputDuplication`）以便热重建同屏替代管线，不销毁设备上下文。
+    fn suspend_capture_lease(&mut self) -> Result<(), AppError> {
+        Ok(())
+    }
+
+    /// 在热重建回滚或中止后恢复采集租约。
+    fn resume_capture_lease(&mut self) -> Result<(), AppError> {
+        Ok(())
+    }
 }
 
 /// 视频编码器策略端口（Windows MF MFT / Native NVENC / VideoToolbox / OpenH264 等实现）。

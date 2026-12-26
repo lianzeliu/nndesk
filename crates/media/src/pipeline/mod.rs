@@ -45,8 +45,8 @@ pub use host_recovery::{
     EncoderFailureTracker, HostEncoderFailure,
 };
 pub use host_runner::{
-    HostCursorCommandHandle, HostEncoderRecoveryReceiver, HostFatalExitReceiver, HostMediaRunner,
-    HostMediaStats,
+    HostCaptureLeaseHandle, HostCursorCommandHandle, HostEncoderRecoveryReceiver,
+    HostFatalExitReceiver, HostMediaRunner, HostMediaStats,
 };
 pub use still_keepalive::{
     DEFAULT_STILL_KEEPALIVE_INTERVAL, STILL_FRAME_REFINEMENT_COUNT,
@@ -188,6 +188,10 @@ pub enum HostPipelineCommand {
         mode: CursorCaptureMode,
         reply: crossbeam_channel::Sender<(u64, Result<CursorCaptureMode, AppError>)>,
     },
+    /// 临时暂停采集租约（如释放 DXGI 输出复制句柄）以便替代管线独占同屏初始化。
+    SuspendCaptureLease(std::sync::mpsc::SyncSender<Result<(), AppError>>),
+    /// 恢复此前暂停的采集租约；失败时媒体线程须主动发送致命退出并结束循环，禁止静默假死。
+    ResumeCaptureLease(std::sync::mpsc::SyncSender<Result<(), AppError>>),
     Stop,
 }
 

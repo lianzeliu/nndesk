@@ -84,8 +84,10 @@ pub use control_center::{
 };
 pub use control_center_display::{MINI_OPACITY_STEPS, is_flyout_resolution_selected};
 pub use control_center_quality::{
-    BitrateChoice, SOFTWARE_CODEC_LIMIT_NOTE, guard_software_codec_profile_change,
+    BitrateChoice, PendingQualityCodecChange, QualityCodecSettlement, SOFTWARE_CODEC_LIMIT_NOTE,
+    effective_quality_format, guard_software_codec_profile_change, hevc_pill_disabled_reason,
     resolve_bitrate_slider_event as evaluate_bitrate_slider_event, resolve_chroma_hdr_transition,
+    settle_pending_quality_codec_change,
 };
 pub use control_center_security::format_privacy_mode_hint;
 pub use display_resolution_model::{
@@ -97,7 +99,10 @@ pub use display_resolution_model::{
     resolve_virtual_display_footer_actions, rollback_resolution_transition,
     rollback_resolution_transition_if_expired, sync_baseline_display_resolutions,
 };
-pub use lifecycle::{collect_unseen_adjustment_reasons, should_clear_frame_store_for_snapshot};
+pub use lifecycle::{
+    collect_unseen_adjustment_reasons, should_clear_frame_store_for_snapshot,
+    viewer_snapshot_visibly_equal,
+};
 pub use network_popover::{
     MetricSeverity, NetworkPopoverInput, NetworkPopoverModel, SignalQualitySummary,
     SignalQualityTone, evaluate_signal_quality, format_bandwidth_label,
@@ -264,6 +269,8 @@ pub struct RemoteSessionView {
     pub(crate) waiting_refresh_timer: Option<Task<()>>,
     pub(crate) waiting_refresh_in_flight: bool,
     pub(crate) banner_note: Option<(u64, BannerTone, String)>,
+    pub(crate) pending_quality_codec_change:
+        Option<control_center_quality::PendingQualityCodecChange>,
     pub(crate) last_negotiation_reasons: Vec<String>,
     pub(crate) banner_generation: u64,
     pub(crate) started_at: Instant,
@@ -568,6 +575,7 @@ impl RemoteSessionView {
             waiting_refresh_timer: None,
             waiting_refresh_in_flight: false,
             banner_note: None,
+            pending_quality_codec_change: None,
             last_negotiation_reasons: Vec::new(),
             banner_generation: 0,
             started_at: Instant::now(),

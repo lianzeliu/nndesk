@@ -518,3 +518,43 @@ fn pin_rotation_policy_auto_refreshes_expired_and_consumed_pins() {
         .expect("per-session pin");
     assert!(per_sess.is_active(t0 + ChronoDuration::seconds(10)));
 }
+
+/// 回归测试：请求 HEVC 但双端仅共同支持 H.264 时，协商结果必须返回 H.264 并附带明确中文回退原因。
+#[test]
+fn negotiate_stream_emits_adjustment_reason_when_hevc_falls_back_to_h264() {
+    use nndesk_application::negotiate_stream_parameters;
+    use nndesk_domain::VideoCodecKind;
+
+    let hevc_caps = CodecCapabilities {
+        supported_codecs: vec![VideoCodecKind::Hevc, VideoCodecKind::H264],
+        supports_yuv444: true,
+        supports_hdr10: true,
+        yuv444_hdr_mutually_exclusive: false,
+        max_width: 3840,
+        max_height: 2160,
+        max_fps: 120,
+        supports_virtual_display: true,
+        supports_opus_audio: true,
+        supports_true_opus: true,
+        prefers_constrained_baseline: false,
+        audio_output_devices: Vec::new(),
+        audio_input_devices: Vec::new(),
+    };
+    let h264_only_caps = CodecCapabilities {
+        supported_codecs: vec![VideoCodecKind::H264],
+        ..hevc_caps.clone()
+    };
+
+    let mut req = StreamProfile::balanced();
+    req.preferred_codec = VideoCodecKind::Hevc;
+    let negotiated = negotiate_stream_parameters(&req, &h264_only_caps, &hevc_caps, &[]);
+    assert_eq!(negotiated.selected_codec, VideoCodecKind::H264);
+    assert!(
+        negotiated
+            .adjustment_reasons
+            .iter()
+            .any(|reason| reason.contains("HEVC") && reason.contains("H.264")),
+        "expected explicit HEVC -> H.264 fallback reason, got: {:?}",
+        negotiated.adjustment_reasons
+    );
+}

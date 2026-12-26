@@ -19,7 +19,8 @@ use media::{
 };
 pub use media::{build_negotiated_abr_controller, build_negotiated_stream_profile};
 pub(crate) use media::{
-    spawn_runner_bridges, start_host_media_runner_with_meta, start_host_media_runner_with_request,
+    prepare_host_media_encoder, spawn_prepared_host_media_runner, spawn_runner_bridges,
+    start_host_media_runner_with_meta,
 };
 pub use running::RunningHostSession;
 pub(crate) use subordinate::{SubscribeDisplayRequest, SyncSubordinatesRequest};

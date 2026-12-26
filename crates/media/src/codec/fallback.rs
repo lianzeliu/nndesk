@@ -509,10 +509,14 @@ pub fn select_encoder(
                     reason = Some(EncoderFallbackReason::FormatUnavailable);
                 }
                 effective.fallback_reason = reason;
+                // 同步回填真实协商落地的色度与位深，防止上层缓存的 `encoder_config` 继续沿用已降级请求值。
+                let mut selected_cfg = candidate.config.clone();
+                selected_cfg.chroma = effective.chroma;
+                selected_cfg.color_depth = effective.color_depth;
                 return Ok(SelectedEncoder {
                     encoder,
                     effective,
-                    config: candidate.config.clone(),
+                    config: selected_cfg,
                     backend,
                     profile_hint: candidate.profile_hint,
                 });

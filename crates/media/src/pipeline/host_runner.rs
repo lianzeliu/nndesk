@@ -247,6 +247,202 @@ use crate::{
     },
 };
 
+/// 可复制的采集租约控制句柄：仅持有命令通道与停止标志，
+/// 使热重建可在不持有运行器互斥锁跨越 `.await` 的前提下暂停或恢复旧采集租约。
+#[derive(Clone)]
+pub struct HostCaptureLeaseHandle {
+    runner_id: u64,
+    cmd_tx: Sender<HostPipelineCommand>,
+    stop_flag: Arc<AtomicBool>,
+}
+
+impl HostCaptureLeaseHandle {
+    /// 返回创建句柄时所属运行器的全局唯一单调 ID。
+    pub fn runner_id(&self) -> u64 {
+        self.runner_id
+    }
+
+    /// 请求媒体线程释放独占采集租约（如 DXGI 输出复制句柄）并在 `timeout` 内等待确认。
+    pub fn suspend_capture_lease(&self, timeout: Duration) -> Result<(), AppError> {
+        send_capture_lease_command(
+            &self.cmd_tx,
+            &self.stop_flag,
+            HostPipelineCommand::SuspendCaptureLease,
+            timeout,
+            "暂停采集租约",
+        )
+    }
+
+    /// 在热重建失败或回滚时请求媒体线程恢复采集租约并在 `timeout` 内等待确认。
+    pub fn resume_capture_lease(&self, timeout: Duration) -> Result<(), AppError> {
+        send_capture_lease_command(
+            &self.cmd_tx,
+            &self.stop_flag,
+            HostPipelineCommand::ResumeCaptureLease,
+            timeout,
+            "恢复采集租约",
+        )
+    }
+}
+
+/// 以有界截止时间发送采集租约控制指令并等待媒体线程同步确认，避免通道满或线程退出时无限等待。
+/// 使用 `sync_channel(0)` 零缓冲交汇通道确保 `SuspendCaptureLease` 严格线性化：
+/// 一旦调用方超时并丢弃接收端，媒体线程发送确认必定失败并立即自动恢复采集租约，杜绝静默永久挂起。
+fn send_capture_lease_command(
+    cmd_tx: &Sender<HostPipelineCommand>,
+    stop_flag: &AtomicBool,
+    make_cmd: impl FnOnce(std::sync::mpsc::SyncSender<Result<(), AppError>>) -> HostPipelineCommand,
+    timeout: Duration,
+    operation: &str,
+) -> Result<(), AppError> {
+    if stop_flag.load(Ordering::Acquire) {
+        return Err(AppError::Cancelled(format!(
+            "媒体线程已停止，无法{operation}"
+        )));
+    }
+    let deadline = Instant::now() + timeout;
+    let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(0);
+    cmd_tx
+        .send_timeout(
+            make_cmd(ack_tx),
+            deadline.saturating_duration_since(Instant::now()),
+        )
+        .map_err(|err| match err {
+            crossbeam_channel::SendTimeoutError::Timeout(_) => {
+                AppError::Timeout(format!("下发{operation}指令超时"))
+            }
+            crossbeam_channel::SendTimeoutError::Disconnected(_) => {
+                AppError::Cancelled(format!("媒体线程已退出，无法{operation}"))
+            }
+        })?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        drop(ack_rx);
+        return Err(AppError::Timeout(format!("等待{operation}确认超时")));
+    }
+    match ack_rx.recv_timeout(remaining) {
+        Ok(result) => result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(AppError::Timeout(format!("等待{operation}确认超时")))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(AppError::Cancelled(format!(
+            "媒体线程已退出，未收到{operation}确认"
+        ))),
+    }
+}
+
+/// 在交汇通道确认 `SuspendCaptureLease`：若调用方已超时丢弃接收端，则立即自动恢复租约而非进入假死暂停态。
+/// 返回 `true` 表示恢复失败且已发送 `fatal_exit`，调用方必须立即终止媒体循环。
+pub(crate) fn commit_suspend_capture_lease(
+    ack: std::sync::mpsc::SyncSender<Result<(), AppError>>,
+    capture_lease_suspended: &mut bool,
+    fatal_exit: &watch::Sender<Option<String>>,
+    mut resume_lease: impl FnMut() -> Result<(), AppError>,
+    mut arm_idr: impl FnMut(),
+) -> bool {
+    if ack.send(Ok(())).is_ok() {
+        *capture_lease_suspended = true;
+        return false;
+    }
+    warn!("采集租约暂停确认接收端已断开（调用方超时或取消），立即恢复采集租约避免线程永久挂起");
+    match resume_lease() {
+        Ok(()) => {
+            *capture_lease_suspended = false;
+            arm_idr();
+            false
+        }
+        Err(err) => {
+            error!(error = %err, "放弃超时暂停后恢复采集租约失败，发送致命退出通知并终止媒体线程");
+            let _ = fatal_exit.send(Some(
+                "被控端恢复屏幕采集失败，无法继续共享画面，请重新连接；若问题持续，请检查显卡驱动或系统显示状态"
+                    .to_owned(),
+            ));
+            true
+        }
+    }
+}
+
+/// 采集租约暂停期间的统一等待结果，确保通用循环与 VRAM 循环共享相同的停止与恢复语义。
+pub(crate) enum LeaseWaitOutcome {
+    Resumed,
+    Stop,
+    ResumeFailed,
+}
+
+/// 在采集租约已释放期间仅响应控制指令，绝不调用采集、触发编码恢复或发出虚假致命退出；
+/// 恢复失败时同时回传错误并写入 `fatal_exit`，防止会话静默卡死在暂停态。
+pub(crate) fn wait_while_lease_suspended(
+    cmd_rx: &Receiver<HostPipelineCommand>,
+    stop_flag: &AtomicBool,
+    fatal_exit: &watch::Sender<Option<String>>,
+    pending_idr: &AtomicBool,
+    mut resume_lease: impl FnMut() -> Result<(), AppError>,
+    mut arm_idr: impl FnMut(),
+) -> LeaseWaitOutcome {
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            return LeaseWaitOutcome::Stop;
+        }
+        match cmd_rx.recv_timeout(Duration::from_millis(20)) {
+            Ok(HostPipelineCommand::Stop) => return LeaseWaitOutcome::Stop,
+            Ok(HostPipelineCommand::SuspendCaptureLease(ack)) => {
+                let _ = ack.send(Ok(()));
+            }
+            Ok(HostPipelineCommand::ResumeCaptureLease(ack)) => match resume_lease() {
+                Ok(()) => {
+                    arm_idr();
+                    let _ = ack.send(Ok(()));
+                    return LeaseWaitOutcome::Resumed;
+                }
+                Err(err) => {
+                    error!(error = %err, "被控端恢复采集租约失败，发送致命退出通知并终止媒体线程");
+                    let _ = ack.send(Err(err));
+                    let _ = fatal_exit.send(Some(
+                        "被控端恢复屏幕采集失败，无法继续共享画面，请重新连接；若问题持续，请检查显卡驱动或系统显示状态"
+                            .to_owned(),
+                    ));
+                    return LeaseWaitOutcome::ResumeFailed;
+                }
+            },
+            Ok(HostPipelineCommand::RequestIdr) => {
+                pending_idr.store(true, Ordering::Release);
+                arm_idr();
+            }
+            Ok(HostPipelineCommand::Reconfigure(_)) | Ok(HostPipelineCommand::SwitchDisplay(_)) => {
+                debug!("采集租约暂停期间忽略非恢复控制指令，避免误触采集或编码器恢复");
+            }
+            Ok(HostPipelineCommand::SwitchDisplayConfirmed {
+                command_id, reply, ..
+            }) => {
+                let _ = reply.try_send((
+                    command_id,
+                    Err(AppError::InvalidState(
+                        "采集租约暂停中，请稍后重试切屏".to_owned(),
+                    )),
+                ));
+            }
+            Ok(HostPipelineCommand::SetCursorCaptureMode {
+                command_id, reply, ..
+            }) => {
+                let _ = reply.try_send((
+                    command_id,
+                    Err(AppError::InvalidState(
+                        "采集租约暂停中，请稍后重试光标模式切换".to_owned(),
+                    )),
+                ));
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
+                if pending_idr.swap(false, Ordering::AcqRel) {
+                    arm_idr();
+                }
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                return LeaseWaitOutcome::Stop;
+            }
+        }
+    }
+}
+
 /// 可复制的宿主光标命令句柄：只持有共享通道、命令序号与控制态，不借用运行器或宿主互斥锁。
 /// 宿主对账可在短锁内复制句柄，释放锁后再执行最长 2000ms 的阻塞模式确认。
 #[derive(Clone)]
@@ -628,6 +824,25 @@ impl HostMediaRunner {
         }
     }
 
+    /// 返回可克隆的采集租约控制句柄，供热重建在短锁外异步执行暂停与回滚恢复。
+    pub fn capture_lease_handle(&self) -> HostCaptureLeaseHandle {
+        HostCaptureLeaseHandle {
+            runner_id: self.runner_id,
+            cmd_tx: self.cmd_tx.clone(),
+            stop_flag: Arc::clone(&self.stop_flag),
+        }
+    }
+
+    /// 临时暂停采集租约以便替代管线独占同屏初始化，在 `timeout` 内等待采集线程确认释放。
+    pub fn suspend_capture_lease(&self, timeout: Duration) -> Result<(), AppError> {
+        self.capture_lease_handle().suspend_capture_lease(timeout)
+    }
+
+    /// 恢复此前暂停的采集租约；若底层无法重新获取画面，采集线程会同步上报致命退出。
+    pub fn resume_capture_lease(&self, timeout: Duration) -> Result<(), AppError> {
+        self.capture_lease_handle().resume_capture_lease(timeout)
+    }
+
     /// 非阻塞请求下一帧立即输出带内联参数集的 IDR 关键帧。
     ///
     /// 根因约束：不依赖可能已满的 `cmd_tx` 送达指令，先以 `AtomicBool` 合并置位待发 IDR，
@@ -933,6 +1148,7 @@ struct HostLoopState {
     missing_display_retry_since: Option<Instant>,
     #[cfg(windows)]
     missing_display_fallback_used: bool,
+    capture_lease_suspended: bool,
 }
 
 impl HostLoopState {
@@ -1359,7 +1575,11 @@ impl HostLoopState {
 
     /// 排空控制命令；切屏成功只更新局部采集意图，共享实际 ID 留待真实采集帧确认。
     /// 色彩/位深变化保留兼容的真实 BGRA 静帧，只有捕获尺寸变化才回收原像素缓存。
-    fn drain_commands(&mut self, cmd_rx: &Receiver<HostPipelineCommand>) -> bool {
+    fn drain_commands(
+        &mut self,
+        cmd_rx: &Receiver<HostPipelineCommand>,
+        fatal_exit: &watch::Sender<Option<String>>,
+    ) -> bool {
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 HostPipelineCommand::RequestIdr => {
@@ -1478,6 +1698,67 @@ impl HostLoopState {
                         result,
                     );
                 }
+                HostPipelineCommand::SuspendCaptureLease(ack) => {
+                    if self.capture_lease_suspended {
+                        let _ = ack.send(Ok(()));
+                    } else {
+                        match self.capturer.suspend_capture_lease() {
+                            Ok(()) => {
+                                let HostLoopState {
+                                    capturer,
+                                    encoder,
+                                    pending_idr_reencode,
+                                    idr_reencode_non_keyframe_attempts,
+                                    capture_lease_suspended,
+                                    ..
+                                } = self;
+                                let should_stop = commit_suspend_capture_lease(
+                                    ack,
+                                    capture_lease_suspended,
+                                    fatal_exit,
+                                    || capturer.resume_capture_lease(),
+                                    || {
+                                        encoder.request_keyframe();
+                                        *pending_idr_reencode = true;
+                                        *idr_reencode_non_keyframe_attempts = 0;
+                                    },
+                                );
+                                if should_stop {
+                                    return true;
+                                }
+                                if self.capture_lease_suspended {
+                                    // 立即交还控制权给主循环的暂停等待分支，避免同批次继续触发采集或重配。
+                                    return false;
+                                }
+                            }
+                            Err(err) => {
+                                let _ = ack.send(Err(err));
+                            }
+                        }
+                    }
+                }
+                HostPipelineCommand::ResumeCaptureLease(ack) => {
+                    if !self.capture_lease_suspended {
+                        let _ = ack.send(Ok(()));
+                    } else {
+                        match self.capturer.resume_capture_lease() {
+                            Ok(()) => {
+                                self.capture_lease_suspended = false;
+                                self.arm_idr_reencode();
+                                let _ = ack.send(Ok(()));
+                            }
+                            Err(err) => {
+                                error!(error = %err, "被控端恢复采集租约失败，发送致命退出通知并终止媒体线程");
+                                let _ = ack.send(Err(err));
+                                let _ = fatal_exit.send(Some(
+                                    "被控端恢复屏幕采集失败，无法继续共享画面，请重新连接；若问题持续，请检查显卡驱动或系统显示状态"
+                                        .to_owned(),
+                                ));
+                                return true;
+                            }
+                        }
+                    }
+                }
                 HostPipelineCommand::Stop => return true,
             }
         }
@@ -1531,6 +1812,7 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
         missing_display_retry_since: None,
         #[cfg(windows)]
         missing_display_fallback_used: false,
+        capture_lease_suspended: false,
     };
     // 新会话首帧必须为 IDR，即使外部启动补发请求在调度前丢失或首帧恰逢静止。
     state.arm_idr_reencode();
@@ -1550,8 +1832,38 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
             }
             break;
         }
-        if state.drain_commands(&ctx.cmd_rx) {
+        if state.drain_commands(&ctx.cmd_rx, &ctx.fatal_exit) {
             break;
+        }
+        if state.capture_lease_suspended {
+            let outcome = {
+                let HostLoopState {
+                    capturer,
+                    encoder,
+                    pending_idr_reencode,
+                    idr_reencode_non_keyframe_attempts,
+                    ..
+                } = &mut state;
+                wait_while_lease_suspended(
+                    &ctx.cmd_rx,
+                    &ctx.stop_flag,
+                    &ctx.fatal_exit,
+                    &ctx.pending_idr,
+                    || capturer.resume_capture_lease(),
+                    || {
+                        encoder.request_keyframe();
+                        *pending_idr_reencode = true;
+                        *idr_reencode_non_keyframe_attempts = 0;
+                    },
+                )
+            };
+            match outcome {
+                LeaseWaitOutcome::Resumed => {
+                    state.capture_lease_suspended = false;
+                    continue;
+                }
+                LeaseWaitOutcome::Stop | LeaseWaitOutcome::ResumeFailed => break,
+            }
         }
         if ctx.pending_idr.swap(false, Ordering::AcqRel) {
             state.arm_idr_reencode();
@@ -1702,8 +2014,11 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
                         &mut state.missing_display_retry_since,
                         Instant::now(),
                     ) {
-                        if state.drain_commands(&ctx.cmd_rx) {
+                        if state.drain_commands(&ctx.cmd_rx, &ctx.fatal_exit) {
                             break;
+                        }
+                        if state.capture_lease_suspended {
+                            continue;
                         }
                         state.arm_idr_reencode();
                         sleep_for_frame_pacing(

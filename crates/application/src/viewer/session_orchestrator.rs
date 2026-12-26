@@ -11,7 +11,7 @@ use std::{
 use chrono::Utc;
 use nndesk_domain::{
     AccessMode, DeviceId, DeviceOs, EndpointIdentity, RemoteSession, SessionGeneration, SessionId,
-    SessionPhase, StreamProfile, TelemetrySnapshot,
+    SessionPhase, StreamProfile, TelemetrySnapshot, VideoCodecKind,
 };
 use nndesk_protocol::{
     AuthMethod, CodecCapabilities, ControlMessage, DisplayDescriptor, HostPlatformCapabilities,
@@ -52,6 +52,10 @@ pub struct ViewerSessionSnapshot {
     pub access_mode: AccessMode,
     pub profile: StreamProfile,
     pub negotiated: Option<StreamNegotiation>,
+    /// 单调递增的本地协商修订号：仅在初始握手或运行期 `NegotiateStream` 提交时递增，供 UI 区分新旧协商结果。
+    pub negotiation_revision: u64,
+    /// 本机控制端当前会话能力声明是否包含 HEVC 解码支持（仅本地状态，不改变协议线格式）。
+    pub local_supports_hevc: bool,
     pub displays: Vec<DisplayDescriptor>,
     pub active_display_id: Option<u16>,
     pub subscribed_displays: Vec<u16>,
@@ -67,6 +71,8 @@ pub(crate) struct ViewerRuntimeState {
     pub session: RemoteSession,
     pub transport: Option<Arc<dyn PeerTransport>>,
     pub negotiated: Option<StreamNegotiation>,
+    pub negotiation_revision: u64,
+    pub local_supports_hevc: bool,
     pub displays: Vec<DisplayDescriptor>,
     pub active_display_id: Option<u16>,
     pub subscribed_displays: BTreeSet<u16>,
@@ -101,6 +107,8 @@ impl ViewerSessionOrchestrator {
                 session,
                 transport: None,
                 negotiated: None,
+                negotiation_revision: 0,
+                local_supports_hevc: true,
                 displays: Vec::new(),
                 active_display_id: None,
                 subscribed_displays: BTreeSet::new(),
@@ -146,6 +154,10 @@ impl ViewerSessionOrchestrator {
             let now = Utc::now();
             let transition = guard.session.begin_connect(now)?;
             guard.session.update_profile(request.profile.clone(), now)?;
+            guard.local_supports_hevc = request
+                .capabilities
+                .supported_codecs
+                .contains(&VideoCodecKind::Hevc);
             guard
                 .session
                 .transition_to(SessionPhase::ConnectingTransport, now)?;
@@ -170,6 +182,10 @@ impl ViewerSessionOrchestrator {
             let can_input = guard.session.can_send_input();
             let transition = guard.session.enter_reconnecting(reason, now)?;
             guard.session.update_profile(request.profile.clone(), now)?;
+            guard.local_supports_hevc = request
+                .capabilities
+                .supported_codecs
+                .contains(&VideoCodecKind::Hevc);
             guard.negotiated = None;
             guard.subscribed_displays.clear();
             guard.remote_os = None;
@@ -262,6 +278,7 @@ impl ViewerSessionOrchestrator {
         guard.active_display_id = Some(negotiated.display_id);
         guard.subscribed_displays.insert(negotiated.display_id);
         guard.negotiated = Some(negotiated);
+        guard.negotiation_revision = guard.negotiation_revision.saturating_add(1);
         Ok(())
     }
 
@@ -389,6 +406,8 @@ impl ViewerSessionOrchestrator {
                                     .insert(bootstrap.negotiated.display_id);
                                 guard.displays = bootstrap.displays;
                                 guard.negotiated = Some(bootstrap.negotiated);
+                                guard.negotiation_revision =
+                                    guard.negotiation_revision.saturating_add(1);
                                 guard.remote_os = bootstrap.remote_os;
                                 guard.remote_host_name = bootstrap.remote_host_name;
                                 guard.remote_capabilities = bootstrap.remote_capabilities;
@@ -481,6 +500,8 @@ impl ViewerSessionOrchestrator {
             access_mode: guard.session.access_mode(),
             profile: guard.session.profile().clone(),
             negotiated: guard.negotiated.clone(),
+            negotiation_revision: guard.negotiation_revision,
+            local_supports_hevc: guard.local_supports_hevc,
             displays: guard.displays.clone(),
             active_display_id: guard.active_display_id,
             subscribed_displays: guard.subscribed_displays.iter().copied().collect(),

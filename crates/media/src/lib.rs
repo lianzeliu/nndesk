@@ -193,13 +193,13 @@ pub use pipeline::{
     CursorBoundaryFeed, CursorBoundaryFeedSender, CursorCaptureBoundary, CursorMailbox,
     DECODER_REBUILD_ERROR_THRESHOLD, DEFAULT_STILL_KEEPALIVE_INTERVAL, DecoderRebuilder,
     ENCODER_RECOVERY_MIN_INTERVAL, ENCODER_RUNTIME_FAILURE_THRESHOLD, EncoderFailureKind,
-    EncoderFailureTracker, HostCursorCommandHandle, HostEncodeBackpressureHook, HostEncoderFailure,
-    HostEncoderRecoveryReceiver, HostFatalExitReceiver, HostMediaConfig, HostMediaRunner,
-    HostMediaStats, HostPipelineCommand, STILL_FRAME_REFINEMENT_COUNT,
-    STILL_FRAME_REFINEMENT_INTERVAL, STILL_REFINEMENT_CONVERGED_BYTES, StillPacingTracker,
-    UnchangedEncodeAction, VIEWER_IDR_STALL_RETRY_INTERVAL, ViewerIdrNeededCallback,
-    ViewerMediaRunner, ViewerMediaStats, cursor_observation_from_info,
-    elevate_current_thread_priority,
+    EncoderFailureTracker, HostCaptureLeaseHandle, HostCursorCommandHandle,
+    HostEncodeBackpressureHook, HostEncoderFailure, HostEncoderRecoveryReceiver,
+    HostFatalExitReceiver, HostMediaConfig, HostMediaRunner, HostMediaStats, HostPipelineCommand,
+    STILL_FRAME_REFINEMENT_COUNT, STILL_FRAME_REFINEMENT_INTERVAL,
+    STILL_REFINEMENT_CONVERGED_BYTES, StillPacingTracker, UnchangedEncodeAction,
+    VIEWER_IDR_STALL_RETRY_INTERVAL, ViewerIdrNeededCallback, ViewerMediaRunner, ViewerMediaStats,
+    cursor_observation_from_info, elevate_current_thread_priority,
 };
 
 /// 返回媒体层默认的推荐串流配置（均衡 60fps HEVC/H.264 模式），便于组合根初始化探针。

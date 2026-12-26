@@ -960,6 +960,8 @@ fn make_streaming_snapshot(remote_os: Option<DeviceOs>) -> ViewerSessionSnapshot
         access_mode: AccessMode::FullControl,
         profile: StreamProfile::default(),
         negotiated: None,
+        negotiation_revision: 0,
+        local_supports_hevc: true,
         displays: Vec::new(),
         active_display_id: Some(0),
         subscribed_displays: Vec::new(),

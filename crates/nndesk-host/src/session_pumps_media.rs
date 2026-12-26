@@ -86,13 +86,216 @@ pub fn build_negotiated_abr_controller(
     AbrController::new(cfg)
 }
 
-/// 无头被控端媒体运行器启动结果：同时携带权威生效编码格式、归一化配置与采集后端短标签。
+/// 无头被控端媒体运行器启动结果：同时携带权威生效编码格式、归一化配置、启动边界硬编准入与采集后端短标签。
 pub(crate) struct StartedHostMedia {
     pub runner: HostMediaRunner,
     pub effective: EffectiveVideoFormat,
     pub encoder_config: EncoderConfig,
     pub hw_encode: bool,
+    pub effective_hw_allowed: bool,
     pub capture_backend: &'static str,
+}
+
+/// Stage 1 预构造的无头被控端候选编码器：确保在暂停旧采集租约或打开 DXGI 输出复制前完成初始化。
+pub(crate) struct PreparedHostEncoder {
+    kind: PreparedHostEncoderKind,
+    codec: VideoCodecKind,
+    requested_cfg: EncoderConfig,
+    effective_hw_allowed: bool,
+    #[cfg(windows)]
+    fallback_request: nndesk_media::EncoderSelectionRequest,
+    #[cfg(windows)]
+    encoder_override: Option<nndesk_media::EncoderSelectionOverride>,
+    #[cfg(windows)]
+    require_hardware_admission: bool,
+}
+
+enum PreparedHostEncoderKind {
+    ZeroCopy(vram::PreparedZeroCopyEncoder),
+    Standard(Box<nndesk_media::SelectedEncoder>),
+}
+
+/// 公共标准路径运行器启动实现，供常规路径与 Windows DXGI 不支持时的受控回退复用。
+fn spawn_standard_runner(
+    selected: nndesk_media::SelectedEncoder,
+    media_config: HostMediaConfig,
+    pool: FrameBufferPool,
+    capturer_factory: super::CapturerFactoryFn,
+    effective_hw_allowed: bool,
+) -> Result<StartedHostMedia, AppError> {
+    let effective = selected.effective;
+    let encoder_config = selected.config;
+    let hw_encode = effective.hw_accelerated;
+    let encoder = selected.encoder;
+    let display_id = media_config.initial_display_id;
+    let requested_cursor_mode = media_config.cursor_capture_mode;
+    let pool_for_cap = pool.clone();
+    let runner = HostMediaRunner::spawn_validated_with_capturer_builder(
+        move || {
+            let mut capturer = (capturer_factory)(display_id, pool_for_cap.clone())?;
+            match capturer.set_cursor_capture_mode(requested_cursor_mode) {
+                Ok(_) => Ok(capturer),
+                Err(AppError::InvalidState(_)) if capturer.backend_label() == Some("PipeWire") => {
+                    // 默认 Wayland 工厂可能已按 Excluded 完成 Portal 协商；先销毁旧会话再按新形态重建，避免二次授权串台。
+                    drop(capturer);
+                    CaptureFactory::create_with_cursor_mode(
+                        Some(display_id),
+                        pool_for_cap,
+                        requested_cursor_mode,
+                    )
+                    .map(|(_, capturer)| capturer)
+                }
+                Err(err) => Err(err),
+            }
+        },
+        encoder,
+        media_config,
+        Some(pool),
+    )?;
+    let capture_backend = runner
+        .capture_backend_label()
+        .unwrap_or_else(default_platform_capture_backend_label);
+    Ok(StartedHostMedia {
+        runner,
+        effective,
+        encoder_config,
+        hw_encode,
+        effective_hw_allowed,
+        capture_backend,
+    })
+}
+
+/// Stage 1：在阻塞线程内预构造无头被控端候选编码器，绝不接触旧运行器或打开 DXGI 输出复制。
+pub(crate) async fn prepare_host_media_encoder(
+    deps: &SessionPumpDeps,
+    request: nndesk_media::EncoderSelectionRequest,
+    require_hardware_admission: bool,
+) -> Result<PreparedHostEncoder, AppError> {
+    let prefer_hw = request.prefer_hardware && nndesk_media::is_hardware_codec_allowed();
+    let prefer_vram = deps.prefer_vram_zero_copy
+        && prefer_hw
+        && deps.encoder_override.is_none()
+        && request.resume_after.is_none();
+    let encoder_override = deps.encoder_override.clone();
+    let h264_hint = request.h264_profile_hint;
+    #[cfg(not(windows))]
+    let _ = require_hardware_admission;
+
+    tokio::task::spawn_blocking(move || -> Result<PreparedHostEncoder, AppError> {
+        let codec = request.codec;
+        let requested_cfg = request.config.clone();
+        if let Some(zero_copy) = vram::prepare_zero_copy_host_encoder(
+            prefer_vram,
+            prefer_hw,
+            codec,
+            &requested_cfg,
+            h264_hint,
+        ) {
+            return Ok(PreparedHostEncoder {
+                kind: PreparedHostEncoderKind::ZeroCopy(zero_copy),
+                codec,
+                requested_cfg,
+                effective_hw_allowed: prefer_hw,
+                #[cfg(windows)]
+                fallback_request: request,
+                #[cfg(windows)]
+                encoder_override,
+                #[cfg(windows)]
+                require_hardware_admission,
+            });
+        }
+
+        let selected = nndesk_media::select_encoder(&request, encoder_override.as_ref(), None)?;
+        Ok(PreparedHostEncoder {
+            kind: PreparedHostEncoderKind::Standard(Box::new(selected)),
+            codec,
+            requested_cfg,
+            effective_hw_allowed: prefer_hw,
+            #[cfg(windows)]
+            fallback_request: request,
+            #[cfg(windows)]
+            encoder_override,
+            #[cfg(windows)]
+            require_hardware_admission,
+        })
+    })
+    .await
+    .map_err(|err| AppError::Internal(format!("后台预构造无头被控端编码器异常：{err}")))?
+}
+
+/// Stage 3：消费 Stage 1 预构造的候选编码器启动无头被控端媒体运行器。
+/// 若 Windows VRAM 因 `is_dxgi_capture_unsupported_error` 失败，仅在非强制硬编准入时回退标准路径。
+pub(crate) async fn spawn_prepared_host_media_runner(
+    deps: &SessionPumpDeps,
+    prepared: PreparedHostEncoder,
+    media_config: HostMediaConfig,
+    pool: FrameBufferPool,
+) -> Result<StartedHostMedia, AppError> {
+    let capturer_factory = Arc::clone(&deps.capturer_factory);
+    let has_encoder_override = deps.encoder_override.is_some();
+    let mut started = tokio::task::spawn_blocking(move || -> Result<StartedHostMedia, AppError> {
+        let PreparedHostEncoder {
+            kind,
+            codec,
+            requested_cfg,
+            effective_hw_allowed,
+            #[cfg(windows)]
+            fallback_request,
+            #[cfg(windows)]
+            encoder_override,
+            #[cfg(windows)]
+            require_hardware_admission,
+        } = prepared;
+        match kind {
+            PreparedHostEncoderKind::ZeroCopy(zero_copy) => {
+                match vram::spawn_prepared_zero_copy_host_runner(
+                    zero_copy,
+                    codec,
+                    &requested_cfg,
+                    effective_hw_allowed,
+                    &media_config,
+                    &pool,
+                ) {
+                    vram::ZeroCopySpawnOutcome::Started(started) => Ok(started),
+                    #[cfg(windows)]
+                    vram::ZeroCopySpawnOutcome::DxgiUnsupported(err)
+                        if !require_hardware_admission =>
+                    {
+                        tracing::warn!(
+                            "显存零拷贝因 DXGI 采集不支持失败，回退标准采集编码路径：{err}"
+                        );
+                        let selected = nndesk_media::select_encoder(
+                            &fallback_request,
+                            encoder_override.as_ref(),
+                            None,
+                        )?;
+                        spawn_standard_runner(
+                            selected,
+                            media_config,
+                            pool,
+                            capturer_factory,
+                            effective_hw_allowed,
+                        )
+                    }
+                    #[cfg(windows)]
+                    vram::ZeroCopySpawnOutcome::DxgiUnsupported(err) => Err(err),
+                    vram::ZeroCopySpawnOutcome::Failed(err) => Err(err),
+                }
+            }
+            PreparedHostEncoderKind::Standard(selected) => spawn_standard_runner(
+                *selected,
+                media_config,
+                pool,
+                capturer_factory,
+                effective_hw_allowed,
+            ),
+        }
+    })
+    .await
+    .map_err(|err| AppError::Internal(format!("后台启动无头被控端媒体管线异常：{err}")))??;
+    started.effective_hw_allowed = started.effective_hw_allowed
+        && (has_encoder_override || nndesk_media::is_hardware_codec_allowed());
+    Ok(started)
 }
 
 /// 在后台阻塞线程拉起无头被控端媒体运行器并返回权威生效格式与采集后端名称。
@@ -115,79 +318,15 @@ pub(crate) async fn start_host_media_runner_with_meta(
     start_host_media_runner_with_request(deps, request, media_config, pool).await
 }
 
-/// 按候选选择请求（含运行期 `resume_after` 恢复）启动无头被控端媒体运行器。
+/// 按候选选择请求（含运行期 `resume_after` 恢复）依次执行 Stage 1 与 Stage 3 启动无头被控端媒体运行器。
 pub(crate) async fn start_host_media_runner_with_request(
     deps: &SessionPumpDeps,
     request: nndesk_media::EncoderSelectionRequest,
     media_config: HostMediaConfig,
     pool: FrameBufferPool,
 ) -> Result<StartedHostMedia, AppError> {
-    let prefer_hw = request.prefer_hardware;
-    let prefer_vram = deps.prefer_vram_zero_copy && request.resume_after.is_none();
-    let capturer_factory = Arc::clone(&deps.capturer_factory);
-    let encoder_override = deps.encoder_override.clone();
-    let h264_hint = request.h264_profile_hint;
-
-    tokio::task::spawn_blocking(move || {
-        if prefer_vram
-            && let Some(started) = vram::try_spawn_zero_copy_host_runner(
-                prefer_vram,
-                prefer_hw,
-                request.codec,
-                &request.config,
-                h264_hint,
-                &media_config,
-                &pool,
-            )
-        {
-            return Ok(started);
-        }
-
-        let selected = nndesk_media::select_encoder(&request, encoder_override.as_ref(), None)?;
-        let effective = selected.effective;
-        let encoder_config = selected.config;
-        let hw_encode = effective.hw_accelerated;
-        let encoder = selected.encoder;
-        let display_id = media_config.initial_display_id;
-        let requested_cursor_mode = media_config.cursor_capture_mode;
-        let pool_for_cap = pool.clone();
-        let runner = HostMediaRunner::spawn_validated_with_capturer_builder(
-            move || {
-                let mut capturer = (capturer_factory)(display_id, pool_for_cap.clone())?;
-                match capturer.set_cursor_capture_mode(requested_cursor_mode) {
-                    Ok(_) => Ok(capturer),
-                    Err(AppError::InvalidState(_))
-                        if capturer.backend_label() == Some("PipeWire") =>
-                    {
-                        // 默认 Wayland 工厂可能已按 Excluded 完成 Portal 协商；先销毁旧会话再按新形态重建，避免二次授权串台。
-                        drop(capturer);
-                        CaptureFactory::create_with_cursor_mode(
-                            Some(display_id),
-                            pool_for_cap,
-                            requested_cursor_mode,
-                        )
-                        .map(|(_, capturer)| capturer)
-                    }
-                    Err(err) => Err(err),
-                }
-            },
-            encoder,
-            media_config,
-            Some(pool),
-        )?;
-        let capture_backend = runner
-            .capture_backend_label()
-            .unwrap_or_else(default_platform_capture_backend_label);
-        Ok(StartedHostMedia {
-            runner,
-            effective,
-            encoder_config,
-            hw_encode,
-            capture_backend,
-        })
-    })
-    .await
-    .map_err(|err| AppError::Internal(format!("后台启动无头被控端媒体管线异常：{err}")))?
+    let prepared = prepare_host_media_encoder(deps, request, false).await?;
+    spawn_prepared_host_media_runner(deps, prepared, media_config, pool).await
 }
 
 /// 为单个 `HostMediaRunner` 挂载零拷贝直连视频入队任务；光标由共享邮箱泵驱动。

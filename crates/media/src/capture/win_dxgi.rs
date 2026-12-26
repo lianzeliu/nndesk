@@ -1225,4 +1225,18 @@ impl ScreenCapturer for DxgiScreenCapturer {
     ) -> Result<CursorCaptureMode, AppError> {
         DxgiScreenCapturer::set_cursor_capture_mode(self, mode)
     }
+
+    /// 仅释放 `IDXGIOutputDuplication` 租约而保留 D3D11 设备、上下文及输出身份，以便同屏替代管线合法接管独占复制权。
+    fn suspend_capture_lease(&mut self) -> Result<(), AppError> {
+        self.duplication = None;
+        Ok(())
+    }
+
+    /// 若租约已释放则按当前选中的输出身份重建 `IDXGIOutputDuplication`；已在持有态时幂等返回。
+    fn resume_capture_lease(&mut self) -> Result<(), AppError> {
+        if self.duplication.is_some() {
+            return Ok(());
+        }
+        self.init_duplication_for(self.selected_display_id)
+    }
 }

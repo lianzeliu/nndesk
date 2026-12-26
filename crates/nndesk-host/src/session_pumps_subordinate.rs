@@ -31,12 +31,12 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    SessionPumpDeps,
+    SessionPumpDeps, prepare_host_media_encoder,
     session_cursor::{
         CursorPublisher, CursorRunnerSnapshot, HostCursorRegistry, PrimaryCursorConfig,
         ProvisionalCursorGuard, peer_supports_cursor_presentation,
     },
-    start_host_media_runner_with_meta, start_host_media_runner_with_request,
+    spawn_prepared_host_media_runner, start_host_media_runner_with_meta,
 };
 
 /// 读取运行器真实邮箱、边界 watch 和稳定身份，供所有主副屏挂载路径复用。
@@ -218,6 +218,19 @@ struct CandidateSubmission {
     reg_tx: std::sync::mpsc::SyncSender<bool>,
     runtime: SubordinateRecoveryRuntime,
     recovery_rx: HostEncoderRecoveryReceiver,
+    suspended_old_lease: Option<nndesk_media::HostCaptureLeaseHandle>,
+}
+
+/// 副屏两阶段租约交接参数包，聚合代次围栏、所有权与媒体启动配置。
+struct SubordinateHandoffRequest<'a> {
+    display_id: u16,
+    expected_runner_generation: u64,
+    expected_config_generation: u64,
+    task_id: u64,
+    deps: &'a SessionPumpDeps,
+    request: EncoderSelectionRequest,
+    media_config: HostMediaConfig,
+    pool: FrameBufferPool,
 }
 
 /// 编码恢复事件在锁内的所有权裁决结果。
@@ -1078,25 +1091,34 @@ impl SubordinateDisplayMap {
                     if entry_cancel.is_cancelled() || session_cancel.is_cancelled() {
                         break;
                     }
-                    match start_host_media_runner_with_request(
-                        &effective_deps,
-                        request.clone(),
-                        media_config.clone(),
-                        pool.clone(),
-                    )
-                    .await
+                    match map
+                        .prepare_suspend_and_spawn_subordinate(SubordinateHandoffRequest {
+                            display_id,
+                            expected_runner_generation: generation,
+                            expected_config_generation,
+                            task_id,
+                            deps: &effective_deps,
+                            request: request.clone(),
+                            media_config: media_config.clone(),
+                            pool: pool.clone(),
+                        })
+                        .await
                     {
                         Ok(value) => {
                             started = Some(value);
                             break;
                         }
                         Err(err) => {
+                            let aborted = matches!(err, AppError::Cancelled(_));
                             tracing::warn!(display_id, %err, "副屏运行期恢复失败，重试候选");
                             last_err = Some(err);
+                            if aborted {
+                                break;
+                            }
                         }
                     }
                 }
-                let Some(mut started) = started else {
+                let Some((mut started, suspended_old_lease)) = started else {
                     recovery_retry_attempts = recovery_retry_attempts.saturating_add(1);
                     let action = map.complete_recovery_exhaustion(
                         display_id,
@@ -1140,6 +1162,12 @@ impl SubordinateDisplayMap {
                     let _ = tokio::task::spawn_blocking(move || {
                         let _ = started.runner.shutdown(deadline);
                     })
+                    .await;
+                    map.resume_subordinate_lease_if_current(
+                        display_id,
+                        generation,
+                        suspended_old_lease,
+                    )
                     .await;
                     map.clear_rebuild_owner(display_id, task_id);
                     break;
@@ -1189,6 +1217,7 @@ impl SubordinateDisplayMap {
                         reg_tx,
                         runtime: runtime.clone(),
                         recovery_rx: new_recovery_rx,
+                        suspended_old_lease,
                     })
                     .await;
                 match outcome {
@@ -1277,8 +1306,132 @@ impl SubordinateDisplayMap {
         }
     }
 
+    /// 仅当目标副屏仍在映射内且代次匹配时恢复其被暂停的采集租约，避免唤醒已移除或已被替代的旧运行器。
+    async fn resume_subordinate_lease_if_current(
+        &self,
+        display_id: u16,
+        expected_runner_generation: u64,
+        old_lease: Option<nndesk_media::HostCaptureLeaseHandle>,
+    ) {
+        let Some(lease) = old_lease else {
+            return;
+        };
+        let still_current = self
+            .inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&display_id)
+            .is_some_and(|entry| entry.generation == expected_runner_generation);
+        if !still_current {
+            return;
+        }
+        match tokio::task::spawn_blocking(move || {
+            lease.resume_capture_lease(Duration::from_secs(2))
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::error!(
+                    display_id,
+                    error = %err,
+                    "副屏重建回滚后恢复旧采集租约失败，媒体线程将通过 fatal_exit 退出"
+                );
+            }
+            Err(join_err) => {
+                tracing::error!(
+                    display_id,
+                    error = %join_err,
+                    "副屏重建回滚后恢复旧采集租约任务异常终止"
+                );
+            }
+        }
+    }
+
+    /// 统一执行副屏两阶段租约交接启动：Stage 1 预构造编码器 -> 校验 owner 后暂停旧租约 -> Stage 3 打开新采集句柄。
+    async fn prepare_suspend_and_spawn_subordinate(
+        &self,
+        handoff: SubordinateHandoffRequest<'_>,
+    ) -> Result<
+        (
+            super::media::StartedHostMedia,
+            Option<nndesk_media::HostCaptureLeaseHandle>,
+        ),
+        AppError,
+    > {
+        let SubordinateHandoffRequest {
+            display_id,
+            expected_runner_generation,
+            expected_config_generation,
+            task_id,
+            deps,
+            request,
+            media_config,
+            pool,
+        } = handoff;
+        let prepared = prepare_host_media_encoder(deps, request, false).await?;
+        let old_lease = {
+            let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(entry) = guard.get(&display_id) else {
+                return Err(AppError::Cancelled("副屏在重建期间已移除".to_owned()));
+            };
+            if entry.generation != expected_runner_generation
+                || entry.config_generation != expected_config_generation
+                || entry.active_rebuild_owner != Some(task_id)
+            {
+                return Err(AppError::Cancelled(
+                    "副屏重建所有权或配置代次已变更".to_owned(),
+                ));
+            }
+            // 仅对持有独占 DXGI 租约的副屏暂停采集租约，避免非 DXGI 阻塞采集器或满命令队列阻止恢复重建。
+            (entry.runner.capture_backend_label() == Some("DXGI"))
+                .then(|| entry.runner.capture_lease_handle())
+        };
+        if let Some(lease) = old_lease.clone() {
+            let suspend_res = tokio::task::spawn_blocking(move || {
+                lease.suspend_capture_lease(Duration::from_secs(2))
+            })
+            .await;
+            match suspend_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    self.resume_subordinate_lease_if_current(
+                        display_id,
+                        expected_runner_generation,
+                        old_lease,
+                    )
+                    .await;
+                    return Err(err);
+                }
+                Err(join_err) => {
+                    self.resume_subordinate_lease_if_current(
+                        display_id,
+                        expected_runner_generation,
+                        old_lease,
+                    )
+                    .await;
+                    return Err(AppError::Internal(format!(
+                        "暂停副屏旧采集租约任务异常终止：{join_err}"
+                    )));
+                }
+            }
+        }
+        match spawn_prepared_host_media_runner(deps, prepared, media_config, pool).await {
+            Ok(started) => Ok((started, old_lease)),
+            Err(err) => {
+                self.resume_subordinate_lease_if_current(
+                    display_id,
+                    expected_runner_generation,
+                    old_lease,
+                )
+                .await;
+                Err(err)
+            }
+        }
+    }
+
     /// 三路重建唯一的候选提交入口，按 runner、配置和任务所有权三元组返回明确结果。
-    /// 提交成功先串行 rebalance 再放行注册屏障；过期候选统一取消并销毁。
+    /// 提交成功先串行 rebalance 再放行注册屏障；过期候选先销毁再按代次核对是否恢复旧副屏租约。
     async fn submit_candidate(&self, submission: CandidateSubmission) -> CandidateCommitOutcome {
         let CandidateSubmission {
             display_id,
@@ -1290,6 +1443,7 @@ impl SubordinateDisplayMap {
             reg_tx,
             runtime,
             recovery_rx,
+            suspended_old_lease,
         } = submission;
         let new_generation = replacement.as_ref().map_or(0, |entry| entry.generation);
         let cursor_snapshot = replacement
@@ -1379,6 +1533,12 @@ impl SubordinateDisplayMap {
                 let _ =
                     tokio::task::spawn_blocking(move || new_entry.runner.shutdown(deadline)).await;
             }
+            self.resume_subordinate_lease_if_current(
+                display_id,
+                expected_runner_generation,
+                suspended_old_lease,
+            )
+            .await;
         }
         outcome
     }
@@ -1427,13 +1587,18 @@ impl SubordinateDisplayMap {
         let media_config =
             self.subordinate_media_config(display_id, target.enc_cfg.target_fps, &runtime.peer);
         let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
-        let started = match start_host_media_runner_with_request(
-            &effective_deps,
-            request,
-            media_config,
-            pool,
-        )
-        .await
+        let (started, suspended_old_lease) = match self
+            .prepare_suspend_and_spawn_subordinate(SubordinateHandoffRequest {
+                display_id,
+                expected_runner_generation: previous_generation,
+                expected_config_generation,
+                task_id,
+                deps: &effective_deps,
+                request,
+                media_config,
+                pool,
+            })
+            .await
         {
             Ok(started) => started,
             Err(err) => {
@@ -1450,6 +1615,12 @@ impl SubordinateDisplayMap {
             let mut runner = started.runner;
             let deadline = ShutdownDeadline::from_timeout(Duration::from_secs(2));
             let _ = tokio::task::spawn_blocking(move || runner.shutdown(deadline)).await;
+            self.resume_subordinate_lease_if_current(
+                display_id,
+                previous_generation,
+                suspended_old_lease,
+            )
+            .await;
             self.clear_rebuild_owner(display_id, task_id);
             return Ok(CandidateCommitOutcome::SupersededOrRemoved);
         }
@@ -1500,6 +1671,7 @@ impl SubordinateDisplayMap {
                 reg_tx,
                 runtime,
                 recovery_rx: new_recovery_rx,
+                suspended_old_lease,
             })
             .await)
     }
@@ -2112,10 +2284,20 @@ impl SubordinateDisplayMap {
             );
             let media_config = self.subordinate_media_config(display_id, next_cfg.target_fps, peer);
             let pool = FrameBufferPool::new(4, DEFAULT_FRAME_POOL_MAX_BYTES);
-            match start_host_media_runner_with_request(&effective_deps, request, media_config, pool)
+            match self
+                .prepare_suspend_and_spawn_subordinate(SubordinateHandoffRequest {
+                    display_id,
+                    expected_runner_generation: previous_generation,
+                    expected_config_generation,
+                    task_id,
+                    deps: &effective_deps,
+                    request,
+                    media_config,
+                    pool,
+                })
                 .await
             {
-                Ok(started) => {
+                Ok((started, suspended_old_lease)) => {
                     started.runner.set_budget_paused(true);
                     let new_generation = self.next_generation.fetch_add(1, Ordering::AcqRel);
                     let new_cancel = session_cancel.child_token();
@@ -2165,6 +2347,7 @@ impl SubordinateDisplayMap {
                             session_cancel: session_cancel.clone(),
                         },
                         recovery_rx: new_rx,
+                        suspended_old_lease,
                     })
                     .await;
                 }

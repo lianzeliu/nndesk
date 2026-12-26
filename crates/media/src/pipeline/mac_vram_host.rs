@@ -723,6 +723,11 @@ fn run_mac_capture_loop(mut ctx: MacCaptureLoopCtx) {
                         result,
                     );
                 }
+                HostPipelineCommand::SuspendCaptureLease(ack)
+                | HostPipelineCommand::ResumeCaptureLease(ack) => {
+                    // macOS SCK 零拷贝路径暂不通过 DXGI 独占租约热交接，直接幂等确认以免上层阻塞等待。
+                    let _ = ack.send(Ok(()));
+                }
                 HostPipelineCommand::Stop => return,
             }
         }

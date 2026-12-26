@@ -46,10 +46,7 @@ pub(crate) fn resolve_window_local_display_spec(
 
 /// 比较两份 `ViewerSessionSnapshot` 的所有 UI 展示相关字段（含 `PeerCapabilitiesExt` 扩展的硬编/采集后端与抖动指标），
 /// 即使路径与性能数值未变，升级阶段变化也要刷新 HUD 后缀与浮层按钮。
-pub(super) fn viewer_snapshot_visibly_equal(
-    a: &ViewerSessionSnapshot,
-    b: &ViewerSessionSnapshot,
-) -> bool {
+pub fn viewer_snapshot_visibly_equal(a: &ViewerSessionSnapshot, b: &ViewerSessionSnapshot) -> bool {
     a.session_id == b.session_id
         && a.generation == b.generation
         && a.phase == b.phase
@@ -57,6 +54,8 @@ pub(super) fn viewer_snapshot_visibly_equal(
         && a.access_mode == b.access_mode
         && a.profile == b.profile
         && a.negotiated == b.negotiated
+        && a.negotiation_revision == b.negotiation_revision
+        && a.local_supports_hevc == b.local_supports_hevc
         && a.displays == b.displays
         && a.active_display_id == b.active_display_id
         && a.subscribed_displays == b.subscribed_displays
@@ -79,6 +78,7 @@ pub(super) fn viewer_snapshot_visibly_equal(
         && a.telemetry.host_hw_encode == b.telemetry.host_hw_encode
         && a.telemetry.capture_backend == b.telemetry.capture_backend
         && a.telemetry.chroma == b.telemetry.chroma
+        && a.telemetry.color_depth == b.telemetry.color_depth
         && a.telemetry.remote_addr == b.telemetry.remote_addr
         && a.telemetry.local_addr == b.telemetry.local_addr
         && (a.telemetry.encode_ms * 10.0).round() as i64

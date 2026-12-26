@@ -207,3 +207,101 @@ pub fn guard_software_codec_profile_change(
         || target_hdr == Some(true);
     disallowed.then_some(SOFTWARE_CODEC_LIMIT_NOTE)
 }
+
+/// 在途编码/色度/HDR 切换请求：仅在 `update_profile` 受理后建立，等待 `negotiation_revision` 推进后结算真实结果。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PendingQualityCodecChange {
+    pub requested_codec: VideoCodecKind,
+    pub requested_chroma: ChromaSubsampling,
+    pub requested_depth: ColorDepth,
+    pub baseline_codec: VideoCodecKind,
+    pub baseline_chroma: ChromaSubsampling,
+    pub baseline_depth: ColorDepth,
+    pub baseline_negotiation_revision: u64,
+    pub expect_h264_downgrade_note: bool,
+    pub submitted_at: std::time::Instant,
+}
+
+/// 在途编码/色度/HDR 切换遇到新协商快照时的结算结果。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum QualityCodecSettlement {
+    /// 尚未收到更新的 `NegotiateStream`，继续保持单飞禁用态。
+    StillPending,
+    /// 协商已落到目标格式（`h264_downgraded` 标识切回 H.264 同步关闭了 4:4:4/HDR10）。
+    Applied { h264_downgraded: bool },
+    /// 被控端返回了不同格式且本快照已自带新的 `adjustment_reasons`，交由该横幅单次展示。
+    AdjustedByHostReason,
+    /// 被控端回退到请求前基线格式且未附带新原因说明。
+    Failed,
+    /// 被控端钳制为既非目标也非基线的其他可用格式。
+    Clamped,
+}
+
+/// 计算当前会话实际生效的 `(codec, chroma, color_depth)` 三元组（优先权威 `negotiated`，缺省回退 `profile`）。
+pub fn effective_quality_format(
+    profile: &StreamProfile,
+    negotiated: Option<&nndesk_application::StreamNegotiation>,
+) -> (VideoCodecKind, ChromaSubsampling, ColorDepth) {
+    match negotiated {
+        Some(neg) => (neg.selected_codec, neg.chroma, neg.color_depth),
+        None => (profile.preferred_codec, profile.chroma, profile.color_depth),
+    }
+}
+
+/// 按协商修订号与权威 `StreamNegotiation` 结算在途切换状态；
+/// 设计原因：与 `adjustment_reasons` 协同去重，避免主机说明降级原因时同时弹出两条重复横幅。
+pub fn settle_pending_quality_codec_change(
+    pending: &PendingQualityCodecChange,
+    negotiation_revision: u64,
+    negotiated: Option<&nndesk_application::StreamNegotiation>,
+    has_new_host_adjustment_reason: bool,
+) -> QualityCodecSettlement {
+    if negotiation_revision <= pending.baseline_negotiation_revision {
+        return QualityCodecSettlement::StillPending;
+    }
+    let Some(neg) = negotiated else {
+        return QualityCodecSettlement::StillPending;
+    };
+    let actual = (neg.selected_codec, neg.chroma, neg.color_depth);
+    let requested = (
+        pending.requested_codec,
+        pending.requested_chroma,
+        pending.requested_depth,
+    );
+    if actual == requested {
+        return QualityCodecSettlement::Applied {
+            h264_downgraded: pending.expect_h264_downgrade_note,
+        };
+    }
+    if has_new_host_adjustment_reason {
+        return QualityCodecSettlement::AdjustedByHostReason;
+    }
+    let baseline = (
+        pending.baseline_codec,
+        pending.baseline_chroma,
+        pending.baseline_depth,
+    );
+    if actual == baseline {
+        QualityCodecSettlement::Failed
+    } else {
+        QualityCodecSettlement::Clamped
+    }
+}
+
+/// 判定控制中心「HEVC」胶囊按钮是否应禁用并返回点击置灰项时应展示的本地化提示文案。
+pub fn hevc_pill_disabled_reason(
+    hw_enabled: bool,
+    local_supports_hevc: bool,
+    format_pending: bool,
+) -> Option<&'static str> {
+    if format_pending {
+        return Some("正在切换编码器…");
+    }
+    if !hw_enabled {
+        return Some("软编解码模式仅支持 H.264 常规 4:2:0 (8-bit)，请先开启「硬件编解码加速」");
+    }
+    if !local_supports_hevc {
+        return Some("当前设备组合不支持 HEVC");
+    }
+    None
+}
