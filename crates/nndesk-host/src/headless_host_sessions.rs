@@ -5,7 +5,7 @@
 use std::{
     collections::HashSet,
     sync::{Arc, atomic::Ordering},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use chrono::Utc;
@@ -19,7 +19,7 @@ use nndesk_media::{
     has_paired_virtual_mic_endpoint,
 };
 use nndesk_transport::{IrohPeerTransport, VideoDisplayBackpressureHub};
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use super::{HeadlessHostRuntime, SESSION_RECLAIM_TIMEOUT};
 use crate::{
@@ -60,8 +60,6 @@ impl HeadlessHostRuntime {
 
     /// 先完成鉴权和互斥准入，防止探测连接触发唤屏、音频探测或显示器变更。
     async fn handle_accepted_peer(self: Arc<Self>, peer: Arc<IrohPeerTransport>) {
-        // 分段耗时打点：第二路连接慢时靠这行日志定界慢在哪一段。
-        let t_accept = Instant::now();
         if let Some(ref mgr) = self.cloud_sync {
             mgr.refresh_trust_for_incoming_peer(&peer.remote_endpoint_id())
                 .await;
@@ -79,7 +77,6 @@ impl HeadlessHostRuntime {
                 return;
             }
         };
-        let t_handshake = t_accept.elapsed();
         let is_desktop_video_session = record.is_desktop_video_session();
         if record.owns_interactive_slot() {
             self.reap_stale_sessions().await;
@@ -94,62 +91,29 @@ impl HeadlessHostRuntime {
             effective_deps.download_dir =
                 resolve_runtime_download_dir(&self.pump_deps.download_dir);
         }
-        let t_probe_start = Instant::now();
         if is_desktop_video_session && self.sleep_inhibitor.is_some() {
             let refresh_displays = effective_deps.displays_override.is_none();
             let enable_audio = effective_deps.enable_audio_capture;
-            // 30s 内探测结果复用：已有会话在连时拓扑/音频能力刚刷过，
-            // 第二路不再串行重跑唤屏+枚举+三路音频探测。
-            let cached_probe = {
-                let guard = self
-                    .session_probe_cache
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
-                // 有活跃会话时拓扑由漂移同步维护，缓存不限时复用：
-                // iOS 长连后电脑再连时 30s 缓存早已过期，必须靠这条命中。
-                let has_active = !self
-                    .active_sessions
-                    .try_lock()
-                    .map(|g| g.is_empty())
-                    .unwrap_or(false);
-                guard.as_ref().and_then(|(ts, displays, a, b, c)| {
-                    (has_active || ts.elapsed() < Duration::from_secs(30))
-                        .then(|| (displays.clone(), *a, *b, *c))
-                })
-            };
-            let probe_result = match cached_probe {
-                Some(hit) => Some(hit),
-                None => {
-                    let probed = tokio::task::spawn_blocking(move || {
-                        let _ = nndesk_media::wake_windows_display();
-                        let displays = if refresh_displays {
-                            CaptureFactory::enumerate_displays().unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        };
-                        (
-                            displays,
-                            enable_audio && has_audio_capture_endpoint(),
-                            has_paired_virtual_mic_endpoint(),
-                            has_audio_playback_endpoint(),
-                        )
-                    })
-                    .await
-                    .ok();
-                    if let Some((displays, a, b, c)) = &probed {
-                        *self
-                            .session_probe_cache
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner()) =
-                            Some((Instant::now(), displays.clone(), *a, *b, *c));
-                    }
-                    probed
-                }
-            };
+            let probe_result = tokio::task::spawn_blocking(move || {
+                let _ = nndesk_media::wake_windows_display();
+                let displays = if refresh_displays {
+                    CaptureFactory::enumerate_displays().unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                (
+                    displays,
+                    enable_audio && has_audio_capture_endpoint(),
+                    has_paired_virtual_mic_endpoint(),
+                    has_audio_playback_endpoint(),
+                )
+            })
+            .await
+            .ok();
             if let Some((live_displays, sys_audio, mic_ok, intercom_ok)) = probe_result {
                 if refresh_displays && !live_displays.is_empty() {
                     // 拓扑未变不重复上报：无条件 update_displays 会 bump 代际，
-                    // 让已有会话（iOS 自适应状态机）走拓扑重算/切屏/重挂拖慢建连。
+                    // 让已有会话走拓扑重算拖慢第二路建连。
                     let descriptors = display_infos_to_descriptors(&live_displays);
                     if descriptors != self.orchestrator.displays() {
                         self.orchestrator.update_displays(descriptors);
@@ -201,8 +165,6 @@ impl HeadlessHostRuntime {
             }
         }
 
-        let t_probe = t_probe_start.elapsed();
-        let t_pumps_start = Instant::now();
         match spawn_session_pumps(
             &effective_deps,
             &self.cancel,
@@ -212,17 +174,6 @@ impl HeadlessHostRuntime {
         .await
         {
             Ok(running) => {
-                info!(
-                    session_id = %record.session_id,
-                    client_os = ?record.client_os,
-                    path_kind = ?peer.stats().path_kind,
-                    rtt_ms = peer.stats().rtt_ms,
-                    handshake_ms = t_handshake.as_millis() as u64,
-                    probe_ms = t_probe.as_millis() as u64,
-                    pumps_ms = t_pumps_start.elapsed().as_millis() as u64,
-                    total_ms = t_accept.elapsed().as_millis() as u64,
-                    "被控端入站会话建连分段耗时"
-                );
                 let sid = running.session_id();
                 let reclaim_notify = running.reclaim_token();
                 let previous = self.active_sessions.lock().await.insert(sid, running);

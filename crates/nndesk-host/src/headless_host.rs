@@ -78,10 +78,6 @@ pub struct HeadlessHostRuntime {
     pub(crate) virtual_display: Arc<dyn VirtualDisplayPort>,
     pub(crate) system_virtual_display: Option<Arc<SystemVirtualDisplayPort>>,
     pub(super) headless_display: crate::headless_display_guard::HeadlessDisplayGuard,
-    /// 入站桌面会话的显示器/音频探测缓存（30s TTL）：第二路连接复用，
-    /// 不再串行重跑唤屏+枚举+三路音频探测挡首帧。
-    pub(super) session_probe_cache:
-        std::sync::Mutex<Option<(std::time::Instant, Vec<DisplayInfo>, bool, bool, bool)>>,
     audio_endpoint: Option<Arc<dyn AudioEndpointPort>>,
     pub(super) sleep_inhibitor: Option<Arc<dyn SleepInhibitPort>>,
     pub(super) system_control: Arc<dyn HostPowerControlPort>,
@@ -489,7 +485,6 @@ impl HeadlessHostRuntime {
             headless_display: crate::headless_display_guard::HeadlessDisplayGuard::new(
                 system_virtual_display.clone(),
             ),
-            session_probe_cache: std::sync::Mutex::new(None),
             system_virtual_display,
             audio_endpoint: config.audio_endpoint,
             sleep_inhibitor: config.sleep_inhibitor,

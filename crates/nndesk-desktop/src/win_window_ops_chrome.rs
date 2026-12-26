@@ -417,11 +417,11 @@ fn normalize_banner_client_geometry(
 /// 计算固定悬浮窗的窗口区域矩形（窗口坐标物理像素，含非客户区内缩）：
 /// 收起态为圆点椭圆包围盒，展开态为胶囊圆角矩形包围盒。区域比视觉
 /// 形状外扩保住 GPUI 自绘抗锯齿边缘（区域硬裁剪恰贴合视觉边缘会
-/// 锯齿），热区仅多 1px 不可见环。左/上外扩 1 物理像素，右/下外扩
-/// 2 物理像素：GDI 椭圆/圆角矩形区域的右、下边缘不包含在区域内，
-/// 四边同外扩 1px 时右/下余量被吃光，区域阶梯硬裁圆点右半圈与
-/// 胶囊右/下边缘的抗锯齿像素（表现为右半圈锯齿、左半圈正常）。
-/// 纯函数供回归测试锁定。
+/// 锯齿）。四边外扩 3 物理像素（右/下 +4 补偿 GDI 区域右、下边缘
+/// 不包含）：此前左/上只外扩 1px，真机左上半圈仍锯齿——内缩实测
+/// 与 DPI 取整只要差 1~2px，1px 余量就被吃光，区域阶梯硬裁左上
+/// 抗锯齿像素。3px 余量吸收取整误差，热区仅多一圈不可见环，
+/// 圆点视觉位置/大小不变。纯函数供回归测试锁定。
 #[cfg(any(windows, test))]
 pub(crate) fn banner_region_rect(
     expanded: bool,
@@ -443,11 +443,11 @@ pub(crate) fn banner_region_rect(
         )
     };
     (
-        inset.0 + (x * scale).round() as i32 - 1,
-        inset.1 + (y * scale).round() as i32 - 1,
+        inset.0 + (x * scale).round() as i32 - 3,
+        inset.1 + (y * scale).round() as i32 - 3,
         // 右/下多外扩 1px 补偿 GDI 区域右、下边缘不包含（见上）。
-        inset.0 + ((x + w) * scale).round() as i32 + 2,
-        inset.1 + ((y + h) * scale).round() as i32 + 2,
+        inset.0 + ((x + w) * scale).round() as i32 + 4,
+        inset.1 + ((y + h) * scale).round() as i32 + 4,
     )
 }
 
@@ -456,7 +456,7 @@ pub(crate) fn banner_region_rect(
 /// 点击。区域坐标为窗口坐标（相对窗口矩形左上角），须加实测非客户区
 /// 内缩并按当前 DPI 换算；与现有区域包围盒相同则跳过，避免每秒 tick
 /// 重设区域闪烁。区域外不绘制不命中，透明渲染与抗锯齿不受影响
-/// （区域外扩 1px，见 `banner_region_rect`）。
+/// （区域外扩 3px，见 `banner_region_rect`）。
 #[cfg(windows)]
 fn set_banner_window_region(hwnd: windows_sys::Win32::Foundation::HWND, expanded: bool) {
     use windows_sys::Win32::{
