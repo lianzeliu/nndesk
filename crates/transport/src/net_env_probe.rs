@@ -250,7 +250,9 @@ pub async fn probe_relay_disables_qad(
         return false;
     }
     let _ = rustls::crypto::ring::default_provider().install_default();
+    // 自建中继直连探测，不吃系统/环境代理（与服务器 API 客户端一致）。
     let mut builder = reqwest::Client::builder()
+        .no_proxy()
         .connect_timeout(timeout)
         .timeout(timeout);
     for der in extra_root_certs_der {

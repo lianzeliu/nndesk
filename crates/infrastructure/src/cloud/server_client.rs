@@ -20,6 +20,19 @@ use serde::{Deserialize, Serialize};
 const DEFAULT_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 
+/// 拼出错误与底层原因链：reqwest 顶层文案只有「error sending request」，
+/// DNS 失败、连接拒绝、超时全长一个样，带上 source 才能从截图定界。
+fn error_with_source(err: &reqwest::Error) -> String {
+    use std::error::Error as _;
+    let mut message = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        message.push_str(&format!("（{cause}）"));
+        source = cause.source();
+    }
+    message
+}
+
 /// 自建服务器 API 结构化错误：保留 HTTP 状态码，供上层区分 409 占用等情形，不靠匹配文案。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ServerApiError {
@@ -381,7 +394,10 @@ impl ServerApiClient {
     /// 创建带快速建连与请求超时的 HTTP 客户端（确保进程已安装 `ring` rustls 加密提供者）。
     pub fn new() -> Result<Self, String> {
         let _ = rustls::crypto::ring::default_provider().install_default();
+        // 自建服务器一律直连：reqwest 默认吃系统/环境代理，代理软件没开或
+        // 规则把 DDNS 域名吞掉时同步直接连接层失败，浏览器却正常。
         let http = Client::builder()
+            .no_proxy()
             .connect_timeout(DEFAULT_HTTP_CONNECT_TIMEOUT)
             .timeout(DEFAULT_HTTP_TIMEOUT)
             .build()
@@ -825,7 +841,7 @@ impl ServerApiClient {
 
         let response = req.send().await.map_err(|err| ServerApiError {
             status: None,
-            message: format!("无法连接自建服务器：{err}"),
+            message: format!("无法连接自建服务器：{}", error_with_source(&err)),
         })?;
         let status = response.status();
         let bytes = response.bytes().await.map_err(|err| ServerApiError {
