@@ -11,7 +11,30 @@
 //!
 //! @author kongweiguang
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::atomic::{AtomicUsize, Ordering},
+    time::{Duration, Instant},
+};
+
+/// 本进程已成功建立 duplication 的 DXGI 采集器数量（多主控同连时 >1）。
+static ACTIVE_DXGI_CAPTURERS: AtomicUsize = AtomicUsize::new(0);
+
+/// 登记一个已建立 duplication 的采集器，返回登记前的活跃数量。
+pub fn register_active_dxgi_capturer() -> usize {
+    ACTIVE_DXGI_CAPTURERS.fetch_add(1, Ordering::SeqCst)
+}
+
+/// 注销一个采集器（Drop 时调用，与登记配对）。
+pub fn unregister_active_dxgi_capturer() {
+    let _ = ACTIVE_DXGI_CAPTURERS.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+        Some(n.saturating_sub(1))
+    });
+}
+
+/// 当前活跃 DXGI 采集器数量。
+pub fn active_dxgi_capturer_count() -> usize {
+    ACTIVE_DXGI_CAPTURERS.load(Ordering::SeqCst)
+}
 
 /// Win32 `E_ACCESSDENIED` (`0x80070005`)：常见于锁屏安全桌面、UAC 或显示器刚熄屏 DWM 暂停合成。
 pub const HRESULT_E_ACCESSDENIED: i32 = 0x8007_0005_u32 as i32;
@@ -196,4 +219,24 @@ pub(crate) fn is_current_process_system_privilege() -> bool {
     crate::input::win_sendinput::current_process_privilege().is_some_and(|(_, priv_info)| {
         priv_info.integrity_rid >= crate::input::win_sendinput::SECURITY_MANDATORY_SYSTEM_RID
     })
+}
+
+/// 纯函数：已有其他会话的采集在跑时收紧启动重试预算。
+///
+/// 桌面已知可用（第一路正看着画面），第二套 duplication 的瞬态错误大概率是
+/// 并存限制，等满 2.4s 无意义且拖慢第二路建连；快速失败走上层降级，
+/// 同时不发唤屏脉冲打扰正在看画面的第一路。
+pub const fn startup_capture_retry_budget_with_active(
+    is_system_privilege: bool,
+    other_capturer_active: bool,
+) -> CaptureRetryBudget {
+    if other_capturer_active {
+        CaptureRetryBudget {
+            max_attempts: 3,
+            retry_interval: Duration::from_millis(50),
+            wake_cooldown: Duration::from_secs(3600),
+        }
+    } else {
+        startup_capture_retry_budget(is_system_privilege)
+    }
 }

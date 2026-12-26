@@ -129,10 +129,14 @@ pub async fn spawn_session_pumps(
         }
     }
     let negotiated_profile =
-        build_negotiated_stream_profile(&deps.default_profile, &record.negotiated);
+        build_negotiated_stream_profile(&record.current_profile, &record.negotiated);
     let st = peer.stats();
     let path_kbps = initial_bitrate_for_path(&negotiated_profile, st.path_kind, st.rtt_ms);
     let mut abr_cfg = AbrConfig::from_profile(&negotiated_profile);
+    if let Some(cap) = record.session_bitrate_cap_kbps {
+        abr_cfg.max_bitrate_kbps = abr_cfg.max_bitrate_kbps.min(cap);
+        abr_cfg.min_bitrate_kbps = abr_cfg.min_bitrate_kbps.min(cap);
+    }
     // 按真实路径与 RTT 的有效边界钳位首帧码率：Relay/Connecting 绝不能被 profile 的
     // `min_bitrate_kbps`（2~10 Mbps）反向抬升，否则启动瞬间即撑爆中继缓冲区。
     let (path_floor_kbps, path_cap_kbps) =
@@ -268,7 +272,8 @@ pub async fn spawn_session_pumps(
         let current_privacy =
             deps.system_control.effective_privacy_mode() != PrivacyScreenMode::Off;
         let _ = subordinate_runners.set_cursor_privacy_active(current_privacy);
-        subordinate_runners.reconcile_cursor_capture_modes().await;
+        // 光标模式对账最长等 2s 确认，不能挡在首帧发送桥之前（第二路连接
+        // 采集线程更忙、确认更慢）；先挂桥发首帧，对账异步跟上。
         let video_bridge = {
             let runner_guard = media_runner.lock().unwrap_or_else(|p| p.into_inner());
             let runner = runner_guard.as_ref().expect("startup runner stored");
@@ -283,6 +288,12 @@ pub async fn spawn_session_pumps(
         tasks.push(video_bridge);
         if let Some(task) = subordinate_runners.spawn_primary_cursor_pump(&initial_bridge_cancel) {
             tasks.push(task);
+        }
+        {
+            let reconcile_map = subordinate_runners.clone();
+            tasks.push(tokio::spawn(async move {
+                reconcile_map.reconcile_cursor_capture_modes().await;
+            }));
         }
         let mut injector = (deps.injector_factory)(deps.displays.clone())?;
         injector.set_input_owner_session(record.session_id, record.session_generation);

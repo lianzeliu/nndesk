@@ -576,6 +576,18 @@ impl HostCloudSyncManager {
         {
             return;
         }
+        // 同账号信任只合并进 effective policy 与 state.trusted_endpoints，从不回写
+        // base_policy；早退必须同时查 trusted_endpoints，否则同账号每次入站都
+        // 在握手前串行跑一次 list_machines HTTP，第二路连接尤其明显。
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .trusted_endpoints
+            .contains(peer)
+        {
+            return;
+        }
         if self
             .base_policy
             .lock()

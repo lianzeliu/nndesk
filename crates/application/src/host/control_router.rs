@@ -857,6 +857,11 @@ pub(crate) fn recompute_session_negotiation(
         explicit_geometry,
     );
     entry.record.negotiated = negotiated;
+    if let Some(cap) = entry.record.session_bitrate_cap_kbps {
+        entry.record.negotiated.target_fps = entry.record.negotiated.target_fps.min(60);
+        entry.record.negotiated.initial_bitrate_kbps =
+            entry.record.negotiated.initial_bitrate_kbps.min(cap);
+    }
 }
 
 /// 判定一条可靠输入事件是否代表真实前台交互：只有按下/文本/滚轮才能转移剪贴板归属，

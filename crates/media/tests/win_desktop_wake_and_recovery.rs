@@ -26,6 +26,7 @@ use nndesk_media::{
     HRESULT_DXGI_ERROR_UNSUPPORTED, HRESULT_E_ACCESSDENIED, HRESULT_E_INVALIDARG, HostMediaConfig,
     HostMediaRunner, is_dxgi_startup_retryable_hresult, is_recoverable_dxgi_capture_hresult,
     should_trigger_wake_pulse, startup_capture_retry_budget,
+    startup_capture_retry_budget_with_active,
 };
 
 struct ThreadCheckedCapturer;
@@ -194,4 +195,19 @@ fn deferred_dxgi_startup_recovery_policy_matches_recoverable_hresults() {
         is_recoverable_dxgi_capture_hresult(HRESULT_DXGI_ERROR_ACCESS_LOST)
     ));
     assert!(!should_defer_dxgi_startup_recovery(false));
+}
+
+/// 已有其他会话采集在跑时，第二套 DXGI 启动重试必须收紧且不发唤屏脉冲，
+/// 避免第二路连接等满 2.4s；无活跃采集时保持原预算。
+#[test]
+fn second_capturer_startup_retry_budget_is_tightened() {
+    let solo = startup_capture_retry_budget_with_active(true, false);
+    assert_eq!(solo, startup_capture_retry_budget(true));
+    let second = startup_capture_retry_budget_with_active(true, true);
+    assert!(second.max_attempts <= 3);
+    assert!(second.retry_interval <= Duration::from_millis(50));
+    assert!(
+        second.wake_cooldown >= Duration::from_secs(60),
+        "第二路不得发唤屏脉冲打扰第一路"
+    );
 }

@@ -85,6 +85,9 @@ pub struct HostSessionRecord {
     pub selected_audio_output_device: Option<String>,
     pub selected_audio_input_device: Option<String>,
     pub accepted_at: DateTime<Utc>,
+    /// 多主控同连时第二及以上会话的码率上限（kbps）；ABR 与拓扑重算都必须遵守，
+    /// 否则上限只钳初始值、ABR 很快爬回满速与首会话抢上行。
+    pub session_bitrate_cap_kbps: Option<u32>,
 }
 
 impl HostSessionRecord {

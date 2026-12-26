@@ -41,10 +41,11 @@ use crate::{
         hdr_policy::should_mark_hdr_tonemap_unavailable,
         rotation::{DisplayRotation, resolve_dxgi_rotation, rotate_bgra_cpu, rotated_dimensions},
         win_desktop_wake::{
-            is_current_process_system_privilege, is_deterministic_dxgi_unsupported_hresult,
-            is_dxgi_startup_retryable_hresult, is_transient_dxgi_capture_hresult,
-            should_trigger_wake_pulse,
-            startup_capture_retry_budget, sync_current_thread_to_input_desktop,
+            active_dxgi_capturer_count, is_current_process_system_privilege,
+            is_deterministic_dxgi_unsupported_hresult, is_dxgi_startup_retryable_hresult,
+            is_transient_dxgi_capture_hresult, register_active_dxgi_capturer,
+            should_trigger_wake_pulse, startup_capture_retry_budget_with_active,
+            sync_current_thread_to_input_desktop, unregister_active_dxgi_capturer,
             wake_windows_display,
         },
         win_dxgi_bridge::{
@@ -244,10 +245,21 @@ pub struct DxgiScreenCapturer {
     cursor_capture_mode: CursorCaptureMode,
     has_presented_initial_frame: bool,
     last_wake_at: Option<Instant>,
+    /// 是否已登记进活跃采集计数（Drop 时配对注销）。
+    counted_active: bool,
 }
 
 // SAFETY: `DxgiScreenCapturer` 仅由单一专用采集 OS 线程独占持有，且底层 D3D11 设备已开启多线程保护。
 unsafe impl Send for DxgiScreenCapturer {}
+
+impl Drop for DxgiScreenCapturer {
+    /// 注销活跃采集计数，与启动成功时的登记配对。
+    fn drop(&mut self) {
+        if self.counted_active {
+            unregister_active_dxgi_capturer();
+        }
+    }
+}
 
 impl DxgiScreenCapturer {
     /// 创建并初始化 DXGI 桌面复制采集器；`display_id` 为 `None` 时自动绑定主显示器。
@@ -265,13 +277,20 @@ impl DxgiScreenCapturer {
         pool: FrameBufferPool,
         shared_device: Option<ID3D11Device>,
     ) -> Result<Self, AppError> {
-        let budget = startup_capture_retry_budget(is_current_process_system_privilege());
+        let budget = startup_capture_retry_budget_with_active(
+            is_current_process_system_privilege(),
+            active_dxgi_capturer_count() > 0,
+        );
         let mut last_wake: Option<Instant> = None;
 
         for attempt in 1..=budget.max_attempts {
             let _ = sync_current_thread_to_input_desktop();
             match Self::try_init_once(display_id, pool.clone(), shared_device.clone(), last_wake) {
-                Ok(capturer) => return Ok(capturer),
+                Ok(mut capturer) => {
+                    register_active_dxgi_capturer();
+                    capturer.counted_active = true;
+                    return Ok(capturer);
+                }
                 Err(init_err) => {
                     if !init_err.recoverable {
                         return Err(init_err.error);
@@ -359,6 +378,7 @@ impl DxgiScreenCapturer {
             cursor_capture_mode: CursorCaptureMode::Separate,
             has_presented_initial_frame: false,
             last_wake_at,
+            counted_active: false,
         }
     }
 
@@ -417,6 +437,7 @@ impl DxgiScreenCapturer {
             cursor_capture_mode: CursorCaptureMode::Separate,
             has_presented_initial_frame: false,
             last_wake_at,
+            counted_active: false,
         };
         capturer.init_duplication_for_detailed(target_id)?;
         Ok(capturer)

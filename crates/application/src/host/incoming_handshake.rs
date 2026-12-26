@@ -269,10 +269,13 @@ impl HostSessionOrchestrator {
             .iter()
             .filter(|record| record.owns_interactive_slot() && Some(record.session_id) != replaced)
             .count();
-        if other_desktop_sessions > 0 {
+        let session_bitrate_cap_kbps = if other_desktop_sessions > 0 {
             negotiated.target_fps = negotiated.target_fps.min(60);
             negotiated.initial_bitrate_kbps = negotiated.initial_bitrate_kbps.min(8_000);
-        }
+            Some(8_000)
+        } else {
+            None
+        };
 
         send_control_with_deadline(
             &transport,
@@ -329,6 +332,7 @@ impl HostSessionOrchestrator {
             selected_audio_output_device: None,
             selected_audio_input_device: None,
             accepted_at: now,
+            session_bitrate_cap_kbps,
         };
 
         let incoming = ActiveHostSession {

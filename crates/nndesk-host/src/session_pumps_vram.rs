@@ -132,7 +132,6 @@ pub(super) fn spawn_prepared_zero_copy_host_runner(
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (
-            prepared,
             codec,
             requested_cfg,
             effective_hw_allowed,

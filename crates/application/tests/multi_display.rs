@@ -3094,3 +3094,4 @@ fn extend_virtual_display_preserves_backend_fallback_slot_when_slot_zero_occupie
     let active_slots: Vec<u8> = slots.active_handles().iter().map(|h| h.slot).collect();
     assert_eq!(active_slots, vec![1]);
 }
+

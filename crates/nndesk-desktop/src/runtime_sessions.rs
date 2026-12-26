@@ -171,6 +171,26 @@ impl DesktopRuntime {
             .collect()
     }
 
+    /// 按目标 endpoint 查可聚焦的已有会话：连接中/重连中/Streaming 都算已有，
+    /// 终态与正在断开的不算，避免聚焦正在关闭的窗口或挡住失败重试。
+    fn find_focusable_session_by_endpoint(
+        &self,
+        endpoint: &EndpointIdentity,
+    ) -> Option<Arc<LiveViewerSession>> {
+        self.viewer_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .rev()
+            .find(|s| {
+                let snap = s.snapshot();
+                snap.target_endpoint == *endpoint
+                    && !snap.phase.is_terminal()
+                    && snap.phase != nndesk_domain::SessionPhase::Disconnecting
+            })
+            .cloned()
+    }
+
     /// 按会话主键从注册表摘除已关闭的主控端会话。
     pub fn remove_viewer_session(&self, session_id: SessionId) -> bool {
         let mut guard = self
@@ -227,6 +247,14 @@ impl DesktopRuntime {
         req: SessionLaunchRequest,
     ) -> Result<Arc<LiveViewerSession>, AppError> {
         let mut ticket = self.directory.parse_connect_target(&req.target_input)?;
+        // 本机已连着同一台机子时直接切换到已有会话窗口，不再新建连接。
+        if let Some(existing) = self.find_focusable_session_by_endpoint(&ticket.address.endpoint_id)
+        {
+            let _ = self.window_cmd_tx.send(WindowCommand::FocusSessionWindow {
+                session_id: existing.session_id(),
+            });
+            return Ok(existing);
+        }
         if let Some(ref svc) = self.service_host
             && ticket.address.endpoint_id == svc.endpoint_id()
         {
@@ -366,6 +394,20 @@ impl DesktopRuntime {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
             guard.retain(|s| !s.snapshot().phase.is_terminal());
+            // 并发双开竞态复查：首查后另一线程已登记同目标会话时，
+            // 不 push、不建链、不开窗，聚焦已有窗口并返回它。
+            if let Some(existing) = guard.iter().rev().find(|s| {
+                let snap = s.snapshot();
+                snap.target_endpoint.as_str() == target_endpoint_id
+                    && snap.phase != nndesk_domain::SessionPhase::Disconnecting
+            }) {
+                let existing = Arc::clone(existing);
+                drop(guard);
+                let _ = self.window_cmd_tx.send(WindowCommand::FocusSessionWindow {
+                    session_id: existing.session_id(),
+                });
+                return Ok(existing);
+            }
             guard.push(Arc::clone(&session));
         }
 

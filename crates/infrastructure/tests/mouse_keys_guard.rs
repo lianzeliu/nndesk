@@ -3,7 +3,7 @@
 //! @author kongweiguang
 
 use nndesk_infrastructure::platform::win_mouse_keys::{
-    MouseKeysAction, monitor_action, should_enable_mouse_keys,
+    MouseKeysAction, monitor_action, mouse_present_from_raw_count, should_enable_mouse_keys,
 };
 
 /// 仅无鼠标且未开启时兜底；有鼠标或用户已开都不动设置。
@@ -35,4 +35,14 @@ fn hotplug_monitor_never_touches_normal_machine() {
     );
     // 用户自己开的 Mouse Keys：插回也不误关。
     assert_eq!(monitor_action(false, true, false), None);
+}
+
+/// RawInput 设备数优先于 SM_MOUSEPRESENT：枚举为 0 时即使系统指标误报有鼠标，
+/// 也必须判定无鼠标放行兜底（上一版门控失效点）；枚举失败才回退系统指标。
+#[test]
+fn raw_input_count_overrides_sm_mouse_present() {
+    assert!(!mouse_present_from_raw_count(Some(0), true));
+    assert!(mouse_present_from_raw_count(Some(1), false));
+    assert!(mouse_present_from_raw_count(None, true));
+    assert!(!mouse_present_from_raw_count(None, false));
 }
