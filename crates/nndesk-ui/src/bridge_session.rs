@@ -482,8 +482,10 @@ pub trait SessionCommandBridge: Send + Sync {
     /// Windows 主控访问 macOS 时的 `Ctrl↔Command` 才对钩子捕获的快捷键与粘贴判定同样生效。
     fn set_hook_modifier_policy(&self, _policy: ModifierMappingPolicy) {}
 
-    /// 同步游戏相对锁鼠 OS 指针限制/居中状态。
-    fn set_pointer_lock_active(&self, _active: bool) {}
+    /// 同步游戏相对锁鼠 OS 指针限制/居中状态，返回是否确实处于目标状态（未生效时上层下一帧重试）。
+    fn set_pointer_lock_active(&self, _active: bool) -> bool {
+        false
+    }
 
     /// 调节当前远程桌面会话窗口不透明度（`0.4..=1.0`，用于小窗模式半透明悬浮）。
     fn set_window_opacity(&self, _opacity: f32) -> Result<(), String> {

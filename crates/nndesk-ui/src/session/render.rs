@@ -64,9 +64,11 @@ impl RemoteSessionView {
         }
         let pointer_lock =
             canvas_active && self.snapshot.profile.cursor_mode == CursorMode::GameRelativeLocked;
-        if self.last_pointer_lock_state != Some(pointer_lock) {
+        if self.last_pointer_lock_state != Some(pointer_lock)
+            && self.bridge.set_pointer_lock_active(pointer_lock)
+        {
+            // 仅在 OS 层确实生效后才记账；未生效（如前台切换未落地）下一帧重试，不误以为已锁定。
             self.last_pointer_lock_state = Some(pointer_lock);
-            self.bridge.set_pointer_lock_active(pointer_lock);
         }
     }
 
@@ -78,9 +80,10 @@ impl RemoteSessionView {
             self.bridge
                 .set_keyboard_hook_state(false, self.capture_system_combos);
         }
-        if self.last_pointer_lock_state != Some(false) {
+        if self.last_pointer_lock_state != Some(false)
+            && self.bridge.set_pointer_lock_active(false)
+        {
             self.last_pointer_lock_state = Some(false);
-            self.bridge.set_pointer_lock_active(false);
         }
     }
 

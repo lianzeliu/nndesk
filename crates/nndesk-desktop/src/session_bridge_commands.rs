@@ -596,11 +596,11 @@ impl SessionCommandBridge for DesktopSessionBridge {
         self.hook_modifier_policy.store(policy);
     }
     /// 切换锁鼠模式：退出锁鼠时同步清空残留的相对位移累加器，防止切回绝对模式后光标被旧相对增量拉偏。
-    fn set_pointer_lock_active(&self, active: bool) {
+    fn set_pointer_lock_active(&self, active: bool) -> bool {
         if !active {
             self.mouse_coalescer.clear_pending_relative();
         }
-        self.pointer_lock.set_active(active);
+        self.pointer_lock.set_active(active)
     }
     fn set_window_opacity(&self, opacity: f32) -> Result<(), String> {
         self.set_window_opacity_impl(opacity)

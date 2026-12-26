@@ -680,7 +680,7 @@ impl DesktopSessionBridge {
 impl Drop for DesktopSessionBridge {
     /// 销毁会话桥接句柄时关闭锁鼠、低级键盘钩子与鼠标合并器后台协程，并按引用计数恢复系统光标可见性。
     fn drop(&mut self) {
-        self.pointer_lock.set_active(false);
+        let _ = self.pointer_lock.set_active(false);
         self.mouse_coalescer.close();
         self.keyboard_hook.update_state(false, false);
         // P2-02：销毁桥接时仅退役本桥自己的隐藏声明；进程级挂起恢复与重试任务
