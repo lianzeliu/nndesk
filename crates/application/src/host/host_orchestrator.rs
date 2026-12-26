@@ -186,6 +186,7 @@ pub(crate) struct HostInternalState {
     pub unattended_secret: Option<Vec<u8>>,
     pub config: HostSessionConfig,
     pub topology_generation: u64,
+    pub topology_reset_generation: u64,
     pub last_physical_displays: Vec<DisplayDescriptor>,
     pub slot_registry: VirtualDisplaySlotRegistry,
     pub keep_virtual_displays_on_disconnect: bool,
@@ -196,10 +197,37 @@ pub(crate) struct HostInternalState {
 }
 
 impl HostInternalState {
+    /// 递增全局显示器拓扑代际；仅当显式虚拟屏/独占切换或物理恢复允许重置注入器身份映射时，
+    /// 在同一把状态锁内同步推进 `topology_reset_generation`，防止后台漂移探测误清冲突隔离状态。
+    /// 拆分字段版本供已可变借用 `state.sessions` 的控制路由复用同一原子规则。
+    pub(crate) fn bump_topology_fields(
+        topology_generation: &mut u64,
+        topology_reset_generation: &mut u64,
+        allow_injector_reset: bool,
+    ) -> u64 {
+        *topology_generation = topology_generation.saturating_add(1);
+        if allow_injector_reset {
+            *topology_reset_generation = *topology_generation;
+        }
+        *topology_generation
+    }
+
+    /// 递增全局显示器拓扑代际并按需同步推进重置代际。
+    pub(crate) fn bump_topology_generation_with_reset(
+        &mut self,
+        allow_injector_reset: bool,
+    ) -> u64 {
+        Self::bump_topology_fields(
+            &mut self.topology_generation,
+            &mut self.topology_reset_generation,
+            allow_injector_reset,
+        )
+    }
+
     /// 递增全局显示器拓扑代际，供多会话拓扑送达追踪与异步枚举过期快照拦截使用。
+    /// 默认不推进 `topology_reset_generation`，确保普通或后台漂移更新保留注入器冲突隔离。
     pub(crate) fn bump_topology_generation(&mut self) -> u64 {
-        self.topology_generation = self.topology_generation.saturating_add(1);
-        self.topology_generation
+        self.bump_topology_generation_with_reset(false)
     }
 
     /// 移出活跃表并清理其剪贴板归属登记。
@@ -256,6 +284,7 @@ impl HostSessionOrchestrator {
                 unattended_secret: None,
                 config,
                 topology_generation: 1,
+                topology_reset_generation: 0,
                 last_physical_displays,
                 slot_registry: VirtualDisplaySlotRegistry::new(),
                 keep_virtual_displays_on_disconnect: false,
@@ -545,7 +574,7 @@ impl HostSessionOrchestrator {
     pub fn update_displays(&self, displays: Vec<DisplayDescriptor>) {
         let mut guard = self.state.lock().expect("host state mutex poisoned");
         let rebindings = self.take_port_device_rebindings();
-        Self::apply_displays_locked(&mut guard, displays, &rebindings);
+        Self::apply_displays_locked(&mut guard, displays, &rebindings, false);
     }
 
     /// 在拓扑对齐前消费端口侧 PnP 重启产生的设备名映射，保持旧名句柄不会与新拓扑错配。
@@ -560,6 +589,17 @@ impl HostSessionOrchestrator {
     pub fn displays_with_generation(&self) -> (u64, Vec<DisplayDescriptor>) {
         let guard = self.state.lock().expect("host state mutex poisoned");
         (guard.topology_generation, guard.config.displays.clone())
+    }
+
+    /// 在同一把状态锁内原子读取当前拓扑代际、最近一次显式允许重置注入器的代际及显示器快照，
+    /// 避免两次独立加锁拼装出跨代际的重置判定。
+    pub fn displays_with_generation_and_reset(&self) -> (u64, u64, Vec<DisplayDescriptor>) {
+        let guard = self.state.lock().expect("host state mutex poisoned");
+        (
+            guard.topology_generation,
+            guard.topology_reset_generation,
+            guard.config.displays.clone(),
+        )
     }
 
     /// 判断指定会话当前是否仍处于活跃会话表中。
@@ -581,7 +621,14 @@ impl HostSessionOrchestrator {
         expected_generation: u64,
         displays: Vec<DisplayDescriptor>,
     ) -> Option<u64> {
-        self.try_commit_control_displays(session_id, expected_generation, displays, None)
+        // 后台漂移探测不得推进 topology_reset_generation，避免虚拟屏存在时误清输入冲突隔离。
+        self.try_commit_control_displays_with_reset(
+            session_id,
+            expected_generation,
+            displays,
+            None,
+            false,
+        )
     }
 
     /// 锁内原子刷新缓存拓扑、对齐全部活跃/暂存虚拟屏编号、重算活跃会话协商参数并递增拓扑代际。
@@ -592,6 +639,7 @@ impl HostSessionOrchestrator {
         guard: &mut HostInternalState,
         displays: Vec<DisplayDescriptor>,
         rebindings: &[(String, String)],
+        allow_injector_reset: bool,
     ) -> u64 {
         let physical = extract_physical_displays(&displays);
         if !physical.is_empty() {
@@ -634,7 +682,7 @@ impl HostSessionOrchestrator {
             }
         }
         guard.config.displays = displays;
-        guard.bump_topology_generation()
+        guard.bump_topology_generation_with_reset(allow_injector_reset)
     }
 
     /// 读取本次挂载完成后的原始句柄与代际，避免将两次独立读取拼成不同版本的状态。
@@ -702,6 +750,25 @@ impl HostSessionOrchestrator {
         displays: Vec<DisplayDescriptor>,
         attachment: Option<(&VirtualDisplayHandle, u16)>,
     ) -> Option<u64> {
+        self.try_commit_control_displays_with_reset(
+            session_id,
+            expected_generation,
+            displays,
+            attachment,
+            false,
+        )
+    }
+
+    /// 与 `try_commit_control_displays` 共用全部前置校验与临界区，仅在显式虚拟屏/独占切换或物理恢复时
+    /// 传入 `allow_injector_reset = true`，在同一把状态锁内同步推进 `topology_reset_generation`。
+    pub fn try_commit_control_displays_with_reset(
+        &self,
+        session_id: SessionId,
+        expected_generation: u64,
+        displays: Vec<DisplayDescriptor>,
+        attachment: Option<(&VirtualDisplayHandle, u16)>,
+        allow_injector_reset: bool,
+    ) -> Option<u64> {
         if displays.is_empty()
             || displays.iter().enumerate().any(|(index, display)| {
                 display.name.trim().is_empty()
@@ -745,6 +812,7 @@ impl HostSessionOrchestrator {
             &mut guard,
             displays,
             &rebindings,
+            allow_injector_reset,
         ))
     }
 
@@ -1240,7 +1308,7 @@ impl HostSessionOrchestrator {
             } else {
                 guard.config.displays.retain(|d| !d.is_virtual);
             }
-            guard.bump_topology_generation();
+            guard.bump_topology_generation_with_reset(true);
             guard.sessions.drain().map(|(_, value)| value).collect()
         };
 

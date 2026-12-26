@@ -753,14 +753,15 @@ async fn startup_sync_replays_the_snapshot_that_raced_the_handshake() {
         );
         assert!(sync.should_probe_drift(now, Duration::ZERO, false, false));
     }
-    let (generation, refresh, displays) = sync
+    let pending = sync
         .pending_delivery(&host, record.session_id)
         .expect("补发启动前推进的代际");
-    assert_eq!(displays, latest);
-    assert!(refresh);
-    sync.mark_injector_synced(generation);
+    assert_eq!(pending.displays, latest);
+    assert!(pending.sync_injector);
+    assert!(!pending.reset_injector_topology);
+    sync.mark_injector_synced(pending.generation);
     assert!(sync.pending_delivery(&host, record.session_id).is_some());
-    sync.mark_delivered(generation);
+    sync.mark_delivered(pending.generation);
     assert!(sync.pending_delivery(&host, record.session_id).is_none());
 }
 
@@ -1319,33 +1320,36 @@ async fn multi_session_topology_sync_retries_failed_delivery_and_rejects_stale_s
     assert!(!sync_a.should_probe_drift(now + cooldown * 2, cooldown, false, false));
 
     // 会话 A 同步注入器并成功送达
-    let (a_gen, a_need_inj, _) = sync_a
+    let a_pending = sync_a
         .pending_delivery(&host, rec_a.session_id)
         .expect("A pending");
-    assert_eq!(a_gen, new_gen);
-    assert!(a_need_inj);
-    sync_a.mark_injector_synced(a_gen);
-    sync_a.mark_delivered(a_gen);
+    assert_eq!(a_pending.generation, new_gen);
+    assert!(a_pending.sync_injector);
+    assert!(!a_pending.reset_injector_topology);
+    sync_a.mark_injector_synced(a_pending.generation);
+    sync_a.mark_delivered(a_pending.generation);
     assert!(sync_a.pending_delivery(&host, rec_a.session_id).is_none());
 
     // 2. 会话 B 不得因 A 已更新全局列表而跳过刷新；且首次发送失败后下次 tick 必须继续重试
-    let (b_gen_1, b_need_inj_1, b_displays_1) = sync_b
+    let b_pending_1 = sync_b
         .pending_delivery(&host, rec_b.session_id)
         .expect("B must also receive update");
-    assert_eq!(b_gen_1, new_gen);
-    assert!(b_need_inj_1);
-    assert_eq!(b_displays_1.last().expect("vdisp").width, 1920);
-    sync_b.mark_injector_synced(b_gen_1);
+    assert_eq!(b_pending_1.generation, new_gen);
+    assert!(b_pending_1.sync_injector);
+    assert!(!b_pending_1.reset_injector_topology);
+    assert_eq!(b_pending_1.displays.last().expect("vdisp").width, 1920);
+    sync_b.mark_injector_synced(b_pending_1.generation);
     // 模拟首次发送 DisplayTopology 失败：不调用 mark_delivered
     assert_eq!(sync_b.last_delivered_generation(), gen_before_drift);
 
     // 下个 tick 重试：注入器无需重复同步，但控制消息仍待重试送达
-    let (b_gen_2, b_need_inj_2, _) = sync_b
+    let b_pending_2 = sync_b
         .pending_delivery(&host, rec_b.session_id)
         .expect("B must retry after failed send");
-    assert_eq!(b_gen_2, new_gen);
-    assert!(!b_need_inj_2);
-    sync_b.mark_delivered(b_gen_2);
+    assert_eq!(b_pending_2.generation, new_gen);
+    assert!(!b_pending_2.sync_injector);
+    assert!(!b_pending_2.reset_injector_topology);
+    sync_b.mark_delivered(b_pending_2.generation);
     assert!(sync_b.pending_delivery(&host, rec_b.session_id).is_none());
 
     // 3. 异步枚举期间用户关闭虚拟屏：代际推进，旧枚举快照（仍含已删除虚拟屏）必须被原子拒绝

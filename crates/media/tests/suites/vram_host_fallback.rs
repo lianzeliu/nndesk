@@ -3,13 +3,18 @@
 //!
 //! @author kongweiguang
 
-use std::sync::Mutex;
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 use nndesk_application::AppError;
 use tokio::sync::watch;
 
 use super::{should_retry_missing_display_transition, try_degrade_vram_capture_failure};
-use crate::pipeline::host_runner::MAX_MISSING_DISPLAY_TRANSITION_RETRIES;
+use crate::pipeline::host_runner::{
+    MAX_MISSING_DISPLAY_TRANSITION_RETRIES, MAX_MISSING_DISPLAY_TRANSITION_WINDOW,
+};
 
 /// 验证确定性 DXGI 不支持错误可透明降级 GDI：更新后端标签且不发送 `fatal_exit`，
 /// 确保媒体线程继续 GDI 管线而不会触发宿主 `SessionClosing`。
@@ -107,30 +112,96 @@ fn vram_non_degradable_error_skips_gdi_fallback_and_notifies_safely() {
 }
 
 /// 验证独占超级屏切屏期间旧物理显示器消失（`AppError::NotFound`）享有有界重试窗口，
-/// 非 `NotFound` 错误不会误入该退避分支，且耗尽预算后返回 `false` 交给上层收敛。
+/// 非 `NotFound` 错误不会误入该退避分支，且耗尽次数预算后返回 `false` 交给上层收敛。
 #[test]
 fn vram_missing_display_transition_retries_are_bounded_and_scoped_to_not_found() {
     let mut retries = 0;
+    let mut retry_since = None;
+    let t0 = Instant::now();
     let not_found = AppError::NotFound("未找到 DXGI 显示器 #0".to_owned());
     let access_denied = AppError::Media("DXGI_ERROR_ACCESS_DENIED (0x80070005)".to_owned());
 
     assert!(!should_retry_missing_display_transition(
         &access_denied,
-        &mut retries
+        &mut retries,
+        &mut retry_since,
+        t0,
     ));
     assert_eq!(retries, 0);
+    assert_eq!(retry_since, None);
 
     for expected in 1..=MAX_MISSING_DISPLAY_TRANSITION_RETRIES {
         assert!(should_retry_missing_display_transition(
             &not_found,
-            &mut retries
+            &mut retries,
+            &mut retry_since,
+            t0 + Duration::from_millis(u64::from(expected - 1) * 50),
         ));
         assert_eq!(retries, expected);
+        assert_eq!(retry_since, Some(t0));
     }
     assert!(
-        !should_retry_missing_display_transition(&not_found, &mut retries),
+        !should_retry_missing_display_transition(
+            &not_found,
+            &mut retries,
+            &mut retry_since,
+            t0 + Duration::from_millis(u64::from(MAX_MISSING_DISPLAY_TRANSITION_RETRIES + 1) * 50),
+        ),
         "耗尽拓扑切换重试预算后必须停止退避并交由上层收敛"
     );
+}
+
+/// 验证即便重试次数尚未耗尽，只要墙钟耗时超过 5 秒上限也必须立即停止重试，
+/// 避免单次 DXGI 重建阻塞较长时把退避窗口无限拉长；重置状态后允许建立新窗口。
+#[test]
+fn vram_missing_display_transition_window_caps_elapsed_wall_clock_without_sleep() {
+    let mut retries = 0;
+    let mut retry_since = None;
+    let t0 = Instant::now();
+    let not_found = AppError::NotFound("未找到 DXGI 显示器 #0".to_owned());
+
+    assert!(should_retry_missing_display_transition(
+        &not_found,
+        &mut retries,
+        &mut retry_since,
+        t0,
+    ));
+    assert_eq!(retries, 1);
+    assert_eq!(retry_since, Some(t0));
+
+    // 恰好落在墙钟窗口边界（5s）仍允许重试。
+    assert!(should_retry_missing_display_transition(
+        &not_found,
+        &mut retries,
+        &mut retry_since,
+        t0 + MAX_MISSING_DISPLAY_TRANSITION_WINDOW,
+    ));
+    assert_eq!(retries, 2);
+
+    // 超过墙钟窗口（5s + 1ms）即使重试次数远低于上限也必须停止。
+    assert!(
+        !should_retry_missing_display_transition(
+            &not_found,
+            &mut retries,
+            &mut retry_since,
+            t0 + MAX_MISSING_DISPLAY_TRANSITION_WINDOW + Duration::from_millis(1),
+        ),
+        "超过 5 秒墙钟上限后必须终止 NotFound 退避"
+    );
+    assert_eq!(retries, 2);
+
+    // 收到切屏/帧/Unchanged 复位后可重新获得完整窗口。
+    retries = 0;
+    retry_since = None;
+    let t1 = t0 + MAX_MISSING_DISPLAY_TRANSITION_WINDOW + Duration::from_secs(1);
+    assert!(should_retry_missing_display_transition(
+        &not_found,
+        &mut retries,
+        &mut retry_since,
+        t1,
+    ));
+    assert_eq!(retries, 1);
+    assert_eq!(retry_since, Some(t1));
 }
 
 /// 验证显式切换独占虚拟屏时，`reset_and_update_displays` 允许新虚拟屏合法接管重排后的 `display_id = 0`；

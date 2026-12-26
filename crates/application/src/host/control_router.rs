@@ -19,7 +19,7 @@ use crate::{
         display_slots::AUTO_VIRTUAL_DISPLAY_SLOT,
         host_orchestrator::{
             ActiveHostSession, CommittedHostMediaProfile, EffectiveStreamConstraint,
-            HostMediaProfileTransaction, HostSessionOrchestrator,
+            HostInternalState, HostMediaProfileTransaction, HostSessionOrchestrator,
         },
         slot_ownership::{
             purge_detached_virtual_displays, resolve_detached_display_ids_in_topology,
@@ -486,7 +486,13 @@ impl HostSessionOrchestrator {
                     &state.last_physical_displays,
                     &[*display_id],
                 );
-                state.topology_generation = state.topology_generation.saturating_add(1);
+                // 显式卸载虚拟屏属于允许重置输入拓扑身份映射的控制转换，须与缓存更新同锁推进代际。
+                // 使用拆分字段辅助函数以兼容 `entry` 对 `state.sessions` 的并行可变借用。
+                HostInternalState::bump_topology_fields(
+                    &mut state.topology_generation,
+                    &mut state.topology_reset_generation,
+                    true,
+                );
                 let updated_displays = &state.config.displays;
                 if entry.record.active_display_id == *display_id {
                     select_fallback_display(entry, updated_displays)?;
@@ -619,7 +625,12 @@ impl HostSessionOrchestrator {
                         &detached_ids,
                     );
                     if !detached_ids.is_empty() {
-                        state.topology_generation = state.topology_generation.saturating_add(1);
+                        // 显式还原物理拓扑后允许新/剩余会话重置历史设备名绑定，避免旧 ID 复用误判冲突。
+                        HostInternalState::bump_topology_fields(
+                            &mut state.topology_generation,
+                            &mut state.topology_reset_generation,
+                            true,
+                        );
                     }
                     reconcile_restored_displays(
                         entry,

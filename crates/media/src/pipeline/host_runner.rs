@@ -38,19 +38,30 @@ pub(crate) use crate::pipeline::still_keepalive::{
     target_frame_interval, track_captured_dimensions,
 };
 
-/// 独占超级屏或物理显示器热插拔切换期间，DXGI 旧输出消失后等待 `SwitchDisplay` 指令到达的最大退避次数（60 × 50ms = 3s）。
+/// 独占超级屏或物理显示器热插拔切换期间，DXGI 旧输出消失后等待 `SwitchDisplay` 指令到达的上限。
+/// 同时限制重试次数（60 次）与总墙钟窗口（5 秒），避免单次 DXGI 采集阻塞较长时退避时间无限拉长。
 #[cfg(windows)]
 pub(crate) const MAX_MISSING_DISPLAY_TRANSITION_RETRIES: u32 = 60;
 #[cfg(windows)]
+pub(crate) const MAX_MISSING_DISPLAY_TRANSITION_WINDOW: Duration = Duration::from_secs(5);
+#[cfg(windows)]
 pub(crate) const MISSING_DISPLAY_TRANSITION_POLL: Duration = Duration::from_millis(50);
 
-/// 判断当前 `AppError::NotFound` 是否仍在拓扑切换宽限窗口内（纯函数供确定性单测锁死边界）。
+/// 判断当前 `AppError::NotFound` 是否仍在拓扑切换宽限窗口内（纯函数供无 sleep 确定性单测锁死双边界）。
 #[cfg(windows)]
-pub(crate) fn should_retry_missing_display_transition(err: &AppError, retries: &mut u32) -> bool {
+pub(crate) fn should_retry_missing_display_transition(
+    err: &AppError,
+    retries: &mut u32,
+    retry_since: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
     if !matches!(err, AppError::NotFound(_)) {
         return false;
     }
-    if *retries >= MAX_MISSING_DISPLAY_TRANSITION_RETRIES {
+    let started = *retry_since.get_or_insert(now);
+    if *retries >= MAX_MISSING_DISPLAY_TRANSITION_RETRIES
+        || now.saturating_duration_since(started) > MAX_MISSING_DISPLAY_TRANSITION_WINDOW
+    {
         return false;
     }
     *retries += 1;
@@ -919,6 +930,8 @@ struct HostLoopState {
     #[cfg(windows)]
     missing_display_retries: u32,
     #[cfg(windows)]
+    missing_display_retry_since: Option<Instant>,
+    #[cfg(windows)]
     missing_display_fallback_used: bool,
 }
 
@@ -1432,6 +1445,7 @@ impl HostLoopState {
                     #[cfg(windows)]
                     {
                         self.missing_display_retries = 0;
+                        self.missing_display_retry_since = None;
                     }
                     if let Err(err) = self.confirm_display_switch(display_id) {
                         warn!("切换采集显示器 #{display_id} 失败：{err}");
@@ -1447,6 +1461,7 @@ impl HostLoopState {
                     #[cfg(windows)]
                     {
                         self.missing_display_retries = 0;
+                        self.missing_display_retry_since = None;
                     }
                     let previous_display_id = self.active_display_id;
                     let result = self.prepare_confirmed_display_switch(display_id);
@@ -1513,6 +1528,8 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
         #[cfg(windows)]
         missing_display_retries: 0,
         #[cfg(windows)]
+        missing_display_retry_since: None,
+        #[cfg(windows)]
         missing_display_fallback_used: false,
     };
     // 新会话首帧必须为 IDR，即使外部启动补发请求在调度前丢失或首帧恰逢静止。
@@ -1566,6 +1583,7 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
                 #[cfg(windows)]
                 {
                     state.missing_display_retries = 0;
+                    state.missing_display_retry_since = None;
                     state.missing_display_fallback_used = false;
                 }
                 state
@@ -1606,6 +1624,7 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
                 #[cfg(windows)]
                 {
                     state.missing_display_retries = 0;
+                    state.missing_display_retry_since = None;
                     state.missing_display_fallback_used = false;
                 }
                 if !state.complete_confirmed_display_switch(frame.display_id) {
@@ -1680,6 +1699,8 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
                     if should_retry_missing_display_transition(
                         &err,
                         &mut state.missing_display_retries,
+                        &mut state.missing_display_retry_since,
+                        Instant::now(),
                     ) {
                         if state.drain_commands(&ctx.cmd_rx) {
                             break;
@@ -1704,6 +1725,7 @@ pub(crate) fn run_host_loop(ctx: HostLoopContext) {
                         && state.capturer.select_display(fallback.id).is_ok()
                     {
                         state.missing_display_retries = 0;
+                        state.missing_display_retry_since = None;
                         state.missing_display_fallback_used = true;
                         state.reset_display_switch_state();
                         continue;

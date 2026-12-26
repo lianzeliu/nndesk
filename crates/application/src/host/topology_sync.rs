@@ -12,6 +12,19 @@ use nndesk_protocol::DisplayDescriptor;
 
 use crate::{AppError, host::HostSessionOrchestrator, ports::media::DisplayInfo};
 
+/// 单会话待同步的显示器拓扑快照与注入器刷新/重置指令。
+///
+/// 设计原因：以具名结构体区分 `sync_injector`（拓扑代际领先需刷新注入器）与
+/// `reset_injector_topology`（期间发生过显式虚拟屏/独占切换或物理恢复，允许清除设备名冲突隔离），
+/// 避免调用方在相邻布尔元组字段间误用或回退成启发式判断。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingTopologyDelivery {
+    pub generation: u64,
+    pub sync_injector: bool,
+    pub reset_injector_topology: bool,
+    pub displays: Vec<DisplayDescriptor>,
+}
+
 /// 单会话的显示器拓扑送达与漂移探测状态。
 #[derive(Clone, Debug)]
 pub struct SessionTopologySyncState {
@@ -134,21 +147,28 @@ impl SessionTopologySyncState {
 
     /// 检查该会话是否有尚未成功送达对端的更新拓扑代际：
     /// - 若会话已失效或已送达最新代际，返回 `None`；
-    /// - 否则返回 `Some((cur_gen, need_injector_sync, displays))`，其中 `need_injector_sync` 表示注入器尚需刷新。
+    /// - 否则返回待送达载荷，其中 `reset_injector_topology` 仅在 `(last_injector_gen, cur_gen]`
+    ///   区间内发生过显式虚拟屏/独占切换或物理恢复时为 `true`，确保后台漂移探测保留冲突隔离。
     pub fn pending_delivery(
         &self,
         orchestrator: &HostSessionOrchestrator,
         session_id: SessionId,
-    ) -> Option<(u64, bool, Vec<DisplayDescriptor>)> {
+    ) -> Option<PendingTopologyDelivery> {
         if !orchestrator.is_session_active(session_id) {
             return None;
         }
-        let (cur_gen, displays) = orchestrator.displays_with_generation();
+        let (cur_gen, reset_gen, displays) = orchestrator.displays_with_generation_and_reset();
         if cur_gen <= self.last_delivered_gen {
             return None;
         }
-        let need_injector_sync = cur_gen > self.last_injector_gen;
-        Some((cur_gen, need_injector_sync, displays))
+        let sync_injector = cur_gen > self.last_injector_gen;
+        let reset_injector_topology = reset_gen > self.last_injector_gen && reset_gen <= cur_gen;
+        Some(PendingTopologyDelivery {
+            generation: cur_gen,
+            sync_injector,
+            reset_injector_topology,
+            displays,
+        })
     }
 
     /// 标记本会话的输入注入器已同步至指定拓扑代际。

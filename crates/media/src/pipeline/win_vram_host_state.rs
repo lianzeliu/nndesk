@@ -84,8 +84,9 @@ pub(crate) struct VramLoopState {
     /// 静默输出饥饿起始时刻与已接受输入计数；有真实输出立即清零。
     pub(crate) output_starved_since: Option<Instant>,
     pub(crate) accepted_without_output: u32,
-    /// 拓扑切换宽限期内连续 `AppError::NotFound` 的已重试次数与单次兜底切屏消费标志。
+    /// 拓扑切换宽限期内连续 `AppError::NotFound` 的重试计数、起始时刻与单次兜底切屏消费标志。
     pub(crate) missing_display_retries: u32,
+    pub(crate) missing_display_retry_since: Option<Instant>,
     pub(crate) missing_display_fallback_used: bool,
 }
 
@@ -578,6 +579,7 @@ impl VramLoopState {
                 HostPipelineCommand::SwitchDisplay(display_id) => {
                     cancel_pending_display_switch(&mut self.pending_display_switch);
                     self.missing_display_retries = 0;
+                    self.missing_display_retry_since = None;
                     if let Err(err) = self.confirm_display_switch(display_id) {
                         warn!("VRAM 采集切换显示器 #{display_id} 失败：{err}");
                     }
@@ -590,6 +592,7 @@ impl VramLoopState {
                     cancelled,
                 } => {
                     self.missing_display_retries = 0;
+                    self.missing_display_retry_since = None;
                     let previous_display_id = self.active_display_id.load(Ordering::Acquire);
                     let result = self.prepare_confirmed_display_switch(display_id);
                     let pending = PendingDisplaySwitch {

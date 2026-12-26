@@ -20,4 +20,4 @@ pub use host_orchestrator::{
     AssistAuthMode, CommittedHostMediaProfile, EffectiveStreamConstraint,
     HostMediaProfileTransaction, HostSessionConfig, HostSessionOrchestrator, HostSessionRecord,
 };
-pub use topology_sync::SessionTopologySyncState;
+pub use topology_sync::{PendingTopologyDelivery, SessionTopologySyncState};

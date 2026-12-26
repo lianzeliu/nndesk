@@ -437,7 +437,8 @@ impl HostSessionOrchestrator {
                 &detached_ids,
             );
             if !detached_ids.is_empty() {
-                guard.bump_topology_generation();
+                // 会话断线/撤销卸载虚拟屏并恢复物理拓扑时，与缓存回填同锁推进注入器重置代际。
+                guard.bump_topology_generation_with_reset(true);
             }
             let state = &mut *guard;
             match policy {

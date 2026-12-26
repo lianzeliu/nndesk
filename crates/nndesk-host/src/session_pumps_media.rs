@@ -536,20 +536,29 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                             );
                         }
                     }
-                    if let Some((cur_gen, need_inj_sync, descriptors)) =
+                    if let Some(pending) =
                         sync_state.pending_delivery(&drift_sync.orchestrator, drift_sync.session_id)
                     {
-                        if need_inj_sync {
-                            let involves_virtual = descriptors.iter().any(|d| d.is_virtual)
-                                || cached_displays.iter().any(|d| d.is_virtual);
-                            let mut injector = drift_sync.injector.lock().unwrap_or_else(|p| p.into_inner());
-                            if !cancel.is_cancelled() && drift_sync.orchestrator.session_has_topology(drift_sync.session_id, cur_gen) {
-                                let infos = descriptors_to_display_infos(&descriptors);
-                                if involves_virtual {
-                                    injector.reset_display_topology(infos);
-                                } else {
-                                    injector.update_displays(infos);
+                        let cur_gen = pending.generation;
+                        let descriptors = pending.displays;
+                        if pending.sync_injector {
+                            let mut applied_injector = false;
+                            {
+                                let mut injector = drift_sync.injector.lock().unwrap_or_else(|p| p.into_inner());
+                                if !cancel.is_cancelled() && drift_sync.orchestrator.session_has_topology(drift_sync.session_id, cur_gen) {
+                                    let infos = descriptors_to_display_infos(&descriptors);
+                                    if pending.reset_injector_topology {
+                                        injector.reset_display_topology(infos);
+                                    } else {
+                                        injector.update_displays(infos);
+                                    }
+                                    applied_injector = true;
                                 }
+                            }
+                            if applied_injector
+                                && !cancel.is_cancelled()
+                                && drift_sync.orchestrator.session_has_topology(drift_sync.session_id, cur_gen)
+                            {
                                 sync_state.mark_injector_synced(cur_gen);
                             }
                         }

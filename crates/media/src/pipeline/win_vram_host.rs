@@ -301,6 +301,7 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
         output_starved_since: None,
         accepted_without_output: 0,
         missing_display_retries: 0,
+        missing_display_retry_since: None,
         missing_display_fallback_used: false,
     };
     // 新会话首帧必须为 IDR，确保即使首个外部 RequestIdr 丢失或首帧静止也立即出画。
@@ -342,6 +343,7 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
         match capture_result {
             Ok(GpuCaptureOutcome::Unchanged) => {
                 state.missing_display_retries = 0;
+                state.missing_display_retry_since = None;
                 state.missing_display_fallback_used = false;
                 state.counters.record_capture_healthy();
                 state
@@ -366,6 +368,7 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
             }
             Ok(GpuCaptureOutcome::Frame(frame)) => {
                 state.missing_display_retries = 0;
+                state.missing_display_retry_since = None;
                 state.missing_display_fallback_used = false;
                 if !state.complete_confirmed_display_switch(frame.display_id) {
                     continue;
@@ -445,8 +448,12 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
             }
             Err(err) => {
                 state.clear_still_cache();
-                if should_retry_missing_display_transition(&err, &mut state.missing_display_retries)
-                {
+                if should_retry_missing_display_transition(
+                    &err,
+                    &mut state.missing_display_retries,
+                    &mut state.missing_display_retry_since,
+                    Instant::now(),
+                ) {
                     if state.drain_commands(&ctx.cmd_rx) {
                         break;
                     }
@@ -471,6 +478,7 @@ fn run_vram_host_loop(ctx: VramHostLoopContext) {
                     && state.capturer.select_display(fallback.id).is_ok()
                 {
                     state.missing_display_retries = 0;
+                    state.missing_display_retry_since = None;
                     state.missing_display_fallback_used = true;
                     state.reset_display_switch_state();
                     continue;

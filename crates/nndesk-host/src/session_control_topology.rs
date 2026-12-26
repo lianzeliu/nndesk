@@ -132,11 +132,21 @@ pub(super) async fn apply_runner_and_broadcast_topology(
         return TopologyApply::rejected();
     }
     let descriptors = SessionTopologySyncState::probe_descriptors(&refreshed);
-    let Some(generation) = ctx.orchestrator.try_commit_control_displays(
+    // 显式虚拟屏/独占超级屏切换或还原物理屏须在提交拓扑代际的同一把锁内推进重置代际，
+    // 让其他并发会话也能安全重置设备名绑定，而普通分辨率/缩放变更仍维持冲突隔离。
+    let allow_topology_reset = matches!(
+        action,
+        SystemControlKind::VirtualDisplay
+            | SystemControlKind::DetachVirtualDisplay
+            | SystemControlKind::RestoreDisplays
+    ) || (action == SystemControlKind::DisplayMode
+        && attachment.is_some());
+    let Some(generation) = ctx.orchestrator.try_commit_control_displays_with_reset(
         ctx.session_id,
         base_gen,
         descriptors.clone(),
         attachment,
+        allow_topology_reset,
     ) else {
         return TopologyApply::rejected();
     };
@@ -186,13 +196,6 @@ pub(super) async fn apply_runner_and_broadcast_topology(
             return TopologyApply::committed();
         }
     }
-    let allow_topology_reset = matches!(
-        action,
-        SystemControlKind::VirtualDisplay
-            | SystemControlKind::DetachVirtualDisplay
-            | SystemControlKind::RestoreDisplays
-    ) || (action == SystemControlKind::DisplayMode
-        && attachment.is_some());
     {
         let mut injector = ctx.injector.lock().unwrap_or_else(|p| p.into_inner());
         if !current() {
