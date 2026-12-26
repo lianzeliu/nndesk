@@ -147,6 +147,7 @@ pub mod wol;
 pub use clipboard::*;
 #[cfg(feature = "desktop")]
 pub use installer_mutex::{WindowsAppMutexGuard, acquire_windows_installer_app_mutex};
+#[cfg(feature = "desktop")]
 pub use clipboard_files::maybe_run_clipboard_files_probe_from_args;
 #[cfg(feature = "desktop")]
 pub use linux_power::{
