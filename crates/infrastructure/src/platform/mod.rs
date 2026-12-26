@@ -108,6 +108,8 @@ pub(crate) mod win_idd_ioctl;
 #[cfg(feature = "desktop")]
 pub mod win_idd_mtt;
 #[cfg(feature = "desktop")]
+pub mod win_mouse_keys;
+#[cfg(feature = "desktop")]
 pub mod win_mtt_pnp;
 #[cfg(feature = "desktop")]
 pub mod win_mtt_settings;
@@ -277,6 +279,8 @@ pub use win_host_ipc::{
 pub use win_idd_driver::*;
 #[cfg(feature = "desktop")]
 pub use win_idd_mtt::*;
+#[cfg(feature = "desktop")]
+pub use win_mouse_keys::{MouseKeysGuard, should_enable_mouse_keys};
 #[cfg(feature = "desktop")]
 pub use win_mtt_pnp::*;
 #[cfg(feature = "desktop")]

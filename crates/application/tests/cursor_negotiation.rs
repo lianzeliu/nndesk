@@ -380,6 +380,54 @@ fn viewer_commits_presentation_and_state_on_the_same_epoch() {
     assert!(!local_ui.hide_native);
 }
 
+/// 模式切换 epoch 无新形状时保留已确认形状，切回本地且 visible=false 恢复原生（2026-12-26 真机）。
+#[test]
+fn mode_switch_epoch_retains_shape_and_local_recovers() {
+    let mut viewer = ViewerCursorCoordinator::new();
+    viewer.set_peer_capabilities(true, None);
+    assert!(viewer.on_presentation_update(
+        presentation(
+            2,
+            10,
+            CursorCaptureMode::Separate,
+            CursorPresentation::LocalOverlay,
+        ),
+        10,
+    ));
+    assert!(viewer.on_cursor_state(state(2, 1, true, true)));
+    assert!(viewer.current_shape(0).is_some());
+
+    // 切远端：新 epoch 到期但被控机无鼠标、形状不重报、无新状态。
+    assert!(viewer.on_presentation_update(
+        presentation(
+            3,
+            20,
+            CursorCaptureMode::Separate,
+            CursorPresentation::RemoteOverlay,
+        ),
+        20,
+    ));
+    assert!(viewer.current_shape(0).is_some());
+    let remote = viewer.decide(0, active_context(CursorMode::RemoteRendered));
+    assert!(remote.overlay.is_some());
+
+    // 切回本地且远端 visible 卡 false：必须恢复原生光标，不需要重连。
+    assert!(viewer.on_presentation_update(
+        presentation(
+            4,
+            30,
+            CursorCaptureMode::Separate,
+            CursorPresentation::LocalOverlay,
+        ),
+        30,
+    ));
+    assert!(viewer.on_cursor_state(state(4, 1, false, false)));
+    let local = viewer.decide(0, active_context(CursorMode::DesktopLocal));
+    assert_eq!(local.presentation, CursorPresentation::NativeLocal);
+    assert!(!local.hide_native);
+    assert_eq!(local.overlay, None);
+}
+
 /// 同一帧到期的多个迁移只提交最高 epoch，后续更高 epoch 仍保留待后续帧提交。
 #[test]
 fn frame_gate_commits_highest_eligible_epoch_only() {

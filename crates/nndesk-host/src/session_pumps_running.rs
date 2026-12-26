@@ -23,6 +23,7 @@ use nndesk_application::{
     tools::VirtualClipboardShelf,
 };
 use nndesk_domain::{AccessMode, SessionId};
+use nndesk_infrastructure::MouseKeysGuard;
 use nndesk_media::HostMediaRunner;
 use nndesk_transport::IrohPeerTransport;
 use tokio::{sync::Mutex as AsyncMutex, task::JoinHandle};
@@ -57,6 +58,8 @@ pub struct RunningHostSession {
     pub(super) mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
     pub(super) voice_op_lock: Arc<AsyncMutex<()>>,
     pub(super) tasks: Vec<JoinHandle<()>>,
+    /// 无物理鼠标时 Mouse Keys 兜底守卫，会话句柄销毁时按引用计数恢复原设置。
+    pub(super) _mouse_keys_guard: Option<MouseKeysGuard>,
 }
 
 impl RunningHostSession {

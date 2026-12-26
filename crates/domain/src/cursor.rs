@@ -342,11 +342,17 @@ pub fn resolve_viewer_cursor_decision(input: ViewerCursorDecisionInput) -> Curso
     if input.effective_capture_mode == CursorCaptureMode::Separate
         && input.remote_cursor_visible == Some(false)
     {
-        return CursorRenderDecision {
-            presentation: CursorPresentation::Hidden,
-            hide_native: input.native_hide_supported,
-            overlay: None,
-        };
+        // 远端明确隐藏只约束远端呈现：本地模式必须能靠切回恢复原生光标，
+        // 否则被控机无物理鼠标时 visible 卡在 false 会把本地光标一并锁死到重连。
+        // 远端模式无形状可画时同样回退原生，绝不出现「原生已藏、叠加为空」。
+        if input.requested_mode == CursorMode::RemoteRendered && input.has_active_shape {
+            return CursorRenderDecision {
+                presentation: CursorPresentation::Hidden,
+                hide_native: input.native_hide_supported,
+                overlay: None,
+            };
+        }
+        return native;
     }
 
     let can_overlay = input.native_hide_supported && !input.native_hide_failed;

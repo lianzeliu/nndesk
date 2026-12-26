@@ -326,6 +326,7 @@ impl RemoteSessionView {
             self.native_hide_failed = false;
             self.local_cursor_hidden_claimed = false;
             self.local_cursor_restore_pending = false;
+            self.no_display_prompt.reset();
             // 新代次重置等待计时；画面缓存由 `should_clear_frame_store_for_snapshot` 决定是否保留（重连态保留最后一帧）。
             self.clear_waiting_frame_overlay_state();
             // 安全状态机由会话在启动接收泵前唯一重置，窗口层不再各自 reset 造成竞态。
@@ -450,6 +451,13 @@ impl RemoteSessionView {
             )
         };
         self.snapshot = effective_next;
+        // 无任何显示器（无物理屏也无虚拟屏在用，含中途拔屏）时弹框询问添加虚拟屏，同会话只弹一次。
+        if self.no_display_prompt.on_topology(
+            !self.snapshot.displays.is_empty(),
+            !self.snapshot.phase.is_terminal(),
+        ) {
+            ui_changed = true;
+        }
         if gen_changed {
             // 新代次以首个快照重建稳定路径基线；该帧跳过横幅比较但保留后续代内跃迁检测。
             self.path_feedback.seed(&self.snapshot.telemetry);
@@ -605,7 +613,9 @@ impl RemoteSessionView {
 
     /// 返回当前是否打开了模态对话框（危险电源确认框或端口映射弹窗），用于严格隔离非 `Esc` 本地快捷键。
     pub(crate) fn has_modal_dialog(&self) -> bool {
-        self.pending_power_confirm.is_some() || self.port_forward_modal_open
+        self.pending_power_confirm.is_some()
+            || self.port_forward_modal_open
+            || self.no_display_prompt.open
     }
 
     /// 计算当前帧唯一的权威光标渲染决策：合并本地窗口状态与桥接轮询到的远端光标快照，

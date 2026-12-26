@@ -59,6 +59,7 @@ pub mod fullscreen_hud;
 pub mod input_bridge;
 mod lifecycle;
 pub mod network_popover;
+pub mod no_display_prompt;
 mod overlays;
 pub mod paste_and_drag_out;
 pub mod path_feedback;
@@ -246,6 +247,8 @@ pub struct RemoteSessionView {
     pub(crate) control_ack: Arc<Mutex<SystemControlAckTracker>>,
     pub(crate) lock_on_disconnect: bool,
     pub(crate) pending_power_confirm: Option<RemotePowerAction>,
+    /// 无显示器询问添加虚拟显示器弹框状态，同会话只弹一次。
+    pub(crate) no_display_prompt: no_display_prompt::NoDisplayPrompt,
     pub(crate) port_forward_modal_open: bool,
     pub(crate) port_forward_busy: bool,
     pub(crate) port_forward_error: Option<String>,
@@ -552,6 +555,7 @@ impl RemoteSessionView {
             control_ack,
             lock_on_disconnect: false,
             pending_power_confirm: None,
+            no_display_prompt: no_display_prompt::NoDisplayPrompt::default(),
             port_forward_modal_open: false,
             port_forward_busy: false,
             port_forward_error: None,

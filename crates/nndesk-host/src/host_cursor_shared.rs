@@ -263,8 +263,11 @@ impl CursorStreamState {
             .or_else(|| self.last_observation.clone())?;
         if observation.shape.is_none()
             && let Some((shape_id, shape)) = &self.cached_shape
-            && *shape_id == observation.shape_id
+            && (*shape_id == observation.shape_id || observation.shape_id == 0)
         {
+            // 无物理鼠标时 DXGI 不重报形状，观察可能只剩位置且 shape_id=0；
+            // 强制快照必须带上缓存形状，否则主控新 epoch 无形状可画。
+            observation.shape_id = *shape_id;
             observation.shape = Some(Arc::clone(shape));
         }
         Some(observation)

@@ -13,6 +13,7 @@ use crate::{
         capabilities::{BannerTone, should_refresh_local_display_spec},
         control_center, fullscreen_hud,
         lifecycle::resolve_window_local_display_spec,
+        no_display_prompt::render_no_display_prompt_overlay,
         overlays::{
             self, render_offered_files_bar, render_phase_overlay, render_power_confirm_overlay,
             render_uac_warning_bar,
@@ -405,6 +406,12 @@ impl Render for RemoteSessionView {
             .when(self.port_forward_modal_open, |win| {
                 win.child(
                     deferred(port_forward_modal::render(self, theme, window, cx))
+                        .with_priority(DEFERRED_PRIORITY_MODAL),
+                )
+            })
+            .when(self.no_display_prompt.open, |win| {
+                win.child(
+                    deferred(render_no_display_prompt_overlay(self, theme, cx))
                         .with_priority(DEFERRED_PRIORITY_MODAL),
                 )
             })

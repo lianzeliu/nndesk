@@ -544,6 +544,17 @@ fn commit_presentation(state: &mut ViewerDisplayState, update: &CursorPresentati
         state.confirmed_visible = Some(pending.visible);
         state.confirmed_position_norm = Some(pending.position_norm);
         state.confirmed_shape_id = Some(pending.shape_id);
+    } else if update.capture_mode == CursorCaptureMode::Separate
+        && state
+            .confirmed_shape_id
+            .is_some_and(|shape_id| state.shape_cache.contains_key(&shape_id))
+    {
+        // 仅呈现模式切换（本地↔远端）而采集形态仍为 Separate 时保留已确认形状：
+        // DXGI 只在形状变化时上报，被控机无物理鼠标时形状永不重报，
+        // 清掉确认形状会让叠加层无图可画且切回本地也恢复不了。
+        // 新 epoch 的状态到达后仍会正常覆盖可见性/位置/形状。
+        state.confirmed_state_epoch = Some(new_epoch);
+        state.confirmed_state_seq = 0;
     } else {
         state.confirmed_state_epoch = None;
         state.confirmed_state_seq = 0;

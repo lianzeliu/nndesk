@@ -44,7 +44,7 @@ use nndesk_application::{
     tools::VirtualClipboardShelf,
 };
 use nndesk_domain::{AccessMode, PrivacyScreenMode, StreamProfile};
-use nndesk_infrastructure::SystemClipboardPort;
+use nndesk_infrastructure::{MouseKeysGuard, SystemClipboardPort};
 use nndesk_media::{FrameBufferPool, HostMediaConfig};
 use nndesk_transport::{AbrConfig, AbrController, IrohPeerTransport, initial_bitrate_for_path};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
@@ -513,5 +513,7 @@ pub async fn spawn_session_pumps(
         mic_player,
         voice_op_lock,
         tasks,
+        // 桌面会话才需要光标兜底；无物理鼠标时自动开 Mouse Keys，结束恢复。
+        _mouse_keys_guard: (!video_free).then(MouseKeysGuard::acquire),
     })
 }

@@ -208,6 +208,35 @@ fn explicit_remote_hide_never_unhidden_or_overlays() {
     assert_eq!(decision.overlay, None);
 }
 
+/// 无物理鼠标被控机 visible 卡 false 时，切回本地必须恢复原生光标（2026-12-26 真机）。
+#[test]
+fn desktop_local_recovers_native_when_remote_visible_stuck_false() {
+    for mode in [CursorMode::DesktopLocal, CursorMode::Smart] {
+        let decision = resolve_viewer_cursor_decision(ViewerCursorDecisionInput {
+            remote_cursor_visible: Some(false),
+            has_active_shape: true,
+            remote_position_norm: Some((100, 200)),
+            ..active_input(mode, CursorCaptureMode::Separate)
+        });
+        assert_eq!(decision.presentation, CursorPresentation::NativeLocal);
+        assert!(!decision.hide_native);
+        assert_eq!(decision.overlay, None);
+    }
+}
+
+/// 远端模式无形状可画时回退原生，绝不藏原生又不叠加。
+#[test]
+fn remote_rendered_without_shape_falls_back_to_native() {
+    let decision = resolve_viewer_cursor_decision(ViewerCursorDecisionInput {
+        remote_cursor_visible: Some(false),
+        has_active_shape: false,
+        remote_position_norm: None,
+        ..active_input(CursorMode::RemoteRendered, CursorCaptureMode::Separate)
+    });
+    assert_eq!(decision.presentation, CursorPresentation::NativeLocal);
+    assert!(!decision.hide_native);
+}
+
 /// 遠端模式优先使用权威归一化坐标；缺坐标时才允许本地指针叠加。
 #[test]
 fn remote_rendered_uses_authoritative_position_when_available() {
