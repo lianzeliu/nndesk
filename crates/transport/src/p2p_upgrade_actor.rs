@@ -961,8 +961,12 @@ impl P2pUpgradeController {
         }
     }
 
-    /// 供 Wave 3 组合根动态调整本端打洞资源上限（如 Desktop 160/240 ↔ Mobile 64/120）。
+    /// 拒绝零预算，避免动态配置破坏内部非零资源约束。
     pub(crate) fn set_resource_limit(&self, limit: TraversalResourceLimit) {
+        if limit.max_sockets == 0 || limit.max_pps == 0 {
+            tracing::warn!("忽略包含零值的打洞资源上限");
+            return;
+        }
         *self.state.resource_limit.lock().unwrap() = limit.clamped_to_protocol_max();
     }
 
@@ -1265,8 +1269,12 @@ impl IrohPeerTransport {
             actor.remote_capabilities(bits);
         }
     }
-    /// 供 Wave 3 组合根设置本端打洞资源上限（Desktop 160/240 或 Mobile 64/120）。
+    /// 动态设置打洞上限；零值直接拒绝，保留当前配置。
     pub fn set_p2p_traversal_resource_limit(&self, limit: TraversalResourceLimit) {
+        if limit.max_sockets == 0 || limit.max_pps == 0 {
+            tracing::warn!("忽略包含零值的打洞资源上限");
+            return;
+        }
         if let Some(actor) = &self.upgrade {
             actor.set_resource_limit(limit);
         }

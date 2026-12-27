@@ -390,14 +390,18 @@ impl TraversalResourceLimit {
         Ok(())
     }
 
-    /// 返回受全局硬上限裁剪后的副本，用于规划前防越界。
+    /// 将资源上限收敛到非零的协议范围，供内部预算安全使用。
     pub const fn clamped_to_protocol_max(self) -> Self {
-        let sockets = if self.max_sockets > MAX_V3_SOCKETS {
+        let sockets = if self.max_sockets == 0 {
+            1
+        } else if self.max_sockets > MAX_V3_SOCKETS {
             MAX_V3_SOCKETS
         } else {
             self.max_sockets
         };
-        let pps = if self.max_pps > MAX_V3_PPS {
+        let pps = if self.max_pps == 0 {
+            1
+        } else if self.max_pps > MAX_V3_PPS {
             MAX_V3_PPS
         } else {
             self.max_pps
@@ -534,6 +538,41 @@ impl TraversalPlanV3 {
                     return Err("V3 双侧可预测策略需要预测目标预算");
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// 仅允许实际预留减少；生日困难端不足时生成双方可验证的保守计划。
+    pub fn with_initiator_allocation(mut self, actual: u16) -> Result<Self, &'static str> {
+        self.validate()?;
+        if actual == 0 || actual > self.initiator_reserved_sockets {
+            return Err("V3 发起方实际 socket 数超出预留范围");
+        }
+        if self.strategy == TraversalStrategy::AsymmetricBirthday
+            && self.initiator_role == PunchRole::Difficult
+            && actual < MIN_BIRTHDAY_DIFFICULT_SOCKETS
+        {
+            return Ok(relay_maintenance_plan_v3(
+                self.attempt_tier,
+                self.max_packets_per_sec,
+                self.initiator_profile_gen,
+                self.responder_profile_gen,
+            ));
+        }
+        self.initiator_reserved_sockets = actual;
+        self.validate()?;
+        Ok(self)
+    }
+
+    /// 从双方观测重建完整计划，仅接受发起方可证明的预留缩减。
+    pub fn validate_against(&self, input: PlanV3Input<'_>) -> Result<(), &'static str> {
+        self.validate()?;
+        input.initiator_limit.validate()?;
+        input.responder_limit.validate()?;
+        let expected =
+            plan_traversal_v3(input).with_initiator_allocation(self.initiator_reserved_sockets)?;
+        if *self != expected {
+            return Err("V3 计划与双方观测或资源上限不一致");
         }
         Ok(())
     }
@@ -763,10 +802,15 @@ pub fn derive_effective_plan_v3(
     if let Err(reason) = plan.validate() {
         return Err(TraversalV3AbortReason::InvalidPlan(reason));
     }
-    let responder_sockets = responder_actual_sockets.min(plan.requested_responder_sockets);
-    if plan.initiator_reserved_sockets == 0 || responder_sockets == 0 {
+    if responder_actual_sockets == 0 {
         return Err(TraversalV3AbortReason::InsufficientSockets);
     }
+    if responder_actual_sockets > plan.requested_responder_sockets {
+        return Err(TraversalV3AbortReason::InvalidPlan(
+            "V3 应答方实际 socket 数超出请求范围",
+        ));
+    }
+    let responder_sockets = responder_actual_sockets;
 
     let difficult_sockets = if plan.initiator_role == PunchRole::Difficult {
         plan.initiator_reserved_sockets

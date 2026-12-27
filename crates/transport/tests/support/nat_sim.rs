@@ -35,14 +35,6 @@ pub enum NatKind {
     ApdmRandom,
     /// 地址端口相关映射（APDM），可预测步长与有界抖动分配。
     ApdmStride { base: u16, stride: i32, jitter: u16 },
-    /// 实测 `+2..+15` 抖动递增分配（如 `home` 节点对 `stun.miwifi.com` 观测）。
-    ApdmJittered {
-        base: u16,
-        min_step: u16,
-        max_step: u16,
-    },
-    /// 按目的地址哈希的多 IP 出口池 CGNAT（如实测 9 公网 IP 出口池）。
-    MultiIpPoolCgnat { pool_size: u8 },
     /// 对外通告与真实出口不同的公网别名，迫使双方使用认证 peer-reflexive。
     Alias,
 }
@@ -52,10 +44,7 @@ impl NatKind {
     fn mapping_key(self, dest: SocketAddr) -> Option<SocketAddr> {
         match self {
             Self::Adm => Some(SocketAddr::new(dest.ip(), 0)),
-            Self::ApdmRandom
-            | Self::ApdmStride { .. }
-            | Self::ApdmJittered { .. }
-            | Self::MultiIpPoolCgnat { .. } => Some(dest),
+            Self::ApdmRandom | Self::ApdmStride { .. } => Some(dest),
             _ => None,
         }
     }
@@ -64,12 +53,7 @@ impl NatKind {
     fn strict_filter(self) -> bool {
         matches!(
             self,
-            Self::PortRestricted
-                | Self::Adm
-                | Self::ApdmRandom
-                | Self::ApdmStride { .. }
-                | Self::ApdmJittered { .. }
-                | Self::MultiIpPoolCgnat { .. }
+            Self::PortRestricted | Self::Adm | Self::ApdmRandom | Self::ApdmStride { .. }
         )
     }
 
@@ -157,23 +141,6 @@ fn candidate_port(kind: NatKind, seed: u64, index: usize, attempt: u32) -> u16 {
             let nominal =
                 i32::from(base) + stride * index as i32 + stride_jitter(index, stride, jitter);
             nominal.clamp(PORT_MIN as i32, 65_535) as u16
-        }
-        NatKind::ApdmJittered {
-            base,
-            min_step,
-            max_step,
-        } => {
-            let lo = u32::from(min_step.max(1));
-            let hi = u32::from(max_step.max(min_step).max(1));
-            let span = hi - lo + 1;
-            let mut offset = 0u32;
-            for step in 0..index {
-                let mut h = seed ^ (step as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-                h ^= h >> 30;
-                h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-                offset = offset.saturating_add(lo + (h % u64::from(span)) as u32);
-            }
-            (u32::from(base).saturating_add(offset)).clamp(PORT_MIN, 65_535) as u16
         }
         _ => random_port(seed, index, attempt),
     }
@@ -456,260 +423,4 @@ impl Gateway {
     pub fn delivered_count(&self) -> u64 {
         self.delivered.load(Ordering::Relaxed)
     }
-}
-
-/// 虚拟时间 1,000-seed 矩阵场景枚举（零 OS 套接字、零真实睡眠、完全确定性）。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[allow(dead_code)]
-pub enum VirtualScenario {
-    /// EIM Cone ↔ Port-Restricted Cone (APDF)
-    EimVsApdf,
-    /// EIM Cone ↔ 固定步长 Sequential Symmetric
-    EimVsSequential,
-    /// EIM Cone ↔ `+2..+15` 抖动递增 APDM Symmetric（实测 `home` 端口特征）
-    EimVsApdmJittered,
-    /// EIM Cone ↔ 单公网 IP 随机对称 NAT（按 Tier 2+ 160×640 单轮或 3 轮验证）
-    EimVsSingleIpRandomSymmetric,
-    /// EIM Cone ↔ 多 IP 出口池 CGNAT（未观测到朝向对端的真实出口 IP：物理 0% 命中）
-    EimVsMultiIpPoolUnobserved,
-    /// APDF ↔ 多 IP 出口池 CGNAT（实测 `KONGWEIGUANG ↔ home`：诚实失败、零假阳性）
-    ApdfVsMultiIpPoolCgnat,
-}
-
-/// 虚拟时间单轮/多轮仿真统计汇总。
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-#[allow(dead_code)]
-pub struct VirtualMatrixSummary {
-    pub seeds: usize,
-    pub successes: usize,
-    pub false_positives: usize,
-    pub avg_packets_used: u64,
-    pub max_duration_ms: u64,
-}
-
-impl VirtualMatrixSummary {
-    /// 返回成功率 `[0.0, 1.0]`。
-    #[allow(dead_code)]
-    pub fn success_rate(&self) -> f64 {
-        if self.seeds == 0 {
-            0.0
-        } else {
-            self.successes as f64 / self.seeds as f64
-        }
-    }
-}
-
-/// 纯确定性虚拟时间 hash 辅助。
-#[allow(dead_code)]
-fn vhash(mut x: u64) -> u64 {
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^= x >> 31;
-    x
-}
-
-/// 在给定 `seed` 与 V3 档位预算下执行一次零睡眠虚拟时间 NAT 仿真。
-/// 返回 `(connected, false_positive, packets_used, virtual_duration_ms)`。
-#[allow(dead_code)]
-pub fn simulate_virtual_round(
-    scenario: VirtualScenario,
-    seed: u64,
-    max_rounds: u8,
-) -> (bool, bool, u64, u64) {
-    use nndesk_domain::tier_budget_v3;
-    use nndesk_transport::oob_punch_wire::build_birthday_target_ports;
-
-    let mut total_packets = 0u64;
-    let mut total_duration_ms = 0u64;
-    let rounds = max_rounds.max(1);
-
-    match scenario {
-        VirtualScenario::EimVsApdf => {
-            // EIM ↔ APDF：双方互发首包即双向打通。
-            total_packets = 4;
-            total_duration_ms = 40;
-            (true, false, total_packets, total_duration_ms)
-        }
-        VirtualScenario::EimVsSequential => {
-            let stride = 1 + (vhash(seed) % 4) as i32; // +1..=+4
-            let last_port = (20_000 + (vhash(seed ^ 1) % 30_000)) as u16;
-            let actual_next = last_port.saturating_add(stride as u16);
-            // 预测窗口覆盖 last + step*stride（±2 容差）必命中。
-            let predicted: Vec<u16> = (1..=8)
-                .flat_map(|step| {
-                    let c = i32::from(last_port) + step * stride;
-                    [c - 1, c, c + 1]
-                })
-                .filter(|&p| (1024..=65535).contains(&p))
-                .map(|p| p as u16)
-                .collect();
-            total_packets = predicted.len() as u64 + 4;
-            total_duration_ms = 180;
-            let hit = predicted.contains(&actual_next);
-            (hit, false, total_packets, total_duration_ms)
-        }
-        VirtualScenario::EimVsApdmJittered => {
-            // 模拟 `+2..+15` 抖动递增分配（实测 home 特征）：
-            // 以 3 个样本估计 min_step..=max_step，构建 `SequentialWindow` 预测窗口。
-            let base = (20_000 + (vhash(seed ^ 2) % 30_000)) as u16;
-            let mut ports = vec![base];
-            let mut cur = base;
-            for i in 0..6u64 {
-                let step = 2 + (vhash(seed ^ 0x100 ^ i) % 14) as u16; // +2..=+15
-                cur = cur.saturating_add(step).min(65_530);
-                ports.push(cur);
-            }
-            let obs_steps: Vec<i16> = ports[..4]
-                .windows(2)
-                .map(|w| w[1] as i16 - w[0] as i16)
-                .collect();
-            let min_step = *obs_steps.iter().min().unwrap();
-            let max_step = *obs_steps.iter().max().unwrap();
-            let mut sorted = obs_steps.clone();
-            sorted.sort_unstable();
-            let median_step = sorted[sorted.len() / 2];
-            let alloc = nndesk_domain::PortAllocationV3::SequentialWindow {
-                min_step: min_step.min(2),
-                max_step: max_step.max(15),
-                median_step,
-                parity_mask: nndesk_domain::PARITY_EVEN_BIT | nndesk_domain::PARITY_ODD_BIT,
-                sample_count: 3,
-                confidence: 70,
-            };
-            let predicted = alloc.predicted_ports(ports[3], 3, 64);
-            // 困难端使用 4 个 socket 打开映射，任一被预测窗口覆盖即成功。
-            let hit = ports[4..].iter().any(|p| predicted.contains(p));
-            total_packets = predicted.len() as u64 + 6;
-            total_duration_ms = 260;
-            (hit, false, total_packets, total_duration_ms)
-        }
-        VirtualScenario::EimVsSingleIpRandomSymmetric => {
-            for tier in 0..rounds {
-                let b = tier_budget_v3(tier);
-                let round_seed = seed ^ ((tier as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-                let mut opened: HashSet<u16> =
-                    HashSet::with_capacity(usize::from(b.difficult_sockets));
-                let mut attempt = 0u64;
-                while opened.len() < usize::from(b.difficult_sockets) {
-                    let p = (PORT_MIN
-                        + (vhash(round_seed ^ attempt) % u64::from(PORT_RANGE)) as u32)
-                        as u16;
-                    opened.insert(p);
-                    attempt += 1;
-                }
-                let guesses = build_birthday_target_ports(
-                    round_seed ^ 0x55aa_55aa,
-                    usize::from(b.stable_guesses),
-                );
-                total_packets += u64::from(b.difficult_sockets) + guesses.len() as u64;
-                total_duration_ms += u64::from(b.probe_duration_ms);
-                if guesses.iter().any(|g| opened.contains(g)) {
-                    return (true, false, total_packets, total_duration_ms);
-                }
-            }
-            (false, false, total_packets, total_duration_ms)
-        }
-        VirtualScenario::EimVsMultiIpPoolUnobserved | VirtualScenario::ApdfVsMultiIpPoolCgnat => {
-            // 真实出口 IP 不在任何 STUN 观测列表中：IPv4 UDP 命中率理论严格为 0，
-            // 且 V3 规划器必须诚实降级为 `RelayMaintenance`（零假阳性、快速有界结束）。
-            let init_profile = nndesk_domain::NatProfileV3 {
-                generation: 1,
-                global_mapping: if matches!(scenario, VirtualScenario::EimVsMultiIpPoolUnobserved) {
-                    nndesk_domain::MappingBehavior::EndpointIndependent
-                } else {
-                    nndesk_domain::MappingBehavior::AddressPortDependent
-                },
-                filtering: nndesk_domain::FilteringBehavior::AddressPortDependent,
-                egress_behavior: nndesk_domain::EgressBehavior::SingleObserved,
-                preferred_egress: Some(0),
-                egresses: vec![nndesk_domain::EgressNatProfile {
-                    public_ip: Ipv4Addr::new(61, 183, 115, 202),
-                    mapping: nndesk_domain::MappingBehavior::EndpointIndependent,
-                    allocation: nndesk_domain::PortAllocationV3::Preserved,
-                    latest_port: 40_000,
-                    sample_count: 3,
-                    confidence: 95,
-                }],
-                ipv4_udp: nndesk_domain::Reachability::Confirmed,
-                ipv6_udp: nndesk_domain::Reachability::Unavailable,
-                confidence: 90,
-            };
-            let pool_profile = nndesk_domain::NatProfileV3 {
-                generation: 1,
-                global_mapping: nndesk_domain::MappingBehavior::AddressPortDependent,
-                filtering: nndesk_domain::FilteringBehavior::AddressPortDependent,
-                egress_behavior: nndesk_domain::EgressBehavior::DestinationDependent,
-                preferred_egress: Some(0),
-                egresses: vec![
-                    nndesk_domain::EgressNatProfile {
-                        public_ip: Ipv4Addr::new(43, 227, 137, 125),
-                        mapping: nndesk_domain::MappingBehavior::AddressPortDependent,
-                        allocation: nndesk_domain::PortAllocationV3::Randomized,
-                        latest_port: 51_000,
-                        sample_count: 2,
-                        confidence: 60,
-                    },
-                    nndesk_domain::EgressNatProfile {
-                        public_ip: Ipv4Addr::new(111, 48, 134, 218),
-                        mapping: nndesk_domain::MappingBehavior::AddressPortDependent,
-                        allocation: nndesk_domain::PortAllocationV3::Randomized,
-                        latest_port: 59_358,
-                        sample_count: 2,
-                        confidence: 60,
-                    },
-                ],
-                ipv4_udp: nndesk_domain::Reachability::Confirmed,
-                ipv6_udp: nndesk_domain::Reachability::Unavailable,
-                confidence: 50,
-            };
-            let plan = nndesk_domain::plan_traversal_v3(nndesk_domain::PlanV3Input {
-                initiator: &init_profile,
-                responder: &pool_profile,
-                initiator_limit: nndesk_domain::TraversalResourceLimit::DESKTOP_DEFAULT,
-                responder_limit: nndesk_domain::TraversalResourceLimit::DESKTOP_DEFAULT,
-                attempt_tier: 0,
-            });
-            // 若 APDF 对多 IP CGNAT 错误宣称可直连或使用了猜测，则计为 false_positive。
-            let false_positive = matches!(scenario, VirtualScenario::ApdfVsMultiIpPoolCgnat)
-                && (plan.strategy != nndesk_domain::TraversalStrategy::RelayMaintenance
-                    || plan.stable_guess_count > 0);
-            let packets =
-                u64::from(plan.initiator_reserved_sockets) + u64::from(plan.stable_guess_count);
-            let duration = u64::from(plan.probe_duration_ms);
-            // 因为真实目标出口 IP 未被观测，实际 UDP 碰撞结果恒为 false。
-            (false, false_positive, packets, duration)
-        }
-    }
-}
-
-/// 运行确定性 1,000-seed 虚拟时间矩阵并返回汇总指标。
-#[allow(dead_code)]
-pub fn run_virtual_matrix(
-    scenario: VirtualScenario,
-    seed_count: usize,
-    max_rounds: u8,
-) -> VirtualMatrixSummary {
-    let mut summary = VirtualMatrixSummary {
-        seeds: seed_count,
-        ..Default::default()
-    };
-    let mut total_packets = 0u64;
-    for i in 0..seed_count {
-        let seed = 0x2026_1227_0000_0000u64 ^ (i as u64);
-        let (ok, fp, pkts, dur) = simulate_virtual_round(scenario, seed, max_rounds);
-        if ok {
-            summary.successes += 1;
-        }
-        if fp {
-            summary.false_positives += 1;
-        }
-        total_packets += pkts;
-        summary.max_duration_ms = summary.max_duration_ms.max(dur);
-    }
-    if seed_count > 0 {
-        summary.avg_packets_used = total_packets / seed_count as u64;
-    }
-    summary
 }

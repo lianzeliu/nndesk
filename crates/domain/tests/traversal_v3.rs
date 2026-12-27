@@ -239,9 +239,11 @@ fn effective_plan_partial_allocation_and_downgrade_symmetry() {
     assert_eq!(eff.responder_sockets, 40);
     assert!(!eff.downgraded);
 
-    // 应答方若上报超过请求值，也被裁剪回计划上限
-    let eff_clamped = derive_effective_plan_v3(&plan, 160).unwrap();
-    assert_eq!(eff_clamped.responder_sockets, 128);
+    // 应答方上报超出请求值必须拒绝，不能静默修正非法 Ready。
+    assert!(matches!(
+        derive_effective_plan_v3(&plan, 160),
+        Err(TraversalV3AbortReason::InvalidPlan(_))
+    ));
 
     // 应答方仅分配 12 sockets（< 16），双方同时确定性降级为 RelayMaintenance
     let eff_down = derive_effective_plan_v3(&plan, 12).unwrap();
@@ -260,7 +262,106 @@ fn effective_plan_partial_allocation_and_downgrade_symmetry() {
     );
 }
 
-/// 验证边界校验与带抖动递增窗口预测（含奇偶过滤）。
+/// 零上限应在公开校验时拒绝，内部归一化仍可安全构造预算。
+#[test]
+fn zero_limits_are_rejected_and_internal_clamping_is_nonzero() {
+    for limit in [
+        TraversalResourceLimit {
+            max_sockets: 0,
+            max_pps: 120,
+        },
+        TraversalResourceLimit {
+            max_sockets: 64,
+            max_pps: 0,
+        },
+        TraversalResourceLimit {
+            max_sockets: 0,
+            max_pps: 0,
+        },
+    ] {
+        assert!(limit.validate().is_err());
+        limit.clamped_to_protocol_max().validate().unwrap();
+    }
+}
+
+/// 发起方缩容和每个确定性字段均由同一个规划器复核。
+#[test]
+fn responder_checks_every_plan_field_and_initiator_downgrade() {
+    let initiator = random_symmetric(Ipv4Addr::new(111, 48, 134, 218), 10);
+    let responder = global_eim(Ipv4Addr::new(61, 183, 115, 202), 20);
+    let input = || PlanV3Input {
+        initiator: &initiator,
+        responder: &responder,
+        initiator_limit: TraversalResourceLimit::DESKTOP_DEFAULT,
+        responder_limit: TraversalResourceLimit::DESKTOP_DEFAULT,
+        attempt_tier: 1,
+    };
+    let original = plan_traversal_v3(input());
+    let partial = original.clone().with_initiator_allocation(32).unwrap();
+    partial.validate_against(input()).unwrap();
+    let downgraded = original.clone().with_initiator_allocation(8).unwrap();
+    assert_eq!(downgraded.strategy, TraversalStrategy::RelayMaintenance);
+    downgraded.validate_against(input()).unwrap();
+    assert_eq!(
+        derive_effective_plan_v3(&downgraded, 1).unwrap().strategy,
+        TraversalStrategy::RelayMaintenance
+    );
+    assert!(original.clone().with_initiator_allocation(0).is_err());
+    assert!(
+        original
+            .clone()
+            .with_initiator_allocation(original.initiator_reserved_sockets + 1)
+            .is_err()
+    );
+
+    let mut variants = Vec::new();
+    let mut bad = partial.clone();
+    bad.initiator_profile_gen += 1;
+    variants.push(bad);
+    let mut bad = partial.clone();
+    bad.responder_profile_gen += 1;
+    variants.push(bad);
+    let mut bad = partial.clone();
+    bad.max_packets_per_sec -= 1;
+    variants.push(bad);
+    let mut bad = partial.clone();
+    bad.probe_duration_ms -= 1;
+    variants.push(bad);
+    let mut bad = partial.clone();
+    bad.nomination_grace_ms -= 1;
+    variants.push(bad);
+    let mut bad = partial.clone();
+    bad.stable_guess_count -= 1;
+    variants.push(bad);
+    let mut bad = partial.clone();
+    bad.max_predicted_targets += 1;
+    variants.push(bad);
+    let mut bad = partial.clone();
+    bad.requested_responder_sockets += 1;
+    variants.push(bad);
+    let mut bad = partial.clone();
+    bad.attempt_tier = 0;
+    variants.push(bad);
+    for bad in variants {
+        assert!(bad.validate_against(input()).is_err(), "accepted {bad:?}");
+    }
+}
+
+/// 同为奇数的端口以偶数步长递增时，预测结果仍应保留奇数端口。
+#[test]
+fn odd_ports_with_even_stride_remain_predictable() {
+    let allocation = PortAllocationV3::SequentialWindow {
+        min_step: 2,
+        max_step: 2,
+        median_step: 2,
+        parity_mask: PARITY_ODD_BIT,
+        sample_count: 3,
+        confidence: 72,
+    };
+    assert!(allocation.predicted_ports(40_005, 1, 8).contains(&40_007));
+}
+
+/// 校验窗口边界，并确认既有偶数端口过滤契约。
 #[test]
 fn validation_and_jittered_sequential_prediction() {
     let mut profile = NatProfileV3 {

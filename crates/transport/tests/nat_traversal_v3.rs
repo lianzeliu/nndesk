@@ -7,6 +7,8 @@
 
 #[path = "support/nat_sim.rs"]
 mod nat_sim;
+#[path = "support/nat_sim_v3.rs"]
+mod nat_sim_v3;
 
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -14,7 +16,8 @@ use std::{
     time::Duration,
 };
 
-use nat_sim::{Gateway, NatKind, VirtualScenario, run_virtual_matrix};
+use nat_sim::{Gateway, NatKind};
+use nat_sim_v3::{VirtualScenario, run_virtual_matrix};
 use nndesk_domain::{
     EffectiveTraversalPlanV3, EgressBehavior, EgressNatProfile, FilteringBehavior, MappingBehavior,
     NatProfileV3, PlanV3Input, PortAllocationV3, PunchRole, Reachability, TraversalPlanV3,
@@ -27,7 +30,7 @@ use nndesk_protocol::{
 use nndesk_transport::{
     bind_resilient_udp_socket,
     oob_punch_engine::{OobPunchConfig, PunchSchedule, execute_oob_punch_with_sender},
-    oob_punch_wire::{PunchKind, decode_punch_packet, derive_punch_key},
+    oob_punch_wire::{PunchKind, decode_punch_packet, derive_punch_key, encode_punch_packet},
     oob_quic_sidecar::generate_ephemeral_sidecar_identity,
 };
 use tokio::net::UdpSocket;
@@ -111,7 +114,195 @@ fn layer_a_1000_seed_virtual_nat_matrix() {
     );
 }
 
-/// 4 消息 V3 部分分配对称性：发起方预留 87、应答方实际 120 时，双方必须推导出完全一致的有效计划。
+/// 模拟器各类映射都能生成有效的预留观测，V3 与 V2 共用同一 NAT 实现。
+#[tokio::test]
+async fn shared_nat_variants_produce_bounded_observation_ports() {
+    let kinds = [
+        NatKind::Full,
+        NatKind::AddressRestricted,
+        NatKind::PortRestricted,
+        NatKind::Adm,
+        NatKind::ApdmRandom,
+        NatKind::ApdmStride {
+            base: 30_000,
+            stride: 2,
+            jitter: 0,
+        },
+        NatKind::Alias,
+    ];
+    for (i, kind) in kinds.into_iter().enumerate() {
+        let gateway = Gateway::new(kind, 9000 + i as u64).await;
+        gateway.reserve_observations(2);
+        assert_ne!(gateway.planned_port(0), 0);
+        assert_ne!(gateway.planned_port(1), 0);
+    }
+}
+
+/// 实际 STUN 样本、分类器与领域预测必须对映射端口使用同一奇偶语义。
+#[test]
+fn odd_mapped_ports_with_even_stride_survive_classification_and_prediction() {
+    let samples = [40_001, 40_003, 40_005]
+        .map(|port| SocketAddr::from((Ipv4Addr::new(111, 48, 134, 218), port)));
+    let profile = nat_sim_v3::classify(&samples, 9);
+    let PortAllocationV3::SequentialWindow { parity_mask, .. } = profile.egresses[0].allocation
+    else {
+        panic!("STUN 样本应识别为顺序分配");
+    };
+    assert_eq!(parity_mask, nndesk_domain::PARITY_ODD_BIT);
+    assert!(profile.predicted_ports(1, 8).contains(&40_007));
+}
+
+/// 通过真实发送钩子测量持续吞吐，验证小数信用不会被总节拍取整损失。
+#[tokio::test]
+async fn actual_sender_reaches_planned_data_rate_under_total_cap() {
+    let timestamps = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let captured = Arc::clone(&timestamps);
+    let effective = EffectiveTraversalPlanV3 {
+        strategy: TraversalStrategy::DirectCandidates,
+        initiator_role: PunchRole::Stable,
+        responder_role: PunchRole::Stable,
+        attempt_tier: 0,
+        initiator_sockets: 1,
+        responder_sockets: 1,
+        stable_guess_count: 0,
+        max_packets_per_sec: 200,
+        probe_duration_ms: 2_000,
+        nomination_grace_ms: 30,
+        max_predicted_targets: 0,
+        downgraded: false,
+    };
+    let config = OobPunchConfig {
+        session_nonce: 42,
+        local_id: "peer-a".into(),
+        remote_id: "peer-b".into(),
+        local_cert_sha256: [1; 32],
+        remote_cert_sha256: [2; 32],
+        remote_candidates: vec!["127.0.0.2:40000".parse().unwrap()],
+        allow_loopback: true,
+        max_packets_per_sec: 140,
+        effective_plan_v3: Some(effective),
+        ..Default::default()
+    };
+    let result = tokio::time::timeout(
+        Duration::from_secs(4),
+        execute_oob_punch_with_sender(
+            vec![client_socket().await],
+            config,
+            CancellationToken::new(),
+            move |_index, _source, packet, _destination| {
+                captured.lock().unwrap().push(std::time::Instant::now());
+                Ok(packet.len())
+            },
+        ),
+    )
+    .await
+    .expect("打洞必须在总期限内结束");
+    assert!(result.is_err(), "无对端响应时必须超时");
+    let times = timestamps.lock().unwrap();
+    eprintln!("实际发送 {} 个数据包（2 秒，140 PPS 总上限）", times.len());
+    assert!(
+        (210..=241).contains(&times.len()),
+        "140 PPS 总额下两秒应接近 238 个数据包，实际 {}",
+        times.len()
+    );
+    for (i, start) in times.iter().enumerate() {
+        let in_window = times[i..]
+            .iter()
+            .take_while(|t| t.duration_since(*start) < Duration::from_secs(1))
+            .count();
+        assert!(in_window <= 140, "一秒内发送 {in_window} 包，超过总 PPS");
+    }
+}
+
+/// 控制回复和主动探测共享同一滑动窗口，入站压力不能放大发送上限。
+#[tokio::test]
+async fn control_and_probe_sends_share_the_total_rate_cap() {
+    let local = client_socket().await;
+    let local_addr = local.local_addr().unwrap();
+    let peer = client_socket().await;
+    let peer_addr = peer.local_addr().unwrap();
+    let nonce = 93;
+    let key = derive_punch_key(nonce, "peer-a", "peer-b", &[1; 32], &[2; 32]);
+    let peer_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(3));
+        for sequence in 0..500u16 {
+            ticker.tick().await;
+            let packet = encode_punch_packet(PunchKind::Ping, sequence | 0x4000, nonce, &key);
+            peer.send_to(&packet, local_addr).await.unwrap();
+        }
+    });
+    let captures = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let output = Arc::clone(&captures);
+    let config = OobPunchConfig {
+        session_nonce: nonce,
+        local_id: "peer-a".into(),
+        remote_id: "peer-b".into(),
+        local_cert_sha256: [1; 32],
+        remote_cert_sha256: [2; 32],
+        remote_candidates: vec![peer_addr],
+        allow_loopback: true,
+        max_packets_per_sec: 40,
+        probe_duration: Some(Duration::from_millis(1_500)),
+        nomination_grace: Some(Duration::from_millis(20)),
+        ..Default::default()
+    };
+    let result = execute_oob_punch_with_sender(
+        vec![local],
+        config,
+        CancellationToken::new(),
+        move |_index, _source, packet, _destination| {
+            let kind = decode_punch_packet(packet, nonce, &key).unwrap().kind;
+            output
+                .lock()
+                .unwrap()
+                .push((std::time::Instant::now(), kind));
+            Ok(packet.len())
+        },
+    )
+    .await;
+    peer_task.abort();
+    assert!(result.is_err());
+    let sends = captures.lock().unwrap();
+    assert!(sends.iter().any(|(_, kind)| *kind == PunchKind::Ping));
+    assert!(sends.iter().any(|(_, kind)| *kind == PunchKind::Pong));
+    for (i, (start, _)) in sends.iter().enumerate() {
+        let count = sends[i..]
+            .iter()
+            .take_while(|(time, _)| time.duration_since(*start) < Duration::from_secs(1))
+            .count();
+        assert!(count <= 40, "控制和数据在一秒内共发送 {count} 包");
+    }
+}
+
+/// 总截止时间独立于低速发送节拍，不能被一秒的节拍间隔推迟。
+#[tokio::test]
+async fn overall_deadline_is_independent_of_slow_send_interval() {
+    let config = OobPunchConfig {
+        session_nonce: 94,
+        local_id: "peer-a".into(),
+        remote_id: "peer-b".into(),
+        local_cert_sha256: [1; 32],
+        remote_cert_sha256: [2; 32],
+        remote_candidates: vec!["127.0.0.2:40000".parse().unwrap()],
+        allow_loopback: true,
+        max_packets_per_sec: 1,
+        probe_duration: Some(Duration::from_millis(100)),
+        nomination_grace: Some(Duration::from_millis(20)),
+        ..Default::default()
+    };
+    let start = std::time::Instant::now();
+    let result = execute_oob_punch_with_sender(
+        vec![client_socket().await],
+        config,
+        CancellationToken::new(),
+        |_index, _source, packet, _destination| Ok(packet.len()),
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(start.elapsed() < Duration::from_millis(500));
+}
+
+/// 4 消息 V3 部分分配对称性：发起方预留 87、应答方实际 1 时，双方必须推导出完全一致的有效计划。
 #[test]
 fn v3_partial_allocation_symmetry_and_downgrade_parity() {
     let eim = NatProfileV3 {
@@ -151,7 +342,7 @@ fn v3_partial_allocation_symmetry_and_downgrade_parity() {
         confidence: 80,
     };
 
-    // 场景 1：initiator=87 (difficult), responder=120 -> 双方完全一致。
+    // 场景 1：initiator=87 (difficult), responder=1 -> 双方完全一致。
     let mut plan = plan_traversal_v3(PlanV3Input {
         initiator: &sym,
         responder: &eim,
@@ -161,8 +352,9 @@ fn v3_partial_allocation_symmetry_and_downgrade_parity() {
     });
     assert_eq!(plan.strategy, TraversalStrategy::AsymmetricBirthday);
     plan.initiator_reserved_sockets = 87;
-    let init_eff = derive_effective_plan_v3(&plan, 120).unwrap();
-    let resp_eff = derive_effective_plan_v3(&plan, 120).unwrap();
+    assert!(derive_effective_plan_v3(&plan, 120).is_err());
+    let init_eff = derive_effective_plan_v3(&plan, 1).unwrap();
+    let resp_eff = derive_effective_plan_v3(&plan, 1).unwrap();
     assert_eq!(init_eff, resp_eff);
     assert_eq!(init_eff.initiator_sockets, 87);
     assert_eq!(init_eff.responder_sockets, 1);
@@ -407,6 +599,21 @@ async fn layer_b_v3_effective_plan_and_cancel_during_probing() {
     assert!(dropped_cnt.load(std::sync::atomic::Ordering::Acquire) >= 2);
     assert_eq!(l.remote_addr.ip(), IpAddr::V4(right.public_ip()));
     assert_eq!(r.remote_addr.ip(), IpAddr::V4(left.public_ip()));
+    assert!(left.sent_count() > 0 && left.delivered_count() > 0);
+    assert!(right.sent_count() > 0 && right.delivered_count() > 0);
+
+    // 打洞完成后继续走模拟器转发，确认胜出的双向映射可承载后续数据。
+    let left_socket = UdpSocket::from_std(l.socket).unwrap();
+    let right_socket = UdpSocket::from_std(r.socket).unwrap();
+    let mut data = [0u8; 8];
+    tokio::select! {
+        result = left.forward_loop(&right, l.local_addr, l.remote_addr) => panic!("左侧转发提前结束: {result:?}"),
+        result = right.forward_loop(&left, r.local_addr, r.remote_addr) => panic!("右侧转发提前结束: {result:?}"),
+        result = tokio::time::timeout(Duration::from_secs(2), async {
+            left_socket.send_to(b"v3-data", l.remote_addr).await.unwrap();
+            right_socket.recv_from(&mut data).await.unwrap().0
+        }) => assert_eq!(&data[..result.expect("转发超时")], b"v3-data"),
+    }
 
     // 验证取消令牌在探测/宽限期内立即终止。
     let cancel = CancellationToken::new();

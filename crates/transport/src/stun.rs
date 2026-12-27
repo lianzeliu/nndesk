@@ -686,20 +686,6 @@ fn merge_stun_samples(
     primary
 }
 
-/// 保留旧的 `StunServerObservation` 合并辅助（供单元测试直接回归）。
-#[cfg(test)]
-fn merge_stun_observations(
-    mut primary: Vec<StunServerObservation>,
-    fallback: Vec<StunServerObservation>,
-) -> Vec<StunServerObservation> {
-    for obs in fallback {
-        if !primary.contains(&obs) {
-            primary.push(obs);
-        }
-    }
-    primary
-}
-
 /// 合并两轮已发包的真实公网 STUN IP 列表并保持去重。
 fn merge_unique_ips(mut primary: Vec<IpAddr>, fallback: Vec<IpAddr>) -> Vec<IpAddr> {
     for ip in fallback {
@@ -733,40 +719,6 @@ async fn finalize_probe_samples(
         }
     };
     classify_stun_topology_with_reachability(local_port, &[], real_public_ips.len(), wan_tcp_ok)
-}
-
-/// 保持既有单元测试辅助签名 `finalize_probe` 可直接调用。
-#[cfg(test)]
-async fn finalize_probe(
-    local_port: u16,
-    observations: Vec<StunServerObservation>,
-    had_non_public_response: bool,
-    real_public_ips: &[IpAddr],
-    custom_tcp_targets: Option<&[SocketAddr]>,
-    tcp_budget: Duration,
-) -> StunTopologyProbe {
-    let samples = observations
-        .into_iter()
-        .enumerate()
-        .map(|(i, obs)| StunObservationSample {
-            server_addr: SocketAddr::new(obs.server_ip, 0),
-            logical_tx_id: [0u8; 12],
-            send_order: i,
-            response_origin: None,
-            other_addr: None,
-            mapped_addr: obs.mapped_addr,
-            rtt_ms: 0,
-        })
-        .collect();
-    finalize_probe_samples(
-        local_port,
-        samples,
-        had_non_public_response,
-        real_public_ips,
-        custom_tcp_targets,
-        tcp_budget,
-    )
-    .await
 }
 
 #[cfg(test)]

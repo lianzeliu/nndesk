@@ -75,7 +75,7 @@ pub enum StunPortAllocationV3 {
         min_step: i16,
         max_step: i16,
         median_step: i16,
-        /// bit0 (0x01) = 存在偶数步长，bit1 (0x02) = 存在奇数步长。
+        /// bit0 (0x01) = 存在偶数映射端口，bit1 (0x02) = 存在奇数映射端口。
         parity_mask: u8,
         sample_count: u8,
         confidence: u8,
@@ -1034,9 +1034,10 @@ pub fn detect_sequential_window(ports: &[u16]) -> Option<StunPortAllocationV3> {
     } else {
         sorted[sorted.len() / 2]
     };
+    // 线缆掩码表示映射端口本身的奇偶性，与预测端的绝对端口检查一致。
     let mut parity_mask = 0u8;
-    for &d in &deltas {
-        if d.abs() % 2 == 0 {
+    for &port in ports {
+        if port.is_multiple_of(2) {
             parity_mask |= 0x01;
         } else {
             parity_mask |= 0x02;

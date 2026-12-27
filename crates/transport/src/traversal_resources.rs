@@ -1,10 +1,7 @@
-//! V3 打洞资源预算管理与进程级 FD / 速率配额协调器（Desktop 160/240，Mobile 64/120）。
+//! V3 打洞资源预算管理与进程级额外描述符 / 速率配额协调器。
 //!
-//! 设计约束：
-//! - IPv4 打洞 socket 池（`actual_sockets`，含主 IPv4 socket）与 IPv6/辅助 socket
-//!   分开记账，但统一受进程级描述符余量预算约束；
-//! - 任一绑定失败或取消时立即释放已申请的描述符预留与多余 socket，绝不泄漏；
-//! - 向 `p2p_upgrade_round` 与 Wave 3 组合根提供 Desktop/Mobile 默认档案与自定义覆盖入口。
+//! 主 IPv4 socket 在进入分配器前已存在，不计入额外描述符池；新建 IPv4、
+//! 辅助及传入 IPv6 socket 均需获批，取消和析构时归还配额。
 //!
 //! @author kongweiguang
 
@@ -16,10 +13,7 @@ use std::{
     },
 };
 
-use nndesk_domain::{
-    MAX_V3_PPS, MAX_V3_SOCKETS, MOBILE_DEFAULT_MAX_PPS, MOBILE_DEFAULT_MAX_SOCKETS,
-    TraversalResourceLimit,
-};
+use nndesk_domain::{MAX_V3_PPS, MAX_V3_SOCKETS, TraversalResourceLimit};
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 
@@ -28,14 +22,12 @@ use crate::udp_socket::bind_resilient_udp_socket;
 /// 进程级额外打洞描述符默认上限：允许多个并发会话安全共享而不耗尽系统 FD。
 pub const DEFAULT_PROCESS_DESCRIPTOR_BUDGET: usize = 512;
 
-/// 单端打洞资源档案，用于区分桌面端与移动端默认预算。
+/// 单端打洞资源档案，支持桌面默认值和显式自定义上限。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum TraversalResourceProfile {
     /// 桌面端默认档案（160 sockets / 240 pps）。
     #[default]
     Desktop,
-    /// 移动端默认档案（64 sockets / 120 pps）。
-    Mobile,
     /// 显式自定义资源上限（始终裁剪至协议硬上限以内）。
     Custom(TraversalResourceLimit),
 }
@@ -47,10 +39,6 @@ impl TraversalResourceProfile {
             Self::Desktop => TraversalResourceLimit {
                 max_sockets: MAX_V3_SOCKETS,
                 max_pps: MAX_V3_PPS,
-            },
-            Self::Mobile => TraversalResourceLimit {
-                max_sockets: MOBILE_DEFAULT_MAX_SOCKETS,
-                max_pps: MOBILE_DEFAULT_MAX_PPS,
             },
             Self::Custom(limit) => limit.clamped_to_protocol_max(),
         }
@@ -77,27 +65,6 @@ impl ProcessDescriptorPool {
             in_use_ipv6: AtomicUsize::new(0),
             in_use_aux: AtomicUsize::new(0),
         }
-    }
-
-    /// 返回当前配置的总预算。
-    pub const fn budget(&self) -> usize {
-        self.budget
-    }
-
-    /// 返回当前仍可分配的描述符余量。
-    pub fn headroom(&self) -> usize {
-        self.budget
-            .saturating_sub(self.in_use_total.load(Ordering::Acquire))
-    }
-
-    /// 返回当前分项占用快照 `(ipv4_pool, ipv6, aux, total)`。
-    pub fn snapshot(&self) -> (usize, usize, usize, usize) {
-        (
-            self.in_use_ipv4_pool.load(Ordering::Acquire),
-            self.in_use_ipv6.load(Ordering::Acquire),
-            self.in_use_aux.load(Ordering::Acquire),
-            self.in_use_total.load(Ordering::Acquire),
-        )
     }
 
     /// 按分类原子预留至多 `desired` 个描述符；余量不足时优雅降级返回实际获批数量。
@@ -206,33 +173,12 @@ impl Default for TraversalResourceBudget {
 }
 
 impl TraversalResourceBudget {
-    /// 按桌面/移动/自定义档案构造预算，共用默认进程级描述符池。
+    /// 自定义档案也归一化为非零预算，避免零上限触发 clamp 崩溃。
     pub fn for_profile(profile: TraversalResourceProfile) -> Self {
         Self {
             limit: profile.limit(),
             descriptor_pool: default_process_descriptor_pool(),
         }
-    }
-
-    /// 使用显式 `TraversalResourceLimit` 与独立描述符池（供隔离测试与自定义宿主使用）。
-    pub fn with_pool(
-        limit: TraversalResourceLimit,
-        descriptor_pool: Arc<ProcessDescriptorPool>,
-    ) -> Self {
-        Self {
-            limit: limit.clamped_to_protocol_max(),
-            descriptor_pool,
-        }
-    }
-
-    /// 返回当前协议资源上限。
-    pub const fn limit(&self) -> TraversalResourceLimit {
-        self.limit
-    }
-
-    /// 返回共享的进程级描述符记账池。
-    pub fn descriptor_pool(&self) -> &Arc<ProcessDescriptorPool> {
-        &self.descriptor_pool
     }
 
     /// 为单轮打洞分配有界 IPv4 套接字池（含传入的 `primary`）与可选 IPv6/辅助套接字。
@@ -297,11 +243,14 @@ impl TraversalResourceBudget {
             None
         };
 
-        let ipv6_reservation = if ipv6.is_some() {
+        // 传入的 socket 只有地址族正确且获批后才能继续持有。
+        let ipv6 = ipv6.filter(|socket| socket.local_addr().is_ok_and(|addr| addr.is_ipv6()));
+        let ipv6_reservation = if ipv6.is_some() && !cancel.is_cancelled() {
             self.descriptor_pool.reserve(1, DescriptorKind::Ipv6)
         } else {
             self.descriptor_pool.reserve(0, DescriptorKind::Ipv6)
         };
+        let ipv6 = ipv6.filter(|_| ipv6_reservation.count() == 1);
 
         let actual_ipv4_sockets = ipv4_sockets.len();
         let mut sockets = ipv4_sockets;
@@ -315,8 +264,6 @@ impl TraversalResourceBudget {
         AllocatedRoundSockets {
             sockets,
             actual_ipv4_sockets,
-            has_aux: aux_reservation.count() > 0,
-            has_ipv6: ipv6_reservation.count() > 0,
             _pool_reservation: pool_reservation,
             _aux_reservation: aux_reservation,
             _ipv6_reservation: ipv6_reservation,
@@ -329,14 +276,20 @@ pub struct AllocatedRoundSockets {
     pub sockets: Vec<UdpSocket>,
     /// 可用 IPv4 打洞池总数（含主 IPv4 socket；不含 aux 与 IPv6）。
     pub actual_ipv4_sockets: usize,
-    pub has_aux: bool,
-    pub has_ipv6: bool,
     _pool_reservation: DescriptorReservation,
     _aux_reservation: DescriptorReservation,
     _ipv6_reservation: DescriptorReservation,
 }
 
 impl AllocatedRoundSockets {
+    /// 降级后立即释放多余 IPv4 池及对应配额，保留单独记账的辅助和 IPv6。
+    pub fn retain_ipv4_sockets(&mut self, desired: usize) {
+        let retained = desired.clamp(1, self.actual_ipv4_sockets);
+        self.sockets.drain(retained..self.actual_ipv4_sockets);
+        self.actual_ipv4_sockets = retained;
+        self._pool_reservation.shrink_to(retained - 1);
+    }
+
     /// 拆出套接字列表及对应的 RAII 描述符配额句柄，供打洞结束后持续持有至全部释放。
     pub fn into_parts(self) -> (Vec<UdpSocket>, usize, RoundDescriptorGuard) {
         (
@@ -359,60 +312,5 @@ pub struct RoundDescriptorGuard {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn desktop_and_mobile_profiles_match_frozen_limits() {
-        let desktop = TraversalResourceProfile::Desktop.limit();
-        assert_eq!(desktop.max_sockets, 160);
-        assert_eq!(desktop.max_pps, 240);
-
-        let mobile = TraversalResourceProfile::Mobile.limit();
-        assert_eq!(mobile.max_sockets, 64);
-        assert_eq!(mobile.max_pps, 120);
-    }
-
-    #[tokio::test]
-    async fn pool_accounts_separately_and_releases_on_drop_or_cancel() {
-        let pool = Arc::new(ProcessDescriptorPool::new(5));
-        let budget = TraversalResourceBudget::with_pool(
-            TraversalResourceProfile::Desktop.limit(),
-            pool.clone(),
-        );
-        let primary = bind_resilient_udp_socket(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .await
-            .unwrap();
-        let v6 = bind_resilient_udp_socket(SocketAddr::from(([0u16; 8], 0)))
-            .await
-            .ok();
-        let has_v6 = v6.is_some();
-
-        let allocated = budget
-            .allocate_round_sockets(primary, 6, true, v6, &CancellationToken::new())
-            .await;
-        // extra desired = 5, pool budget = 5 -> all 5 extra granted, aux=0, ipv6=0
-        assert_eq!(allocated.actual_ipv4_sockets, 6);
-        assert!(!allocated.has_aux);
-        assert_eq!(pool.snapshot(), (5, 0, 0, 5));
-        assert_eq!(pool.headroom(), 0);
-        drop(allocated);
-        assert_eq!(pool.snapshot(), (0, 0, 0, 0));
-        assert_eq!(pool.headroom(), 5);
-
-        // Cancel stops extra allocation immediately and leaks nothing.
-        let primary2 = bind_resilient_udp_socket(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .await
-            .unwrap();
-        let cancel = CancellationToken::new();
-        cancel.cancel();
-        let allocated_cancelled = budget
-            .allocate_round_sockets(primary2, 10, true, None, &cancel)
-            .await;
-        assert_eq!(allocated_cancelled.actual_ipv4_sockets, 1);
-        assert!(!allocated_cancelled.has_aux);
-        assert_eq!(pool.snapshot(), (0, 0, 0, 0));
-        drop(allocated_cancelled);
-        let _ = has_v6;
-    }
-}
+#[path = "../tests/unit/traversal_resources.rs"]
+mod tests;

@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     oob_punch_schedule::{
         MAX_PEER_REFLEXIVE, build_two_phase_difficult_sequence, compute_timing_budget,
-        compute_timing_budget_from_effective_v3, create_monotonic_ticker,
+        compute_timing_budget_from_effective_v3, create_monotonic_ticker, data_rate_pps,
         interleaved_birthday_targets, interleaved_divisible_targets,
     },
     oob_punch_wire::{
@@ -1036,15 +1036,20 @@ where
             false,
         )
     };
-    let interval = Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(timing.total_pps)));
-    let data_interval = Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(timing.data_pps)));
+    // 总节拍始终受调用方和协商计划中较小的 PPS 限制。
+    let interval = raw_interval;
+    let data_rate = data_rate_pps(total_rate);
+    let data_interval = Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(data_rate)));
     let nomination_window = timing.nomination_grace;
     let start = Instant::now();
     let spray_start = start + timing.stable_start_delay;
     let probe_deadline = start + timing.probe_duration;
     let overall_deadline = start + timing.overall_duration;
     let mut ticker = create_monotonic_ticker(interval);
+    // 独立截止时间保留小数节拍；滑动窗口覆盖控制与数据的全部发送。
+    let mut next_total_send = start;
     let mut next_data_send = start;
+    let mut recent_sends = VecDeque::new();
     let window_len = schedule.prediction_window();
     let mut window_sent = 0usize;
     let mut attempt = Attempt::new(initiator);
@@ -1071,13 +1076,30 @@ where
             return Err(AppError::Timeout("带外打洞".into()));
         }
         // 已过主动探测截止时间但尚无 winner 时仍继续收包等待在途响应直至 overall_deadline。
-        let probing_open = now < probe_deadline;
         attempt.expire_focus(now);
 
         tokio::select! {
             biased;
-            _ = ticker.tick() => {
+            _ = tokio::time::sleep_until(overall_deadline) => continue,
+            _ = async {
+                if next_total_send > Instant::now() {
+                    tokio::select! {
+                        _ = ticker.tick() => {},
+                        _ = tokio::time::sleep_until(next_total_send) => {},
+                    }
+                }
+            } => {
                 let now = Instant::now();
+                if now < next_total_send {
+                    continue;
+                }
+                while recent_sends.front().is_some_and(|sent| now.duration_since(*sent) >= Duration::from_secs(1)) {
+                    recent_sends.pop_front();
+                }
+                if recent_sends.len() >= total_rate as usize {
+                    next_total_send = recent_sends[0] + Duration::from_secs(1);
+                    continue;
+                }
                 let window_open = window_sent < window_len;
                 let has_nominated_or_grace_reply = attempt.winner.is_some()
                     || attempt.replies.iter().any(|(_, number)| number & NOMINATED != 0);
@@ -1091,6 +1113,9 @@ where
                 if let Some((path, number, reply_socket)) = reply {
                     let packet = encode_punch_packet(PunchKind::Pong, number, config.session_nonce, &key);
                     let result = send_with(sockets, &mut send_hook, &socket_addrs, reply_socket, &packet, path.1).await;
+                    let sent_at = Instant::now();
+                    recent_sends.push_back(sent_at);
+                    next_total_send = advance_pacing_deadline(next_total_send, interval, sent_at);
                     just_replied = true;
                     match result {
                         Ok(_) => {
@@ -1138,14 +1163,22 @@ where
                     }
                     continue;
                 }
-                if attempt.winner.is_some() || !probing_open || now < spray_start || now < next_data_send {
-                    // 已提名、过探测截止、稳定端等待起喷或控制通道让渡时保持收包活跃，不发新探测。
+                if attempt.winner.is_some() || now >= probe_deadline || now < spray_start {
+                    // 已提名、过探测截止或等待起喷时保持收包活跃。
+                    next_total_send = now + interval;
+                    just_replied = false;
+                    continue;
+                }
+                if now < next_data_send {
+                    // 下一次数据截止独立于总节拍，不丢失小数间隔。
+                    next_total_send = next_data_send;
                     just_replied = false;
                     continue;
                 }
                 let Some((socket_index, target, focus_probe, from_schedule)) =
                     attempt.next_probe_path(&mut schedule, &retired, now)
                 else {
+                    next_total_send = now + interval;
                     just_replied = false;
                     continue;
                 };
@@ -1155,6 +1188,7 @@ where
                     target,
                     window_sent < window_len,
                 ) else {
+                    next_total_send = now + interval;
                     just_replied = false;
                     continue;
                 };
@@ -1201,7 +1235,9 @@ where
                 }
                 just_replied = false;
                 let sent_at = Instant::now();
-                next_data_send = sent_at + data_interval;
+                recent_sends.push_back(sent_at);
+                next_total_send = advance_pacing_deadline(next_total_send, interval, sent_at);
+                next_data_send = advance_pacing_deadline(next_data_send, data_interval, sent_at);
                 match result {
                     Ok(_) => {
                         attempt.pending.retain(|_, pending| {
@@ -1305,6 +1341,11 @@ where
             }
         }
     }
+}
+
+/// 最多保留一个间隔的迟到信用，兼容粗粒度定时器且避免长时间停顿后的突发。
+fn advance_pacing_deadline(deadline: Instant, interval: Duration, now: Instant) -> Instant {
+    (deadline + interval).max(now.checked_sub(interval).unwrap_or(now))
 }
 
 fn transient_send_error(err: &io::Error) -> bool {

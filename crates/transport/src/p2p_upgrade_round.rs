@@ -494,7 +494,8 @@ impl RoundContext {
         let desired_ipv4_total = 1usize
             .saturating_add(desired_extra)
             .min(usize::from(resource_limit.max_sockets));
-        let need_aux = plan.is_some_and(|p| p.strategy == TraversalStrategy::DualPredictable);
+        // V2 的额外 IPv4 池已包含双侧预测的辅助 socket，不能再次分配 aux。
+        let need_aux = false;
         let budget = TraversalResourceBudget::for_profile(
             crate::traversal_resources::TraversalResourceProfile::Custom(resource_limit),
         );
@@ -615,7 +616,7 @@ impl RoundContext {
                 // 发起方在发送 Plan 前按计划实际预留自身 IPv4 打洞池，将真实预留数写入 `initiator_reserved_sockets`。
                 let desired_init = usize::from(plan.initiator_reserved_sockets);
                 let need_aux = plan.strategy == TraversalStrategy::DualPredictable;
-                let (sockets, actual_init, descriptor_guard) = v3_budget
+                let mut allocated = v3_budget
                     .allocate_round_sockets(
                         primary,
                         desired_init,
@@ -623,13 +624,14 @@ impl RoundContext {
                         observed.ipv6_socket.take(),
                         &cancel_token,
                     )
-                    .await
-                    .into_parts();
-                plan.initiator_reserved_sockets =
-                    actual_init.clamp(1, usize::from(nndesk_domain::MAX_V3_SOCKETS)) as u16;
-                plan.validate().map_err(|reason| {
-                    AppError::InvalidState(format!("本端 V3 计划无效：{reason}"))
-                })?;
+                    .await;
+                plan = plan
+                    .with_initiator_allocation(allocated.actual_ipv4_sockets as u16)
+                    .map_err(|reason| {
+                        AppError::InvalidState(format!("本端 V3 计划无效：{reason}"))
+                    })?;
+                allocated.retain_ipv4_sockets(usize::from(plan.initiator_reserved_sockets));
+                let (sockets, _, descriptor_guard) = allocated.into_parts();
                 signal_with_permit(
                     mux,
                     Signal::TraversalV3Plan {
@@ -713,28 +715,18 @@ impl RoundContext {
                 let Signal::TraversalV3Plan { plan, .. } = receive(rx, id).await? else {
                     return Err(AppError::InvalidState("缺少 V3 计划".into()));
                 };
-                plan.validate().map_err(|reason| {
-                    AppError::InvalidState(format!("对端 V3 计划无效：{reason}"))
-                })?;
-                // 校验策略及角色与双方实际观测的一致性（禁止静默不对称执行）。
-                let expected = plan_traversal_v3(PlanV3Input {
+                // 全字段重建计划，只允许实际预留减少及其确定性降级。
+                plan.validate_against(PlanV3Input {
                     initiator: &remote_profile,
                     responder: &observed.profile_v3,
                     initiator_limit: remote_limit,
                     responder_limit: local_limit,
                     attempt_tier: plan.attempt_tier,
-                });
-                if plan.strategy != expected.strategy
-                    || plan.initiator_role != expected.initiator_role
-                    || plan.responder_role != expected.responder_role
-                {
-                    return Err(AppError::InvalidState(
-                        "对端 V3 计划与双方观测不匹配".into(),
-                    ));
-                }
+                })
+                .map_err(|reason| AppError::InvalidState(format!("对端 V3 计划无效：{reason}")))?;
                 let desired_resp = usize::from(plan.requested_responder_sockets);
                 let need_aux = plan.strategy == TraversalStrategy::DualPredictable;
-                let (sockets, actual_resp, descriptor_guard) = v3_budget
+                let mut allocated = v3_budget
                     .allocate_round_sockets(
                         primary,
                         desired_resp,
@@ -742,14 +734,14 @@ impl RoundContext {
                         observed.ipv6_socket.take(),
                         &cancel_token,
                     )
-                    .await
-                    .into_parts();
-                let actual_sockets =
-                    actual_resp.clamp(1, usize::from(nndesk_domain::MAX_V3_SOCKETS)) as u16;
+                    .await;
+                let actual_sockets = allocated.actual_ipv4_sockets as u16;
                 let effective =
                     derive_effective_plan_v3(&plan, actual_sockets).map_err(|reason| {
                         AppError::InvalidState(format!("V3 最终计划推导失败：{reason:?}"))
                     })?;
+                allocated.retain_ipv4_sockets(usize::from(effective.responder_sockets));
+                let (sockets, _, descriptor_guard) = allocated.into_parts();
                 signal_with_permit(
                     mux,
                     Signal::TraversalV3Ready {

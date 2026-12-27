@@ -501,39 +501,6 @@ where
     resolved
 }
 
-#[cfg(test)]
-/// 在总预算内并发解析全部站点，并**在超时之外**累积已完成结果。
-///
-/// 设计原因：把累积向量放进 `timeout` 内部会让一个挂起的解析器丢弃其余已成功结果（审计 P1-03），
-/// 因此每个完成的查询立即写入返回值，只有未完成的任务在截止时刻被取消。
-pub(crate) async fn resolve_hosts_with_budget<F, Fut>(
-    entries: Vec<(String, [u16; 2])>,
-    budget: Duration,
-    lookup: F,
-) -> Vec<(Vec<IpAddr>, [u16; 2])>
-where
-    F: Fn(String) -> Fut + Clone + Send + 'static,
-    Fut: std::future::Future<Output = Option<Vec<IpAddr>>> + Send,
-{
-    let mut tasks = tokio::task::JoinSet::new();
-    for (host, ports) in entries {
-        let lookup = lookup.clone();
-        tasks.spawn(async move { lookup(host).await.map(|ips| (ips, ports)) });
-    }
-    let deadline = tokio::time::Instant::now() + budget;
-    let mut resolved = Vec::new();
-    while !tasks.is_empty() {
-        match tokio::time::timeout_at(deadline, tasks.join_next()).await {
-            Ok(Some(Ok(Some(value)))) => resolved.push(value),
-            Ok(Some(_)) => {}
-            Ok(None) => break,
-            Err(_) => break,
-        }
-    }
-    tasks.abort_all();
-    resolved
-}
-
 /// 按逐中继 QAD 状态与 Cloudflare 无 QAD 识别结果构造单条 `RelayConfig`。
 ///
 /// 设计原因：QAD 端口只属于通告它的中继；`Unknown` 才允许 Iroh 默认端口，

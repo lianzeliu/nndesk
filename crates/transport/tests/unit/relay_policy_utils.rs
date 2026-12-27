@@ -9,7 +9,7 @@ use std::{net::IpAddr, str::FromStr, time::Duration};
 use iroh::RelayUrl;
 
 use crate::relay_policy_utils::{
-    CustomRelayHint, QadState, build_custom_relay_config, resolve_hosts_with_budget,
+    CustomRelayHint, QadState, build_custom_relay_config, resolve_hosts_with_budget_named,
 };
 
 fn ip(raw: &str) -> IpAddr {
@@ -30,7 +30,7 @@ async fn dns_budget_keeps_completed_sites_when_one_resolver_hangs() {
     ];
     let started = std::time::Instant::now();
     let resolved =
-        resolve_hosts_with_budget(entries, Duration::from_millis(150), |host| async move {
+        resolve_hosts_with_budget_named(entries, Duration::from_millis(150), |host| async move {
             if host.starts_with("slow") {
                 tokio::time::sleep(Duration::from_millis(2_000)).await;
                 return None;
