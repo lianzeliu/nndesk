@@ -616,3 +616,103 @@ fn xml_pipe_access_denied_remains_authoritative_over_pnp_ready() {
             })
     );
 }
+
+/// 膨胀的 `<resolutions>`（含重复项与超过上限的旧条目）补丁后必须完成去重、按上限裁剪且幂等，
+/// 同时始终保留首项默认 `1920x1080@60Hz` 与本次请求的自定义模式（即便原位于尾部）。
+#[test]
+fn xml_patch_deduplicates_and_caps_bloated_resolutions_preserving_default_and_requested()
+-> TestResult {
+    use nndesk_infrastructure::platform::win_mtt_settings::MTT_VDD_MAX_RESOLUTIONS;
+
+    let mut entries = String::new();
+    // 构造 24 条不重复分辨率 + 2 条非默认重复项（共 26 条，模拟折叠屏反复切换后撑爆 MttVDD 模式表）。
+    for idx in 0..24u32 {
+        let w = 1280 + idx * 64;
+        let h = 720 + idx * 36;
+        entries.push_str(&format!(
+            "    <resolution>\n      <width>{w}</width>\n      <height>{h}</height>\n      <refresh_rate>60</refresh_rate>\n    </resolution>\n"
+        ));
+    }
+    // 插入两条重复的非默认项与一条位于尾部的自定义模式。
+    entries.push_str(
+        "    <resolution>\n      <width>1280</width>\n      <height>720</height>\n      <refresh_rate>60</refresh_rate>\n    </resolution>\n\
+         <!-- keep comment -->\n\
+         <resolution>\n      <width>2400</width>\n      <height>1064</height>\n      <refresh_rate>120</refresh_rate>\n    </resolution>\n",
+    );
+    let bloated = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<vdd_settings>\n  <monitors>\n    <count>0</count>\n  </monitors>\n  <resolutions>\n{entries}  </resolutions>\n</vdd_settings>\n"
+    );
+
+    // 场景 1：请求全新折叠屏分辨率 `1448x1568@120Hz` -> 置顶默认后插入，去重并裁剪至上限。
+    let patched = patch_mtt_vdd_settings_xml_with_mode(&bloated, 1, Some((1448, 1568, 120)))?;
+    assert_eq!(
+        patched.matches("<resolution>").count(),
+        MTT_VDD_MAX_RESOLUTIONS
+    );
+    assert!(patched.contains("<!-- keep comment -->"));
+    assert!(patched.contains("<width>1920</width>"));
+    assert!(patched.contains("<width>1448</width>"));
+    assert_eq!(
+        patched.matches("<width>1280</width>").count(),
+        1,
+        "重复的非默认条目必须去重"
+    );
+    assert_eq!(
+        patched,
+        patch_mtt_vdd_settings_xml_with_mode(&patched, 1, Some((1448, 1568, 120)))?,
+        "裁剪后的补丁必须幂等"
+    );
+
+    // 场景 2：请求的自定义模式原本位于膨胀模板尾部且存在重复，裁剪时必须去重并保护该模式不被淘汰。
+    let bloated_with_dup_tail = bloated.replace(
+        "  </resolutions>",
+        "    <resolution>\n      <width>2400</width>\n      <height>1064</height>\n      <refresh_rate>120</refresh_rate>\n    </resolution>\n  </resolutions>",
+    );
+    let keep_tail =
+        patch_mtt_vdd_settings_xml_with_mode(&bloated_with_dup_tail, 1, Some((2400, 1064, 120)))?;
+    assert_eq!(
+        keep_tail.matches("<resolution>").count(),
+        MTT_VDD_MAX_RESOLUTIONS
+    );
+    assert_eq!(
+        keep_tail.matches("<width>2400</width>").count(),
+        1,
+        "位于尾部的本次请求模式必须去重且不被淘汰"
+    );
+    assert!(keep_tail.contains("<width>1920</width>"));
+
+    // 场景 3：`requested_mode = None` 对超限模板同样裁剪至上限。
+    let capped_none = patch_mtt_vdd_settings_xml(&bloated, 1)?;
+    assert_eq!(
+        capped_none.matches("<resolution>").count(),
+        MTT_VDD_MAX_RESOLUTIONS
+    );
+
+    // 场景 4：恰好等于 `MTT_VDD_MAX_RESOLUTIONS` 且无重复项时零改动（含首项已是默认）。
+    assert_eq!(
+        capped_none,
+        patch_mtt_vdd_settings_xml(&capped_none, 1)?,
+        "恰好处于上限且无重复项的模板必须零改动"
+    );
+
+    // 场景 5：同行内联 `<resolution>` 去重不得吃掉行尾换行或粘连 `</resolutions>`。
+    let inline_xml = concat!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n",
+        "<vdd_settings>\n",
+        "  <monitors>\n",
+        "    <count>0</count>\n",
+        "  </monitors>\n",
+        "  <resolutions>\n",
+        "    <resolution><width>1920</width><height>1080</height><refresh_rate>60</refresh_rate></resolution>\n",
+        "    <resolution><width>2560</width><height>1440</height><refresh_rate>60</refresh_rate></resolution> <resolution><width>2560</width><height>1440</height><refresh_rate>60</refresh_rate></resolution>\n",
+        "  </resolutions>\n",
+        "</vdd_settings>\n",
+    );
+    let inline_patched = patch_mtt_vdd_settings_xml(inline_xml, 1)?;
+    assert_eq!(inline_patched.matches("<resolution>").count(), 2);
+    assert!(
+        inline_patched.contains("\n  </resolutions>\n"),
+        "同行内联去重不得粘连 </resolutions>：{inline_patched}"
+    );
+    Ok(())
+}

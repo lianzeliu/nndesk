@@ -2,8 +2,9 @@
 //!
 //! 设计约束：
 //! - 仅替换唯一的 `vdd_settings/monitors/count` 数值，保留模板注释、缩进、换行、GPU/EDID 与其它配置；
-//! - 始终把 `1920x1080@60Hz` 置于 `<resolutions>` 首位并清除后续重复默认项；
-//! - 客户端请求的自定义模式不在既有模板中时，按原模板缩进/换行最小化插入；
+//! - 始终把 `1920x1080@60Hz` 置于 `<resolutions>` 首位并清除后续重复项；
+//! - 客户端请求的自定义模式不在既有模板中时，按原模板缩进/换行最小化插入，并对 `<resolutions>`
+//!   执行去重与安全条数上限（`MTT_VDD_MAX_RESOLUTIONS`）尾部裁剪，防止 MttVDD 模式表膨胀触发 `WUDFHost` 堆损坏崩溃；
 //! - 所有转换输入与输出均限制在 1 MiB 内，畸形/重复结构节点显式拒绝。
 //!
 //! @author kongweiguang
@@ -17,6 +18,14 @@ pub const MTT_VDD_MAX_XML_BYTES: u64 = 1024 * 1024;
 
 /// MttVDD 事务恢复日志（JSON 内嵌旧 XML 原文）的独立上限：2 倍 XML 上限 + 64 KiB 元数据余量。
 pub const MTT_VDD_RECOVERY_MAX_BYTES: u64 = 2 * MTT_VDD_MAX_XML_BYTES + 64 * 1024;
+
+/// `<resolutions>` 允许保留的最大分辨率条目数。
+///
+/// 设计原因：MttVDD `26.12.3` 在 `<resolutions>` 随移动端/折叠屏自定义模式无限追加膨胀（如 26+ 条叠加
+/// 全局高刷列表）后会触发 `WUDFHost.exe` `0xc0000374` 堆损坏崩溃；限制在 16 条以内既完整覆盖内置预设与
+/// 常用自定义模式，又将驱动模式表控制在安全预算内。
+pub const MTT_VDD_MAX_RESOLUTIONS: usize = 16;
+
 /// 剥离 UTF-8 BOM 并返回解析输入与原始字符串中的字节偏移。
 fn split_bom(xml: &str) -> (&str, usize) {
     match xml.strip_prefix('\u{feff}') {
@@ -134,31 +143,35 @@ fn resolution_block(indent: &str, nl: &str, mode: (u32, u32, u16)) -> String {
     )
 }
 
-/// 把元素范围扩展为其所在完整行的删除范围 `[line_start, line_end_including_newline)`。
-/// 保留行前换行符，确保相邻重复项范围首尾相接但绝不重叠，删除后不会把下一行粘连到上一行。
+/// 把独占一行的元素范围扩展为完整行删除范围 `[line_start, line_end_including_newline)`；
+/// 若该元素与同一行上的其它节点共享行（行首前导非纯空白或行尾存在同行内容），则仅返回元素自身范围 `range`，
+/// 确保删除后既不粘连下一行也不误剥同行兄弟节点的缩进。
 fn full_line_removal_range(bytes: &[u8], range: std::ops::Range<usize>) -> std::ops::Range<usize> {
     let line_start = bytes[..range.start]
         .iter()
         .rposition(|&byte| byte == b'\n')
         .map_or(0, |idx| idx + 1);
-    let start = if bytes[line_start..range.start]
+    let leading_only_ws = bytes[line_start..range.start]
         .iter()
-        .all(|&byte| matches!(byte, b' ' | b'\t'))
-    {
-        line_start
-    } else {
-        range.start
-    };
+        .all(|&byte| matches!(byte, b' ' | b'\t'));
     let mut end = range.end;
     while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') {
         end += 1;
     }
-    if bytes[end..].starts_with(b"\r\n") {
+    let trailing_at_eol = if bytes[end..].starts_with(b"\r\n") {
         end += 2;
+        true
     } else if bytes[end..].starts_with(b"\n") {
         end += 1;
+        true
+    } else {
+        end == bytes.len()
+    };
+    if leading_only_ws && trailing_at_eol {
+        line_start..end
+    } else {
+        range
     }
-    start..end
 }
 
 /// 应用互不重叠的文本编辑（按起始偏移降序，避免偏移漂移）；重叠范围显式断言拒绝。
@@ -418,7 +431,88 @@ fn merge_requested_resolution_transform(
     ))
 }
 
-/// 仅修改唯一 `vdd_settings/monitors/count` 数值、把默认分辨率置顶，并按需合并请求的自定义模式。
+/// 纯转换：对 `<resolutions>` 内的 `<resolution>` 条目执行全量去重，并在超出 `max_resolutions` 时
+/// 从尾部裁剪旧条目，始终保护首位默认项（`1920x1080@60Hz`）与本次请求的 `protected_mode`。
+///
+/// 设计原因：保留原模板注释、缩进与 GPU/EDID 等配置；未超限且无重复项时返回原文本零修改。
+fn dedup_and_cap_resolutions_transform(
+    xml: &str,
+    max_resolutions: usize,
+    protected_mode: Option<(u32, u32, u16)>,
+) -> Result<String, InfraError> {
+    use std::collections::HashSet;
+
+    let (parse_input, offset) = split_bom(xml);
+    let doc = Document::parse(parse_input).map_err(|err| invalid_xml(err.to_string()))?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "vdd_settings" {
+        return Err(invalid_xml("根节点必须是 <vdd_settings>"));
+    }
+    let Some(resolutions) = unique_resolutions_node(root)? else {
+        return Ok(xml.to_owned());
+    };
+    let resolution_nodes: Vec<Node<'_, '_>> = resolutions
+        .children()
+        .filter(|node| element_named(*node, "resolution"))
+        .collect();
+    if resolution_nodes.is_empty() {
+        return Ok(xml.to_owned());
+    }
+
+    let mut seen: HashSet<(u32, u32, u16)> = HashSet::with_capacity(resolution_nodes.len());
+    let mut keep = vec![true; resolution_nodes.len()];
+    let mut kept_count = 0usize;
+
+    // 第一遍：按首次出现去重，保留合法条目顺序。
+    for (idx, node) in resolution_nodes.iter().enumerate() {
+        if let Some(mode) = parse_resolution_node(*node)
+            && !seen.insert(mode)
+        {
+            keep[idx] = false;
+            continue;
+        }
+        kept_count += 1;
+    }
+
+    // 第二遍：若去重后仍超出上限，从尾部淘汰非保护条目（保护首项默认分辨率与本次请求模式）。
+    if kept_count > max_resolutions {
+        for idx in (0..resolution_nodes.len()).rev() {
+            if kept_count <= max_resolutions {
+                break;
+            }
+            if !keep[idx] {
+                continue;
+            }
+            let mode = parse_resolution_node(resolution_nodes[idx]);
+            let is_protected = idx == 0
+                || mode == Some(MTT_VDD_DEFAULT_RESOLUTION)
+                || (protected_mode.is_some() && mode == protected_mode);
+            if is_protected {
+                continue;
+            }
+            keep[idx] = false;
+            kept_count -= 1;
+        }
+    }
+
+    let mut removals = Vec::new();
+    for (idx, node) in resolution_nodes.iter().enumerate() {
+        if keep[idx] {
+            continue;
+        }
+        let raw_range = (offset + node.range().start)..(offset + node.range().end);
+        removals.push((
+            full_line_removal_range(xml.as_bytes(), raw_range),
+            String::new(),
+        ));
+    }
+    if removals.is_empty() {
+        return Ok(xml.to_owned());
+    }
+    Ok(apply_text_edits(xml, removals))
+}
+
+/// 仅修改唯一 `vdd_settings/monitors/count` 数值、把默认分辨率置顶，并按需合并请求的自定义模式与裁剪超限条目。
 pub fn patch_mtt_vdd_settings_xml_with_mode(
     xml: &str,
     monitor_count: u8,
@@ -444,10 +538,11 @@ pub fn patch_mtt_vdd_settings_xml_with_mode(
     };
     ensure_xml_within_limit(&updated_count)?;
     let with_default_head = ensure_default_resolution_head_transform(&updated_count)?;
-    ensure_xml_within_limit(&with_default_head)?;
     let merged = merge_requested_resolution_transform(&with_default_head, requested_mode)?;
-    ensure_xml_within_limit(&merged)?;
-    Ok(merged)
+    let bounded =
+        dedup_and_cap_resolutions_transform(&merged, MTT_VDD_MAX_RESOLUTIONS, requested_mode)?;
+    ensure_xml_within_limit(&bounded)?;
+    Ok(bounded)
 }
 
 /// 仅修改唯一 `vdd_settings/monitors/count` 数值并把默认分辨率置顶，保留模板注释、缩进与所有其它配置。

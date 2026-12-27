@@ -4,7 +4,8 @@
 //! - 驱动只在 PnP 设备启动（`FinishInit`）时重新读取 XML 并创建监视器，因此运行期配置变更必须通过
 //!   `monitors/count` 精确补丁配合 PnP 启停完成，绝不再依赖不存在的热重载管道指令；
 //! - 补丁只替换唯一的 `vdd_settings/monitors/count` 数值，把 `1920x1080@60Hz` 兜底分辨率置于
-//!   `<resolutions>` 首位，并在客户端请求既有模板未包含的自定义模式时按原缩进/换行最小化插入；
+//!   `<resolutions>` 首位，并在客户端请求既有模板未包含的自定义模式时按原缩进/换行最小化插入，
+//!   同时对 `<resolutions>` 执行全量去重与 `MTT_VDD_MAX_RESOLUTIONS` 上限尾部裁剪；
 //!   完整保留模板注释、GPU/EDID/自定义选项与原文件格式；
 //! - 写入前拒绝符号链接、Windows 目录联接/重解析点、超过 1 MiB 或结构畸形的配置，补丁结果超过
 //!   1 MiB 同样在落盘前拒绝；写入走同目录临时文件 + 原子替换，失败时原文件保持不变。
@@ -21,8 +22,9 @@ use crate::{
 
 use super::win_mtt_xml::ensure_xml_within_limit;
 pub use super::win_mtt_xml::{
-    MTT_VDD_MAX_XML_BYTES, MTT_VDD_RECOVERY_MAX_BYTES, ensure_mtt_vdd_default_resolution_head,
-    parse_mtt_vdd_settings_count, patch_mtt_vdd_settings_xml, patch_mtt_vdd_settings_xml_with_mode,
+    MTT_VDD_MAX_RESOLUTIONS, MTT_VDD_MAX_XML_BYTES, MTT_VDD_RECOVERY_MAX_BYTES,
+    ensure_mtt_vdd_default_resolution_head, parse_mtt_vdd_settings_count,
+    patch_mtt_vdd_settings_xml, patch_mtt_vdd_settings_xml_with_mode,
 };
 
 /// 判断文件元数据是否为符号链接或 Windows 重解析点（含目录联接）。
