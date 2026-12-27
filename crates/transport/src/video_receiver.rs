@@ -19,14 +19,13 @@ use tokio::{sync::Semaphore, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
 
+use crate::video_delivery_feedback::DELIVERY_FEEDBACK_EMIT_INTERVAL;
+pub use crate::video_delivery_feedback::{DeliveryFeedbackSample, VideoDeliveryFeedbackTracker};
 pub use crate::video_idr_demand::is_read_exact_stream_reset;
 pub use crate::video_incoming_queue::{
     IncomingVideoQueue, MAX_BUFFERED_FRAMES_PER_DISPLAY, MAX_TRACKED_DISPLAYS, VideoRecvEvent,
 };
 use crate::{
-    video_delivery_feedback::{
-        DELIVERY_FEEDBACK_EMIT_INTERVAL, VideoDeliveryFeedbackTracker, to_wire_epoch,
-    },
     video_idr_demand::wait_optional_delay,
     video_queue::VideoFrameBacklog,
     video_sender::{IdrNeededCallback, VIDEO_RESET_ERROR_CODE},
@@ -94,6 +93,7 @@ pub async fn run_video_receiver(
         on_stream_reset,
         Arc::new(AtomicBool::new(false)),
         None,
+        Arc::new(StdMutex::new(VideoDeliveryFeedbackTracker::new())),
         shutdown,
     )
     .await;
@@ -112,10 +112,10 @@ pub async fn run_video_receiver_with_feedback(
     on_stream_reset: IdrNeededCallback,
     delivery_feedback_enabled: Arc<AtomicBool>,
     on_delivery_feedback: Option<DeliveryFeedbackCallback>,
+    feedback_tracker: Arc<StdMutex<VideoDeliveryFeedbackTracker>>,
     shutdown: CancellationToken,
 ) {
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_VIDEO_RECEIVERS));
-    let feedback_tracker = Arc::new(StdMutex::new(VideoDeliveryFeedbackTracker::new()));
     let mut active_readers = JoinSet::new();
 
     loop {
@@ -154,6 +154,7 @@ pub async fn run_video_receiver_with_feedback(
         };
 
         let mut stream_seq = recv.stream_index() & crate::video_epoch::STREAM_MASK;
+        let mut stream_generation = None;
         let permitted = epoch.clone();
         let queue = Arc::clone(&incoming_video);
         let metrics_backlog = Arc::clone(&backlog);
@@ -170,22 +171,45 @@ pub async fn run_video_receiver_with_feedback(
                 outcome = read_namespaced_stream(
                     recv.into_inner(),
                     &mut stream_seq,
+                    &mut stream_generation,
                     Some(permitted.as_ref()),
                     Arc::clone(&queue),
                     metrics_backlog,
-                    Some((fb_tracker, fb_enabled, fb_cb)),
+                    Some((Arc::clone(&fb_tracker), fb_enabled, fb_cb)),
                 ) => {
                     if let VideoGopStreamOutcome::StreamReset {
                         display_id,
                         partial_frame_seq,
-                    } = outcome
-                        && queue.record_stream_reset_from_stream(
+                    } = outcome {
+                        let mut tracker = fb_tracker
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        let generation = stream_generation.unwrap_or(0);
+                        if permitted.load(Ordering::Acquire) != generation {
+                            return;
+                        }
+                        if let Some(display_id) = display_id {
+                            let (_, reset, victim) = tracker.prepare_display(
+                                generation,
+                                display_id,
+                                std::time::Instant::now(),
+                            );
+                            if let Some(victim) = victim {
+                                queue.release_display(victim);
+                            }
+                            if reset {
+                                queue.release_display(display_id);
+                            }
+                        }
+                        let notify = queue.record_stream_reset_from_stream(
                             Some(stream_seq),
                             display_id,
                             partial_frame_seq,
-                        )
-                    {
-                        reset_cb();
+                        );
+                        drop(tracker);
+                        if notify {
+                            reset_cb();
+                        }
                     }
                 }
             }
@@ -251,7 +275,17 @@ pub async fn read_video_gop_stream(
     backlog: Arc<StdMutex<VideoFrameBacklog>>,
 ) -> VideoGopStreamOutcome {
     let mut stream_seq = recv.id().index();
-    read_namespaced_stream(recv, &mut stream_seq, None, incoming_video, backlog, None).await
+    let mut stream_generation = None;
+    read_namespaced_stream(
+        recv,
+        &mut stream_seq,
+        &mut stream_generation,
+        None,
+        incoming_video,
+        backlog,
+        None,
+    )
+    .await
 }
 
 type StreamFeedbackHook = (
@@ -264,6 +298,7 @@ type StreamFeedbackHook = (
 async fn read_namespaced_stream(
     mut recv: RecvStream,
     stream_seq: &mut u64,
+    stream_generation: &mut Option<u64>,
     permitted: Option<&std::sync::atomic::AtomicU64>,
     incoming_video: Arc<IncomingVideoQueue>,
     backlog: Arc<StdMutex<VideoFrameBacklog>>,
@@ -297,17 +332,26 @@ async fn read_namespaced_stream(
         if last_frame_seq.is_none()
             && *stream_seq <= crate::video_epoch::STREAM_MASK
             && let Some(limit) = permitted
-            && let Some(epoch) = crate::video_epoch::decode(&header_buf)
+            && let Some(wire_epoch) = crate::video_epoch::decode(&header_buf)
         {
-            if epoch < limit.fetch_max(epoch, std::sync::atomic::Ordering::AcqRel) {
+            // 与帧提交、显示槽退订共用锁，确保代际发布不会穿过一次反馈提交。
+            let generation = if let Some((tracker, _, _)) = feedback.as_ref() {
+                tracker
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .accept_prefix(limit, wire_epoch as u16)
+            } else {
+                crate::video_epoch::advance_received_generation(limit, wire_epoch as u16, false)
+            };
+            let Some(generation) = generation else {
                 return VideoGopStreamOutcome::Completed;
-            }
-            *stream_seq |= epoch << 48;
+            };
+            *stream_generation = Some(generation);
+            *stream_seq |= wire_epoch << 48;
             continue;
         }
-        if permitted.is_some_and(|limit| {
-            *stream_seq >> 48 < limit.load(std::sync::atomic::Ordering::Acquire)
-        }) {
+        let frame_generation = stream_generation.unwrap_or(0);
+        if permitted.is_some_and(|limit| limit.load(Ordering::Acquire) != frame_generation) {
             return VideoGopStreamOutcome::Completed;
         }
         let header = match VideoFrameHeader::decode(&header_buf) {
@@ -320,6 +364,30 @@ async fn read_namespaced_stream(
         };
         last_display_id = Some(header.display_id);
         last_frame_seq = Some(header.frame_seq);
+
+        let stream_identity = *stream_seq;
+        let incarnation = if let Some((ref tracker, _, _)) = feedback {
+            let mut guard = tracker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if permitted.is_some_and(|limit| limit.load(Ordering::Acquire) != frame_generation) {
+                return VideoGopStreamOutcome::Completed;
+            }
+            let (incarnation, reset, victim) = guard.prepare_display(
+                frame_generation,
+                header.display_id,
+                std::time::Instant::now(),
+            );
+            if let Some(victim) = victim {
+                incoming_video.release_display(victim);
+            }
+            if reset {
+                incoming_video.release_display(header.display_id);
+            }
+            Some(incarnation)
+        } else {
+            None
+        };
 
         let mut payload = vec![0u8; header.payload_len as usize];
         if header.payload_len > 0
@@ -346,28 +414,49 @@ async fn read_namespaced_stream(
         let wire_bytes = VIDEO_FRAME_HEADER_SIZE.saturating_add(payload.len());
         let frame_seq = header.frame_seq;
         let display_id = header.display_id;
-        incoming_video.push_from_stream(Some(*stream_seq), IncomingVideoFrame { header, payload });
-        if let Some((ref tracker, ref enabled, Some(ref cb))) = feedback
-            && enabled.load(Ordering::Acquire)
-        {
-            let wire_epoch = to_wire_epoch(
-                permitted
-                    .map_or(1, |limit| limit.load(Ordering::Acquire))
-                    .max(1),
-            );
+        let keyframe = (header.flags & FrameFlags::KEY_FRAME) != 0;
+        if let Some((ref tracker, ref enabled, ref callback)) = feedback {
             let now = std::time::Instant::now();
             let ready = {
                 let mut guard = tracker
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                guard.record_received_frame(wire_epoch, display_id, frame_seq, wire_bytes, now);
-                guard.poll_ready_samples(true, DELIVERY_FEEDBACK_EMIT_INTERVAL, now)
+                if permitted.is_some_and(|limit| limit.load(Ordering::Acquire) != frame_generation)
+                    || !guard.accept_stream_frame(
+                        display_id,
+                        frame_generation,
+                        incarnation.expect("已绑定显示槽生命期"),
+                        stream_identity & crate::video_epoch::STREAM_MASK,
+                        keyframe,
+                        now,
+                    )
+                {
+                    return VideoGopStreamOutcome::Completed;
+                }
+                incoming_video.push_from_stream(
+                    Some(stream_identity),
+                    IncomingVideoFrame { header, payload },
+                );
+                if enabled.load(Ordering::Acquire) && callback.is_some() {
+                    let wire_epoch = guard.wire_epoch(frame_generation);
+                    guard.record_received_frame(wire_epoch, display_id, frame_seq, wire_bytes, now);
+                    guard.poll_ready_samples(true, DELIVERY_FEEDBACK_EMIT_INTERVAL, now)
+                } else {
+                    Vec::new()
+                }
             };
-            for sample in ready {
-                if let Some(pkt) = sample.into_datagram() {
-                    cb(pkt);
+            if let Some(cb) = callback {
+                for sample in ready {
+                    if let Some(pkt) = sample.into_datagram() {
+                        cb(pkt);
+                    }
                 }
             }
+        } else {
+            incoming_video.push_from_stream(
+                Some(stream_identity),
+                IncomingVideoFrame { header, payload },
+            );
         }
     }
 }

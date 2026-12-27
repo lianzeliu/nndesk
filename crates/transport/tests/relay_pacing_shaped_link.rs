@@ -14,7 +14,9 @@ use std::{
 
 use bytes::Bytes;
 use nndesk_domain::TransportPathKind;
-use nndesk_protocol::{FrameFlags, VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader, WireVideoCodec};
+use nndesk_protocol::{
+    DatagramPacket, FrameFlags, VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader, WireVideoCodec,
+};
 use nndesk_transport::{
     GopStreamEstimator, IdrNeededCallback, QueuedVideoFrame, SenderDeferredOutcome,
     SenderFrameSelection, SenderRecoveryCoordinator, VideoFrameBacklog, VideoQueueConfig,
@@ -64,6 +66,65 @@ fn counting_callback() -> (IdrNeededCallback, Arc<AtomicUsize>) {
         counter.fetch_add(1, Ordering::SeqCst);
     });
     (callback, count)
+}
+
+/// 建立不依赖外部中继的真实 Iroh QUIC 环回连接，供端到端线缆测试复用。
+async fn shaped_link_loopback_pair() -> (
+    iroh::Endpoint,
+    iroh::Endpoint,
+    iroh::endpoint::Connection,
+    iroh::endpoint::Connection,
+) {
+    use iroh::{Endpoint, RelayMode, endpoint::presets};
+    use nndesk_protocol::PROTOCOL_ALPN;
+
+    let server_ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .alpns(vec![PROTOCOL_ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    let client_ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .clear_ip_transports()
+        .bind_addr((std::net::Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .alpns(vec![PROTOCOL_ALPN.to_vec()])
+        .bind()
+        .await
+        .unwrap();
+    let address = server_ep.addr();
+    let accept = tokio::spawn(async move {
+        let conn = server_ep.accept().await.unwrap().await.unwrap();
+        (server_ep, conn)
+    });
+    let client = client_ep.connect(address, PROTOCOL_ALPN).await.unwrap();
+    let (server_ep, server) = accept.await.unwrap();
+    (server_ep, client_ep, client, server)
+}
+
+/// 完成反馈数据报的 QUIC 发送、29 字节编解码与发送端句柄吸收。
+async fn exchange_feedback_datagram(
+    server: &iroh::endpoint::Connection,
+    client: &iroh::endpoint::Connection,
+    feedback: &nndesk_transport::video_sender::SenderFeedbackHandle,
+    packet: DatagramPacket,
+    now: Instant,
+) -> bool {
+    let encoded = packet.to_bytes().unwrap();
+    assert_eq!(encoded.len(), 29);
+    server
+        .send_datagram(Bytes::from(encoded))
+        .expect("feedback datagram send");
+    let wire = tokio::time::timeout(Duration::from_secs(5), client.read_datagram())
+        .await
+        .expect("feedback datagram timeout")
+        .expect("feedback datagram receive");
+    assert_eq!(wire.len(), 29);
+    feedback.ingest_datagram(&DatagramPacket::decode(&wire).unwrap(), now)
 }
 
 /// 在 500/1000/2000 kbps × 400/600/800 ms RTT 组合下使用生产队列、恢复协调器、估算器与预算状态转换模拟：
@@ -1006,6 +1067,295 @@ fn idr_coalescing_and_encoder_backpressure_adaptation_preserve_native_geometry()
         }
     }
     assert_eq!(recovered, Some((2_560, 1_440)));
+}
+
+/// 真实 Iroh 视频发送与接收循环运行在无升级的初始代次；用可控单调服务时钟驱动接收累计器，
+/// 验证 29 字节反馈的延迟、丢失、降速与恢复路径，并用生产准入规则核对 `R_b` 的实际影响。
+#[tokio::test]
+async fn real_sender_receiver_feedback_adapts_on_shaped_service_rate_before_upgrade() {
+    use std::sync::atomic::{AtomicBool, AtomicU64};
+
+    use nndesk_transport::{
+        AbrConfig,
+        quic_adapter::QuicConn,
+        stats::inspect_connection_path,
+        video_queue::{VideoFrameBacklog, VideoQueueConfig},
+        video_receiver::{VideoDeliveryFeedbackTracker, run_video_receiver_with_feedback},
+        video_sender::{DeliveryRateBounds, SenderFeedbackHandle, run_video_sender_with_feedback},
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let (_server_ep, _client_ep, client, server) = shaped_link_loopback_pair().await;
+    let shutdown = CancellationToken::new();
+    let incoming = Arc::new(nndesk_transport::video_receiver::IncomingVideoQueue::new());
+    let receiver_tracker = Arc::new(StdMutex::new(VideoDeliveryFeedbackTracker::new()));
+    let received_epoch = Arc::new(AtomicU64::new(0));
+    let receiver_task = tokio::spawn(run_video_receiver_with_feedback(
+        QuicConn::Iroh(server.clone()),
+        Arc::clone(&received_epoch),
+        Arc::clone(&incoming),
+        Arc::new(StdMutex::new(VideoFrameBacklog::new(
+            VideoQueueConfig::default(),
+        ))),
+        Arc::new(|| {}),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        Arc::clone(&receiver_tracker),
+        shutdown.clone(),
+    ));
+
+    let backlog = Arc::new(StdMutex::new(VideoFrameBacklog::new(
+        VideoQueueConfig::default(),
+    )));
+    let video_notify = Arc::new(Notify::new());
+    let feedback = SenderFeedbackHandle::new(0, true);
+    feedback.sync_identity(0, 0, 0, inspect_connection_path(&client).path_id);
+    let sender_task = tokio::spawn(run_video_sender_with_feedback(
+        client.clone(),
+        Arc::clone(&backlog),
+        Arc::clone(&video_notify),
+        Arc::new(Notify::new()),
+        Arc::new(|| {}),
+        feedback.clone(),
+        shutdown.clone(),
+    ));
+
+    const PAYLOAD_BYTES: usize = 8_192;
+    for seq in 1..=18 {
+        let enqueued_at = Instant::now();
+        assert!(
+            backlog
+                .lock()
+                .unwrap()
+                .push(
+                    make_frame(seq, seq == 1, PAYLOAD_BYTES, enqueued_at),
+                    enqueued_at,
+                )
+                .is_empty()
+        );
+        video_notify.notify_one();
+        let delivered = tokio::time::timeout(Duration::from_secs(5), incoming.pop())
+            .await
+            .expect("video frame age bound")
+            .expect("video frame delivered");
+        assert_eq!(delivered.header.frame_seq, seq);
+        assert!(Instant::now().saturating_duration_since(enqueued_at) <= Duration::from_secs(5));
+    }
+    assert_eq!(
+        received_epoch.load(Ordering::Acquire),
+        0,
+        "初始代次在任何路由升级之前保持为 0"
+    );
+    feedback.sync_identity(0, 0, 0, inspect_connection_path(&client).path_id);
+
+    let relay_policy_cap_bps =
+        u64::from(AbrConfig::default().effective_path_bitrate_cap(TransportPathKind::Relay, 0))
+            * 1_000
+            / 8;
+    let bounds = DeliveryRateBounds {
+        r0_bps: 200_000,
+        policy_cap_bps: relay_policy_cap_bps,
+        cwnd_cap_bps: Some(400_000),
+        aggregate_display_cap_bps: Some(300_000),
+    };
+    assert_eq!(bounds.effective_upper_bound_bps(), 300_000);
+    let sender_clock = Instant::now();
+    assert_eq!(
+        feedback.effective_rb_bps(bounds, sender_clock),
+        bounds.r0_bps
+    );
+
+    // 用接收累计器的单调时间输入模拟可控服务率；QUIC 视频帧和反馈数据报仍走真实环回连接。
+    let service_clock = Instant::now();
+    let wire_frame_bytes = VIDEO_FRAME_HEADER_SIZE + PAYLOAD_BYTES;
+    {
+        let mut tracker = receiver_tracker.lock().unwrap();
+        tracker.reset_display(0);
+        tracker.record_received_frame(1, 0, 1, wire_frame_bytes, service_clock);
+    }
+    let baseline = receiver_tracker
+        .lock()
+        .unwrap()
+        .poll_ready_samples(
+            true,
+            Duration::ZERO,
+            service_clock + Duration::from_millis(50),
+        )
+        .pop()
+        .expect("baseline feedback");
+    let baseline_bytes = baseline.into_datagram().unwrap().to_bytes().unwrap();
+    assert_eq!(baseline_bytes.len(), 29);
+    server
+        .send_datagram(Bytes::from(baseline_bytes))
+        .expect("delayed baseline feedback send");
+    assert_eq!(
+        feedback.effective_rb_bps(bounds, sender_clock + Duration::from_millis(50)),
+        bounds.r0_bps,
+        "尚未由发送端读取的反馈保持缺失回退"
+    );
+    let baseline_wire = tokio::time::timeout(Duration::from_secs(5), client.read_datagram())
+        .await
+        .expect("baseline datagram timeout")
+        .expect("baseline datagram receive");
+    assert_eq!(baseline_wire.len(), 29);
+    let baseline_packet = DatagramPacket::decode(&baseline_wire).unwrap();
+    assert!(matches!(
+        baseline_packet,
+        DatagramPacket::VideoDeliveryFeedback { route_epoch: 1, .. }
+    ));
+    assert!(!feedback.ingest_datagram(&baseline_packet, sender_clock + Duration::from_millis(50),));
+
+    {
+        let mut tracker = receiver_tracker.lock().unwrap();
+        for seq in 2..=3 {
+            tracker.record_received_frame(
+                1,
+                0,
+                seq,
+                wire_frame_bytes,
+                service_clock + Duration::from_millis(250),
+            );
+        }
+    }
+    let low_packet = receiver_tracker
+        .lock()
+        .unwrap()
+        .poll_ready_samples(
+            true,
+            Duration::ZERO,
+            service_clock + Duration::from_millis(250),
+        )
+        .pop()
+        .unwrap()
+        .into_datagram()
+        .unwrap();
+    assert!(
+        exchange_feedback_datagram(
+            &server,
+            &client,
+            &feedback,
+            low_packet,
+            sender_clock + Duration::from_millis(250),
+        )
+        .await
+    );
+    let low_rb_bps = feedback.effective_rb_bps(bounds, sender_clock + Duration::from_millis(251));
+    assert!(
+        low_rb_bps < bounds.r0_bps,
+        "measured bottleneck lowers R_b below R_0"
+    );
+    assert_eq!(
+        nndesk_transport::video_gop_stream::evaluate_delta_admission_with_rb(
+            0,
+            120_000,
+            80_000,
+            bounds.r0_bps,
+            low_rb_bps,
+            Duration::from_secs(1),
+        ),
+        nndesk_transport::video_gop_stream::DeltaAdmission::Drop
+    );
+
+    // 生成并丢弃一条可编码反馈，确认丢包不会更新发送端估值。
+    {
+        let mut tracker = receiver_tracker.lock().unwrap();
+        for seq in 4..=5 {
+            tracker.record_received_frame(
+                1,
+                0,
+                seq,
+                wire_frame_bytes,
+                service_clock + Duration::from_millis(300),
+            );
+        }
+    }
+    let lost_bytes = receiver_tracker
+        .lock()
+        .unwrap()
+        .poll_ready_samples(
+            true,
+            Duration::ZERO,
+            service_clock + Duration::from_millis(300),
+        )
+        .pop()
+        .unwrap()
+        .into_datagram()
+        .unwrap()
+        .to_bytes()
+        .unwrap();
+    assert_eq!(lost_bytes.len(), 29);
+    assert_eq!(
+        feedback.effective_rb_bps(bounds, sender_clock + Duration::from_millis(300)),
+        low_rb_bps
+    );
+
+    {
+        let mut tracker = receiver_tracker.lock().unwrap();
+        for seq in 6..=18 {
+            tracker.record_received_frame(
+                1,
+                0,
+                seq,
+                wire_frame_bytes,
+                service_clock + Duration::from_millis(400),
+            );
+        }
+    }
+    let recovery_packet = receiver_tracker
+        .lock()
+        .unwrap()
+        .poll_ready_samples(
+            true,
+            Duration::ZERO,
+            service_clock + Duration::from_millis(400),
+        )
+        .pop()
+        .unwrap()
+        .into_datagram()
+        .unwrap();
+    assert!(
+        exchange_feedback_datagram(
+            &server,
+            &client,
+            &feedback,
+            recovery_packet,
+            sender_clock + Duration::from_millis(400),
+        )
+        .await
+    );
+    let recovered_rb_bps =
+        feedback.effective_rb_bps(bounds, sender_clock + Duration::from_millis(401));
+    assert!(
+        recovered_rb_bps > bounds.r0_bps,
+        "lifted bottleneck raises R_b above R_0"
+    );
+    assert!(recovered_rb_bps <= bounds.effective_upper_bound_bps());
+    assert_eq!(
+        nndesk_transport::video_gop_stream::evaluate_delta_admission_with_rb(
+            0,
+            120_000,
+            80_000,
+            bounds.r0_bps,
+            recovered_rb_bps,
+            Duration::from_secs(1),
+        ),
+        nndesk_transport::video_gop_stream::DeltaAdmission::Admit
+    );
+    assert_eq!(
+        feedback.effective_rb_bps(bounds, sender_clock + Duration::from_millis(1_001),),
+        bounds.r0_bps,
+        "600ms 无新反馈后严格回退 R_0"
+    );
+
+    shutdown.cancel();
+    tokio::time::timeout(Duration::from_secs(2), sender_task)
+        .await
+        .expect("sender shutdown timeout")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), receiver_task)
+        .await
+        .expect("receiver shutdown timeout")
+        .unwrap();
 }
 
 /// Layer C 整形链路矩阵测试：`2560×1440` over `2.664 Mbps`（333 KB/s）共享瓶颈，

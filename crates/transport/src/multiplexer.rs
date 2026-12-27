@@ -158,6 +158,9 @@ impl IrohPeerTransport {
         let recv_hook = build_throttled_recv_reset_hook(Arc::clone(&receiver_reset_cb));
         let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let delivery_feedback_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let feedback_tracker = Arc::new(StdMutex::new(
+            crate::video_delivery_feedback::VideoDeliveryFeedbackTracker::new(),
+        ));
         let primary = crate::quic_adapter::QuicConn::Iroh(conn.clone());
         let primary_feedback_cb = {
             let route = route.clone();
@@ -181,6 +184,7 @@ impl IrohPeerTransport {
             recv_hook.clone(),
             delivery_feedback_enabled.clone(),
             Some(primary_feedback_cb),
+            Arc::clone(&feedback_tracker),
             shutdown.clone(),
         ));
 
@@ -206,6 +210,7 @@ impl IrohPeerTransport {
             route,
             received_epoch: epoch,
             delivery_feedback_enabled,
+            feedback_tracker,
             video: video_hub.clone(),
             callbacks: idr_callbacks.clone(),
             queue: incoming_video.clone(),
@@ -330,8 +335,25 @@ impl IrohPeerTransport {
         }
     }
 
-    /// 预注册主控端刚发起订阅的屏幕 `display_id`，使该屏首包丢失并被 `RESET_STREAM` 时仍能精确归因自愈。
+    /// 预注册显示槽，同时同步反馈生命期和有界淘汰，避免跨槽残留计数。
     pub fn register_expected_video_display(&self, display_id: u16) {
+        let mut tracker = self
+            .mux
+            .feedback_tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let generation = self
+            .mux
+            .received_epoch
+            .load(std::sync::atomic::Ordering::Acquire);
+        let (_, reset, victim) =
+            tracker.prepare_display(generation, display_id, std::time::Instant::now());
+        if let Some(victim) = victim {
+            self.incoming_video.release_display(victim);
+        }
+        if reset {
+            self.incoming_video.release_display(display_id);
+        }
         self.incoming_video.register_display(display_id);
     }
 
@@ -339,6 +361,12 @@ impl IrohPeerTransport {
     /// 防止已退订副屏的等待 IDR 状态持续催促或残留帧占用缓冲配额。
     pub fn release_display(&self, display_id: u16) {
         let _ = self.video_hub.release_display(display_id);
+        let mut tracker = self
+            .mux
+            .feedback_tracker
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        tracker.reset_display(display_id);
         self.incoming_video.release_display(display_id);
     }
 

@@ -427,7 +427,11 @@ async fn poisoned_primary_stops_writer_upgrade_and_multiplexer() {
         ),
         (93, "v3", "rejected")
     );
-    client.mux.writer.poison_primary_for_test();
+    client
+        .mux
+        .writer
+        .primary_poisoned
+        .store(true, std::sync::atomic::Ordering::Release);
     let ping = ControlMessage::Ping {
         seq: 9,
         client_ts_us: 0,

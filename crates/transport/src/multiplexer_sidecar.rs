@@ -131,10 +131,10 @@ impl MediaRoute {
     pub(crate) fn epoch(&self) -> u64 {
         self.state.read().unwrap().0
     }
-    /// 在同一写锁内发布新路由与回绕安全代次（`u16::MAX -> 1`，绝不产生 `0`）并广播 watch 信号。
+    /// 在同一写锁内发布单调内部代际；16 位线缆身份只在编码前导块时计算。
     pub(crate) fn publish(&self, conn: QuicConn) -> u64 {
         let mut state = self.state.write().unwrap();
-        let epoch = crate::video_epoch::next_wire_epoch(state.0);
+        let epoch = state.0.checked_add(1).expect("路由内部代际耗尽");
         *state = (epoch, conn);
         self.epoch_tx.send_replace(epoch);
         epoch
@@ -184,6 +184,7 @@ pub(crate) struct SidecarMux {
     pub route: MediaRoute,
     pub received_epoch: Arc<AtomicU64>,
     pub delivery_feedback_enabled: Arc<AtomicBool>,
+    pub feedback_tracker: Arc<Mutex<crate::video_delivery_feedback::VideoDeliveryFeedbackTracker>>,
     pub video: Arc<VideoSendHub>,
     pub callbacks: IdrCallbackSlots,
     pub queue: Arc<IncomingVideoQueue>,
@@ -266,6 +267,7 @@ impl SidecarMux {
                 self.reset.clone(),
                 self.delivery_feedback_enabled.clone(),
                 Some(feedback_cb),
+                self.feedback_tracker.clone(),
                 cancel.clone(),
             )=>(),
             _ = pump_datagrams(direct.clone(), self.datagrams.clone(), self.video.clone(), cancel.clone())=>(),

@@ -10,6 +10,7 @@
 
 use std::{
     collections::HashMap,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 
@@ -17,6 +18,7 @@ use iroh::endpoint::PathId;
 use nndesk_protocol::DatagramPacket;
 
 pub(crate) use crate::video_epoch::to_wire_epoch;
+use crate::video_incoming_queue::MAX_TRACKED_DISPLAYS;
 
 /// 接收端交付反馈过期门限（600ms）：超过该时长未收到有效样本即退回保守 `R_0`。
 pub const DELIVERY_FEEDBACK_STALE_TIMEOUT: Duration = Duration::from_millis(600);
@@ -42,25 +44,6 @@ pub struct DeliveryPathIdentity {
     pub stream_incarnation: u64,
     pub native_path_id: Option<PathId>,
     pub display_id: u16,
-}
-
-impl DeliveryPathIdentity {
-    /// 构造默认单流路径身份（Wave 3 可叠加真实 `connection_generation`、`stream_incarnation` 与 `native_path_id`）。
-    pub const fn new(route_epoch: u16, display_id: u16) -> Self {
-        Self {
-            route_epoch,
-            connection_generation: 0,
-            stream_incarnation: 0,
-            native_path_id: None,
-            display_id,
-        }
-    }
-
-    /// 链式附加 native Iroh 活跃路径标识。
-    pub const fn with_native_path_id(mut self, native_path_id: Option<PathId>) -> Self {
-        self.native_path_id = native_path_id;
-        self
-    }
 }
 
 /// 单条解码并校验后的视频接收端交付反馈样本。
@@ -165,11 +148,6 @@ impl VideoDeliveryFeedbackEstimator {
         }
     }
 
-    /// 返回当前是否已完成 `FEAT_VIDEO_DELIVERY_FEEDBACK` 双边启用。
-    pub fn is_enabled(&self) -> bool {
-        self.enabled
-    }
-
     /// 同步当前发送端路径身份；任意维度变化（含 native Iroh 路径身份变化）均立即失效旧 `R_b`。
     pub fn sync_identity(&mut self, identity: DeliveryPathIdentity) -> bool {
         if self.identity == Some(identity) {
@@ -259,8 +237,8 @@ impl VideoDeliveryFeedbackEstimator {
 
     /// 计算当前生效的突发服务速率 `R_b`（字节/秒）。
     ///
-    /// 若反馈关闭、无估值或已超时过期，严格回退至 `R_0`；否则同时受 `policy_cap_bps`、
-    /// `cwnd_cap_bps` 与 `aggregate_display_cap_bps` 约束。
+    /// 若反馈关闭、无估值或已超时过期，严格回退至 `R_0`；新鲜估值允许低于 `R_0`，但不低于 1 B/s，
+    /// 并同时受 `policy_cap_bps`、`cwnd_cap_bps` 与 `aggregate_display_cap_bps` 约束。
     pub fn effective_rb_bps(&self, bounds: DeliveryRateBounds, now: Instant) -> u64 {
         let r0 = bounds.r0_bps.max(1);
         if !self.enabled {
@@ -276,23 +254,17 @@ impl VideoDeliveryFeedbackEstimator {
             return r0;
         }
         let upper = bounds.effective_upper_bound_bps();
-        let floor = r0.min(upper);
-        rb.clamp(floor, upper)
-    }
-
-    /// 返回当前是否持有未过期的有效 `R_b` 估值（供诊断与测试核验）。
-    pub fn has_fresh_estimate(&self, now: Instant) -> bool {
-        self.enabled
-            && self.estimated_rb_bps.is_some()
-            && self.last_updated_at.is_some_and(|at| {
-                now.saturating_duration_since(at) <= DELIVERY_FEEDBACK_STALE_TIMEOUT
-            })
+        rb.clamp(1, upper)
     }
 }
 
 /// 接收端单屏累计接收字节与历时状态。
 #[derive(Clone, Debug)]
 struct DisplayRxAccumulator {
+    generation: u64,
+    incarnation: u64,
+    latest_keyframe_stream: Option<u64>,
+    last_frame_at: Option<Instant>,
     route_epoch: u16,
     latest_frame_seq: u64,
     received_wire_bytes: u64,
@@ -306,12 +278,107 @@ struct DisplayRxAccumulator {
 #[derive(Clone, Debug, Default)]
 pub struct VideoDeliveryFeedbackTracker {
     displays: HashMap<u16, DisplayRxAccumulator>,
+    next_incarnation: u64,
+    legacy_wire_mapping: bool,
 }
 
 impl VideoDeliveryFeedbackTracker {
     /// 创建空的接收端交付反馈追踪器。
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// 接受旧对端的首个代次 1 前导，同时保持后续回绕与内部代际单调。
+    pub(crate) fn accept_prefix(&mut self, limit: &AtomicU64, wire_epoch: u16) -> Option<u64> {
+        if limit.load(Ordering::Acquire) == 0 && wire_epoch == 1 {
+            self.legacy_wire_mapping = true;
+        }
+        crate::video_epoch::advance_received_generation(limit, wire_epoch, self.legacy_wire_mapping)
+    }
+
+    /// 反馈沿用对端的线缆映射，避免新旧实现对同一路径使用不同的代次。
+    pub(crate) fn wire_epoch(&self, generation: u64) -> u16 {
+        if self.legacy_wire_mapping && generation > 0 {
+            to_wire_epoch(generation - 1)
+        } else {
+            to_wire_epoch(generation)
+        }
+    }
+
+    /// 为读取中的帧绑定有界显示槽和单调生命期，返回需要同步清理的旧显示槽。
+    pub(crate) fn prepare_display(
+        &mut self,
+        generation: u64,
+        display_id: u16,
+        now: Instant,
+    ) -> (u64, bool, Option<u16>) {
+        if let Some(existing) = self.displays.get(&display_id)
+            && existing.generation == generation
+        {
+            return (existing.incarnation, false, None);
+        }
+        let victim = if !self.displays.contains_key(&display_id)
+            && self.displays.len() >= MAX_TRACKED_DISPLAYS
+        {
+            self.displays
+                .iter()
+                .min_by_key(|(id, acc)| (acc.last_frame_at, **id))
+                .map(|(id, _)| *id)
+        } else {
+            None
+        };
+        if let Some(victim) = victim {
+            self.reset_display(victim);
+        }
+        self.next_incarnation = self.next_incarnation.saturating_add(1);
+        let incarnation = self.next_incarnation;
+        let route_epoch = self.wire_epoch(generation);
+        self.displays.insert(
+            display_id,
+            DisplayRxAccumulator {
+                generation,
+                incarnation,
+                latest_keyframe_stream: None,
+                last_frame_at: None,
+                route_epoch,
+                latest_frame_seq: 0,
+                received_wire_bytes: 0,
+                started_at: now,
+                last_emit_at: None,
+                last_emitted_seq: 0,
+                last_emitted_bytes: 0,
+            },
+        );
+        (incarnation, true, victim)
+    }
+
+    /// 校验载荷读取期间显示槽和流是否仍有效，避免迟到帧污染新生命周期的反馈。
+    pub(crate) fn accept_stream_frame(
+        &mut self,
+        display_id: u16,
+        generation: u64,
+        incarnation: u64,
+        stream_id: u64,
+        keyframe: bool,
+        now: Instant,
+    ) -> bool {
+        let Some(acc) = self.displays.get_mut(&display_id) else {
+            return false;
+        };
+        if acc.generation != generation || acc.incarnation != incarnation {
+            return false;
+        }
+        if acc
+            .latest_keyframe_stream
+            .is_some_and(|latest| stream_id < latest)
+        {
+            return false;
+        }
+        if keyframe {
+            acc.latest_keyframe_stream = Some(stream_id);
+        }
+        acc.last_frame_at = Some(now);
+        true
     }
 
     /// 记录一帧已完整接收的视频帧及其线缆总字节数（帧头 + 载荷）。
@@ -329,31 +396,23 @@ impl VideoDeliveryFeedbackTracker {
         if route_epoch == 0 {
             return;
         }
-        let entry = self
+        if self
             .displays
-            .entry(display_id)
-            .or_insert_with(|| DisplayRxAccumulator {
-                route_epoch,
-                latest_frame_seq: 0,
-                received_wire_bytes: 0,
-                started_at: now,
-                last_emit_at: None,
-                last_emitted_seq: 0,
-                last_emitted_bytes: 0,
-            });
-        if entry.route_epoch != route_epoch {
-            *entry = DisplayRxAccumulator {
-                route_epoch,
-                latest_frame_seq: 0,
-                received_wire_bytes: 0,
-                started_at: now,
-                last_emit_at: None,
-                last_emitted_seq: 0,
-                last_emitted_bytes: 0,
+            .get(&display_id)
+            .is_none_or(|entry| entry.route_epoch != route_epoch)
+        {
+            let generation = if self.legacy_wire_mapping {
+                u64::from(route_epoch)
+            } else {
+                u64::from(route_epoch - 1)
             };
+            self.prepare_display(generation, display_id, now);
         }
-        entry.latest_frame_seq = entry.latest_frame_seq.max(frame_seq);
-        entry.received_wire_bytes = entry.received_wire_bytes.saturating_add(wire_bytes as u64);
+        if let Some(entry) = self.displays.get_mut(&display_id) {
+            entry.latest_frame_seq = entry.latest_frame_seq.max(frame_seq);
+            entry.received_wire_bytes = entry.received_wire_bytes.saturating_add(wire_bytes as u64);
+            entry.last_frame_at = Some(now);
+        }
     }
 
     /// 清空指定屏幕（或全部屏幕）的接收累计状态。
@@ -407,111 +466,5 @@ impl VideoDeliveryFeedbackTracker {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn bounds(r0: u64, policy: u64, cwnd: Option<u64>, agg: Option<u64>) -> DeliveryRateBounds {
-        DeliveryRateBounds {
-            r0_bps: r0,
-            policy_cap_bps: policy,
-            cwnd_cap_bps: cwnd,
-            aggregate_display_cap_bps: agg,
-        }
-    }
-
-    /// 验证 `R_b` 估计器在缺失、未协商、乱序、过期、样本不足时均安全回退 `R_0`，
-    /// 并受策略/拥塞窗口/多屏聚合上限联合钳位。
-    #[test]
-    fn estimator_fallbacks_clamps_and_invalidates_on_native_path_change() {
-        let t0 = Instant::now();
-        let b = bounds(92_750, 333_000, Some(300_000), Some(280_000));
-        let mut est = VideoDeliveryFeedbackEstimator::new(false);
-        assert_eq!(est.effective_rb_bps(b, t0), 92_750);
-
-        est.set_enabled(true);
-        let id0 = DeliveryPathIdentity::new(1, 0).with_native_path_id(Some(PathId::from(10u32)));
-        assert!(est.sync_identity(id0));
-        assert!(!est.sync_identity(id0));
-        assert_eq!(est.effective_rb_bps(b, t0), 92_750);
-
-        // 首条样本仅建立基线。
-        assert!(!est.ingest(
-            DeliveryFeedbackSample {
-                route_epoch: 1,
-                display_id: 0,
-                latest_frame_seq: 1,
-                received_wire_bytes: 1_000,
-                receiver_elapsed_us: 10_000,
-            },
-            t0
-        ));
-        assert_eq!(est.effective_rb_bps(b, t0), 92_750);
-
-        // 时长或字节不足：拒绝更新估值。
-        assert!(!est.ingest(
-            DeliveryFeedbackSample {
-                route_epoch: 1,
-                display_id: 0,
-                latest_frame_seq: 2,
-                received_wire_bytes: 2_000,
-                receiver_elapsed_us: 20_000,
-            },
-            t0 + Duration::from_millis(10)
-        ));
-        assert!(!est.has_fresh_estimate(t0 + Duration::from_millis(10)));
-
-        // 有效窗口：100ms 收到 30_000B => 300_000 B/s * 0.85 = 255_000 B/s。
-        assert!(est.ingest(
-            DeliveryFeedbackSample {
-                route_epoch: 1,
-                display_id: 0,
-                latest_frame_seq: 5,
-                received_wire_bytes: 31_000,
-                receiver_elapsed_us: 110_000,
-            },
-            t0 + Duration::from_millis(100)
-        ));
-        assert_eq!(
-            est.effective_rb_bps(b, t0 + Duration::from_millis(100)),
-            255_000
-        );
-
-        // 乱序倒退样本必须被忽略。
-        assert!(!est.ingest(
-            DeliveryFeedbackSample {
-                route_epoch: 1,
-                display_id: 0,
-                latest_frame_seq: 4,
-                received_wire_bytes: 40_000,
-                receiver_elapsed_us: 210_000,
-            },
-            t0 + Duration::from_millis(200)
-        ));
-        assert_eq!(
-            est.effective_rb_bps(b, t0 + Duration::from_millis(200)),
-            255_000
-        );
-
-        // 受到更紧的 cwnd 上限钳位。
-        let tight = bounds(92_750, 333_000, Some(180_000), Some(280_000));
-        assert_eq!(
-            est.effective_rb_bps(tight, t0 + Duration::from_millis(200)),
-            180_000
-        );
-
-        // 过期后回退 R_0。
-        assert_eq!(
-            est.effective_rb_bps(b, t0 + Duration::from_millis(800)),
-            92_750
-        );
-
-        // 即使 route_epoch 未变，native Iroh PathId 变化也必须立即失效旧 R_b 与基线。
-        let id1 = DeliveryPathIdentity::new(1, 0).with_native_path_id(Some(PathId::from(11u32)));
-        assert!(est.sync_identity(id1));
-        assert!(!est.has_fresh_estimate(t0 + Duration::from_millis(150)));
-        assert_eq!(
-            est.effective_rb_bps(b, t0 + Duration::from_millis(150)),
-            92_750
-        );
-    }
-}
+#[path = "../tests/unit/video_delivery_feedback.rs"]
+mod tests;

@@ -28,8 +28,7 @@ use tracing::{debug, warn};
 use crate::{
     multiplexer_sidecar::{MediaRoute, RouteEpochOutcome, run_until_route_epoch},
     video_delivery_feedback::{
-        DeliveryFeedbackSample, DeliveryPathIdentity, DeliveryRateBounds,
-        VideoDeliveryFeedbackEstimator, to_wire_epoch,
+        DeliveryFeedbackSample, DeliveryPathIdentity, VideoDeliveryFeedbackEstimator, to_wire_epoch,
     },
     video_display_hub::DisplaySlotBackpressureHandle,
     video_gop_stream::{
@@ -126,6 +125,8 @@ pub use crate::video_idr_demand::{
     VideoWriteGuard, VideoWriteOutcome, execute_guarded_video_write, in_flight_budget_for_link,
 };
 
+pub use crate::video_delivery_feedback::DeliveryRateBounds;
+
 pub(crate) const VIDEO_KEYFRAME_PRIORITY: i32 = 50;
 pub(crate) const VIDEO_DELTA_PRIORITY: i32 = 30;
 pub const VIDEO_RESET_ERROR_CODE: u32 = 0x1002;
@@ -210,6 +211,37 @@ pub async fn run_video_sender(
         preempt_notify,
         on_idr_needed,
         hooks,
+        shutdown,
+    )
+    .await;
+}
+
+/// 运行独立 Plane 2 发送槽并消费共享的交付反馈句柄，供需要显式闭环的传输调用方使用。
+pub async fn run_video_sender_with_feedback(
+    conn: Connection,
+    backlog: Arc<StdMutex<VideoFrameBacklog>>,
+    video_notify: Arc<Notify>,
+    preempt_notify: Arc<Notify>,
+    on_idr_needed: IdrNeededCallback,
+    feedback: SenderFeedbackHandle,
+    shutdown: CancellationToken,
+) {
+    let legacy_hooks = LegacySenderSlotHooks {
+        shared_skip_flag: Arc::new(AtomicBool::new(false)),
+        bp_handle: None,
+        active_slot_count: Arc::new(AtomicUsize::new(1)),
+        target_bitrate_kbps: Arc::new(AtomicU32::new(0)),
+    };
+    let (_budget_pause_tx, budget_pause_rx) = watch::channel(BudgetPauseState::default());
+    let hooks = SenderSlotHooks::from_legacy(legacy_hooks, budget_pause_rx);
+    run_video_sender_with_slot_and_feedback(
+        MediaRoute::new(conn),
+        backlog,
+        video_notify,
+        preempt_notify,
+        on_idr_needed,
+        hooks,
+        Some(feedback),
         shutdown,
     )
     .await;
@@ -806,16 +838,21 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
                         ((s.cwnd as f64) / cur_snap.rtt.as_secs_f64().max(0.000_5)).max(1.0) as u64
                     });
                 let slots = active_slot_count.load(Ordering::Acquire).max(1) as u64;
-                let configured = target_bitrate_kbps.load(Ordering::Acquire);
-                let agg_bps = (configured > 0)
-                    .then(|| (u64::from(configured).saturating_mul(1_000) / 8 / slots).max(1));
-                let policy_cap_bps = agg_bps.unwrap_or(pacing.slot_bps).max(pacing.slot_bps);
+                let path_cap_bps = u64::from(
+                    crate::abr_config::AbrConfig::default()
+                        .effective_path_bitrate_cap(cur_snap.path_kind, cur_snap.rtt_ms),
+                )
+                .saturating_mul(1_000)
+                    / 8;
+                // `R_0` is already constrained by the live target and pacing; spare capacity comes
+                // from the path policy, split across active displays without raising a policy cap.
+                let policy_cap_bps = (path_cap_bps / slots).max(1);
                 fb.effective_rb_bps(
                     DeliveryRateBounds {
                         r0_bps: pacing.slot_bps,
                         policy_cap_bps,
                         cwnd_cap_bps,
-                        aggregate_display_cap_bps: agg_bps,
+                        aggregate_display_cap_bps: None,
                     },
                     Instant::now(),
                 )

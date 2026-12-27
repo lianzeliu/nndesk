@@ -46,7 +46,8 @@ pub(crate) struct ControlWriter {
     signals: mpsc::Sender<Request>,
     pub(crate) receipts: watch::Sender<Option<(u64, u64)>>,
     traversal: Arc<NegotiatedTraversalState>,
-    primary_poisoned: Arc<AtomicBool>,
+    /// 污染主流后拒绝所有后续控制写入；字段供同 crate 的边界测试注入故障状态。
+    pub(crate) primary_poisoned: Arc<AtomicBool>,
 }
 
 impl ControlWriter {
@@ -265,12 +266,6 @@ impl ControlWriter {
     /// 判断主流写端是否已因超时失步而被污染。
     pub(crate) fn is_primary_poisoned(&self) -> bool {
         self.primary_poisoned.load(Ordering::Acquire)
-    }
-
-    /// 测试中注入终止状态，核验各入口对失步主流的一致拒绝。
-    #[cfg(test)]
-    pub(crate) fn poison_primary_for_test(&self) {
-        self.primary_poisoned.store(true, Ordering::Release);
     }
 
     /// 主路径信令必须绕过可能被直连流控暂停的业务队列。
