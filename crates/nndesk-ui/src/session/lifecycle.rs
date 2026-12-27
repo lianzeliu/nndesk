@@ -452,9 +452,11 @@ impl RemoteSessionView {
         };
         self.snapshot = effective_next;
         // 无任何显示器（无物理屏也无虚拟屏在用，含中途拔屏）时弹框询问添加虚拟屏，同会话只弹一次。
+        // 只认 Streaming：进入该阶段的快照与远端拓扑原子提交，拓扑为空才是真无显示器；
+        // 连接中/重连/失败时 displays 默认为空只是拓扑未到达，绝不能误弹。
         if self.no_display_prompt.on_topology(
             !self.snapshot.displays.is_empty(),
-            !self.snapshot.phase.is_terminal(),
+            self.snapshot.phase == SessionPhase::Streaming,
         ) {
             ui_changed = true;
         }

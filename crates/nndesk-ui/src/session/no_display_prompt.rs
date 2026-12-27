@@ -30,12 +30,14 @@ pub struct NoDisplayPrompt {
 impl NoDisplayPrompt {
     /// 按拓扑更新：无任何显示器且本会话未弹过时打开，返回是否刚打开。
     /// 已有物理屏或虚拟屏在用（拓扑非空）永不弹；拒绝/确认后本会话不再弹。
-    pub fn on_topology(&mut self, has_any_display: bool, session_live: bool) -> bool {
-        if has_any_display {
+    /// `streaming` 必须为真才弹：连接中/重连/失败时拓扑未到达、默认为空，
+    /// 那是未知不是无显示器；离开推流阶段时已打开的弹框一并关闭。
+    pub fn on_topology(&mut self, has_any_display: bool, streaming: bool) -> bool {
+        if has_any_display || !streaming {
             self.open = false;
             return false;
         }
-        if session_live && !self.shown {
+        if !self.shown {
             self.shown = true;
             self.open = true;
             return true;
