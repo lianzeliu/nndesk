@@ -127,19 +127,86 @@ async fn force_relay_revocation_cancels_inflight_upgrade() {
     let (_viewer, _host, client, server) = pair(config).await;
     client.configure_p2p_upgrade(FEAT_OOB_P2P_UPGRADE);
     server.configure_p2p_upgrade(FEAT_OOB_P2P_UPGRADE);
+    // 远端能力不足以授权轮次，必须先实际发送并冲刷本端能力帧。
+    assert_eq!(client.p2p_upgrade_phase(), P2pUpgradePhase::Unavailable);
+    assert!(!client.trigger_p2p_upgrade());
+    let caps = ControlMessage::PeerCapabilitiesExt {
+        feature_bits: FEAT_OOB_P2P_UPGRADE,
+        hw_encode: false,
+        capture_backend: String::new(),
+    };
+    client.send_control(&caps).await.unwrap();
+    server.send_control(&caps).await.unwrap();
     // 不泵送应答方信令，制造等待回复的在途升级窗口。
     assert!(client.trigger_p2p_upgrade());
     tokio::time::timeout(Duration::from_secs(2), async {
         while client.p2p_upgrade_phase() != P2pUpgradePhase::Probing {
             tokio::task::yield_now().await;
         }
+        while client
+            .last_p2p_v3_telemetry()
+            .is_none_or(|telemetry| telemetry.outcome != "in_progress")
+        {
+            tokio::task::yield_now().await;
+        }
         client.set_p2p_force_relay(true);
         while client.p2p_upgrade_phase() != P2pUpgradePhase::Unavailable {
             tokio::task::yield_now().await;
         }
+        while client
+            .last_p2p_v3_telemetry()
+            .is_none_or(|telemetry| telemetry.outcome == "in_progress")
+        {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(client.last_p2p_v3_telemetry().unwrap().outcome, "cancelled");
     })
     .await
     .unwrap();
     assert!(!client.trigger_p2p_upgrade());
     assert!(!client.close_direct_path());
+}
+
+/// 活跃握手期间公网地址变化必须撤销当前轮次，而不是等外层重试循环重新开始。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn address_change_revokes_establishing_round() {
+    let mut config = EndpointConfig::loopback();
+    config.oob_timing.exercise_loopback_relay = true;
+    config.oob_timing.initial_delay = Duration::from_secs(60);
+    let (viewer, _host, client, server) = pair(config).await;
+    let caps = ControlMessage::PeerCapabilitiesExt {
+        feature_bits: FEAT_OOB_P2P_UPGRADE,
+        hw_encode: false,
+        capture_backend: String::new(),
+    };
+    client.send_control(&caps).await.unwrap();
+    server.send_control(&caps).await.unwrap();
+    client.configure_p2p_upgrade(FEAT_OOB_P2P_UPGRADE);
+    server.configure_p2p_upgrade(FEAT_OOB_P2P_UPGRADE);
+    assert!(client.trigger_p2p_upgrade());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while client
+            .last_p2p_v3_telemetry()
+            .is_none_or(|telemetry| telemetry.outcome != "in_progress")
+        {
+            tokio::task::yield_now().await;
+        }
+        viewer
+            .current_endpoint()
+            .unwrap()
+            .add_external_addr("127.0.0.2:48173".parse().unwrap())
+            .await;
+        while client
+            .last_p2p_v3_telemetry()
+            .is_none_or(|telemetry| telemetry.outcome != "cancelled")
+        {
+            tokio::task::yield_now().await;
+        }
+        assert!(!client.close_direct_path());
+    })
+    .await
+    .expect("地址变化未及时撤销活跃轮次");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    client.close("done", deadline).await.unwrap();
+    server.close("done", deadline).await.unwrap();
 }

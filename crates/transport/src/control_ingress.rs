@@ -21,9 +21,10 @@ pub(crate) type ControlItem = Result<Option<ControlMessage>, AppError>;
 const MAX_RETIRED_NONCES: usize = 64;
 
 #[derive(Default)]
-struct Cursor {
+pub(crate) struct Cursor {
     nonce: Option<u64>,
     expected_nonce: Option<u64>,
+    switch_epoch: Option<u32>,
     retired_nonces: VecDeque<u64>,
     delivered: u64,
     skip: u64,
@@ -44,16 +45,58 @@ impl Cursor {
         }
     }
 
-    /// 校验入站 `DirectSwitchReady` 的轮次号是否合法，通过前绝不改动游标状态。
+    /// 仅接受明确预期的新轮次；旧轮次重放尚未结算时不能覆盖交付游标。
     fn validate_switch_nonce(&self, session_nonce: u64) -> bool {
-        if session_nonce == 0 || self.retired_nonces.contains(&session_nonce) {
+        session_nonce != 0
+            && self.expected_nonce == Some(session_nonce)
+            && !self.retired_nonces.contains(&session_nonce)
+            && self.nonce.is_none()
+            && self.skip == 0
+    }
+
+    /// 为握手设置唯一可接收的栅栏，预期不得绕过退役与回放状态。
+    pub(crate) fn expect(&mut self, nonce: Option<u64>) {
+        self.expected_nonce = nonce;
+    }
+
+    /// 只消费一次握手预期并绑定切换代次，重复栅栏不能重置累计交付数。
+    pub(crate) fn accept_switch(&mut self, session_nonce: u64, switch_epoch: u32) -> bool {
+        if !self.validate_switch_nonce(session_nonce) {
             return false;
         }
-        if let Some(expected) = self.expected_nonce
-            && expected != session_nonce
-        {
+        self.expected_nonce = None;
+        self.nonce = Some(session_nonce);
+        self.switch_epoch = Some(switch_epoch);
+        self.delivered = 0;
+        self.skip = 0;
+        true
+    }
+
+    /// 只有当前直连轮次可以推进累计交付，回放依据该值去重。
+    pub(crate) fn record_delivery(&mut self, nonce: u64) -> Option<u64> {
+        if self.nonce != Some(nonce) {
+            return None;
+        }
+        self.delivered += 1;
+        Some(self.delivered)
+    }
+
+    /// 退役轮次前固定待跳过的直连前缀，保留游标直到主流重放消费完毕。
+    pub(crate) fn resume(&mut self, session_nonce: u64, acknowledged: u64) {
+        if self.nonce == Some(session_nonce) {
+            self.skip = self.delivered.saturating_sub(acknowledged);
+            self.nonce = None;
+            self.switch_epoch = None;
+        }
+        self.retire(session_nonce);
+    }
+
+    /// 逐帧消费主流重放前缀，不能因迟到栅栏重新开始计数。
+    pub(crate) fn skip_replayed(&mut self) -> bool {
+        if self.skip == 0 {
             return false;
         }
+        self.skip -= 1;
         true
     }
 }
@@ -89,7 +132,7 @@ impl ControlIngress {
 
     /// 绑定当前握手期望接收的 `DirectSwitchReady` 轮次号（设为 `None` 表示解除绑定）。
     pub(crate) async fn set_expected_direct_nonce(&self, nonce: Option<u64>) {
-        self.cursor.lock().await.expected_nonce = nonce;
+        self.cursor.lock().await.expect(nonce);
     }
 
     /// 将已结束或取消的轮次号加入退役集合，阻止迟到栅栏污染后续轮次。
@@ -122,24 +165,19 @@ impl ControlIngress {
                         session_nonce,
                         acknowledged,
                     }) => {
-                        let mut cursor = self.cursor.lock().await;
-                        if cursor.nonce == Some(session_nonce) {
-                            cursor.skip = cursor.delivered.saturating_sub(acknowledged);
-                            cursor.nonce = None;
-                        }
-                        cursor.retire(session_nonce);
+                        self.cursor.lock().await.resume(session_nonce, acknowledged);
                         continue;
                     }
                     ControlMessage::P2pUpgradeSignal(Signal::DirectSwitchReady {
                         session_nonce,
-                        ..
+                        switch_epoch,
                     }) => {
                         // 先预留输出通道容量再加锁，杜绝持锁 await 背压通道形成死锁环。
                         let Ok(permit) = self.tx.reserve().await else {
                             break;
                         };
                         let mut cursor = self.cursor.lock().await;
-                        if !cursor.validate_switch_nonce(session_nonce) {
+                        if !cursor.accept_switch(session_nonce, switch_epoch) {
                             tracing::warn!(
                                 session_nonce,
                                 active_nonce = ?cursor.nonce,
@@ -148,9 +186,6 @@ impl ControlIngress {
                             );
                             continue;
                         }
-                        cursor.nonce = Some(session_nonce);
-                        cursor.delivered = 0;
-                        cursor.skip = 0;
                         drop(cursor);
                         permit.send(Ok(Some(msg)));
                         continue;
@@ -175,8 +210,7 @@ impl ControlIngress {
                             break;
                         };
                         let mut cursor = self.cursor.lock().await;
-                        if cursor.skip > 0 {
-                            cursor.skip -= 1;
+                        if cursor.skip_replayed() {
                             continue;
                         }
                         drop(cursor);
@@ -211,8 +245,7 @@ impl ControlIngress {
                     break;
                 }
                 permit.send(Ok(Some(msg)));
-                cursor.delivered += 1;
-                cursor.delivered
+                cursor.record_delivery(nonce).expect("直连轮次已校验")
             };
             receipts.send_replace(Some((nonce, delivered)));
         }

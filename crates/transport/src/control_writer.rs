@@ -32,13 +32,6 @@ pub(crate) enum WriteOp {
         stream: noq::SendStream,
         connection: noq::Connection,
         permit: crate::p2p_upgrade_actor::CutoverPermit,
-    },
-    CutoverWithRoundPermit {
-        nonce: u64,
-        epoch: u32,
-        stream: noq::SendStream,
-        connection: noq::Connection,
-        permit: crate::p2p_upgrade_actor::CutoverPermit,
         round_permit: RoundPermit,
     },
     Failback(u64),
@@ -83,6 +76,7 @@ impl ControlWriter {
         let signal_traversal = Arc::clone(&traversal);
         let business_poisoned = Arc::clone(&primary_poisoned);
         let signal_poisoned = Arc::clone(&primary_poisoned);
+        let task_poisoned = Arc::clone(&primary_poisoned);
 
         let task = tokio::spawn(async move {
             let run = async {
@@ -133,25 +127,6 @@ impl ControlWriter {
                             stream,
                             connection,
                             permit,
-                        } => {
-                            control
-                                .cutover_checked(
-                                    nonce,
-                                    epoch,
-                                    stream,
-                                    connection,
-                                    &permit,
-                                    None,
-                                    Some(&business_poisoned),
-                                )
-                                .await
-                        }
-                        WriteOp::CutoverWithRoundPermit {
-                            nonce,
-                            epoch,
-                            stream,
-                            connection,
-                            permit,
                             round_permit,
                         } => {
                             control
@@ -161,7 +136,7 @@ impl ControlWriter {
                                     stream,
                                     connection,
                                     &permit,
-                                    Some(&round_permit),
+                                    &round_permit,
                                     Some(&business_poisoned),
                                 )
                                 .await
@@ -177,6 +152,9 @@ impl ControlWriter {
                     } else if let Err(err) = result {
                         tracing::warn!(%err, "异步控制帧写入失败");
                     }
+                    if business_poisoned.load(Ordering::Acquire) {
+                        return;
+                    }
                 }
             };
             let primary = async {
@@ -184,21 +162,13 @@ impl ControlWriter {
                     tokio::select! {
                         changed = receipt_rx.changed() => {
                             if changed.is_err() { return; }
-                            let latest = *receipt_rx.borrow_and_update();
-                            if let Some((session_nonce, delivered)) = latest {
-                                let msg = nndesk_protocol::P2pUpgradeMessage::ControlReceipt { session_nonce, delivered };
-                                if let Err(err) = control
-                                    .write_checked(
-                                        &ControlMessage::P2pUpgradeSignal(msg),
-                                        Some(&signal_traversal),
-                                        None,
-                                        Some(&signal_poisoned),
-                                    )
-                                    .await
-                                {
-                                    tracing::warn!(%err, "主流累计确认失败");
-                                    return;
-                                }
+                            if let Err(err) = control
+                                .write_latest_receipt(&mut receipt_rx, Some(&signal_poisoned))
+                                .await
+                            {
+                                tracing::warn!(%err, "主流累计确认失败，会话终止");
+                                signal_poisoned.store(true, Ordering::Release);
+                                return;
                             }
                         }
                         request = signal_rx.recv() => {
@@ -245,11 +215,15 @@ impl ControlWriter {
                             } else if let Err(err) = result {
                                 tracing::warn!(%err, "主流信令失败");
                             }
+                            if signal_poisoned.load(Ordering::Acquire) { return; }
                         }
                     }
                 }
             };
             tokio::select! { _ = run => (), _ = primary => (), _ = shutdown.cancelled() => () }
+            if task_poisoned.load(Ordering::Acquire) {
+                shutdown.cancel();
+            }
         });
         (
             Self {
@@ -293,6 +267,12 @@ impl ControlWriter {
         self.primary_poisoned.load(Ordering::Acquire)
     }
 
+    /// 测试中注入终止状态，核验各入口对失步主流的一致拒绝。
+    #[cfg(test)]
+    pub(crate) fn poison_primary_for_test(&self) {
+        self.primary_poisoned.store(true, Ordering::Release);
+    }
+
     /// 主路径信令必须绕过可能被直连流控暂停的业务队列。
     fn lane(&self, op: &WriteOp) -> &mpsc::Sender<Request> {
         match op {
@@ -305,14 +285,26 @@ impl ControlWriter {
         }
     }
 
-    /// 同步入队保留容量上限，调用方可立即响应过载。
+    /// 污染后的主流不可恢复，入队也必须立即拒绝而不是接受无法交付的消息。
     pub(crate) fn enqueue(&self, message: ControlMessage) -> bool {
+        if self.is_primary_poisoned()
+            || matches!(
+                &message,
+                ControlMessage::P2pUpgradeSignal(signal)
+                    if !NegotiatedTraversal::is_cleanup_signal(signal)
+            )
+        {
+            return false;
+        }
         let op = WriteOp::Message(message);
         self.lane(&op).try_send((op, None)).is_ok()
     }
 
-    /// 应答只表示完整帧写入或路由恢复完成，丢弃应答接收端不会破坏顺序。
+    /// 应答表示完整帧写入或路由恢复完成；已污染会话不得接受新操作。
     pub(crate) async fn submit(&self, op: WriteOp) -> Result<(), AppError> {
+        if self.is_primary_poisoned() {
+            return Err(AppError::Transport("主控制流已失效".into()));
+        }
         let (send, recv) = oneshot::channel();
         self.lane(&op)
             .send((op, Some(send)))

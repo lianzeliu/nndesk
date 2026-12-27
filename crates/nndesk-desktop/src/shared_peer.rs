@@ -45,6 +45,10 @@ impl PeerTransport for SharedPeerTransport {
     fn set_p2p_force_relay(&self, enabled: bool) {
         self.inner.set_p2p_force_relay(enabled);
     }
+    /// 远端开关必须保留独立策略域，包括解除远端强制中转。
+    fn set_remote_p2p_force_relay(&self, enabled: bool) {
+        self.inner.set_remote_p2p_force_relay(enabled);
+    }
     /// 保持能力绑定于实际连接，包装器没有独立轮次。
     fn configure_p2p_upgrade(&self, bits: u64) {
         self.inner.configure_p2p_upgrade(bits);

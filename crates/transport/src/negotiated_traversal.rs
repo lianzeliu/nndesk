@@ -128,21 +128,6 @@ impl ForceRelayState {
         self.immutable_force_relay || self.local_force_relay || self.remote_force_relay
     }
 
-    /// 返回拨号期不可变强制中转标志。
-    pub const fn immutable(self) -> bool {
-        self.immutable_force_relay
-    }
-
-    /// 返回本机运行时强制中转标志。
-    pub const fn local(self) -> bool {
-        self.local_force_relay
-    }
-
-    /// 返回远端信令请求的强制中转标志。
-    pub const fn remote(self) -> bool {
-        self.remote_force_relay
-    }
-
     /// 仅更新本机域强制中转标志；返回是否发生变更。
     pub fn set_local(&mut self, enabled: bool) -> bool {
         if self.local_force_relay == enabled {
@@ -179,8 +164,6 @@ pub enum RoundRevokeReason {
     Error,
     NetworkChange,
     NativeTakeover,
-    NegotiatedChanged,
-    ForceRelayEnabled,
     Closed,
 }
 
@@ -207,9 +190,9 @@ impl TraversalPolicySnapshot {
     }
 }
 
-/// 连接级共享协商状态容器（无异步锁，绝不跨 `.await` 或同步回调持锁）。
+/// 连接级共享协商状态；快照发布与短暂的路由提交均由同一同步锁串行化。
 pub(crate) struct NegotiatedTraversalState {
-    mu: Mutex<TraversalPolicySnapshot>,
+    mu: Arc<Mutex<TraversalPolicySnapshot>>,
     tx: watch::Sender<TraversalPolicySnapshot>,
 }
 
@@ -219,19 +202,19 @@ impl NegotiatedTraversalState {
         let initial = TraversalPolicySnapshot::new(immutable_force_relay);
         let (tx, _) = watch::channel(initial);
         Self {
-            mu: Mutex::new(initial),
+            mu: Arc::new(Mutex::new(initial)),
             tx,
         }
     }
 
-    /// 读取当前不可变快照（仅复制纯值）。
+    /// 从权威状态读取快照，避免正在发布的旧 watch 值越过策略更新。
     pub(crate) fn snapshot(&self) -> TraversalPolicySnapshot {
-        *self.tx.borrow()
+        *self.mu.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// 读取当前协商出的穿透版本。
+    /// 协商版本与策略变更使用同一把锁，保证观察顺序一致。
     pub(crate) fn negotiated(&self) -> NegotiatedTraversal {
-        self.tx.borrow().negotiated
+        self.snapshot().negotiated
     }
 
     /// 订阅策略与轮次许可变化。
@@ -281,8 +264,8 @@ impl NegotiatedTraversalState {
         let mut guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
         guard.round_generation = guard.round_generation.wrapping_add(1);
         let next = *guard;
-        drop(guard);
         self.tx.send_replace(next);
+        drop(guard);
         tracing::debug!(
             ?reason,
             round_generation = next.round_generation,
@@ -291,19 +274,25 @@ impl NegotiatedTraversalState {
         next.round_generation
     }
 
-    /// 在协商已启用时为单轮 `session_nonce` 签发独立 `RoundPermit`。
+    /// 在权威代次锁内签发许可，避免签发与并发撤销交错。
     pub(crate) fn issue_round_permit(&self, session_nonce: u64) -> Option<RoundPermit> {
-        let snap = *self.tx.borrow();
-        if !snap.negotiated.is_enabled() {
+        let guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = *guard;
+        if session_nonce == 0 || !snap.negotiated.is_enabled() {
             return None;
         }
-        Some(RoundPermit {
+        let (local_revoked, _) = watch::channel(false);
+        let permit = RoundPermit {
             policy: self.tx.subscribe(),
+            mu: Arc::clone(&self.mu),
+            local_revoked,
             round_generation: snap.round_generation,
             negotiated: snap.negotiated,
             session_nonce,
             revoked: Arc::new(AtomicBool::new(false)),
-        })
+        };
+        drop(guard);
+        Some(permit)
     }
 
     /// 统一更新纯值状态：任何协商版本变化（含 V3→V2）或进入有效强制中转态均立即撤销活跃轮次。
@@ -329,8 +318,8 @@ impl NegotiatedTraversalState {
             guard.round_generation = guard.round_generation.wrapping_add(1);
         }
         let next = *guard;
-        drop(guard);
         self.tx.send_replace(next);
+        drop(guard);
         next
     }
 }
@@ -339,6 +328,8 @@ impl NegotiatedTraversalState {
 #[derive(Clone)]
 pub(crate) struct RoundPermit {
     policy: watch::Receiver<TraversalPolicySnapshot>,
+    mu: Arc<Mutex<TraversalPolicySnapshot>>,
+    local_revoked: watch::Sender<bool>,
     round_generation: u64,
     negotiated: NegotiatedTraversal,
     session_nonce: u64,
@@ -346,9 +337,12 @@ pub(crate) struct RoundPermit {
 }
 
 impl RoundPermit {
-    /// 原子撤销本轮许可（不影响后续新签发的轮次）。
+    /// 与路由提交共享权威锁，确保本轮撤销不会穿过正在提交的路由。
     pub(crate) fn revoke(&self) {
-        self.revoked.store(true, Ordering::Release);
+        let _guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.revoked.swap(true, Ordering::AcqRel) {
+            self.local_revoked.send_replace(true);
+        }
     }
 
     /// 返回本许可绑定的轮次随机数。
@@ -361,149 +355,48 @@ impl RoundPermit {
         self.negotiated
     }
 
-    /// 返回签发本许可时的 `round_generation`。
-    pub(crate) fn round_generation(&self) -> u64 {
-        self.round_generation
-    }
-
-    /// 判断本轮许可当前是否仍有效（版本变化如 V3→V2 也会立即返回 `false`）。
-    pub(crate) fn is_valid(&self) -> bool {
-        if self.revoked.load(Ordering::Acquire) {
-            return false;
-        }
-        let snap = *self.policy.borrow();
-        snap.negotiated.is_enabled()
+    /// 在权威快照锁内核验版本和代次，供读取与原子提交共用。
+    fn valid_for(&self, snap: &TraversalPolicySnapshot) -> bool {
+        !self.revoked.load(Ordering::Acquire)
+            && snap.negotiated.is_enabled()
             && snap.negotiated == self.negotiated
             && snap.round_generation == self.round_generation
     }
 
-    /// 在不持有策略锁的前提下核验有效性，仅当许可仍有效时执行 `publish`。
-    pub(crate) fn if_valid<T>(&self, publish: impl FnOnce() -> T) -> Option<T> {
-        if !self.is_valid() {
+    /// 判断本轮许可当前是否仍有效，包括本轮独立撤销和协商版本变更。
+    pub(crate) fn is_valid(&self) -> bool {
+        let guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        self.valid_for(&guard)
+    }
+
+    /// 仅在轮次号和权威代次均匹配时提交同步状态；闭包不得等待网络或调用外部回调。
+    pub(crate) fn commit<T>(&self, nonce: u64, publish: impl FnOnce() -> T) -> Option<T> {
+        if nonce != self.session_nonce {
+            return None;
+        }
+        let guard = self.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.valid_for(&guard) {
             return None;
         }
         Some(publish())
     }
 
-    /// 异步等待本轮许可被撤销（用于 `select!` 中立即中止在途探测/握手/切换）。
+    /// 同时监听策略代次和本轮独立撤销，确保在途异步步骤及时退出。
     pub(crate) async fn wait_revoked(&self) {
         let mut rx = self.policy.clone();
+        let mut local = self.local_revoked.subscribe();
         loop {
             if !self.is_valid() {
                 return;
             }
-            if rx.changed().await.is_err() {
-                return;
+            tokio::select! {
+                changed = rx.changed() => if changed.is_err() { return; },
+                changed = local.changed() => if changed.is_err() { return; },
             }
         }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn negotiated_traversal_requires_both_sides_and_respects_split_force_relay() {
-        let state = NegotiatedTraversalState::new(false);
-        assert_eq!(state.negotiated(), NegotiatedTraversal::Disabled);
-
-        // 仅远端声明不生效（避免信号越过尚未冲刷的 PeerCapabilitiesExt）
-        state.record_remote_features(FEAT_OOB_P2P_UPGRADE | FEAT_TRAVERSAL_V3);
-        assert_eq!(state.negotiated(), NegotiatedTraversal::Disabled);
-
-        // 本端冲刷完成后升级至 V3（同时声明 V2 兼容位）
-        state.record_local_published_features(
-            FEAT_OOB_P2P_UPGRADE | FEAT_TRAVERSAL_V2 | FEAT_TRAVERSAL_V3,
-        );
-        assert_eq!(state.negotiated(), NegotiatedTraversal::V3);
-
-        let permit_v3 = state.issue_round_permit(42).expect("v3 permit");
-        assert!(permit_v3.is_valid());
-
-        // 协商版本从 V3 降级为 V2（OOB 仍开启）：活跃 V3 许可必须立即失效
-        state.record_remote_features(FEAT_OOB_P2P_UPGRADE | FEAT_TRAVERSAL_V2);
-        assert_eq!(state.negotiated(), NegotiatedTraversal::V2);
-        assert!(!permit_v3.is_valid());
-
-        // 远端 SetForceRelay(false) 绝不能清除本机 force_relay
-        state.set_local_force_relay(true);
-        assert_eq!(state.negotiated(), NegotiatedTraversal::Disabled);
-        state.set_remote_force_relay(true);
-        state.set_remote_force_relay(false);
-        assert!(state.snapshot().force_relay.local());
-        assert!(state.snapshot().force_relay.effective());
-        assert_eq!(state.negotiated(), NegotiatedTraversal::Disabled);
-
-        // 解除本机策略后恢复 V2
-        state.set_local_force_relay(false);
-        assert_eq!(state.negotiated(), NegotiatedTraversal::V2);
-
-        // 不可变策略同样无法被本机或远端清除
-        let immutable = NegotiatedTraversalState::new(true);
-        immutable.record_local_published_features(FEAT_OOB_P2P_UPGRADE | FEAT_TRAVERSAL_V3);
-        immutable.record_remote_features(FEAT_OOB_P2P_UPGRADE | FEAT_TRAVERSAL_V3);
-        immutable.set_local_force_relay(false);
-        immutable.set_remote_force_relay(false);
-        assert!(immutable.snapshot().force_relay.effective());
-        assert_eq!(immutable.negotiated(), NegotiatedTraversal::Disabled);
-    }
-
-    #[test]
-    fn allows_message_gates_upgrade_signals_but_permits_cleanup() {
-        let abort = ControlMessage::P2pUpgradeSignal(P2pUpgradeMessage::Abort {
-            session_nonce: 1,
-            reason: "cancel".into(),
-        });
-        let receipt = ControlMessage::P2pUpgradeSignal(P2pUpgradeMessage::ControlReceipt {
-            session_nonce: 1,
-            delivered: 10,
-        });
-        let resume = ControlMessage::P2pUpgradeSignal(P2pUpgradeMessage::ResumePrimary {
-            session_nonce: 1,
-            acknowledged: 8,
-        });
-        let v3_ready = ControlMessage::P2pUpgradeSignal(P2pUpgradeMessage::TraversalV3Ready {
-            session_nonce: 1,
-            actual_sockets: 64,
-        });
-        let v1_ready =
-            ControlMessage::P2pUpgradeSignal(P2pUpgradeMessage::Ready { session_nonce: 1 });
-        let caps = ControlMessage::PeerCapabilitiesExt {
-            feature_bits: FEAT_OOB_P2P_UPGRADE | FEAT_TRAVERSAL_V3,
-            hw_encode: false,
-            capture_backend: "test".into(),
-        };
-
-        assert!(NegotiatedTraversal::Disabled.allows_message(&caps));
-        assert!(NegotiatedTraversal::Disabled.allows_message(&abort));
-        assert!(NegotiatedTraversal::Disabled.allows_message(&receipt));
-        assert!(NegotiatedTraversal::Disabled.allows_message(&resume));
-        assert!(!NegotiatedTraversal::Disabled.allows_message(&v1_ready));
-        assert!(!NegotiatedTraversal::Disabled.allows_message(&v3_ready));
-        assert!(!NegotiatedTraversal::V2.allows_message(&v3_ready));
-        assert!(NegotiatedTraversal::V3.allows_message(&v3_ready));
-    }
-
-    #[test]
-    fn round_permit_revokes_without_changing_policy_and_isolates_new_rounds() {
-        let state = NegotiatedTraversalState::new(false);
-        state.record_local_published_features(FEAT_OOB_P2P_UPGRADE | FEAT_TRAVERSAL_V3);
-        state.record_remote_features(FEAT_OOB_P2P_UPGRADE | FEAT_TRAVERSAL_V3);
-
-        let p1 = state.issue_round_permit(100).unwrap();
-        let policy_gen_before = state.snapshot().policy_generation;
-        state.revoke_active_round(RoundRevokeReason::Timeout);
-        assert!(!p1.is_valid());
-        assert_eq!(state.snapshot().policy_generation, policy_gen_before);
-
-        let p2 = state.issue_round_permit(200).unwrap();
-        assert!(p2.is_valid());
-        assert_eq!(p2.session_nonce(), 200);
-        p2.revoke();
-        assert!(!p2.is_valid());
-
-        let p3 = state.issue_round_permit(300).unwrap();
-        assert!(p3.is_valid());
-    }
-}
+#[path = "../tests/unit/negotiated_traversal.rs"]
+mod tests;

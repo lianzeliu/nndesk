@@ -5,7 +5,7 @@
 use crate::{
     control_plane::{CONTROL_STREAM_PRIORITY, STREAM_TAG_CONTROL},
     multiplexer_sidecar::SidecarMux,
-    negotiated_traversal::RoundPermit,
+    negotiated_traversal::{NegotiatedTraversal, RoundPermit},
     oob_punch_engine::{OobPunchConfig, bind_punch_sockets, execute_oob_punch},
     oob_quic_sidecar::{
         DirectQuicSidecar, EphemeralSidecarIdentity, generate_ephemeral_sidecar_identity,
@@ -24,10 +24,7 @@ use nndesk_domain::{
     TraversalPlan, TraversalResourceLimit, TraversalStrategy, derive_effective_plan_v3,
     plan_traversal, plan_traversal_v3, predicted_ports_for_peer,
 };
-use nndesk_protocol::{
-    ControlMessage, FEAT_OOB_P2P_UPGRADE, FEAT_TRAVERSAL_V2, FEAT_TRAVERSAL_V3,
-    P2pUpgradeMessage as Signal, PunchMode,
-};
+use nndesk_protocol::{ControlMessage, P2pUpgradeMessage as Signal, PunchMode};
 use std::{
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -59,14 +56,13 @@ pub struct V3RoundTelemetry {
     pub outcome: &'static str,
 }
 
-/// 一轮升级请求的协商元数据，集中传递轮次、失败档位、对端能力、受邀消息与事务许可。
+/// 一轮升级请求必须携带绑定随机数和双边协议版本的有效许可。
 pub(crate) struct EstablishParams {
     pub id: u64,
     pub failures: usize,
-    pub remote_features: u64,
     pub offer: Option<Signal>,
     pub resource_limit: TraversalResourceLimit,
-    pub round_permit: Option<RoundPermit>,
+    pub round_permit: RoundPermit,
 }
 
 struct RoundEnvironment {
@@ -225,20 +221,28 @@ pub(crate) async fn signal(mux: &SidecarMux, msg: Signal) -> Result<(), AppError
         .await
 }
 
-/// 携 `RoundPermit` 发送单轮信令（V3 握手与取消安全路径）。
+/// 每条升级信令都绑定必需的轮次许可；清理信令使用独立的 `signal` 路径。
 pub(crate) async fn signal_with_permit(
     mux: &SidecarMux,
     msg: Signal,
-    permit: Option<&RoundPermit>,
+    permit: &RoundPermit,
 ) -> Result<(), AppError> {
-    match permit {
-        Some(rp) => {
-            mux.writer
-                .write_with_permit(ControlMessage::P2pUpgradeSignal(msg), rp.clone())
-                .await
-        }
-        None => signal(mux, msg).await,
+    if nonce(&msg) != permit.session_nonce() || !permit.is_valid() {
+        return Err(AppError::Cancelled("信令与轮次许可不匹配".into()));
     }
+    mux.writer
+        .write_with_permit(ControlMessage::P2pUpgradeSignal(msg), permit.clone())
+        .await
+}
+
+/// 发起帧版本必须与双边已发布的协商结果完全一致，不能由远端单独决定版本。
+pub(crate) fn offer_matches(negotiated: NegotiatedTraversal, offer: &Signal) -> bool {
+    matches!(
+        (negotiated, offer),
+        (NegotiatedTraversal::LegacyV1, Signal::Offer { .. })
+            | (NegotiatedTraversal::V2, Signal::TraversalV2Offer { .. })
+            | (NegotiatedTraversal::V3, Signal::TraversalV3Offer { .. })
+    )
 }
 
 /// 所有阶段按随机轮号匹配，过期答复不能推动当前状态机。
@@ -528,27 +532,25 @@ impl RoundContext {
         let EstablishParams {
             id,
             failures,
-            remote_features,
             offer,
             resource_limit,
             round_permit,
         } = params;
+        if id != round_permit.session_nonce() || !round_permit.is_valid() {
+            return Err(AppError::Cancelled("轮次许可已撤销或随机数不匹配".into()));
+        }
+        let negotiated = round_permit.negotiated();
+        if offer
+            .as_ref()
+            .is_some_and(|msg| nonce(msg) != id || !offer_matches(negotiated, msg))
+        {
+            return Err(AppError::InvalidState(
+                "发起信令与双边协商版本不匹配".into(),
+            ));
+        }
         let initiator = offer.is_none();
-        let peer_v3 =
-            remote_features & FEAT_TRAVERSAL_V3 != 0 && remote_features & FEAT_OOB_P2P_UPGRADE != 0;
-        let peer_v2 =
-            remote_features & FEAT_TRAVERSAL_V2 != 0 && remote_features & FEAT_OOB_P2P_UPGRADE != 0;
-        let use_v3 = match &offer {
-            Some(Signal::TraversalV3Offer { .. }) => true,
-            Some(_) => false,
-            None => peer_v3,
-        };
-        let use_v2 = !use_v3
-            && match &offer {
-                Some(Signal::TraversalV2Offer { .. }) => true,
-                Some(_) => false,
-                None => peer_v2,
-            };
+        let use_v3 = negotiated == NegotiatedTraversal::V3;
+        let use_v2 = negotiated == NegotiatedTraversal::V2;
 
         let env = self.environment();
         let primary = bind_punch_sockets(PunchMode::ConeDirect, 1, false)
@@ -582,7 +584,7 @@ impl RoundContext {
                         resource_limit: local_limit,
                         direct_candidates: observed.v3_candidates.clone(),
                     },
-                    round_permit.as_ref(),
+                    &round_permit,
                 )
                 .await?;
                 let answer = receive(rx, id).await?;
@@ -634,7 +636,7 @@ impl RoundContext {
                         session_nonce: id,
                         plan: plan.clone(),
                     },
-                    round_permit.as_ref(),
+                    &round_permit,
                 )
                 .await?;
                 // 等待 Ready 期间若收到 Abort 立即返回，且套接字随 guard 退出零泄漏回收。
@@ -674,7 +676,7 @@ impl RoundContext {
                     mode,
                     sockets,
                     true,
-                    round_permit.as_ref(),
+                    &round_permit,
                     handshaking,
                 )
                 .await
@@ -705,7 +707,7 @@ impl RoundContext {
                         resource_limit: local_limit,
                         direct_candidates: observed.v3_candidates.clone(),
                     },
-                    round_permit.as_ref(),
+                    &round_permit,
                 )
                 .await?;
                 let Signal::TraversalV3Plan { plan, .. } = receive(rx, id).await? else {
@@ -754,7 +756,7 @@ impl RoundContext {
                         session_nonce: id,
                         actual_sockets,
                     },
-                    round_permit.as_ref(),
+                    &round_permit,
                 )
                 .await?;
                 telemetry.attempt_tier = effective.attempt_tier;
@@ -784,7 +786,7 @@ impl RoundContext {
                     mode,
                     sockets,
                     false,
-                    round_permit.as_ref(),
+                    &round_permit,
                     handshaking,
                 )
                 .await
@@ -811,7 +813,7 @@ impl RoundContext {
                         profile: observed.profile.clone(),
                         direct_candidates: observed.v2_candidates.clone(),
                     },
-                    round_permit.as_ref(),
+                    &round_permit,
                 )
                 .await?;
                 let answer = receive(rx, id).await?;
@@ -838,7 +840,7 @@ impl RoundContext {
                         session_nonce: id,
                         plan: plan.clone(),
                     },
-                    round_permit.as_ref(),
+                    &round_permit,
                 )
                 .await?;
                 if !matches!(receive(rx, id).await?, Signal::TraversalV2Ready { .. }) {
@@ -897,7 +899,7 @@ impl RoundContext {
                     profile: observed.profile.clone(),
                     direct_candidates: observed.v2_candidates.clone(),
                 },
-                round_permit.as_ref(),
+                &round_permit,
             )
             .await?;
             let plan = match receive(rx, id).await? {
@@ -928,7 +930,7 @@ impl RoundContext {
             signal_with_permit(
                 mux,
                 Signal::TraversalV2Ready { session_nonce: id },
-                round_permit.as_ref(),
+                &round_permit,
             )
             .await?;
             telemetry.strategy = Some(plan.strategy);
@@ -980,7 +982,7 @@ impl RoundContext {
                     direct_candidates: observed.legacy_candidates.clone(),
                     punch_mode: mode,
                 },
-                round_permit.as_ref(),
+                &round_permit,
             )
             .await?;
             let answer = receive(rx, id).await?;
@@ -999,12 +1001,7 @@ impl RoundContext {
                 return Err(AppError::InvalidState("升级应答模式不匹配".into()));
             }
             *self.remote_nat.lock().unwrap() = (nat_kind, port_stride);
-            signal_with_permit(
-                mux,
-                Signal::Ready { session_nonce: id },
-                round_permit.as_ref(),
-            )
-            .await?;
+            signal_with_permit(mux, Signal::Ready { session_nonce: id }, &round_permit).await?;
             let (sockets, actual, _guard) = self
                 .allocate_sockets(
                     primary,
@@ -1057,7 +1054,7 @@ impl RoundContext {
                     direct_candidates: observed.legacy_candidates.clone(),
                     punch_mode: mode,
                 },
-                round_permit.as_ref(),
+                &round_permit,
             )
             .await?;
             if !matches!(receive(rx, id).await?, Signal::Ready { .. }) {
@@ -1111,7 +1108,7 @@ impl RoundContext {
         mode: PunchMode,
         sockets: Vec<UdpSocket>,
         initiator: bool,
-        round_permit: Option<&RoundPermit>,
+        round_permit: &RoundPermit,
         handshaking: impl FnOnce(),
     ) -> Result<(Arc<DirectQuicSidecar>, noq::SendStream, noq::RecvStream), AppError> {
         let predicted_ports = if effective.max_predicted_targets > 0 {
@@ -1154,21 +1151,15 @@ impl RoundContext {
             signaling_skew: Duration::ZERO,
         };
         let cancel = mux.cancel.child_token();
-        let punched = if let Some(rp) = round_permit {
-            tokio::select! {
-                biased;
-                _ = rp.wait_revoked() => {
-                    cancel.cancel();
-                    return Err(AppError::Cancelled("V3 打洞期间轮次许可已撤销".into()));
-                }
-                res = execute_oob_punch(sockets, config, cancel.clone()) => res?,
+        let punched = tokio::select! {
+            biased;
+            _ = round_permit.wait_revoked() => {
+                cancel.cancel();
+                return Err(AppError::Cancelled("V3 打洞期间轮次许可已撤销".into()));
             }
-        } else {
-            execute_oob_punch(sockets, config, cancel).await?
+            res = execute_oob_punch(sockets, config, cancel.clone()) => res?,
         };
-        if let Some(rp) = round_permit
-            && !rp.is_valid()
-        {
+        if !round_permit.is_valid() {
             return Err(AppError::Cancelled("V3 握手前轮次许可已撤销".into()));
         }
         handshaking();

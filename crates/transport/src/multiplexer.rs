@@ -135,6 +135,20 @@ impl IrohPeerTransport {
         ));
         let (writer, control_write_task) =
             crate::control_writer::ControlWriter::start(control.clone(), shutdown.clone());
+        let writer_health = writer.clone();
+        let poison_conn = conn.clone();
+        let poison_route = route.clone();
+        let poison_video = Arc::clone(&incoming_video);
+        let control_write_task = tokio::spawn(async move {
+            let _ = control_write_task.await;
+            if writer_health.is_primary_poisoned() {
+                if let crate::quic_adapter::QuicConn::Noq(direct) = poison_route.snapshot().1 {
+                    direct.close(0u32.into(), b"control stream failed");
+                }
+                poison_conn.close(0u32.into(), b"control stream failed");
+                poison_video.close();
+            }
+        });
         let bi_task = tokio::spawn(run_bi_stream_router(
             crate::quic_adapter::QuicConn::Iroh(conn.clone()),
             Arc::clone(&control),
@@ -247,10 +261,12 @@ impl IrohPeerTransport {
         })
     }
 
-    /// 非阻塞有序入队一条 Plane 0 控制消息，交由本连接唯一顺序写协程原子写出：
-    /// 供接收泵异步回复 `Pong`、`SystemControlAck` 与 UIPI 边沿通知，消除跨平面死锁、乱序与无界任务堆积。
+    /// 非阻塞有序入队；主流污染后立即拒绝，避免其他平面继续使用失效会话。
     pub fn try_enqueue_control(&self, message: ControlMessage) -> bool {
-        if self.shutdown.is_cancelled() || self.conn.close_reason().is_some() {
+        if self.shutdown.is_cancelled()
+            || self.conn.close_reason().is_some()
+            || self.mux.writer.is_primary_poisoned()
+        {
             return false;
         }
         self.mux.writer.enqueue(message)

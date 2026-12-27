@@ -5,7 +5,7 @@ use crate::{
     multiplexer::IrohPeerTransport,
     multiplexer_sidecar::SidecarMux,
     negotiated_traversal::{NegotiatedTraversalState, RoundPermit, RoundRevokeReason},
-    p2p_upgrade_round::{RoundContext, V3RoundTelemetry, nonce, receive, signal},
+    p2p_upgrade_round::{RoundContext, V3RoundTelemetry, nonce, offer_matches, receive, signal},
     quic_adapter::QuicConn,
     stats::{ConnectionStatsTracker, inspect_active_path_kind},
 };
@@ -647,6 +647,8 @@ impl P2pUpgradeController {
                         .unwrap_or_else(|| uuid::Uuid::new_v4().as_u128() as u64);
                     let policy_snapshot = *policy_rx.borrow_and_update();
                     if !policy_snapshot.enabled()
+                        || !session.writer.negotiated_traversal().is_enabled()
+                        || session.writer.is_primary_poisoned()
                         || reserved_revocation
                             .is_some_and(|generation| generation != policy_snapshot.revocation)
                         || !is_relayed_now(&session, exercise_relay)
@@ -674,6 +676,26 @@ impl P2pUpgradeController {
                         update_waiting_path_diagnostic(&actor.diagnostic, outcome);
                         continue;
                     }
+                    // 本轮只响应签发之后的新网络变化；等待期已发生的变化属于初始环境。
+                    seen_address_signature = address_signature(&addresses.get());
+                    let _ = network_generation.borrow_and_update();
+                    // 必须在绑定任何打洞套接字前取得双边协商许可。
+                    let Some(round_permit) = traversal_in_task.issue_round_permit(id) else {
+                        *actor.stage.lock().unwrap() = Stage::Cooldown;
+                        next = Instant::now() + Duration::from_millis(250);
+                        continue;
+                    };
+                    if !round_permit.is_valid()
+                        || offer.as_ref().is_some_and(|msg| {
+                            nonce(msg) != round_permit.session_nonce()
+                                || !offer_matches(round_permit.negotiated(), msg)
+                        })
+                    {
+                        round_permit.revoke();
+                        *actor.stage.lock().unwrap() = Stage::Cooldown;
+                        next = Instant::now() + Duration::from_millis(250);
+                        continue;
+                    }
                     if let Some(reason) = requested_trigger {
                         trigger = reason;
                     }
@@ -684,89 +706,142 @@ impl P2pUpgradeController {
                     rounds += 1;
                     *actor.active_nonce.lock().unwrap() = Some(id);
                     *actor.diagnostic.lock().unwrap() = format!("第{rounds}轮 {trigger} 探测中");
-                    // 仅在协商层已启用时签发独立 `RoundPermit`（旧直连测试可能未写入 local_published_features）。
-                    let round_permit = traversal_in_task.issue_round_permit(id);
                     let permit = CutoverPermit {
                         policy: policy_rx.clone(),
                         revocation: policy_snapshot.revocation,
                     };
                     let resource_limit = *actor.resource_limit.lock().unwrap();
+                    let round_started = Instant::now();
+                    let version = match round_permit.negotiated() {
+                        crate::negotiated_traversal::NegotiatedTraversal::V3 => "v3",
+                        crate::negotiated_traversal::NegotiatedTraversal::V2 => "v2",
+                        crate::negotiated_traversal::NegotiatedTraversal::LegacyV1 => "v1",
+                        crate::negotiated_traversal::NegotiatedTraversal::Disabled => {
+                            unreachable!()
+                        }
+                    };
+                    *actor.last_telemetry.lock().unwrap() = Some(V3RoundTelemetry {
+                        session_nonce: id,
+                        protocol_version: version,
+                        attempt_tier: failures.min(u8::MAX as usize) as u8,
+                        outcome: "in_progress",
+                        ..Default::default()
+                    });
                     session.ingress.set_expected_direct_nonce(Some(id)).await;
-                    let round = async {
-                        let (direct, send, recv, telemetry) = tokio::time::timeout(
-                            ROUND_BUDGET,
-                            ctx.establish(
+                    let mut network_changed = false;
+                    let result = {
+                        let round = async {
+                            let (direct, send, recv, telemetry) = tokio::time::timeout(
+                                ROUND_BUDGET,
+                                ctx.establish(
+                                    &session,
+                                    &mut rx,
+                                    crate::p2p_upgrade_round::EstablishParams {
+                                        id,
+                                        failures,
+                                        offer,
+                                        resource_limit,
+                                        round_permit: round_permit.clone(),
+                                    },
+                                    || {
+                                        *actor.stage.lock().unwrap() = Stage::Handshaking;
+                                    },
+                                ),
+                            )
+                            .await
+                            .map_err(|_| AppError::Timeout("升级探测与握手超出总预算".into()))??;
+                            tracing::info!(
+                                session_nonce = telemetry.session_nonce,
+                                version = telemetry.protocol_version,
+                                strategy = ?telemetry.strategy,
+                                attempt_tier = telemetry.attempt_tier,
+                                initiator_reserved_sockets = telemetry.initiator_reserved_sockets,
+                                responder_actual_sockets = telemetry.responder_actual_sockets,
+                                effective_sockets = telemetry.effective_sockets,
+                                downgraded = telemetry.downgraded,
+                                downgrade_reason = ?telemetry.downgrade_reason,
+                                duration_ms = telemetry.duration_ms,
+                                outcome = telemetry.outcome,
+                                "NAT 穿透轮次协商完成"
+                            );
+                            *actor.last_telemetry.lock().unwrap() = Some(telemetry);
+                            owned_sidecar = Some(direct.clone());
+                            activate(
                                 &session,
+                                &actor,
                                 &mut rx,
-                                crate::p2p_upgrade_round::EstablishParams {
-                                    id,
-                                    failures,
-                                    remote_features: policy_snapshot.remote_bits,
-                                    offer,
-                                    resource_limit,
-                                    round_permit: round_permit.clone(),
-                                },
-                                || {
-                                    *actor.stage.lock().unwrap() = Stage::Handshaking;
-                                },
-                            ),
-                        )
-                        .await
-                        .map_err(|_| AppError::Timeout("升级探测与握手超出总预算".into()))??;
-                        tracing::info!(
-                            session_nonce = telemetry.session_nonce,
-                            version = telemetry.protocol_version,
-                            strategy = ?telemetry.strategy,
-                            attempt_tier = telemetry.attempt_tier,
-                            initiator_reserved_sockets = telemetry.initiator_reserved_sockets,
-                            responder_actual_sockets = telemetry.responder_actual_sockets,
-                            effective_sockets = telemetry.effective_sockets,
-                            downgraded = telemetry.downgraded,
-                            downgrade_reason = ?telemetry.downgrade_reason,
-                            duration_ms = telemetry.duration_ms,
-                            outcome = telemetry.outcome,
-                            "NAT 穿透轮次协商完成"
-                        );
-                        *actor.last_telemetry.lock().unwrap() = Some(telemetry);
-                        owned_sidecar = Some(direct.clone());
-                        activate(
-                            &session,
-                            &actor,
-                            &mut rx,
-                            id,
-                            initiator,
-                            (direct, send, recv),
-                            &timing,
-                            permit,
-                            round_permit.clone(),
-                        )
-                        .await
+                                id,
+                                initiator,
+                                (direct, send, recv),
+                                &timing,
+                                permit,
+                                round_permit.clone(),
+                            )
+                            .await
+                        };
+                        tokio::pin!(round);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                changed = addresses.updated(), if watching => {
+                                    watching = changed.is_ok();
+                                    if !watching { continue; }
+                                    let signature = address_signature(&addresses.get());
+                                    if signature == seen_address_signature { continue; }
+                                    seen_address_signature = signature;
+                                    last_network_change = Some(Instant::now());
+                                    trigger = "网络地址变化";
+                                    network_changed = true;
+                                    traversal_in_task.revoke_active_round(RoundRevokeReason::NetworkChange);
+                                    break Err(AppError::Cancelled("网络环境变化，轮次已撤销".into()));
+                                }
+                                changed = network_generation.changed(), if watching_generation => {
+                                    watching_generation = changed.is_ok();
+                                    if !watching_generation { continue; }
+                                    last_network_change = Some(Instant::now());
+                                    trigger = "网络观测变化";
+                                    network_changed = true;
+                                    traversal_in_task.revoke_active_round(RoundRevokeReason::NetworkChange);
+                                    break Err(AppError::Cancelled("网络环境变化，轮次已撤销".into()));
+                                }
+                                _ = wait_for_revocation(&mut policy_rx, policy_snapshot.revocation) => {
+                                    break Err(AppError::Cancelled("升级许可已撤销".into()));
+                                }
+                                _ = wait_for_round_permit_revoked(round_permit.clone()) => {
+                                    break Err(AppError::Cancelled("轮次许可已撤销".into()));
+                                }
+                                _ = wait_for_abort_nonce(&mut abort_rx, id) => {
+                                    break Err(AppError::Transport("收到对端 Abort 立即中止".into()));
+                                }
+                                _ = native_direct_unless_sticky_oob(&session, &actor, exercise_relay) => {
+                                    break Ok(RoundCompletion::NativeDirect);
+                                }
+                                result = &mut round => break result,
+                            }
+                        }
                     };
-                    let result = tokio::select! {
-                        biased;
-                        _ = wait_for_revocation(&mut policy_rx, policy_snapshot.revocation) => {
-                            Err(AppError::Cancelled("升级许可已撤销".into()))
-                        }
-                        _ = wait_for_round_permit_revoked(round_permit.clone()) => {
-                            Err(AppError::Cancelled("轮次许可已撤销".into()))
-                        }
-                        _ = wait_for_abort_nonce(&mut abort_rx, id) => {
-                            Err(AppError::Transport("收到对端 Abort 立即中止".into()))
-                        }
-                        _ = native_direct_unless_sticky_oob(&session, &actor, exercise_relay) => {
-                            Ok(RoundCompletion::NativeDirect)
-                        }
-                        result = round => result,
-                    };
+                    if let Some(telemetry) = actor.last_telemetry.lock().unwrap().as_mut() {
+                        telemetry.duration_ms = round_started.elapsed().as_millis() as u64;
+                        telemetry.outcome = match &result {
+                            Ok(_) => "ok",
+                            Err(AppError::Timeout(_)) => "timeout",
+                            Err(AppError::Cancelled(_)) => "cancelled",
+                            Err(AppError::InvalidState(_)) => "rejected",
+                            Err(_) => "failed",
+                        };
+                    }
+                    if network_changed {
+                        failures = 0;
+                    }
                     // 关键约束：在任何清理之前立即撤销 `RoundPermit` 并退役 nonce，
                     // 阻止迟到 Cutover 或重放 `DirectSwitchReady` 污染后续轮次。
-                    if let Some(rp) = &round_permit {
-                        rp.revoke();
-                    }
+                    round_permit.revoke();
                     if matches!(&result, Ok(RoundCompletion::NativeDirect)) {
-                        revoke_pending_cutover(&policy_in_task);
                         traversal_in_task.revoke_active_round(RoundRevokeReason::NativeTakeover);
-                    } else if let Err(ref err) = result {
+                        revoke_pending_cutover(&policy_in_task);
+                    } else if let Err(ref err) = result
+                        && !network_changed
+                    {
                         let reason = match err {
                             AppError::Timeout(_) => RoundRevokeReason::Timeout,
                             AppError::Cancelled(_) => RoundRevokeReason::Cancel,
@@ -798,7 +873,7 @@ impl P2pUpgradeController {
                             break;
                         }
                     }
-                    let policy_enabled = policy_rx.borrow().enabled();
+                    let policy_enabled = policy_rx.borrow().enabled() && !network_changed;
                     let settlement = settle_round_result(result, &mut failures, policy_enabled);
                     if settlement.send_abort {
                         let _ = tokio::time::timeout(
@@ -859,6 +934,11 @@ impl P2pUpgradeController {
                     traversal_in_task.revoke_active_round(RoundRevokeReason::Closed);
                 },
             }
+            if actor.active_nonce.lock().unwrap().is_some()
+                && let Some(telemetry) = actor.last_telemetry.lock().unwrap().as_mut()
+            {
+                telemetry.outcome = "cancelled";
+            }
             *actor.active_nonce.lock().unwrap() = None;
             *actor.stage.lock().unwrap() = Stage::Idle;
             restore_primary(&session, owned_sidecar.as_deref());
@@ -884,11 +964,6 @@ impl P2pUpgradeController {
     /// 供 Wave 3 组合根动态调整本端打洞资源上限（如 Desktop 160/240 ↔ Mobile 64/120）。
     pub(crate) fn set_resource_limit(&self, limit: TraversalResourceLimit) {
         *self.state.resource_limit.lock().unwrap() = limit.clamped_to_protocol_max();
-    }
-
-    /// 返回关联的连接级 `NegotiatedTraversalState`。
-    pub(crate) fn traversal_state(&self) -> Arc<NegotiatedTraversalState> {
-        Arc::clone(&self.traversal)
     }
 
     /// 返回最近一轮结构化 V3 遥测快照。
@@ -917,9 +992,12 @@ impl P2pUpgradeController {
         result
     }
 
-    /// 对端能力缺失时优先报告不可用，避免旧端点展示无效入口；持续维护期间保持冷却而非永久耗尽。
+    /// 双边能力、主流健康与阶段共同决定是否展示可用入口。
     pub(crate) fn phase(&self) -> P2pUpgradePhase {
-        if !self.policy.borrow().enabled() {
+        if self.mux.writer.is_primary_poisoned()
+            || !self.mux.writer.negotiated_traversal().is_enabled()
+            || !self.policy.borrow().enabled()
+        {
             return P2pUpgradePhase::Unavailable;
         }
         match *self.state.stage.lock().unwrap() {
@@ -929,11 +1007,15 @@ impl P2pUpgradeController {
             Stage::Cooldown => P2pUpgradePhase::Cooldown,
         }
     }
-    /// 能力、连接存活与阶段在预留轮次时共同检查。
+    /// 预留时核验双方发布的版本及主流健康，防止排入永远无法获准的轮次。
     fn reserve(&self, start: Start) -> bool {
         let mut stage = self.state.stage.lock().unwrap();
         let policy = *self.policy.borrow();
+        let negotiated = self.mux.writer.negotiated_traversal();
         if self.force
+            || self.mux.writer.is_primary_poisoned()
+            || !negotiated.is_enabled()
+            || matches!(&start, Start::Offer(msg) if !offer_matches(negotiated, msg))
             || !policy.enabled()
             || self.mux.cancel.is_cancelled()
             || self.mux.primary.close_reason().is_some()
@@ -948,6 +1030,27 @@ impl P2pUpgradeController {
         *stage = Stage::Probing;
         true
     }
+    /// 协商不允许的发起帧也记录为终态；活跃轮次的遥测不能被迟到信令覆盖。
+    fn record_rejected_offer(&self, msg: &Signal) {
+        let protocol_version = match msg {
+            Signal::Offer { .. } => "v1",
+            Signal::TraversalV2Offer { .. } => "v2",
+            Signal::TraversalV3Offer { .. } => "v3",
+            _ => return,
+        };
+        let stage = self.state.stage.lock().unwrap();
+        if !matches!(*stage, Stage::Idle | Stage::Cooldown) {
+            return;
+        }
+        *self.state.last_telemetry.lock().unwrap() = Some(V3RoundTelemetry {
+            session_nonce: nonce(msg),
+            protocol_version,
+            outcome: "rejected",
+            ..Default::default()
+        });
+        drop(stage);
+    }
+
     /// 只有主动端允许人工触发。
     pub(crate) fn trigger(&self) -> bool {
         self.initiator && self.reserve(Start::Manual)
@@ -985,6 +1088,7 @@ impl P2pUpgradeController {
 /// 将失败原因压缩为可展示的脱敏短语，避免在遥测中泄露地址或冗长底层文本。
 fn upgrade_failure_reason(err: &AppError) -> &'static str {
     match err {
+        AppError::Cancelled(reason) if reason.contains("网络环境变化") => "网络变化",
         AppError::Cancelled(reason) if reason.contains("强制中继") || reason.contains("撤销") => {
             "策略撤销"
         }
@@ -1013,12 +1117,9 @@ async fn wait_for_revocation(
     }
 }
 
-/// 等待可选的 `RoundPermit` 被撤销（含协商版本从 V3 降级至 V2 的场景）。
-async fn wait_for_round_permit_revoked(permit: Option<RoundPermit>) {
-    match permit {
-        Some(rp) => rp.wait_revoked().await,
-        None => std::future::pending::<()>().await,
-    }
+/// 等待本轮许可被撤销，包括双边版本降级。
+async fn wait_for_round_permit_revoked(permit: RoundPermit) {
+    permit.wait_revoked().await;
 }
 
 /// 监听当前轮次匹配的 `Abort` 信号，在探测、grace、QUIC 握手与切换全程即时唤醒中止。
@@ -1076,7 +1177,7 @@ fn restore_primary(
     }
 }
 
-/// 两侧均消费同代次的主流栅栏并核验 `CutoverPermit` 与可选 `RoundPermit` 后才交付直连业务。
+/// 两侧消费同代次主流栅栏后，以权威许可提交媒体路由。
 #[allow(clippy::too_many_arguments)]
 async fn activate(
     session: &SidecarMux,
@@ -1091,17 +1192,16 @@ async fn activate(
     ),
     timing: &OobUpgradeTimingConfig,
     permit: CutoverPermit,
-    round_permit: Option<RoundPermit>,
+    round_permit: RoundPermit,
 ) -> Result<RoundCompletion, AppError> {
     let (sidecar, stream, recv) = sidecar;
-    permit
-        .if_current(|| ())
-        .ok_or_else(|| AppError::Cancelled("升级许可已撤销".into()))?;
-    if let Some(rp) = &round_permit
-        && !rp.is_valid()
-    {
-        return Err(AppError::Cancelled("轮次许可已撤销".into()));
+    if id != round_permit.session_nonce() {
+        return Err(AppError::Cancelled("切换轮次与许可不匹配".into()));
     }
+    round_permit
+        .commit(id, || permit.if_current(|| ()))
+        .flatten()
+        .ok_or_else(|| AppError::Cancelled("升级许可已撤销".into()))?;
     if let Some(completion) = evaluate_activation_checkpoint(classify_active_path(
         session,
         timing.exercise_loopback_relay,
@@ -1114,22 +1214,13 @@ async fn activate(
     } else {
         marker(rx, id).await?
     };
-    let op = match round_permit.clone() {
-        Some(rp) => crate::control_writer::WriteOp::CutoverWithRoundPermit {
-            nonce: id,
-            epoch,
-            stream,
-            connection: connection.clone(),
-            permit: permit.clone(),
-            round_permit: rp,
-        },
-        None => crate::control_writer::WriteOp::Cutover {
-            nonce: id,
-            epoch,
-            stream,
-            connection: connection.clone(),
-            permit: permit.clone(),
-        },
+    let op = crate::control_writer::WriteOp::Cutover {
+        nonce: id,
+        epoch,
+        stream,
+        connection: connection.clone(),
+        permit: permit.clone(),
+        round_permit: round_permit.clone(),
     };
     tokio::time::timeout(CONTROL_WRITE_BUDGET, session.writer.submit(op))
         .await
@@ -1143,14 +1234,15 @@ async fn activate(
     ))? {
         return Ok(completion);
     }
-    if let Some(rp) = &round_permit
-        && !rp.is_valid()
-    {
-        return Err(AppError::Cancelled("轮次许可已撤销".into()));
-    }
-    permit
-        .if_current(|| session.switch(QuicConn::Noq(connection)))
+    let route_epoch = round_permit
+        .commit(id, || {
+            permit.if_current(|| session.route.publish(QuicConn::Noq(connection)))
+        })
+        .flatten()
         .ok_or_else(|| AppError::Cancelled("升级许可已撤销".into()))?;
+    // 路由代次已经提交，队列整理和唤醒不在策略锁内执行。
+    session.video.reset_backlogs_for_epoch(route_epoch);
+    session.video.wake_all();
     *state.stage.lock().unwrap() = Stage::ActiveDirect;
     session.serve(&sidecar, id, recv, timing).await;
     Ok(RoundCompletion::Upgraded)
@@ -1194,15 +1286,24 @@ impl IrohPeerTransport {
                 }
                 return;
             }
-            if !actor.policy.borrow().enabled() {
-                return;
-            }
-            if matches!(
-                msg,
+            let negotiated = self.mux.writer.negotiated_traversal();
+            let is_offer = matches!(
+                &msg,
                 Signal::Offer { .. }
                     | Signal::TraversalV2Offer { .. }
                     | Signal::TraversalV3Offer { .. }
-            ) {
+            );
+            if self.mux.writer.is_primary_poisoned()
+                || !actor.policy.borrow().enabled()
+                || !negotiated.allows_signal(&msg)
+                || (is_offer && (nonce(&msg) == 0 || !offer_matches(negotiated, &msg)))
+            {
+                if is_offer {
+                    actor.record_rejected_offer(&msg);
+                }
+                return;
+            }
+            if is_offer {
                 if !actor.initiator {
                     actor.reserve(Start::Offer(msg));
                 }

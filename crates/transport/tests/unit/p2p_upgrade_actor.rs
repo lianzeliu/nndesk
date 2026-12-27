@@ -60,6 +60,100 @@ fn cutover_permit_rejects_revoked_or_restored_generation() {
     assert_eq!(permit.if_current(|| ()), None);
 }
 
+/// 实际切换入口必须拒绝错误轮次号和已撤销许可，不能写入栅栏或安装直连写端。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cutover_entry_rejects_wrong_nonce_and_revoked_round() {
+    use crate::{
+        control_plane::ControlPlane,
+        oob_punch_engine::OobPunchSuccess,
+        oob_quic_sidecar::{
+            DirectQuicSidecar, generate_ephemeral_sidecar_identity, sidecar_transport_config,
+        },
+    };
+    use nndesk_protocol::PunchMode;
+
+    let socket = || {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket
+    };
+    let local = socket();
+    let remote = socket();
+    let local_addr = local.local_addr().unwrap();
+    let remote_addr = remote.local_addr().unwrap();
+    let punched = |socket, local_addr, remote_addr| OobPunchSuccess {
+        socket,
+        local_addr,
+        remote_addr,
+        rtt: Duration::from_millis(1),
+        mode: PunchMode::ConeDirect,
+    };
+    let local_id = generate_ephemeral_sidecar_identity().unwrap();
+    let remote_id = generate_ephemeral_sidecar_identity().unwrap();
+    let (direct, peer) = tokio::join!(
+        DirectQuicSidecar::establish_client(
+            punched(local, local_addr, remote_addr),
+            &local_id,
+            remote_id.cert_sha256,
+            sidecar_transport_config(),
+            Duration::from_secs(3),
+        ),
+        DirectQuicSidecar::establish_server(
+            punched(remote, remote_addr, local_addr),
+            &remote_id,
+            local_id.cert_sha256,
+            sidecar_transport_config(),
+            Duration::from_secs(3),
+        )
+    );
+    let direct = direct.unwrap();
+    let peer = peer.unwrap();
+    let (_policy, receiver) = tokio::sync::watch::channel(UpgradePolicy {
+        local_force_relay: false,
+        remote_force_relay: false,
+        remote_bits: FEAT_OOB_P2P_UPGRADE,
+        revocation: 0,
+    });
+    let cutover = CutoverPermit {
+        policy: receiver,
+        revocation: 0,
+    };
+    let traversal = NegotiatedTraversalState::new(false);
+    traversal.record_local_published_features(FEAT_OOB_P2P_UPGRADE);
+    traversal.record_remote_features(FEAT_OOB_P2P_UPGRADE);
+    let round = traversal.issue_round_permit(123).unwrap();
+    let control = ControlPlane::pending();
+    let (stream, _) = direct.connection().open_bi().await.unwrap();
+    let result = control
+        .cutover_checked(
+            124,
+            1,
+            stream,
+            direct.connection().clone(),
+            &cutover,
+            &round,
+            None,
+        )
+        .await;
+    assert!(matches!(result, Err(AppError::Cancelled(_))));
+    round.revoke();
+    let (stream, _) = direct.connection().open_bi().await.unwrap();
+    let result = control
+        .cutover_checked(
+            123,
+            1,
+            stream,
+            direct.connection().clone(),
+            &cutover,
+            &round,
+            None,
+        )
+        .await;
+    assert!(matches!(result, Err(AppError::Cancelled(_))));
+    assert!(control.business_write_lock.lock().await.is_none());
+    tokio::join!(direct.close(b"done"), peer.close(b"done"));
+}
+
 /// 原生直连接管必须提升撤销代次：已排队的 `WriteOp::Cutover` 拿到旧代次许可后不得再安装直连写端
 /// （pre-release 审计 P1-09）。
 #[test]
