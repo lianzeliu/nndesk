@@ -8,6 +8,7 @@ use nndesk_protocol::FEAT_OOB_P2P_UPGRADE;
 fn cutover_permit_rejects_revoked_or_restored_generation() {
     let (policy, receiver) = tokio::sync::watch::channel(UpgradePolicy {
         local_force_relay: false,
+        remote_force_relay: false,
         remote_bits: FEAT_OOB_P2P_UPGRADE,
         revocation: 0,
     });
@@ -20,6 +21,7 @@ fn cutover_permit_rejects_revoked_or_restored_generation() {
     policy
         .send(UpgradePolicy {
             local_force_relay: true,
+            remote_force_relay: false,
             remote_bits: FEAT_OOB_P2P_UPGRADE,
             revocation: 1,
         })
@@ -30,6 +32,7 @@ fn cutover_permit_rejects_revoked_or_restored_generation() {
     policy
         .send(UpgradePolicy {
             local_force_relay: false,
+            remote_force_relay: false,
             remote_bits: FEAT_OOB_P2P_UPGRADE,
             revocation: 1,
         })
@@ -38,6 +41,7 @@ fn cutover_permit_rejects_revoked_or_restored_generation() {
 
     let (policy, receiver) = tokio::sync::watch::channel(UpgradePolicy {
         local_force_relay: false,
+        remote_force_relay: false,
         remote_bits: FEAT_OOB_P2P_UPGRADE,
         revocation: 2,
     });
@@ -48,6 +52,7 @@ fn cutover_permit_rejects_revoked_or_restored_generation() {
     policy
         .send(UpgradePolicy {
             local_force_relay: false,
+            remote_force_relay: false,
             remote_bits: 0,
             revocation: 3,
         })
@@ -61,6 +66,7 @@ fn cutover_permit_rejects_revoked_or_restored_generation() {
 fn native_takeover_revocation_invalidates_queued_cutover_permit() {
     let (policy, receiver) = tokio::sync::watch::channel(UpgradePolicy {
         local_force_relay: false,
+        remote_force_relay: false,
         remote_bits: FEAT_OOB_P2P_UPGRADE,
         revocation: 7,
     });
@@ -445,4 +451,52 @@ fn address_signature_only_changes_with_effective_address_sets() {
     );
     assert_eq!(address_signature(&base), address_signature(&reordered));
     assert_ne!(address_signature(&base), address_signature(&changed));
+}
+
+/// V3 默认维护节奏为 `[3s, 10s, 30s]` / `120s`，有界抖动保持在 ±15% 内。
+#[test]
+fn v3_default_timing_and_bounded_jitter() {
+    let timing = OobUpgradeTimingConfig::default();
+    assert_eq!(
+        timing.backoff,
+        [
+            Duration::from_secs(3),
+            Duration::from_secs(10),
+            Duration::from_secs(30),
+        ]
+    );
+    assert_eq!(timing.maintenance_interval, Duration::from_secs(120));
+
+    let base = Duration::from_secs(120);
+    let min = Duration::from_millis(102_000);
+    let max = Duration::from_millis(138_000);
+    for seed in 0..32u64 {
+        let jittered = jittered_retry_delay(base, seed);
+        assert!(
+            (min..=max).contains(&jittered),
+            "抖动后延迟 {jittered:?} 超出 ±15% 范围"
+        );
+    }
+}
+
+/// Sticky healthy OOB：已有健康活跃的直连侧车时不得让原生直连探测盲目切断它。
+#[test]
+fn sticky_healthy_oob_refuses_blind_native_takeover() {
+    assert!(
+        !should_yield_active_oob_to_native(Stage::ActiveDirect, true, true),
+        "活跃且健康的 OOB 侧车必须保持粘性"
+    );
+    assert!(
+        should_yield_active_oob_to_native(Stage::ActiveDirect, false, true),
+        "不健康的 OOB 侧车应允许原生直连接管"
+    );
+    assert!(
+        should_yield_active_oob_to_native(Stage::Probing, false, true),
+        "探测阶段发现原生直连应直接收敛"
+    );
+    assert!(!should_yield_active_oob_to_native(
+        Stage::Probing,
+        false,
+        false
+    ));
 }

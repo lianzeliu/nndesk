@@ -882,8 +882,8 @@ async fn nomination_pong_loss_still_converges_on_both_peers() {
             CancellationToken::new(),
             move |_index, source, bytes, dest| {
                 if follower_is_left
-                    && !dropped_left.swap(true, std::sync::atomic::Ordering::AcqRel)
                     && is_nominated_pong(bytes, nonce, &key)
+                    && !dropped_left.swap(true, std::sync::atomic::Ordering::AcqRel)
                 {
                     return Ok(bytes.len());
                 }
@@ -896,8 +896,8 @@ async fn nomination_pong_loss_still_converges_on_both_peers() {
             CancellationToken::new(),
             move |_index, source, bytes, dest| {
                 if !follower_is_left
-                    && !dropped_right.swap(true, std::sync::atomic::Ordering::AcqRel)
                     && is_nominated_pong(bytes, nonce, &key)
+                    && !dropped_right.swap(true, std::sync::atomic::Ordering::AcqRel)
                 {
                     return Ok(bytes.len());
                 }

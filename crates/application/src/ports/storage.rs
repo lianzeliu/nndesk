@@ -7,6 +7,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{error::AppError, ports::transport::RelayPolicy};
 
+/// 默认公共中继 N0 的标称码率上限（kbps），始终独立于自建私有中继最小值并严格维持 4 Mbps 保护线。
+pub const PUBLIC_RELAY_CAP_BITRATE_KBPS: u32 = 4_000;
+/// 自建中继码率上限默认值（kbps），兼顾 2K/4K 桌面清晰度与常规家庭宽带上行余量。
+pub const DEFAULT_CUSTOM_RELAY_CAP_BITRATE_KBPS: u32 = 16_000;
+/// 自建中继码率上限允许配置的最小值（kbps），支持对 1–3 Mbps 受限带宽 VPS 显式封顶；不影响公共默认 N0 的 4 Mbps 保护线。
+pub const MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS: u32 = 1_000;
+/// 自建中继码率上限允许配置的最大值（kbps）。
+pub const MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS: u32 = 50_000;
+
 /// 应用外观主题偏好，对应 `design.md` 浅色/深色/跟随系统三态。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
 pub enum ThemePreference {

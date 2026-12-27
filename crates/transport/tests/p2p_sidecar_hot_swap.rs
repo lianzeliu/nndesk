@@ -74,6 +74,13 @@ async fn peers() -> (
     );
     let client = Arc::new(client.unwrap());
     let server = Arc::new(server.unwrap());
+    let caps = ControlMessage::PeerCapabilitiesExt {
+        feature_bits: KNOWN_FEATURE_BITS,
+        hw_encode: false,
+        capture_backend: String::new(),
+    };
+    client.send_control(&caps).await.unwrap();
+    server.send_control(&caps).await.unwrap();
     client.configure_p2p_upgrade(KNOWN_FEATURE_BITS);
     server.configure_p2p_upgrade(KNOWN_FEATURE_BITS);
     (host, viewer, client, server)
@@ -91,16 +98,22 @@ async fn asymmetric_failback_delivers_epoch_two_on_primary() {
     }));
     tokio::time::timeout(Duration::from_secs(4), async {
         assert!(client.trigger_p2p_upgrade());
-        while let Some(ControlMessage::P2pUpgradeSignal(signal)) =
-            client.recv_control().await.unwrap()
-        {
-            if matches!(
-                signal,
-                nndesk_protocol::P2pUpgradeMessage::DirectSwitchReady { .. }
-            ) {
-                break;
+        while let Some(msg) = client.recv_control().await.unwrap() {
+            match msg {
+                ControlMessage::PeerCapabilitiesExt { feature_bits, .. } => {
+                    client.configure_p2p_upgrade(feature_bits);
+                }
+                ControlMessage::P2pUpgradeSignal(signal) => {
+                    if matches!(
+                        signal,
+                        nndesk_protocol::P2pUpgradeMessage::DirectSwitchReady { .. }
+                    ) {
+                        break;
+                    }
+                    client.handle_p2p_upgrade_signal(signal);
+                }
+                _ => break,
             }
-            client.handle_p2p_upgrade_signal(signal);
         }
         while server.p2p_upgrade_phase() != P2pUpgradePhase::UpgradedDirect {
             tokio::task::yield_now().await;
@@ -367,6 +380,13 @@ async fn automatic_round_survives_silent_udp_blackhole() {
     }
     let _client_rx = pump(client.clone(), Some(proxy.clone()));
     let mut host_rx = pump(server.clone(), Some(proxy.clone()));
+    let caps = ControlMessage::PeerCapabilitiesExt {
+        feature_bits: KNOWN_FEATURE_BITS,
+        hw_encode: false,
+        capture_backend: String::new(),
+    };
+    client.send_control(&caps).await.unwrap();
+    server.send_control(&caps).await.unwrap();
     client.configure_p2p_upgrade(KNOWN_FEATURE_BITS);
     server.configure_p2p_upgrade(KNOWN_FEATURE_BITS);
     tokio::time::timeout(Duration::from_secs(2), async {

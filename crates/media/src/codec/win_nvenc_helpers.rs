@@ -12,7 +12,7 @@ use windows::Win32::Graphics::{
 };
 
 use crate::codec::{
-    win_nvenc_config::{NvencSessionHandle, compute_rate_control_budget},
+    win_nvenc_config::{NvencSessionHandle, compute_canonical_rate_control_budget},
     win_nvenc_ffi::{NV_ENC_RECONFIGURE_PARAMS_VER, NV_ENC_SUCCESS, NvEncBuf, nvenc_err},
 };
 
@@ -55,7 +55,7 @@ pub(crate) fn reconfigure_nvenc_rate_control_in_place(
     caps_custom_vbv: bool,
     cfg: &EncoderConfig,
 ) -> Result<(), AppError> {
-    let (mean_bps, max_bps, vbv_bits) = compute_rate_control_budget(cfg);
+    let (mean_bps, max_bps, vbv_bits) = compute_canonical_rate_control_budget(cfg);
     let fps = u32::from(cfg.target_fps.clamp(1, 240));
     enc_cfg.write_u32(60, mean_bps);
     enc_cfg.write_u32(64, max_bps);

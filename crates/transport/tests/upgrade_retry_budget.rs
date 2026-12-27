@@ -62,6 +62,13 @@ async fn continuous_maintenance_retry_succeeds_and_resets_budget() {
     let mut pumps = tokio::task::JoinSet::new();
     let (modes, mut observed) = tokio::sync::mpsc::unbounded_channel();
     for (peer, responder) in [(client.clone(), false), (server.clone(), true)] {
+        peer.send_control(&ControlMessage::PeerCapabilitiesExt {
+            feature_bits: FEAT_OOB_P2P_UPGRADE,
+            hw_encode: false,
+            capture_backend: String::new(),
+        })
+        .await
+        .unwrap();
         peer.configure_p2p_upgrade(FEAT_OOB_P2P_UPGRADE);
         let modes = modes.clone();
         pumps.spawn(async move {

@@ -725,8 +725,12 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                     {
                         let mut cfg = active_enc_cfg.lock().unwrap_or_else(|p| p.into_inner());
                         let diff = cfg.bitrate_kbps.abs_diff(decision.recommended_bitrate_kbps);
-                        let min_diff = (cfg.bitrate_kbps / 12).clamp(250, 1_500);
-                        if decision.recommended_bitrate_kbps < cfg.bitrate_kbps || diff >= min_diff || cfg.target_fps != decision.recommended_fps {
+                        // 低码率下限由 250 降至 64 kbps，小幅上调持续累积直到跨过阈值；降码率永远立即生效。
+                        let min_diff = (cfg.bitrate_kbps / 12).clamp(64, 1_500);
+                        if decision.recommended_bitrate_kbps < cfg.bitrate_kbps
+                            || diff >= min_diff
+                            || cfg.target_fps != decision.recommended_fps
+                        {
                             cfg.bitrate_kbps = decision.recommended_bitrate_kbps;
                             cfg.target_fps = decision.recommended_fps;
                         }

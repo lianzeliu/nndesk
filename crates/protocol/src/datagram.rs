@@ -10,6 +10,9 @@ const TAG_OPUS_AUDIO: u8 = 0x03;
 const TAG_TELEMETRY_PING: u8 = 0x04;
 const TAG_TELEMETRY_PONG: u8 = 0x05;
 const TAG_MIC_AUDIO: u8 = 0x06;
+const TAG_VIDEO_DELIVERY_FEEDBACK: u8 = 0x07;
+/// `VideoDeliveryFeedback` 固定大端线缆长度（1 + 2 + 2 + 8 + 8 + 8 = 29 字节）。
+pub const VIDEO_DELIVERY_FEEDBACK_WIRE_LEN: usize = 29;
 
 /// Plane 1 超低延迟 QUIC Datagram 线缆包：承载合并鼠标移动、相对游戏位移、真 Opus 音频与 RTT/帧耗时探测。
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -50,6 +53,14 @@ pub enum DatagramPacket {
         channels: u8,
         frame_ms: u8,
         payload: Vec<u8>,
+    },
+    /// 视频接收端交付速率反馈（精确 29 字节大端）：仅在双边独立协商 `FEAT_VIDEO_DELIVERY_FEEDBACK` 后发送。
+    VideoDeliveryFeedback {
+        route_epoch: u16,
+        display_id: u16,
+        latest_frame_seq: u64,
+        received_wire_bytes: u64,
+        receiver_elapsed_us: u64,
     },
 }
 
@@ -131,6 +142,26 @@ impl DatagramPacket {
                     payload,
                 )?;
             }
+            Self::VideoDeliveryFeedback {
+                route_epoch,
+                display_id,
+                latest_frame_seq,
+                received_wire_bytes,
+                receiver_elapsed_us,
+            } => {
+                if *route_epoch == 0 {
+                    return Err(ProtocolError::InvalidPayload {
+                        reason: "VideoDeliveryFeedback route_epoch 不能为 0".to_owned(),
+                    });
+                }
+                out.reserve(VIDEO_DELIVERY_FEEDBACK_WIRE_LEN);
+                out.push(TAG_VIDEO_DELIVERY_FEEDBACK);
+                out.extend_from_slice(&route_epoch.to_be_bytes());
+                out.extend_from_slice(&display_id.to_be_bytes());
+                out.extend_from_slice(&latest_frame_seq.to_be_bytes());
+                out.extend_from_slice(&received_wire_bytes.to_be_bytes());
+                out.extend_from_slice(&receiver_elapsed_us.to_be_bytes());
+            }
         }
         Ok(())
     }
@@ -210,6 +241,26 @@ impl DatagramPacket {
                     channels,
                     frame_ms,
                     payload,
+                })
+            }
+            TAG_VIDEO_DELIVERY_FEEDBACK => {
+                require_exact_len(bytes, VIDEO_DELIVERY_FEEDBACK_WIRE_LEN)?;
+                let route_epoch = u16::from_be_bytes(bytes[1..3].try_into().expect("2 bytes"));
+                if route_epoch == 0 {
+                    return Err(ProtocolError::InvalidPayload {
+                        reason: "VideoDeliveryFeedback route_epoch 不能为 0".to_owned(),
+                    });
+                }
+                Ok(Self::VideoDeliveryFeedback {
+                    route_epoch,
+                    display_id: u16::from_be_bytes(bytes[3..5].try_into().expect("2 bytes")),
+                    latest_frame_seq: u64::from_be_bytes(bytes[5..13].try_into().expect("8 bytes")),
+                    received_wire_bytes: u64::from_be_bytes(
+                        bytes[13..21].try_into().expect("8 bytes"),
+                    ),
+                    receiver_elapsed_us: u64::from_be_bytes(
+                        bytes[21..29].try_into().expect("8 bytes"),
+                    ),
                 })
             }
             unknown => Err(ProtocolError::InvalidTag {

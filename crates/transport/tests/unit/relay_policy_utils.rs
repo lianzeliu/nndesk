@@ -156,3 +156,57 @@ fn only_unknown_qad_relays_are_probed() {
     let probing = hint.qad_urls_needing_probe(&[relay_a, relay_b, relay_c.clone()]);
     assert_eq!(probing, vec![relay_c]);
 }
+
+/// `supports_rfc5780` 元数据必须通过 `CustomRelayHint` 全链路保留；旧接口默认 `false`。
+#[test]
+fn stun_site_discovery_metadata_preserves_rfc5780_capability() {
+    let mut hint = CustomRelayHint::default();
+    hint.add_stun_site("198.51.100.1", [3478, 3479]);
+    hint.add_stun_site_with_discovery("rfc-site", "203.0.113.2", [3478, 3479], true);
+    hint.add_stun_site_with_discovery("dom-site", "stun.example.com", [3480, 3481], true);
+
+    assert_eq!(hint.stun_sites.len(), 3);
+    assert!(!hint.stun_sites[0].supports_rfc5780);
+    assert!(hint.stun_sites[1].supports_rfc5780);
+    assert_eq!(hint.stun_sites[1].id, "rfc-site");
+    assert_eq!(hint.rfc5780_stun_sites().len(), 2);
+    assert_eq!(
+        hint.resolved_rfc5780_pairs(),
+        vec![[
+            "203.0.113.2:3478".parse().unwrap(),
+            "203.0.113.2:3479".parse().unwrap(),
+        ]]
+    );
+}
+
+/// QAD 主机名提取必须正确剥离完整 URL 的协议、路径与端口，避免桌面端与服务端误判拆分子域。
+#[test]
+fn qad_url_host_extraction_handles_full_urls_and_ipv6() {
+    use crate::relay_policy_utils::extract_host_from_url_or_host;
+
+    assert_eq!(
+        extract_host_from_url_or_host("https://Relay.Example.com:3340/relay/"),
+        Some("relay.example.com".to_owned())
+    );
+    assert_eq!(
+        extract_host_from_url_or_host("http://[2001:db8::1]:3340/relay"),
+        Some("2001:db8::1".to_owned())
+    );
+    assert_eq!(
+        extract_host_from_url_or_host("203.0.113.7:7842"),
+        Some("203.0.113.7".to_owned())
+    );
+
+    let url = relay("https://relay.example.com:3340/relay");
+    let mut hint = CustomRelayHint::default();
+    hint.set_qad_configured_from_relay_url(url.as_str(), url.as_str(), 17_842);
+    assert_eq!(
+        hint.qad_state(url.as_str()),
+        QadState::Configured {
+            host: "relay.example.com".to_owned(),
+            port: 17_842,
+        }
+    );
+    let cfg = build_custom_relay_config(url, &hint, false);
+    assert_eq!(cfg.quic.map(|quic| quic.port), Some(17_842));
+}

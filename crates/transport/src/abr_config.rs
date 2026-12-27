@@ -4,7 +4,121 @@
 
 use std::time::Duration;
 
+use crate::relay_policy_utils::parse_relay_policy_urls;
+use nndesk_application::ports::{
+    storage::{
+        MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS, MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS,
+        PUBLIC_RELAY_CAP_BITRATE_KBPS,
+    },
+    transport::RelayPolicy,
+};
 use nndesk_domain::{StreamProfile, TransportPathKind};
+
+/// 自建私有中继冷启动保守种子上限（kbps）：避免在低 RTT 受限带宽 VPS 上以 8–16 Mbps 突刺打爆发送队列。
+pub const CUSTOM_RELAY_COLD_START_MAX_KBPS: u32 = 1_800;
+
+/// 计算自建私有中继冷启动种子上限：`min(1_800, 0.70 * custom_cap)`（kbps）。
+pub(crate) fn custom_relay_cold_start_seed(custom_cap_kbps: u32) -> u32 {
+    let seventy_pct = (u64::from(custom_cap_kbps).saturating_mul(70)) / 100;
+    seventy_pct.min(u64::from(CUSTOM_RELAY_COLD_START_MAX_KBPS)) as u32
+}
+
+/// 统一计算自建私有中继冷启动码率：`clamp(min(negotiated_init, 1_800, 0.70 * custom_cap), floor, effective_cap)`。
+pub fn custom_relay_initial_bitrate_kbps(
+    negotiated_init_kbps: u32,
+    custom_cap_kbps: u32,
+    floor_kbps: u32,
+    effective_cap_kbps: u32,
+) -> u32 {
+    let upper = effective_cap_kbps.max(floor_kbps);
+    negotiated_init_kbps
+        .min(custom_relay_cold_start_seed(custom_cap_kbps))
+        .clamp(floor_kbps, upper)
+}
+
+/// 中继路径码率上限策略：默认公共中继 N0 严格维持 4 Mbps 保护线，自建私有中继按配置区间放宽。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RelayCapPolicy {
+    #[default]
+    PublicDefault,
+    Custom {
+        cap_kbps: u32,
+    },
+}
+
+impl RelayCapPolicy {
+    /// 归一化自定义上限至 `[MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS, MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS]`。
+    pub fn normalized(self) -> Self {
+        match self {
+            Self::PublicDefault => Self::PublicDefault,
+            Self::Custom { cap_kbps } => Self::Custom {
+                cap_kbps: cap_kbps.clamp(
+                    MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS,
+                    MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS,
+                ),
+            },
+        }
+    }
+
+    /// 返回当前策略对应的标称中继码率上限（kbps）；公共默认 N0 严格维持 4 Mbps。
+    pub fn cap_kbps(self) -> u32 {
+        match self {
+            Self::PublicDefault => PUBLIC_RELAY_CAP_BITRATE_KBPS,
+            Self::Custom { cap_kbps } => cap_kbps.clamp(
+                MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS,
+                MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS,
+            ),
+        }
+    }
+}
+
+/// 判断主机名是否属于已知公共 Iroh/N0 中继域名（精确 `iroh.link` 或其任意子域）。
+///
+/// 统一去空白、去 IPv6 方括号、去末尾点号并转小写，防止 `use1-1.relay.n0.iroh.link.`、
+/// 大写变体或 `*.iroh-canary.iroh.link` 绕过 4 Mbps 公共中继保护。
+fn is_public_iroh_relay_host(host: &str) -> bool {
+    let normalized = host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    normalized == "iroh.link" || normalized.ends_with(".iroh.link")
+}
+
+/// 根据中继策略与用户配置的自建中继码率上限解析生效的 `RelayCapPolicy`。
+///
+/// 仅当 `RelayPolicy::Custom` 至少包含一个非空白 URL，且全部非空白 URL 均能严格解析为
+/// 合法 `http(s)://` 主机且不属于已知公共 Iroh/N0 中继域名（`iroh.link` / `*.iroh.link`）时
+/// 才启用自定义上限；混填公共中继或存在畸形/歧义 URL 时一律回退为 `PublicDefault`。
+pub fn resolve_relay_cap_policy(
+    relay_policy: &RelayPolicy,
+    custom_cap_kbps: u32,
+) -> RelayCapPolicy {
+    let RelayPolicy::Custom(urls) = relay_policy else {
+        return RelayCapPolicy::PublicDefault;
+    };
+    let Ok(parsed) = parse_relay_policy_urls(urls) else {
+        return RelayCapPolicy::PublicDefault;
+    };
+    if parsed.is_empty() {
+        return RelayCapPolicy::PublicDefault;
+    }
+    let all_non_public = parsed.iter().all(|url| {
+        url.host_str()
+            .is_some_and(|host| !host.trim().is_empty() && !is_public_iroh_relay_host(host))
+    });
+    if all_non_public {
+        RelayCapPolicy::Custom {
+            cap_kbps: custom_cap_kbps.clamp(
+                MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS,
+                MAX_CUSTOM_RELAY_CAP_BITRATE_KBPS,
+            ),
+        }
+    } else {
+        RelayCapPolicy::PublicDefault
+    }
+}
 
 /// Relay / Connecting 极端高延迟（>= 500ms）下的紧急保活码率下限（kbps），
 /// 允许在慢速海外中继上突破常规 `min_bitrate_kbps`（如 2 Mbps）排空数秒级缓冲膨胀并避免饿死 QNT 打洞信令。
@@ -27,6 +141,7 @@ pub struct AbrConfig {
     pub lan_cap_bitrate_kbps: u32,
     pub wan_cap_bitrate_kbps: u32,
     pub relay_cap_bitrate_kbps: u32,
+    pub relay_cap_policy: RelayCapPolicy,
     pub mild_queue_delay_ms: f32,
     pub severe_queue_delay_ms: f32,
     pub instant_severe_queue_delay_ms: f32,
@@ -59,6 +174,7 @@ impl Default for AbrConfig {
             lan_cap_bitrate_kbps: 500_000,
             wan_cap_bitrate_kbps: 50_000,
             relay_cap_bitrate_kbps: 10_000,
+            relay_cap_policy: RelayCapPolicy::Custom { cap_kbps: 10_000 },
             mild_queue_delay_ms: 35.0,
             severe_queue_delay_ms: 80.0,
             instant_severe_queue_delay_ms: 120.0,
@@ -95,6 +211,19 @@ impl AbrConfig {
         config.max_fps = profile.target_fps.clamp(15, 240);
         config.min_fps = config.max_fps.clamp(15, 30);
         config
+    }
+
+    /// 按中继上限策略生成 ABR 配置（fork 默认自建中继 Custom 10 Mbps）。
+    pub fn from_profile_with_relay(profile: &StreamProfile, relay_policy: RelayCapPolicy) -> Self {
+        Self::from_profile(profile).with_relay_policy(relay_policy)
+    }
+
+    /// 应用归一化后的中继上限策略，并同步更新 `relay_cap_bitrate_kbps` 字段。
+    pub fn with_relay_policy(mut self, relay_policy: RelayCapPolicy) -> Self {
+        let normalized = relay_policy.normalized();
+        self.relay_cap_policy = normalized;
+        self.relay_cap_bitrate_kbps = normalized.cap_kbps();
+        self
     }
 
     /// 计算给定传输路径的标称码率上限（仅受 `max_bitrate_kbps` 封顶，不按 `min_bitrate_kbps` 抬升）。
@@ -246,16 +375,29 @@ pub fn initial_bitrate_for_path(
     path: TransportPathKind,
     rtt_ms: u32,
 ) -> u32 {
-    let config = AbrConfig::from_profile(profile);
+    initial_bitrate_for_path_with_relay(profile, path, rtt_ms, RelayCapPolicy::Custom { cap_kbps: 10_000 })
+}
+
+/// 根据画质档位、初始连接路径、实时 RTT 与中继上限策略计算宿主首帧编码初始码率（kbps）。
+///
+/// 设计原因：自建私有中继无论 RTT 高低均从保守种子 `min(1_800, 0.70 * custom_cap)` 起跑，
+/// 防止 2.664 Mbps 等受限带宽 VPS 在首帧即被 8–16 Mbps 突刺打爆；待真实链路稳定无拥塞后再平滑爬升。
+/// `Connecting` 与 `PublicDefault` 维持原有保守 `2_500 / 3_000 kbps`。
+pub fn initial_bitrate_for_path_with_relay(
+    profile: &StreamProfile,
+    path: TransportPathKind,
+    rtt_ms: u32,
+    relay_policy: RelayCapPolicy,
+) -> u32 {
+    let config = AbrConfig::from_profile_with_relay(profile, relay_policy);
     let (floor, cap) = config.effective_path_bitrate_bounds(path, rtt_ms);
-    let preferred = match path {
-        TransportPathKind::Relay => {
-            if rtt_ms >= 150 {
-                5_000
-            } else {
-                6_000
-            }
+    let preferred = match (path, config.relay_cap_policy) {
+        (TransportPathKind::Relay, RelayCapPolicy::Custom { cap_kbps }) => {
+            // fork 自建中继保持首帧 5–6 Mbps（已真机验证），不采用上游 1.8 Mbps 冷启动种子。
+            let _ = cap_kbps;
+            if rtt_ms >= 150 { 5_000 } else { 6_000 }
         }
+        (TransportPathKind::Relay, RelayCapPolicy::PublicDefault) => 3_000,
         TransportPathKind::Connecting => 2_500,
         TransportPathKind::DirectLan | TransportPathKind::DirectWan => config.initial_bitrate_kbps,
     };

@@ -217,7 +217,12 @@ async fn birthday_collision_releases_other_sockets() {
     let sink = socket().await;
     let sink_addr = sink.local_addr().unwrap();
     let mut left = vec![socket().await, socket().await];
-    for port in build_birthday_target_ports(NONCE, 32) {
+    let mut input = [0u8; 12];
+    input[..8].copy_from_slice(&NONCE.to_be_bytes());
+    input[8..12].copy_from_slice(&Ipv4Addr::LOCALHOST.octets());
+    let digest = blake3::hash(&input);
+    let ip_seed = NONCE ^ u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap());
+    for port in build_birthday_target_ports(ip_seed, 32) {
         if let Ok(hit) = bind_resilient_udp_socket((Ipv4Addr::LOCALHOST, port).into()).await {
             left.push(hit);
             break;

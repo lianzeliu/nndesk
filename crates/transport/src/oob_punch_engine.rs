@@ -13,19 +13,23 @@ use std::{
 
 use crate::{IpAddressScope, classify_ip_address_scope};
 use nndesk_application::AppError;
-use nndesk_domain::{PunchRole, TraversalStrategy};
-use nndesk_protocol::{MAX_P2P_UPGRADE_CANDIDATES, PunchMode};
-use tokio::{
-    io::ReadBuf,
-    net::UdpSocket,
-    time::{Instant, sleep_until},
+use nndesk_domain::{
+    EffectiveTraversalPlanV3, MAX_V3_EGRESS_PROFILES, MAX_V3_PPS, MAX_V3_SOCKETS, PunchRole,
+    TraversalStrategy,
 };
+use nndesk_protocol::{MAX_P2P_UPGRADE_CANDIDATES, PunchMode};
+use tokio::{io::ReadBuf, net::UdpSocket, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    oob_punch_schedule::{
+        MAX_PEER_REFLEXIVE, build_two_phase_difficult_sequence, compute_timing_budget,
+        compute_timing_budget_from_effective_v3, create_monotonic_ticker,
+        interleaved_birthday_targets, interleaved_divisible_targets,
+    },
     oob_punch_wire::{
-        BIRTHDAY_TARGETS, PACKET_LEN, PunchKind, STRIDE_WINDOW, build_birthday_target_ports,
-        build_stride_targets, decode_punch_packet, derive_punch_key, encode_punch_packet,
+        BIRTHDAY_TARGETS, PACKET_LEN, PunchKind, decode_punch_packet, derive_punch_key,
+        encode_punch_packet,
     },
     udp_socket::{
         bind_resilient_udp_socket, is_transient_udp_recv_error, restore_unicast_ttl,
@@ -33,8 +37,11 @@ use crate::{
     },
 };
 
-const MAX_SOCKETS: usize = 128;
-const MAX_RATE: u32 = 150;
+/// IPv4 打洞池硬上限（含主 IPv4 socket），与 V3 桌面端预算 160 一致。
+const MAX_SOCKETS: usize = MAX_V3_SOCKETS as usize;
+/// 允许附带少量 IPv6 / 辅助 socket 与 160 条 IPv4 池同时存在。
+const MAX_ENGINE_SOCKETS: usize = MAX_SOCKETS + 4;
+const MAX_RATE: u32 = MAX_V3_PPS as u32;
 const GRACE: Duration = Duration::from_millis(50);
 /// 提名应答宽限期：失败方必须至少跨过一个完整提名重传周期才能离场，
 /// 否则提名 Pong 丢包时两侧会给出不一致结果（审计 P1-06）。
@@ -44,14 +51,12 @@ const NOMINATION_GRACE_MAX: Duration = Duration::from_millis(400);
 const NOMINATION_GRACE_TICKS: u32 = 6;
 /// 单候选若在窗口内收不到可确认证据即降权，继续扫描备选，防止单向候选垄断整轮。
 const TENTATIVE_DEADLINE: Duration = Duration::from_millis(320);
-/// 已认证但对端来源不在已通告候选内的 peer-reflexive 候选上限。
-const MAX_PEER_REFLEXIVE: usize = 4;
 const CHALLENGE_INTERVAL: Duration = Duration::from_millis(120);
 // 协调端选定一条实测路径后才置位，解决多对端口同时命中时双端各自选胜的问题。
 const NOMINATED: u16 = 1 << 15;
 // 同一公网地址下可能收到自己的探测，以发起方向区分 NAT 回环与有效对端。
 const FOLLOWER: u16 = 1 << 14;
-const REPLY_QUEUE_CAP: usize = 48;
+const REPLY_QUEUE_CAP: usize = 64;
 type Path = (usize, SocketAddr);
 
 pub struct OobPunchConfig {
@@ -77,6 +82,14 @@ pub struct OobPunchConfig {
     pub remote_public_ipv4: Vec<Ipv4Addr>,
     /// 允许测试在环回别名上验证端口预测/生日调度；生产与默认均关闭。
     pub allow_loopback: bool,
+    /// V3 四消息握手确定性推导出的最终执行计划；存在时优先驱动预算与两阶段调度。
+    pub effective_plan_v3: Option<EffectiveTraversalPlanV3>,
+    /// 主动探测阶段时长（不含 nomination grace）；为 `None` 时取 `effective_plan_v3` 或 `timeout`。
+    pub probe_duration: Option<Duration>,
+    /// 提名应答宽限时长；为 `None` 时取 `effective_plan_v3` 或 `nomination_grace(interval)`。
+    pub nomination_grace: Option<Duration>,
+    /// 估算信令单向/往返偏移，仅用于 `AsymmetricBirthday` 稳定端起喷延迟估算。
+    pub signaling_skew: Duration,
 }
 
 impl Default for OobPunchConfig {
@@ -100,6 +113,10 @@ impl Default for OobPunchConfig {
             remote_predicted_ports: Vec::new(),
             remote_public_ipv4: Vec::new(),
             allow_loopback: false,
+            effective_plan_v3: None,
+            probe_duration: None,
+            nomination_grace: None,
+            signaling_skew: Duration::ZERO,
         }
     }
 }
@@ -185,8 +202,10 @@ pub struct PunchSchedule {
     cursor: usize,
     /// 双侧可预测时承担逐序号预测的套接字：映射序号必须严格 = 预测序号。
     prediction_socket: Option<usize>,
-    /// 备用套接字：直连候选、挑战与意外回复经它发出，避免多消耗一个映射序号。
+    /// IPv4 备用套接字：仅承载 IPv4 直连候选/挑战/非窗口回复，避免污染预测序号。
     aux_socket: Option<usize>,
+    /// IPv6 套接字：仅承载 IPv6 直连候选与回复，绝不混用 IPv4 备用套接字。
+    aux_v6_socket: Option<usize>,
     /// 预测步骤目标集合，用于区分“序号内”与“序号外”发送。
     prediction_targets: HashSet<SocketAddr>,
 }
@@ -229,25 +248,24 @@ impl PunchSchedule {
                 }
             }
             TraversalStrategy::DualPredictable => {
-                let aux = socket_is_ipv6
+                // 严格按地址族分离辅助套接字：绝不把 IPv6 候选路由到 IPv4 备用套接字。
+                let aux_v4 = socket_is_ipv6
                     .iter()
                     .enumerate()
                     .filter_map(|(index, v6)| (!*v6).then_some(index))
-                    .nth(1)
-                    .or(first_v6);
-                if let Some(socket) = v4_socket {
-                    // 双向可预测的根因修复（审计 P0-04）：预测目标按计划顺序**独占**主套接字，
-                    // 一步一条新映射；直连候选全部改由备用套接字发送，否则每条多余目的地址
-                    // 都会推进本机 NAT 的顺手分配序号，使所有后续预测端口与对端预测错位。
+                    .nth(1);
+                if let Some(socket) = first_v4 {
+                    // 双向可预测的根因修复（审计 P0-04）：预测目标按计划顺序**独占**主 IPv4 套接字，
+                    // 一步一条新映射；IPv4 直连候选改由备用 IPv4 套接字发送，IPv6 直连候选走 first_v6。
                     let predicted = divisible_targets(config, &expansion_ips);
                     if predicted.is_empty() {
-                        // 没有可预测目标时不做序号保护，避免把所有发送都重定向到备用套接字。
                         sequence.extend(direct_pairs);
                         return Self {
                             sequence,
                             cursor: 0,
                             prediction_socket: None,
                             aux_socket: None,
+                            aux_v6_socket: first_v6,
                             prediction_targets,
                         };
                     }
@@ -255,14 +273,21 @@ impl PunchSchedule {
                         prediction_targets.insert(*addr);
                     }
                     sequence.extend(predicted.iter().map(|addr| (socket, *addr)));
-                    if let Some(aux) = aux {
-                        sequence.extend(direct_pairs.iter().map(|(_, addr)| (aux, *addr)));
+                    for (_, addr) in &direct_pairs {
+                        if addr.is_ipv6() {
+                            if let Some(v6) = first_v6 {
+                                sequence.push((v6, *addr));
+                            }
+                        } else if let Some(aux) = aux_v4 {
+                            sequence.push((aux, *addr));
+                        }
                     }
                     return Self {
                         sequence,
                         cursor: 0,
                         prediction_socket: Some(socket),
-                        aux_socket: aux,
+                        aux_socket: aux_v4,
+                        aux_v6_socket: first_v6,
                         prediction_targets,
                     };
                 }
@@ -276,20 +301,13 @@ impl PunchSchedule {
                         .filter_map(|(index, v6)| (!*v6).then_some(index))
                         .collect();
                     let targets = stable_peer_targets(config, &expansion_ips);
-                    if is_dual_difficult(config) {
-                        // 双困难：本端既要开池建映射，也要猜对端映射端口，
-                        // 两件事缺一不可（只建映射等不到猜测，只猜没有映射可中）。
-                        let guesses = birthday_targets(config, &expansion_ips);
-                        append_dual_birthday_sequence(
-                            &mut sequence,
-                            &direct_pairs,
-                            &pool,
-                            &targets,
-                            &guesses,
-                        );
-                    } else {
-                        append_pool_sequence(&mut sequence, &direct_pairs, &pool, &targets);
-                    }
+                    // V3 两阶段：困难端 Phase 1 严格先向单个最佳已验证 EIM 稳定端点每 socket 发 1 Ping。
+                    build_two_phase_difficult_sequence(
+                        &mut sequence,
+                        &direct_pairs,
+                        &pool,
+                        &targets,
+                    );
                 } else if let Some(socket) = v4_socket {
                     let guesses = birthday_targets(config, &expansion_ips);
                     append_single_socket_sequence(&mut sequence, &direct_pairs, socket, &guesses);
@@ -303,6 +321,7 @@ impl PunchSchedule {
             cursor: 0,
             prediction_socket: None,
             aux_socket: None,
+            aux_v6_socket: first_v6,
             prediction_targets,
         }
     }
@@ -322,7 +341,7 @@ impl PunchSchedule {
         self.prediction_targets.contains(&target)
     }
 
-    /// 备用套接字；没有备用套接字时返回 `None`。
+    /// 备用 IPv4 套接字；没有备用套接字时返回 `None`。
     pub fn aux_socket(&self) -> Option<usize> {
         self.aux_socket
     }
@@ -332,10 +351,12 @@ impl PunchSchedule {
         self.prediction_targets.len()
     }
 
-    /// 把一次发送重定向到不污染预测序号的套接字。
+    /// 把一次发送重定向到不污染预测序号且**地址族匹配**的套接字。
     ///
-    /// 约束：只要预测窗口未走完，任何非预测目标的发送都会让本机 NAT 多消耗一条顺手分配，
-    /// 使后续预测端口整体错位（审计 P0-04），所以窗口内直接返回 `None` 让调用方跳过本次发送。
+    /// 约束：
+    /// - 只要预测窗口未走完，任何非预测目标的发送都会让本机 NAT 多消耗一条顺手分配，
+    ///   使后续预测端口整体错位（审计 P0-04），所以窗口内直接返回 `None`（绝不丢弃回复，由调用方保留在队列）；
+    /// - IPv6 目标绝不路由到 IPv4 备用套接字，IPv4 目标绝不路由到 IPv6 套接字。
     pub fn route_off_prediction(
         &self,
         socket: usize,
@@ -348,11 +369,12 @@ impl PunchSchedule {
         if window_open {
             return None;
         }
-        Some(
+        let candidate_aux = if target.is_ipv6() {
+            self.aux_v6_socket
+        } else {
             self.aux_socket
-                .filter(|aux| *aux != socket)
-                .unwrap_or(socket),
-        )
+        };
+        Some(candidate_aux.filter(|aux| *aux != socket).unwrap_or(socket))
     }
 }
 
@@ -378,6 +400,9 @@ impl Iterator for PunchSchedule {
 }
 
 fn effective_strategy(config: &OobPunchConfig) -> TraversalStrategy {
+    if let Some(plan) = &config.effective_plan_v3 {
+        return plan.strategy;
+    }
     if let Some(plan) = &config.plan {
         return plan.strategy;
     }
@@ -398,7 +423,7 @@ fn expansion_ips(config: &OobPunchConfig) -> Vec<Ipv4Addr> {
     for ip in &config.remote_public_ipv4 {
         if is_expansion_ip(IpAddr::V4(*ip), config.allow_loopback)
             && !ips.contains(ip)
-            && ips.len() < nndesk_domain::MAX_OBSERVED_PUBLIC_ADDRS
+            && ips.len() < MAX_V3_EGRESS_PROFILES
         {
             ips.push(*ip);
         }
@@ -412,7 +437,7 @@ fn expansion_ips(config: &OobPunchConfig) -> Vec<Ipv4Addr> {
         if let IpAddr::V4(v4) = addr.ip()
             && is_expansion_ip(addr.ip(), config.allow_loopback)
             && !ips.contains(&v4)
-            && ips.len() < nndesk_domain::MAX_OBSERVED_PUBLIC_ADDRS
+            && ips.len() < MAX_V3_EGRESS_PROFILES
         {
             ips.push(v4);
         }
@@ -440,67 +465,44 @@ fn build_direct_pairs(
     pairs
 }
 
-/// 稳定端向远端公网 IPv4 发送预测窗口；无预测端口时回退旧 `remote_port_stride` 候选基址。
+/// 稳定端向远端公网 IPv4 **交错**发送预测窗口（修复 IP#0 独占全部 64 槽位缺陷）。
 fn divisible_targets(config: &OobPunchConfig, expansion_ips: &[Ipv4Addr]) -> Vec<SocketAddr> {
-    let mut targets = Vec::new();
-    let mut seen = HashSet::new();
-    if !config.remote_predicted_ports.is_empty() {
-        for ip in expansion_ips {
-            for &port in &config.remote_predicted_ports {
-                if port == 0 {
-                    continue;
-                }
-                let addr = SocketAddr::new(IpAddr::V4(*ip), port);
-                if seen.insert(addr) && targets.len() < 64 {
-                    targets.push(addr);
-                }
-            }
-        }
-    }
-    if targets.is_empty()
-        && let Some(stride) = config.remote_port_stride.filter(|s| *s != 0)
-    {
-        for base in &config.remote_candidates {
-            if !is_expansion_ip(base.ip(), config.allow_loopback) {
-                continue;
-            }
-            for addr in build_stride_targets(*base, stride, STRIDE_WINDOW) {
-                if seen.insert(addr) && targets.len() < 64 {
-                    targets.push(addr);
-                }
-            }
-        }
-    }
-    targets
+    let limit = config
+        .effective_plan_v3
+        .as_ref()
+        .map(|p| usize::from(p.max_predicted_targets))
+        .filter(|c| *c > 0)
+        .unwrap_or(64);
+    let fallback_bases: Vec<SocketAddr> = config
+        .remote_candidates
+        .iter()
+        .copied()
+        .filter(|base| is_expansion_ip(base.ip(), config.allow_loopback))
+        .collect();
+    interleaved_divisible_targets(
+        expansion_ips,
+        &config.remote_predicted_ports,
+        config.remote_port_stride,
+        &fallback_bases,
+        limit,
+    )
 }
 
-/// 稳定端有界互素步长猜端口；总量来自计划（192/256/320）或旧协议默认 256，跨 IP 按预算均分。
+/// 稳定端有界互素步长猜端口；跨公网 IP 交错喷射且每个 IP 使用独立置换种子 `seed ^ hash(ip)`。
 fn birthday_targets(config: &OobPunchConfig, expansion_ips: &[Ipv4Addr]) -> Vec<SocketAddr> {
     let total = config
-        .plan
+        .effective_plan_v3
         .as_ref()
         .map(|plan| usize::from(plan.stable_guess_count))
+        .or_else(|| {
+            config
+                .plan
+                .as_ref()
+                .map(|plan| usize::from(plan.stable_guess_count))
+        })
         .filter(|count| *count > 0)
         .unwrap_or(BIRTHDAY_TARGETS);
-    if expansion_ips.is_empty() {
-        return Vec::new();
-    }
-    let per_ip = (total / expansion_ips.len()).max(1);
-    let mut targets = Vec::with_capacity(total);
-    let mut seen = HashSet::new();
-    for ip in expansion_ips {
-        let ports = build_birthday_target_ports(config.session_nonce, per_ip);
-        for port in ports {
-            let addr = SocketAddr::new(IpAddr::V4(*ip), port);
-            if seen.insert(addr) {
-                targets.push(addr);
-                if targets.len() >= total {
-                    return targets;
-                }
-            }
-        }
-    }
-    targets
+    interleaved_birthday_targets(config.session_nonce, total, expansion_ips)
 }
 
 /// 困难端瞄准的同一批稳定对端精确端点：远端公网 IPv4 的观测候选地址，按预算截断。
@@ -747,8 +749,29 @@ impl Attempt {
     /// 仅排队有效响应的最短去重队列，满时丢弃重复而非阻塞后续反探。
     fn queue_reply(&mut self, path: Path, seq: u16) {
         if self.replies.len() < REPLY_QUEUE_CAP && !self.replies.contains(&(path, seq)) {
-            self.replies.push_back((path, seq));
+            if seq & NOMINATED != 0 {
+                // 提名应答优先排入队首，保证控制通道第一时间重传提名 Pong。
+                self.replies.push_front((path, seq));
+            } else {
+                self.replies.push_back((path, seq));
+            }
         }
+    }
+
+    /// 取出第一条当前可安全发送的回复；预测窗口内的“序号外”回复保留在队列中等待窗口关闭或备用套接字，绝不静默丢弃。
+    fn pop_routable_reply(
+        &mut self,
+        schedule: &PunchSchedule,
+        window_open: bool,
+    ) -> Option<(Path, u16, usize)> {
+        let pos = self.replies.iter().position(|(path, _)| {
+            schedule
+                .route_off_prediction(path.0, path.1, window_open)
+                .is_some()
+        })?;
+        let (path, seq) = self.replies.remove(pos)?;
+        let reply_socket = schedule.route_off_prediction(path.0, path.1, window_open)?;
+        Some((path, seq, reply_socket))
     }
 
     /// 到期清空 tentative focus 证据；继续保留扫描预算探测其他候选。
@@ -869,8 +892,13 @@ async fn execute_oob_punch_internal<F>(
 where
     F: FnMut(usize, SocketAddr, &[u8], SocketAddr) -> io::Result<usize>,
 {
+    let ipv4_count = local_sockets
+        .iter()
+        .filter(|s| s.local_addr().is_ok_and(|a| a.is_ipv4()))
+        .count();
     if local_sockets.is_empty()
-        || local_sockets.len() > MAX_SOCKETS
+        || local_sockets.len() > MAX_ENGINE_SOCKETS
+        || ipv4_count > MAX_SOCKETS
         || config.remote_candidates.is_empty()
         || config.remote_candidates.len() > MAX_P2P_UPGRADE_CANDIDATES
         || config.local_id.is_empty()
@@ -896,10 +924,7 @@ where
     let (path, rtt) = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(AppError::Cancelled("带外打洞".into())),
-        result = tokio::time::timeout(
-            config.timeout,
-            drive(&local_sockets, &config, send_hook),
-        ) => result.map_err(|_| AppError::Timeout("带外打洞".into()))??,
+        result = drive(&local_sockets, &config, send_hook) => result?,
     };
     let socket = local_sockets
         .swap_remove(path.0)
@@ -915,7 +940,10 @@ where
     })
 }
 
-/// 按实际发送时刻推进全局节拍；回复、挑战、反向探测和预热均占同一预算。
+/// 按统一墙钟截止时间驱动探测与 nomination grace 两阶段：
+/// - 15% 速率预留控制通道给 Pong/挑战/提名，探测节拍使用 `MissedTickBehavior::Skip` 单调时钟；
+/// - 到达 `probe_deadline` 后停止新探测，但仍允许在 `overall_deadline` 内完成已激活的 nomination grace；
+/// - 迟到 nomination 绝不能把轮次顺延超过 `overall_deadline`。
 async fn drive<F>(
     sockets: &[UdpSocket],
     config: &OobPunchConfig,
@@ -944,22 +972,84 @@ where
     if schedule.sequence().is_empty() {
         return Err(AppError::InvalidState("候选与绑定地址族不匹配".into()));
     }
-    let plan_rate = config
-        .plan
-        .as_ref()
-        .map(|plan| u32::from(plan.max_packets_per_sec));
-    let rate = config
-        .max_packets_per_sec
-        .min(plan_rate.unwrap_or(MAX_RATE))
-        .clamp(1, MAX_RATE);
-    let interval = Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(rate)));
-    let nomination_window = nomination_grace(interval);
+    let initiator = config.local_id < config.remote_id;
+    let total_rate = if let Some(plan) = &config.effective_plan_v3 {
+        config
+            .max_packets_per_sec
+            .min(u32::from(plan.max_packets_per_sec))
+            .clamp(1, MAX_RATE)
+    } else if let Some(plan) = &config.plan {
+        config
+            .max_packets_per_sec
+            .min(u32::from(plan.max_packets_per_sec))
+            .clamp(1, MAX_RATE)
+    } else {
+        config.max_packets_per_sec.clamp(1, MAX_RATE)
+    };
+    let raw_interval = Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(total_rate)));
+    let fallback_grace = config
+        .nomination_grace
+        .unwrap_or_else(|| nomination_grace(raw_interval));
+    let timing = if let Some(plan) = &config.effective_plan_v3 {
+        // V3 模式下按双方确定性协商的 effective plan 计算 15% 控制通道、估算起喷偏移与统一截止时间。
+        let role_initiator = match config.role {
+            Some(role) => role == plan.initiator_role,
+            None => initiator,
+        };
+        compute_timing_budget_from_effective_v3(plan, role_initiator, config.signaling_skew)
+    } else {
+        let probe_dur = config.probe_duration.unwrap_or(config.timeout);
+        let difficult_sockets = sockets
+            .iter()
+            .zip(&socket_is_ipv6)
+            .filter(|(_, v6)| !**v6)
+            .count()
+            .max(1);
+        let stable_guesses = config
+            .plan
+            .as_ref()
+            .map(|p| usize::from(p.stable_guess_count))
+            .unwrap_or(0);
+        // 仅当调用方显式配置 `probe_duration` 或使用 V3 plan 时，grace 独立叠加在 `probe_duration` 之后；
+        // 旧版单 `timeout` 配置仍确保 `overall_deadline` 至少覆盖 `timeout` 并在其尾部留出 grace。
+        let effective_grace = if config.probe_duration.is_some() {
+            fallback_grace
+        } else {
+            config
+                .nomination_grace
+                .unwrap_or_else(|| fallback_grace.min(config.timeout / 3))
+        };
+        let effective_probe = if config.probe_duration.is_some() {
+            probe_dur
+        } else {
+            probe_dur
+                .saturating_sub(effective_grace)
+                .max(Duration::from_millis(50))
+        };
+        compute_timing_budget(
+            difficult_sockets,
+            stable_guesses,
+            total_rate,
+            effective_probe,
+            effective_grace,
+            config.signaling_skew,
+            false,
+        )
+    };
+    let interval = Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(timing.total_pps)));
+    let data_interval = Duration::from_nanos(1_000_000_000u64.div_ceil(u64::from(timing.data_pps)));
+    let nomination_window = timing.nomination_grace;
+    let start = Instant::now();
+    let spray_start = start + timing.stable_start_delay;
+    let probe_deadline = start + timing.probe_duration;
+    let overall_deadline = start + timing.overall_duration;
+    let mut ticker = create_monotonic_ticker(interval);
+    let mut next_data_send = start;
     let window_len = schedule.prediction_window();
     let mut window_sent = 0usize;
-    let mut attempt = Attempt::new(config.local_id < config.remote_id);
+    let mut attempt = Attempt::new(initiator);
     let mut retired = vec![false; sockets.len()];
     let mut warmed = vec![false; sockets.len()];
-    let mut next = Instant::now();
     let mut receive_cursor = 0;
     let mut seq = 0u16;
     let mut just_replied = false;
@@ -968,7 +1058,7 @@ where
     loop {
         let now = Instant::now();
         if let Some((path, until)) = attempt.winner
-            && now >= until
+            && (now >= until || now >= overall_deadline)
         {
             let rtt = attempt
                 .paths
@@ -977,27 +1067,28 @@ where
                 .unwrap_or_default();
             return Ok((path, rtt));
         }
+        if now >= overall_deadline {
+            return Err(AppError::Timeout("带外打洞".into()));
+        }
+        // 已过主动探测截止时间但尚无 winner 时仍继续收包等待在途响应直至 overall_deadline。
+        let probing_open = now < probe_deadline;
         attempt.expire_focus(now);
 
         tokio::select! {
             biased;
-            _ = sleep_until(next) => {
+            _ = ticker.tick() => {
                 let now = Instant::now();
-                let reply = if !just_replied {
-                    attempt.replies.pop_front()
+                let window_open = window_sent < window_len;
+                let has_nominated_or_grace_reply = attempt.winner.is_some()
+                    || attempt.replies.iter().any(|(_, number)| number & NOMINATED != 0);
+                // 修复 just_replied 抑制提名重传：提名 Pong 或 grace 期内的回复永不被 just_replied 截断。
+                let can_reply_now = !just_replied || has_nominated_or_grace_reply;
+                let reply = if can_reply_now {
+                    attempt.pop_routable_reply(&schedule, window_open)
                 } else {
                     None
                 };
-                if let Some((path, number)) = reply {
-                    // 预测窗口内的“序号外”回复会多消耗一条映射，必须推迟到窗口之后。
-                    let Some(reply_socket) = schedule.route_off_prediction(
-                        path.0,
-                        path.1,
-                        window_sent < window_len,
-                    ) else {
-                        next = Instant::now() + interval;
-                        continue;
-                    };
+                if let Some((path, number, reply_socket)) = reply {
                     let packet = encode_punch_packet(PunchKind::Pong, number, config.session_nonce, &key);
                     let result = send_with(sockets, &mut send_hook, &socket_addrs, reply_socket, &packet, path.1).await;
                     just_replied = true;
@@ -1006,19 +1097,34 @@ where
                             let leader = attempt.leader;
                             let mut nominated_answer = false;
                             let mut routable_now = false;
-                            if let Some(ev) = attempt.paths.get_mut(&path) {
-                                ev.replied = true;
-                                if number & NOMINATED != 0 {
-                                    ev.nomination_replied = true;
-                                    ev.nomination_replies = ev.nomination_replies.saturating_add(1);
-                                    nominated_answer = true;
-                                    routable_now = ev.routable;
+                            // 关键修复：从辅助套接字发送回复时绝不污染原主套接字证据！
+                            if reply_socket == path.0 {
+                                if let Some(ev) = attempt.paths.get_mut(&path) {
+                                    ev.replied = true;
+                                    if number & NOMINATED != 0 {
+                                        ev.nomination_replied = true;
+                                        ev.nomination_replies = ev.nomination_replies.saturating_add(1);
+                                        nominated_answer = true;
+                                        routable_now = ev.routable;
+                                    }
+                                }
+                            } else {
+                                let aux_path = (reply_socket, path.1);
+                                let known = is_known_remote(path.1, config);
+                                if !attempt.paths.contains_key(&aux_path) {
+                                    attempt.insert_path(aux_path, known, !known, now);
+                                }
+                                if let Some(ev) = attempt.paths.get_mut(&aux_path) {
+                                    ev.replied = true;
+                                    if number & NOMINATED != 0 {
+                                        ev.nomination_replied = true;
+                                        ev.nomination_replies = ev.nomination_replies.saturating_add(1);
+                                    }
                                 }
                             }
                             if nominated_answer && !leader && routable_now {
-                                // 失败方不再“发完一个未确认 Pong 就离场”：只要对端继续重传提名，
-                                // 就继续应答并顺延离场时刻，两侧才能在各式丢包下一致收敛（审计 P1-06）。
-                                let until = now + nomination_window;
+                                // 失败方不再“发完一个未确认 Pong 就离场”，但顺延上限严格锁死在 overall_deadline。
+                                let until = (now + nomination_window).min(overall_deadline);
                                 attempt.winner = Some(match attempt.winner {
                                     Some((existing, deadline)) if existing == path => {
                                         (path, deadline.max(until))
@@ -1030,28 +1136,26 @@ where
                         Err(err) if transient_send_error(&err) => (),
                         Err(err) => return Err(transport(err)),
                     }
-                    next = Instant::now() + interval;
                     continue;
                 }
-                if attempt.winner.is_some() {
-                    // 已提名后停止一切新探测，只在宽限期内处理残留响应。
-                    next = Instant::now() + interval;
+                if attempt.winner.is_some() || !probing_open || now < spray_start || now < next_data_send {
+                    // 已提名、过探测截止、稳定端等待起喷或控制通道让渡时保持收包活跃，不发新探测。
+                    just_replied = false;
                     continue;
                 }
                 let Some((socket_index, target, focus_probe, from_schedule)) =
                     attempt.next_probe_path(&mut schedule, &retired, now)
                 else {
-                    next = now + interval;
+                    just_replied = false;
                     continue;
                 };
-                // 序号保护：预测套接字只允许向计划内预测步骤发送，其余全部改走备用套接字；
-                // 预测窗口内其余发送一律推迟，否则映射序号与对端预测会整体错位。
+                // 序号保护：预测套接字只允许向计划内预测步骤发送，其余全部改走地址族匹配的备用套接字。
                 let Some(socket_index) = schedule.route_off_prediction(
                     socket_index,
                     target,
                     window_sent < window_len,
                 ) else {
-                    next = now + interval;
+                    just_replied = false;
                     continue;
                 };
                 if from_schedule && window_sent < window_len {
@@ -1097,7 +1201,7 @@ where
                 }
                 just_replied = false;
                 let sent_at = Instant::now();
-                next = sent_at + interval;
+                next_data_send = sent_at + data_interval;
                 match result {
                     Ok(_) => {
                         attempt.pending.retain(|_, pending| {
@@ -1178,10 +1282,11 @@ where
                                 && attempt.winner.is_none()
                             {
                                 follower_winner = true;
-                            }                        }
+                            }
+                        }
                         if attempt.leader {
                             if nominated_pong && attempt.winner.is_none() {
-                                attempt.winner = Some((path, now + GRACE));
+                                attempt.winner = Some((path, (now + GRACE).min(overall_deadline)));
                             } else if !nominated_pong && attempt.winner.is_none() {
                                 let should_focus = match attempt.focus {
                                     None => true,
@@ -1192,7 +1297,7 @@ where
                                 }
                             }
                         } else if follower_winner && attempt.winner.is_none() {
-                            attempt.winner = Some((path, now + nomination_window));
+                            attempt.winner = Some((path, (now + nomination_window).min(overall_deadline)));
                         }
                         let _ = pending.target;
                     }

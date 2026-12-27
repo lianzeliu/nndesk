@@ -4,7 +4,8 @@
 use crate::{
     multiplexer::IrohPeerTransport,
     multiplexer_sidecar::SidecarMux,
-    p2p_upgrade_round::{RoundContext, nonce, receive, signal},
+    negotiated_traversal::{NegotiatedTraversalState, RoundPermit, RoundRevokeReason},
+    p2p_upgrade_round::{RoundContext, V3RoundTelemetry, nonce, receive, signal},
     quic_adapter::QuicConn,
     stats::{ConnectionStatsTracker, inspect_active_path_kind},
 };
@@ -17,7 +18,7 @@ use nndesk_application::{
     AppError,
     ports::transport::{PeerConnectionStats, PeerTransport},
 };
-use nndesk_domain::{P2pUpgradePhase, TransportPathKind};
+use nndesk_domain::{P2pUpgradePhase, TransportPathKind, TraversalResourceLimit};
 use nndesk_protocol::{FEAT_OOB_P2P_UPGRADE, P2pUpgradeMessage as Signal};
 use std::{
     collections::VecDeque,
@@ -27,7 +28,7 @@ use std::{
 use tokio::{sync::mpsc, time::Instant};
 
 /// 单轮升级总预算：信令、打洞、握手、切换与回退清理全部计入同一截止时间，
-/// 保证「10s→30s→90s→300s」维护序列在控制流背压下仍有明确上界（审计 P1-07）。
+/// 保证「3s→10s→30s→120s」维护序列在控制流背压下仍有明确上界（审计 P1-07）。
 const ROUND_BUDGET: Duration = Duration::from_secs(30);
 /// 控制写端（切换/回退/中止信令）单次等待预算：超时即视为控制流不可用。
 const CONTROL_WRITE_BUDGET: Duration = Duration::from_secs(5);
@@ -35,6 +36,8 @@ const CONTROL_WRITE_BUDGET: Duration = Duration::from_secs(5);
 const NETWORK_CHANGE_MIN_COOLDOWN: Duration = Duration::from_secs(15);
 /// Idle / Cooldown 等待期巡查原生直连接管的最短节拍，确保直连生效后及时清零历史退避预算。
 const NATIVE_DIRECT_WAIT_RECONCILE_INTERVAL: Duration = Duration::from_millis(250);
+/// 维护间隔与退避的有界抖动上限百分比（±15%），防止双端同步触发风暴。
+const RETRY_JITTER_PCT: u64 = 15;
 
 #[derive(Clone, Debug)]
 pub struct OobUpgradeTimingConfig {
@@ -48,17 +51,51 @@ pub struct OobUpgradeTimingConfig {
     pub direct_blackhole_timeout: Duration,
 }
 impl Default for OobUpgradeTimingConfig {
-    /// 能力协商完成后快速首试，失败按 10s→30s→90s→300s 持续维护，永不永久停摆。
+    /// V3 默认策略：快速首试，失败按 3s→10s→30s→120s 持续维护（叠加上下有界抖动），永不永久停摆。
     fn default() -> Self {
         Self {
             exercise_loopback_relay: false,
             initial_delay: Duration::from_millis(1200),
-            backoff: [10, 30, 90].map(Duration::from_secs),
-            maintenance_interval: Duration::from_secs(300),
+            backoff: [3, 10, 30].map(Duration::from_secs),
+            maintenance_interval: Duration::from_secs(120),
             direct_heartbeat_interval: Duration::from_millis(250),
             direct_blackhole_timeout: Duration::from_millis(1500),
         }
     }
+}
+
+/// 对退避或维护间隔施加确定性有界抖动（±15%），防止双端同时到期产生信令风暴。
+pub(crate) fn jittered_retry_delay(base: Duration, seed: u64) -> Duration {
+    let base_ms = base.as_millis() as u64;
+    if base_ms <= 20 {
+        return base;
+    }
+    let span = (base_ms * RETRY_JITTER_PCT) / 100;
+    if span == 0 {
+        return base;
+    }
+    let hash = seed
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(0xbf58_476d_1ce4_e5b9);
+    let offset = hash % (span * 2 + 1);
+    let jittered = base_ms.saturating_sub(span).saturating_add(offset);
+    Duration::from_millis(jittered.max(1))
+}
+
+/// Sticky healthy OOB 判断：已有活跃且健康的 OOB Direct QUIC 侧车时，
+/// 禁止原生路径探测盲目切断当前直连。
+fn should_yield_active_oob_to_native(
+    stage: Stage,
+    sidecar_healthy: bool,
+    native_direct_confirmed: bool,
+) -> bool {
+    if !native_direct_confirmed {
+        return false;
+    }
+    if stage == Stage::ActiveDirect && sidecar_healthy {
+        return false;
+    }
+    true
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -73,14 +110,17 @@ enum Stage {
 #[derive(Clone, Copy)]
 struct UpgradePolicy {
     local_force_relay: bool,
+    remote_force_relay: bool,
     remote_bits: u64,
     revocation: u64,
 }
 
 impl UpgradePolicy {
-    /// 双端能力与本机强制中继策略共同决定是否仍有升级资格。
+    /// 双端能力与分域强制中继策略（本机域与远端域互相独立）共同决定是否仍有升级资格。
     fn enabled(self) -> bool {
-        !self.local_force_relay && self.remote_bits & FEAT_OOB_P2P_UPGRADE != 0
+        !self.local_force_relay
+            && !self.remote_force_relay
+            && self.remote_bits & FEAT_OOB_P2P_UPGRADE != 0
     }
 }
 
@@ -105,6 +145,9 @@ impl CutoverPermit {
 struct State {
     stage: Mutex<Stage>,
     diagnostic: Mutex<String>,
+    active_nonce: Mutex<Option<u64>>,
+    last_telemetry: Mutex<Option<V3RoundTelemetry>>,
+    resource_limit: Mutex<TraversalResourceLimit>,
 }
 enum Start {
     Manual,
@@ -185,9 +228,11 @@ pub(crate) struct P2pUpgradeController {
     state: Arc<State>,
     start: mpsc::Sender<(Start, u64)>,
     signals: mpsc::Sender<Signal>,
+    abort_tx: tokio::sync::watch::Sender<Option<u64>>,
     initiator: bool,
     force: bool,
     policy: tokio::sync::watch::Sender<UpgradePolicy>,
+    traversal: Arc<NegotiatedTraversalState>,
     mux: Arc<SidecarMux>,
     exercise_relay: bool,
     task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -383,7 +428,7 @@ fn settle_round_result(
 }
 
 impl P2pUpgradeController {
-    /// 在端点生成会话时捕获身份与策略，演员生命周期受主连接关闭令牌约束。
+    /// 兼容既有构造签名；自动绑定 `mux.writer.traversal_state()` 与桌面默认资源上限。
     pub(crate) fn start(
         mux: Arc<SidecarMux>,
         ctx: RoundContext,
@@ -391,24 +436,54 @@ impl P2pUpgradeController {
         force: bool,
         timing: OobUpgradeTimingConfig,
     ) -> Self {
+        let traversal = mux.writer.traversal_state();
+        Self::start_with_options(
+            mux,
+            ctx,
+            initiator,
+            force,
+            timing,
+            traversal,
+            TraversalResourceLimit::DESKTOP_DEFAULT,
+        )
+    }
+
+    /// 供 Wave 3 组合根显式注入 `NegotiatedTraversalState` 与 Desktop/Mobile `TraversalResourceLimit`。
+    pub(crate) fn start_with_options(
+        mux: Arc<SidecarMux>,
+        ctx: RoundContext,
+        initiator: bool,
+        force: bool,
+        timing: OobUpgradeTimingConfig,
+        traversal: Arc<NegotiatedTraversalState>,
+        resource_limit: TraversalResourceLimit,
+    ) -> Self {
+        if force {
+            traversal.lock_immutable_force_relay();
+        }
         let (start, mut starts) = mpsc::channel(1);
-        let (signals, mut rx) = mpsc::channel(16);
+        let (signals, mut rx) = mpsc::channel(32);
+        let (abort_tx, mut abort_rx) = tokio::sync::watch::channel(None::<u64>);
         let (policy, mut policy_rx) = tokio::sync::watch::channel(UpgradePolicy {
             local_force_relay: force,
+            remote_force_relay: false,
             remote_bits: 0,
             revocation: 0,
         });
         let state = Arc::new(State {
             stage: Mutex::new(Stage::Idle),
             diagnostic: Mutex::new(String::new()),
+            active_nonce: Mutex::new(None),
+            last_telemetry: Mutex::new(None),
+            resource_limit: Mutex::new(resource_limit.clamped_to_protocol_max()),
         });
         let actor = state.clone();
         let session = mux.clone();
         let exercise_relay = timing.exercise_loopback_relay;
-        // 演员任务内部需要引用同一 watch 发送端提升撤销代次，因此克隆而非移入。
         let policy_in_task = policy.clone();
+        let traversal_in_task = Arc::clone(&traversal);
         let task = tokio::spawn(async move {
-            let mut owned_sidecar = None;
+            let mut owned_sidecar: Option<Arc<crate::oob_quic_sidecar::DirectQuicSidecar>> = None;
             let run = async {
                 let mut failures = 0usize;
                 let mut rounds = 0u64;
@@ -452,13 +527,12 @@ impl P2pUpgradeController {
                             if effective {
                                 seen_address_signature = signature;
                             }
-                            // 全部条件共用同一冷却：等效重复通知与抖动会被自然合并，
-                            // 不会反复把维护进度拉回早期档位（审计 P1-08）。
                             if watching
                                 && effective
                                 && rounds > 0
                                 && network_change_allowed(last_network_change, Instant::now())
                             {
+                                traversal_in_task.revoke_active_round(RoundRevokeReason::NetworkChange);
                                 last_network_change = Some(Instant::now());
                                 next = Instant::now();
                                 trigger = "网络地址变化";
@@ -471,6 +545,7 @@ impl P2pUpgradeController {
                                 && rounds > 0
                                 && network_change_allowed(last_network_change, Instant::now())
                             {
+                                traversal_in_task.revoke_active_round(RoundRevokeReason::NetworkChange);
                                 last_network_change = Some(Instant::now());
                                 next = Instant::now();
                                 trigger = "网络观测变化";
@@ -483,7 +558,6 @@ impl P2pUpgradeController {
                         }
                         request = starts.recv() => match request {
                             Some((Start::Manual, revocation)) => {
-                                // 人工重试立即清零指数退避，下一次失败重新从快速档开始。
                                 failures = 0;
                                 (None, Some(revocation), Some("手动重试"))
                             }
@@ -608,15 +682,18 @@ impl P2pUpgradeController {
                     }
                     recent.push_back(id);
                     rounds += 1;
+                    *actor.active_nonce.lock().unwrap() = Some(id);
                     *actor.diagnostic.lock().unwrap() = format!("第{rounds}轮 {trigger} 探测中");
+                    // 仅在协商层已启用时签发独立 `RoundPermit`（旧直连测试可能未写入 local_published_features）。
+                    let round_permit = traversal_in_task.issue_round_permit(id);
                     let permit = CutoverPermit {
                         policy: policy_rx.clone(),
                         revocation: policy_snapshot.revocation,
                     };
+                    let resource_limit = *actor.resource_limit.lock().unwrap();
+                    session.ingress.set_expected_direct_nonce(Some(id)).await;
                     let round = async {
-                        // 只给探测/握手/切换前阶段设总预算：成功接管后的 `serve` 必须持续整个直连会话，
-                        // 绝不能被维护周期截断（审计 P1-07）。
-                        let sidecar = tokio::time::timeout(
+                        let (direct, send, recv, telemetry) = tokio::time::timeout(
                             ROUND_BUDGET,
                             ctx.establish(
                                 &session,
@@ -626,6 +703,8 @@ impl P2pUpgradeController {
                                     failures,
                                     remote_features: policy_snapshot.remote_bits,
                                     offer,
+                                    resource_limit,
+                                    round_permit: round_permit.clone(),
                                 },
                                 || {
                                     *actor.stage.lock().unwrap() = Stage::Handshaking;
@@ -634,9 +713,32 @@ impl P2pUpgradeController {
                         )
                         .await
                         .map_err(|_| AppError::Timeout("升级探测与握手超出总预算".into()))??;
-                        owned_sidecar = Some(sidecar.0.clone());
+                        tracing::info!(
+                            session_nonce = telemetry.session_nonce,
+                            version = telemetry.protocol_version,
+                            strategy = ?telemetry.strategy,
+                            attempt_tier = telemetry.attempt_tier,
+                            initiator_reserved_sockets = telemetry.initiator_reserved_sockets,
+                            responder_actual_sockets = telemetry.responder_actual_sockets,
+                            effective_sockets = telemetry.effective_sockets,
+                            downgraded = telemetry.downgraded,
+                            downgrade_reason = ?telemetry.downgrade_reason,
+                            duration_ms = telemetry.duration_ms,
+                            outcome = telemetry.outcome,
+                            "NAT 穿透轮次协商完成"
+                        );
+                        *actor.last_telemetry.lock().unwrap() = Some(telemetry);
+                        owned_sidecar = Some(direct.clone());
                         activate(
-                            &session, &actor, &mut rx, id, initiator, sidecar, &timing, permit,
+                            &session,
+                            &actor,
+                            &mut rx,
+                            id,
+                            initiator,
+                            (direct, send, recv),
+                            &timing,
+                            permit,
+                            round_permit.clone(),
                         )
                         .await
                     };
@@ -645,15 +747,35 @@ impl P2pUpgradeController {
                         _ = wait_for_revocation(&mut policy_rx, policy_snapshot.revocation) => {
                             Err(AppError::Cancelled("升级许可已撤销".into()))
                         }
-                        _ = native_direct(&session, exercise_relay) => {
+                        _ = wait_for_round_permit_revoked(round_permit.clone()) => {
+                            Err(AppError::Cancelled("轮次许可已撤销".into()))
+                        }
+                        _ = wait_for_abort_nonce(&mut abort_rx, id) => {
+                            Err(AppError::Transport("收到对端 Abort 立即中止".into()))
+                        }
+                        _ = native_direct_unless_sticky_oob(&session, &actor, exercise_relay) => {
                             Ok(RoundCompletion::NativeDirect)
                         }
                         result = round => result,
                     };
-                    if matches!(&result, Ok(RoundCompletion::NativeDirect)) {
-                        // 无论由 watcher 还是 activate 检查点发现原生直连，都统一撤销已排队切换许可（审计 P1-09）。
-                        revoke_pending_cutover(&policy_in_task);
+                    // 关键约束：在任何清理之前立即撤销 `RoundPermit` 并退役 nonce，
+                    // 阻止迟到 Cutover 或重放 `DirectSwitchReady` 污染后续轮次。
+                    if let Some(rp) = &round_permit {
+                        rp.revoke();
                     }
+                    if matches!(&result, Ok(RoundCompletion::NativeDirect)) {
+                        revoke_pending_cutover(&policy_in_task);
+                        traversal_in_task.revoke_active_round(RoundRevokeReason::NativeTakeover);
+                    } else if let Err(ref err) = result {
+                        let reason = match err {
+                            AppError::Timeout(_) => RoundRevokeReason::Timeout,
+                            AppError::Cancelled(_) => RoundRevokeReason::Cancel,
+                            _ => RoundRevokeReason::Error,
+                        };
+                        traversal_in_task.revoke_active_round(reason);
+                    }
+                    session.ingress.retire_direct_nonce(id).await;
+                    *actor.active_nonce.lock().unwrap() = None;
                     restore_primary(&session, owned_sidecar.as_deref());
                     *actor.stage.lock().unwrap() = Stage::Cooldown;
                     match tokio::time::timeout(
@@ -699,7 +821,7 @@ impl P2pUpgradeController {
                         sidecar.close(b"failback").await;
                     }
                     owned_sidecar = None;
-                    let delay = if started_direct {
+                    let raw_delay = if started_direct {
                         timing.backoff[0].min(Duration::from_secs(3))
                     } else if failures == 0 {
                         timing.initial_delay.min(Duration::from_secs(1))
@@ -710,6 +832,7 @@ impl P2pUpgradeController {
                             .copied()
                             .unwrap_or(timing.maintenance_interval)
                     };
+                    let delay = jittered_retry_delay(raw_delay, id ^ rounds);
                     let retry = if policy_rx.borrow().enabled() {
                         if !initiator {
                             "等待对端发起".to_owned()
@@ -729,9 +852,14 @@ impl P2pUpgradeController {
             };
             tokio::select! {
                 _ = run => (),
-                _ = session.cancel.cancelled() => (),
-                _ = session.primary.closed() => (),
+                _ = session.cancel.cancelled() => {
+                    traversal_in_task.revoke_active_round(RoundRevokeReason::Cancel);
+                },
+                _ = session.primary.closed() => {
+                    traversal_in_task.revoke_active_round(RoundRevokeReason::Closed);
+                },
             }
+            *actor.active_nonce.lock().unwrap() = None;
             *actor.stage.lock().unwrap() = Stage::Idle;
             restore_primary(&session, owned_sidecar.as_deref());
             if let Some(sidecar) = owned_sidecar {
@@ -742,13 +870,30 @@ impl P2pUpgradeController {
             state,
             start,
             signals,
+            abort_tx,
             initiator,
             force,
             policy,
+            traversal,
             mux,
             exercise_relay,
             task: tokio::sync::Mutex::new(Some(task)),
         }
+    }
+
+    /// 供 Wave 3 组合根动态调整本端打洞资源上限（如 Desktop 160/240 ↔ Mobile 64/120）。
+    pub(crate) fn set_resource_limit(&self, limit: TraversalResourceLimit) {
+        *self.state.resource_limit.lock().unwrap() = limit.clamped_to_protocol_max();
+    }
+
+    /// 返回关联的连接级 `NegotiatedTraversalState`。
+    pub(crate) fn traversal_state(&self) -> Arc<NegotiatedTraversalState> {
+        Arc::clone(&self.traversal)
+    }
+
+    /// 返回最近一轮结构化 V3 遥测快照。
+    pub(crate) fn last_v3_telemetry(&self) -> Option<V3RoundTelemetry> {
+        self.state.last_telemetry.lock().unwrap().clone()
     }
     /// 多个关闭请求共享同一次 join；预算耗尽时仍等待中止析构以保证端口已释放。
     pub(crate) async fn join(
@@ -807,12 +952,19 @@ impl P2pUpgradeController {
     pub(crate) fn trigger(&self) -> bool {
         self.initiator && self.reserve(Start::Manual)
     }
-    /// 初始强制中继是拨号约束，远端消息不能覆盖；运行时附加约束由 watch 唤醒并提升撤销代次。
+    /// 初始强制中继是拨号约束，远端消息不能覆盖；本机域变更同步至 `NegotiatedTraversalState`。
     pub(crate) fn force_relay(&self, enabled: bool) {
+        self.traversal.set_local_force_relay(self.force || enabled);
         self.update_policy(|policy| policy.local_force_relay = self.force || enabled);
     }
-    /// 仅在本端能力帧实际通告后记录对端能力位，避免单边启用。
+    /// 远端 `SetForceRelay` 仅更新远端域，绝不清除本机或不可变强制中继约束。
+    pub(crate) fn remote_force_relay(&self, enabled: bool) {
+        self.traversal.set_remote_force_relay(enabled);
+        self.update_policy(|policy| policy.remote_force_relay = enabled);
+    }
+    /// 仅在本端能力帧实际通告后记录对端能力位，同时同步至 `NegotiatedTraversalState`。
     pub(crate) fn remote_capabilities(&self, bits: u64) {
+        self.traversal.record_remote_features(bits);
         self.update_policy(|policy| policy.remote_bits = bits);
     }
     /// 即使撤销后立即恢复，代次也确保运行中的旧轮次被取消。
@@ -824,6 +976,7 @@ impl P2pUpgradeController {
                 policy.revocation = policy.revocation.wrapping_add(1);
             }
             previous.local_force_relay != policy.local_force_relay
+                || previous.remote_force_relay != policy.remote_force_relay
                 || previous.remote_bits != policy.remote_bits
         });
     }
@@ -860,8 +1013,32 @@ async fn wait_for_revocation(
     }
 }
 
-/// 原生路径连续稳定两次后才取消侧车升级，避免短暂选路波动打断探测。
-async fn native_direct(session: &SidecarMux, exercise: bool) {
+/// 等待可选的 `RoundPermit` 被撤销（含协商版本从 V3 降级至 V2 的场景）。
+async fn wait_for_round_permit_revoked(permit: Option<RoundPermit>) {
+    match permit {
+        Some(rp) => rp.wait_revoked().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// 监听当前轮次匹配的 `Abort` 信号，在探测、grace、QUIC 握手与切换全程即时唤醒中止。
+async fn wait_for_abort_nonce(
+    rx: &mut tokio::sync::watch::Receiver<Option<u64>>,
+    active_nonce: u64,
+) {
+    loop {
+        if *rx.borrow_and_update() == Some(active_nonce) {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// 原生路径连续稳定两次后才考虑让位；若当前已有健康的活跃 OOB Direct QUIC 侧车，
+/// 则保持粘性（sticky healthy OOB）不盲目切断。
+async fn native_direct_unless_sticky_oob(session: &SidecarMux, state: &State, exercise: bool) {
     if exercise {
         std::future::pending::<()>().await;
     }
@@ -873,7 +1050,14 @@ async fn native_direct(session: &SidecarMux, exercise: bool) {
             TransportPathKind::DirectLan | TransportPathKind::DirectWan
         );
         if current && direct {
-            return;
+            let stage = *state.stage.lock().unwrap();
+            let sidecar_healthy = matches!(
+                session.route.snapshot().1,
+                QuicConn::Noq(ref conn) if conn.close_reason().is_none()
+            );
+            if should_yield_active_oob_to_native(stage, sidecar_healthy, true) {
+                return;
+            }
         }
         direct = current;
     }
@@ -892,7 +1076,7 @@ fn restore_primary(
     }
 }
 
-/// 两侧均消费同代次的主流栅栏并核验许可后才交付直连业务，保留本轮套接字用于回退。
+/// 两侧均消费同代次的主流栅栏并核验 `CutoverPermit` 与可选 `RoundPermit` 后才交付直连业务。
 #[allow(clippy::too_many_arguments)]
 async fn activate(
     session: &SidecarMux,
@@ -907,11 +1091,17 @@ async fn activate(
     ),
     timing: &OobUpgradeTimingConfig,
     permit: CutoverPermit,
+    round_permit: Option<RoundPermit>,
 ) -> Result<RoundCompletion, AppError> {
     let (sidecar, stream, recv) = sidecar;
     permit
         .if_current(|| ())
         .ok_or_else(|| AppError::Cancelled("升级许可已撤销".into()))?;
+    if let Some(rp) = &round_permit
+        && !rp.is_valid()
+    {
+        return Err(AppError::Cancelled("轮次许可已撤销".into()));
+    }
     if let Some(completion) = evaluate_activation_checkpoint(classify_active_path(
         session,
         timing.exercise_loopback_relay,
@@ -924,21 +1114,26 @@ async fn activate(
     } else {
         marker(rx, id).await?
     };
-    // 切换栅栏写入同样必须有界：控制流背压时不得无限期占住本轮。
-    tokio::time::timeout(
-        CONTROL_WRITE_BUDGET,
-        session
-            .writer
-            .submit(crate::control_writer::WriteOp::Cutover {
-                nonce: id,
-                epoch,
-                stream,
-                connection: connection.clone(),
-                permit: permit.clone(),
-            }),
-    )
-    .await
-    .map_err(|_| AppError::Timeout("切换栅栏写入超出预算".into()))??;
+    let op = match round_permit.clone() {
+        Some(rp) => crate::control_writer::WriteOp::CutoverWithRoundPermit {
+            nonce: id,
+            epoch,
+            stream,
+            connection: connection.clone(),
+            permit: permit.clone(),
+            round_permit: rp,
+        },
+        None => crate::control_writer::WriteOp::Cutover {
+            nonce: id,
+            epoch,
+            stream,
+            connection: connection.clone(),
+            permit: permit.clone(),
+        },
+    };
+    tokio::time::timeout(CONTROL_WRITE_BUDGET, session.writer.submit(op))
+        .await
+        .map_err(|_| AppError::Timeout("切换栅栏写入超出预算".into()))??;
     if initiator && marker(rx, id).await? != epoch {
         return Err(AppError::InvalidState("切换代次不匹配".into()));
     }
@@ -947,6 +1142,11 @@ async fn activate(
         timing.exercise_loopback_relay,
     ))? {
         return Ok(completion);
+    }
+    if let Some(rp) = &round_permit
+        && !rp.is_valid()
+    {
+        return Err(AppError::Cancelled("轮次许可已撤销".into()));
     }
     permit
         .if_current(|| session.switch(QuicConn::Noq(connection)))
@@ -967,20 +1167,49 @@ async fn marker(rx: &mut mpsc::Receiver<Signal>, id: u64) -> Result<u32, AppErro
 impl IrohPeerTransport {
     /// 端点已绑定本地策略，此处仅记录对端实际通告的能力位。
     pub fn configure_p2p_upgrade(&self, bits: u64) {
+        self.mux.writer.record_remote_features(bits);
+        self.mux.refresh_delivery_feedback_enabled();
         if let Some(actor) = &self.upgrade {
             actor.remote_capabilities(bits);
         }
     }
+    /// 供 Wave 3 组合根设置本端打洞资源上限（Desktop 160/240 或 Mobile 64/120）。
+    pub fn set_p2p_traversal_resource_limit(&self, limit: TraversalResourceLimit) {
+        if let Some(actor) = &self.upgrade {
+            actor.set_resource_limit(limit);
+        }
+    }
+    /// 供 Wave 3 组合根读取最近一轮 V3 结构化遥测。
+    pub fn last_p2p_v3_telemetry(&self) -> Option<V3RoundTelemetry> {
+        self.upgrade.as_ref().and_then(|a| a.last_v3_telemetry())
+    }
     /// 业务接收泵只投递信令，网络等待完全由单飞 actor 持有。
+    /// 支持 V3 `TraversalV3Offer` 启动，以及在探测、握手与直连活跃期即时唤醒匹配的 `Abort`。
     pub fn handle_p2p_upgrade_signal(&self, msg: Signal) {
-        if let Some(actor) = &self.upgrade
-            && actor.policy.borrow().enabled()
-        {
-            if matches!(msg, Signal::Offer { .. } | Signal::TraversalV2Offer { .. }) {
+        if let Some(actor) = &self.upgrade {
+            if let Signal::Abort { session_nonce, .. } = &msg {
+                if *actor.state.active_nonce.lock().unwrap() == Some(*session_nonce) {
+                    let _ = actor.abort_tx.send(Some(*session_nonce));
+                    let _ = actor.signals.try_send(msg);
+                }
+                return;
+            }
+            if !actor.policy.borrow().enabled() {
+                return;
+            }
+            if matches!(
+                msg,
+                Signal::Offer { .. }
+                    | Signal::TraversalV2Offer { .. }
+                    | Signal::TraversalV3Offer { .. }
+            ) {
                 if !actor.initiator {
                     actor.reserve(Start::Offer(msg));
                 }
-            } else if matches!(actor.phase(), P2pUpgradePhase::Probing) {
+            } else if matches!(
+                actor.phase(),
+                P2pUpgradePhase::Probing | P2pUpgradePhase::UpgradedDirect
+            ) {
                 let _ = actor.signals.try_send(msg);
             }
         }

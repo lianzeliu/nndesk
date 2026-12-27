@@ -239,7 +239,8 @@ impl ViewerSessionOrchestrator {
             .await
     }
 
-    /// 仅针对当前远控会话切换强制安全中转（Relay）路径。
+    /// 仅针对当前远控会话切换本机强制安全中转（Relay）路径；
+    /// 调用 `set_p2p_force_relay` 仅影响本机策略域，与入站远端信令严格隔离。
     pub async fn set_force_relay(&self, enabled: bool) -> Result<(), AppError> {
         let transport = {
             let mut guard = self.state.lock().expect("viewer state mutex poisoned");

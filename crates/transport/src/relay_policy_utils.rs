@@ -104,6 +104,39 @@ pub fn normalize_relay_key(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
+/// 从完整 URL、`host:port`、`[ipv6]:port` 或裸主机中集中提取规范化裸主机名（去方括号、小写）。
+///
+/// 设计原因：桌面端与服务端旧代码曾直接把完整 `advertised` URL 作为 QAD 主机名写入，
+/// 导致 `build_custom_relay_config` 比较主机时误判为“拆分子域”并错误关闭 QAD。
+pub fn extract_host_from_url_or_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = if let Some(pos) = trimmed.find("://") {
+        &trimmed[pos + 3..]
+    } else {
+        trimmed
+    };
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    let host_port = authority.rsplit('@').next().unwrap_or(authority).trim();
+    if host_port.is_empty() {
+        return None;
+    }
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next()?
+    } else if host_port.parse::<IpAddr>().is_ok() {
+        host_port
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    let normalized = normalized_host(host);
+    (!normalized.is_empty()).then_some(normalized)
+}
+
 /// 提取 URL 主机（去方括号、小写），用于判断 QAD 是否与中继同一主机。
 fn normalized_host(host: &str) -> String {
     // 调用方可能传完整 URL（legacy QAD 把 advertised URL 当 host），剥 scheme/端口/路径。
@@ -119,12 +152,35 @@ fn normalized_host(host: &str) -> String {
     raw.trim_matches(['[', ']']).to_ascii_lowercase()
 }
 
+/// 单个 STUN 发现站点的完整能力元数据（保留 `id` 与 `supports_rfc5780` 供全链路透传）。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StunSiteMeta {
+    pub id: String,
+    pub host: String,
+    pub ports: [u16; 2],
+    pub supports_rfc5780: bool,
+}
+
+/// 解析后的 STUN 站点（含地址族与双端口信息），供 V3 规划器与 RFC 5780 过滤探测直接消费。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedStunSite {
+    pub id: String,
+    pub host: String,
+    pub is_ipv6: bool,
+    pub addrs: Vec<std::net::SocketAddr>,
+    pub supports_rfc5780: bool,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CustomRelayHint {
     /// 域名只在异步绑定时解析，避免账号状态锁内发生 DNS I/O。
     pub stun_host: Option<(String, [u16; 2])>,
     /// NAT 发现 v2 多站点域名列表；与 `stun_host` 共存以保持旧会话反序列化兼容。
     pub stun_hosts: Vec<(String, [u16; 2])>,
+    /// 全链路透传的 STUN 站点完整元数据（保留 `id` 与 `supports_rfc5780`）。
+    pub stun_sites: Vec<StunSiteMeta>,
+    /// 解析后的 STUN 站点列表（按确定性顺序排序，保留地址族、双端口与 `supports_rfc5780`）。
+    pub resolved_stun_sites: Vec<ResolvedStunSite>,
     /// 自建 STUN 双端口直接寻址，避免云端地址发现依赖公共 DNS。
     /// 始终排序去重，DNS 完成顺序绝不改变端点复用比较结果。
     pub stun_addrs: Vec<std::net::SocketAddr>,
@@ -146,15 +202,30 @@ impl CustomRelayHint {
         self.qad.insert(normalize_relay_key(relay_url), state);
     }
 
-    /// 记录指定中继的显式 QAD 主机与端口。
+    /// 记录指定中继的显式 QAD 主机与端口；若误传完整 URL，自动剥离协议、端口与路径提取裸主机。
     pub fn set_qad_configured(&mut self, relay_url: &str, host: &str, port: u16) {
+        let clean_host =
+            extract_host_from_url_or_host(host).unwrap_or_else(|| host.trim().to_owned());
         self.set_qad(
             relay_url,
             QadState::Configured {
-                host: host.trim().to_owned(),
+                host: clean_host,
                 port,
             },
         );
+    }
+
+    /// 基于完整中继 URL（如 legacy `relay_url`）设置 QAD 配置，保证始终只保存裸主机名。
+    pub fn set_qad_configured_from_relay_url(
+        &mut self,
+        relay_url: &str,
+        advertised_url_or_host: &str,
+        port: u16,
+    ) {
+        let Some(host) = extract_host_from_url_or_host(advertised_url_or_host) else {
+            return;
+        };
+        self.set_qad(relay_url, QadState::Configured { host, port });
     }
 
     /// 记录指定中继显式关闭 QAD。
@@ -191,29 +262,144 @@ impl CustomRelayHint {
             && let Some(host) = url.host_str()
         {
             let host = host.trim_matches(['[', ']']);
-            if let Ok(ip) = host.parse() {
+            if let Ok(ip) = host.parse::<IpAddr>() {
                 hint.add_ports(ip, ports);
+                hint.record_stun_site_meta("embedded", host, ports, false);
+                hint.record_resolved_site("embedded", host, vec![ip], ports, false);
             } else {
                 hint.stun_host = Some((host.into(), ports));
+                hint.record_stun_site_meta("embedded", host, ports, false);
             }
         }
         hint
     }
 
-    /// 追加一个 NAT 发现站点；IP 字面量直接入列，域名保留待绑定时解析，忽略禁用端口与重复项。
+    /// 追加一个 NAT 发现站点（默认 `supports_rfc5780 = false`，保持旧调用方兼容）。
     pub fn add_stun_site(&mut self, host: &str, ports: [u16; 2]) {
+        self.add_stun_site_with_discovery("", host, ports, false);
+    }
+
+    /// 追加一个包含完整发现元数据的 NAT 发现站点（保留 `id`、`host`、双端口与 `supports_rfc5780`）。
+    pub fn add_stun_site_with_discovery(
+        &mut self,
+        id: &str,
+        host: &str,
+        ports: [u16; 2],
+        supports_rfc5780: bool,
+    ) {
         let host = host.trim().trim_matches(['[', ']']);
         if host.is_empty() || ports.iter().all(|port| *port == 0) {
             return;
         }
-        if let Ok(ip) = host.parse() {
+        self.record_stun_site_meta(id, host, ports, supports_rfc5780);
+        if let Ok(ip) = host.parse::<IpAddr>() {
             self.add_ports(ip, ports);
+            self.record_resolved_site(id, host, vec![ip], ports, supports_rfc5780);
             return;
         }
         let entry = (host.to_owned(), ports);
         if self.stun_hosts.len() < MAX_STUN_HOSTS && !self.stun_hosts.contains(&entry) {
             self.stun_hosts.push(entry);
         }
+    }
+
+    /// 返回全部显式宣告 `supports_rfc5780 == true` 的 STUN 站点元数据。
+    pub fn rfc5780_stun_sites(&self) -> Vec<&StunSiteMeta> {
+        self.stun_sites
+            .iter()
+            .filter(|site| site.supports_rfc5780)
+            .collect()
+    }
+
+    /// 返回全部已解析且宣告 `supports_rfc5780 == true` 的双端口地址对（同一地址族）。
+    pub fn resolved_rfc5780_pairs(&self) -> Vec<[std::net::SocketAddr; 2]> {
+        self.resolved_stun_sites
+            .iter()
+            .filter(|site| site.supports_rfc5780 && site.addrs.len() >= 2)
+            .map(|site| [site.addrs[0], site.addrs[1]])
+            .collect()
+    }
+
+    /// 写入或合并站点元数据，避免重复记录并保留最强的 `supports_rfc5780` 能力声明。
+    fn record_stun_site_meta(&mut self, id: &str, host: &str, ports: [u16; 2], rfc5780: bool) {
+        let id = id.trim();
+        let host_norm = normalized_host(host);
+        if let Some(existing) = self
+            .stun_sites
+            .iter_mut()
+            .find(|site| normalized_host(&site.host) == host_norm && site.ports == ports)
+        {
+            if existing.id.is_empty() && !id.is_empty() {
+                existing.id = id.to_owned();
+            }
+            existing.supports_rfc5780 |= rfc5780;
+            return;
+        }
+        if self.stun_sites.len() < MAX_STUN_HOSTS {
+            self.stun_sites.push(StunSiteMeta {
+                id: id.to_owned(),
+                host: host.to_owned(),
+                ports,
+                supports_rfc5780: rfc5780,
+            });
+        }
+    }
+
+    /// 按地址族拆分并记录解析后的 STUN 站点，保持确定性排序避免触发无谓端点重建。
+    fn record_resolved_site(
+        &mut self,
+        id: &str,
+        host: &str,
+        ips: Vec<IpAddr>,
+        ports: [u16; 2],
+        supports_rfc5780: bool,
+    ) {
+        for is_ipv6 in [false, true] {
+            let mut addrs = Vec::new();
+            for ip in ips.iter().copied().filter(|ip| ip.is_ipv6() == is_ipv6) {
+                for port in ports {
+                    let sa = std::net::SocketAddr::new(ip, port);
+                    if port != 0 && !addrs.contains(&sa) {
+                        addrs.push(sa);
+                    }
+                }
+            }
+            if addrs.is_empty() {
+                continue;
+            }
+            addrs.sort_unstable();
+            let host_norm = normalized_host(host);
+            if let Some(existing) = self
+                .resolved_stun_sites
+                .iter_mut()
+                .find(|site| normalized_host(&site.host) == host_norm && site.is_ipv6 == is_ipv6)
+            {
+                for addr in addrs {
+                    if !existing.addrs.contains(&addr) {
+                        existing.addrs.push(addr);
+                    }
+                }
+                existing.addrs.sort_unstable();
+                existing.supports_rfc5780 |= supports_rfc5780;
+                if existing.id.is_empty() && !id.is_empty() {
+                    existing.id = id.trim().to_owned();
+                }
+            } else {
+                self.resolved_stun_sites.push(ResolvedStunSite {
+                    id: id.trim().to_owned(),
+                    host: host.to_owned(),
+                    is_ipv6,
+                    addrs,
+                    supports_rfc5780,
+                });
+            }
+        }
+        self.resolved_stun_sites.sort_by(|a, b| {
+            normalized_host(&a.host)
+                .cmp(&normalized_host(&b.host))
+                .then_with(|| a.is_ipv6.cmp(&b.is_ipv6))
+                .then_with(|| a.addrs.cmp(&b.addrs))
+        });
     }
 
     /// 忽略禁用端口与重复记录，保留通告顺序供步长分析。
@@ -249,7 +435,8 @@ impl CustomRelayHint {
         self.stun_addrs.truncate(MAX_STUN_ADDRS);
     }
 
-    /// 对端点绑定施加独立 DNS 预算，离线时沿用国内 STUN 回退；多站点域名并发解析并使用总预算。
+    /// 对端点绑定施加独立 DNS 预算，离线时沿用国内 STUN 回退；多站点域名并发解析并使用总预算，
+    /// 并同步保留每个站点的 `id`、地址族、双端口与 `supports_rfc5780` 元数据。
     pub(crate) async fn resolve_stun_host(&mut self) {
         let mut entries = self.stun_hosts.clone();
         if let Some(legacy) = self.stun_host.clone()
@@ -261,15 +448,60 @@ impl CustomRelayHint {
         if entries.is_empty() {
             return;
         }
-        let resolved = resolve_hosts_with_budget(entries, STUN_DNS_BUDGET, |host| async move {
-            let addrs = tokio::net::lookup_host((host.as_str(), 0)).await.ok()?;
-            Some(addrs.map(|addr| addr.ip()).collect::<Vec<_>>())
-        })
-        .await;
-        self.merge_resolved_stun_sites(resolved);
+        let meta_snapshot = self.stun_sites.clone();
+        let resolved_named =
+            resolve_hosts_with_budget_named(entries, STUN_DNS_BUDGET, |host| async move {
+                let addrs = tokio::net::lookup_host((host.as_str(), 0)).await.ok()?;
+                Some(addrs.map(|addr| addr.ip()).collect::<Vec<_>>())
+            })
+            .await;
+        let mut raw_pairs = Vec::with_capacity(resolved_named.len());
+        for (host, ips, ports) in resolved_named {
+            let meta = meta_snapshot
+                .iter()
+                .find(|m| normalized_host(&m.host) == normalized_host(&host) && m.ports == ports);
+            let id = meta.map(|m| m.id.as_str()).unwrap_or("");
+            let rfc5780 = meta.is_some_and(|m| m.supports_rfc5780);
+            self.record_resolved_site(id, &host, ips.clone(), ports, rfc5780);
+            raw_pairs.push((ips, ports));
+        }
+        self.merge_resolved_stun_sites(raw_pairs);
     }
 }
 
+/// 在总预算内并发解析站点并保留原始主机名，供解析后回填 `supports_rfc5780` 等元数据。
+pub(crate) async fn resolve_hosts_with_budget_named<F, Fut>(
+    entries: Vec<(String, [u16; 2])>,
+    budget: Duration,
+    lookup: F,
+) -> Vec<(String, Vec<IpAddr>, [u16; 2])>
+where
+    F: Fn(String) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = Option<Vec<IpAddr>>> + Send,
+{
+    let mut tasks = tokio::task::JoinSet::new();
+    for (host, ports) in entries {
+        let lookup = lookup.clone();
+        tasks.spawn(async move {
+            let ips = lookup(host.clone()).await?;
+            Some((host, ips, ports))
+        });
+    }
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut resolved = Vec::new();
+    while !tasks.is_empty() {
+        match tokio::time::timeout_at(deadline, tasks.join_next()).await {
+            Ok(Some(Ok(Some(value)))) => resolved.push(value),
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    tasks.abort_all();
+    resolved
+}
+
+#[cfg(test)]
 /// 在总预算内并发解析全部站点，并**在超时之外**累积已完成结果。
 ///
 /// 设计原因：把累积向量放进 `timeout` 内部会让一个挂起的解析器丢弃其余已成功结果（审计 P1-03），

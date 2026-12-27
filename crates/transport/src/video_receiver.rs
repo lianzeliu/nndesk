@@ -4,12 +4,17 @@
 //!
 //! @author kongweiguang
 
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{
+    Arc, Mutex as StdMutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use crate::quic_adapter::QuicConn;
 use iroh::endpoint::{ReadError, RecvStream, VarInt};
 use nndesk_application::ports::transport::IncomingVideoFrame;
-use nndesk_protocol::{FrameFlags, VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader, WireVideoCodec};
+use nndesk_protocol::{
+    DatagramPacket, FrameFlags, VIDEO_FRAME_HEADER_SIZE, VideoFrameHeader, WireVideoCodec,
+};
 use tokio::{sync::Semaphore, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, trace, warn};
@@ -19,10 +24,16 @@ pub use crate::video_incoming_queue::{
     IncomingVideoQueue, MAX_BUFFERED_FRAMES_PER_DISPLAY, MAX_TRACKED_DISPLAYS, VideoRecvEvent,
 };
 use crate::{
+    video_delivery_feedback::{
+        DELIVERY_FEEDBACK_EMIT_INTERVAL, VideoDeliveryFeedbackTracker, to_wire_epoch,
+    },
     video_idr_demand::wait_optional_delay,
     video_queue::VideoFrameBacklog,
     video_sender::{IdrNeededCallback, VIDEO_RESET_ERROR_CODE},
 };
+
+/// 接收端周期回传 `DatagramPacket::VideoDeliveryFeedback` 的解耦发送回调签名。
+pub type DeliveryFeedbackCallback = Arc<dyn Fn(DatagramPacket) + Send + Sync>;
 
 const MAX_CONCURRENT_VIDEO_RECEIVERS: usize = 16;
 
@@ -75,7 +86,36 @@ pub async fn run_video_receiver(
     on_stream_reset: IdrNeededCallback,
     shutdown: CancellationToken,
 ) {
+    run_video_receiver_with_feedback(
+        conn,
+        epoch,
+        incoming_video,
+        backlog,
+        on_stream_reset,
+        Arc::new(AtomicBool::new(false)),
+        None,
+        shutdown,
+    )
+    .await;
+}
+
+/// 支持按 `FEAT_VIDEO_DELIVERY_FEEDBACK` 双边协商门禁回传 29 字节 `VideoDeliveryFeedback` 的接收主循环。
+///
+/// 设计约束：只有 `delivery_feedback_enabled == true` 且非零 `route_epoch` 已建立时才产出反馈包；
+/// Wave 3 `multiplexer*.rs` 可直接传入协商原子位与 Datagram 发送回调。
+#[allow(clippy::too_many_arguments)]
+pub async fn run_video_receiver_with_feedback(
+    conn: QuicConn,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+    incoming_video: Arc<IncomingVideoQueue>,
+    backlog: Arc<StdMutex<VideoFrameBacklog>>,
+    on_stream_reset: IdrNeededCallback,
+    delivery_feedback_enabled: Arc<AtomicBool>,
+    on_delivery_feedback: Option<DeliveryFeedbackCallback>,
+    shutdown: CancellationToken,
+) {
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_VIDEO_RECEIVERS));
+    let feedback_tracker = Arc::new(StdMutex::new(VideoDeliveryFeedbackTracker::new()));
     let mut active_readers = JoinSet::new();
 
     loop {
@@ -118,13 +158,23 @@ pub async fn run_video_receiver(
         let queue = Arc::clone(&incoming_video);
         let metrics_backlog = Arc::clone(&backlog);
         let reset_cb = Arc::clone(&on_stream_reset);
+        let fb_tracker = Arc::clone(&feedback_tracker);
+        let fb_enabled = Arc::clone(&delivery_feedback_enabled);
+        let fb_cb = on_delivery_feedback.clone();
         let cancel = shutdown.clone();
         active_readers.spawn(async move {
             let _permit = permit;
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {}
-                outcome = read_namespaced_stream(recv.into_inner(), &mut stream_seq, Some(permitted.as_ref()), Arc::clone(&queue), metrics_backlog) => {
+                outcome = read_namespaced_stream(
+                    recv.into_inner(),
+                    &mut stream_seq,
+                    Some(permitted.as_ref()),
+                    Arc::clone(&queue),
+                    metrics_backlog,
+                    Some((fb_tracker, fb_enabled, fb_cb)),
+                ) => {
                     if let VideoGopStreamOutcome::StreamReset {
                         display_id,
                         partial_frame_seq,
@@ -201,8 +251,14 @@ pub async fn read_video_gop_stream(
     backlog: Arc<StdMutex<VideoFrameBacklog>>,
 ) -> VideoGopStreamOutcome {
     let mut stream_seq = recv.id().index();
-    read_namespaced_stream(recv, &mut stream_seq, None, incoming_video, backlog).await
+    read_namespaced_stream(recv, &mut stream_seq, None, incoming_video, backlog, None).await
 }
+
+type StreamFeedbackHook = (
+    Arc<StdMutex<VideoDeliveryFeedbackTracker>>,
+    Arc<AtomicBool>,
+    Option<DeliveryFeedbackCallback>,
+);
 
 /// 两条认证连接共享对端发送代次，只由合法前导推进，独立于本端发送路径。
 async fn read_namespaced_stream(
@@ -211,6 +267,7 @@ async fn read_namespaced_stream(
     permitted: Option<&std::sync::atomic::AtomicU64>,
     incoming_video: Arc<IncomingVideoQueue>,
     backlog: Arc<StdMutex<VideoFrameBacklog>>,
+    feedback: Option<StreamFeedbackHook>,
 ) -> VideoGopStreamOutcome {
     let mut last_display_id: Option<u16> = None;
     let mut last_frame_seq: Option<u64> = None;
@@ -286,6 +343,31 @@ async fn read_namespaced_stream(
             return VideoGopStreamOutcome::Completed;
         }
 
+        let wire_bytes = VIDEO_FRAME_HEADER_SIZE.saturating_add(payload.len());
+        let frame_seq = header.frame_seq;
+        let display_id = header.display_id;
         incoming_video.push_from_stream(Some(*stream_seq), IncomingVideoFrame { header, payload });
+        if let Some((ref tracker, ref enabled, Some(ref cb))) = feedback
+            && enabled.load(Ordering::Acquire)
+        {
+            let wire_epoch = to_wire_epoch(
+                permitted
+                    .map_or(1, |limit| limit.load(Ordering::Acquire))
+                    .max(1),
+            );
+            let now = std::time::Instant::now();
+            let ready = {
+                let mut guard = tracker
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.record_received_frame(wire_epoch, display_id, frame_seq, wire_bytes, now);
+                guard.poll_ready_samples(true, DELIVERY_FEEDBACK_EMIT_INTERVAL, now)
+            };
+            for sample in ready {
+                if let Some(pkt) = sample.into_datagram() {
+                    cb(pkt);
+                }
+            }
+        }
     }
 }

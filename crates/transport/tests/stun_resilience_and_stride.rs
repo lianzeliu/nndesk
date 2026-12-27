@@ -3,6 +3,10 @@
 //! @author kongweiguang
 
 use nndesk_domain::{MappingBehavior, PortAllocation};
+use nndesk_transport::stun::{
+    MAX_STUN_EGRESS_SUMMARIES, StunEgressBehavior, StunObservationSample, StunPortAllocationV3,
+    classify_stun_samples,
+};
 use nndesk_transport::{
     StunNatTopology, StunServerObservation, StunTopologyProbe, classify_stun_topology,
     external_addr_maintainer::{
@@ -40,27 +44,194 @@ fn classify(ports: &[u16], outlier: bool) -> StunTopologyProbe {
     classify_stun_topology(45000, &samples)
 }
 
-/// 国内异源共识优先，且单次翻译映射仍能为原套接字提供候选。
+/// V3 消除 False-EIM：2 台一致 + 1 台矛盾绝不晋升全局 EIM，但必须保留首选出口共识与单观测 Reflexive 候选。
 #[test]
-fn split_route_consensus_survives_overseas_outlier() {
+fn split_route_contradiction_prevents_false_eim_while_preserving_preferred_egress() {
     let probe = classify(&[59781, 59781], true);
     let addr = "61.183.115.203:59781".parse().unwrap();
-    assert_eq!(probe.topology, StunNatTopology::Cone);
-    assert!(probe.confirmed_cone);
+    assert_eq!(probe.topology, StunNatTopology::Unknown);
+    assert_eq!(probe.mapping, MappingBehavior::Unknown);
+    assert_eq!(probe.v3_evidence.global_mapping, MappingBehavior::Unknown);
+    assert_eq!(
+        probe.v3_evidence.egress_behavior,
+        StunEgressBehavior::DestinationDependent
+    );
+    assert!(!probe.confirmed_cone);
     assert_eq!(probe.external_addr, Some(addr));
-    assert_eq!(probe.predicted_external_addrs(), vec![addr]);
+    assert!(probe.predicted_external_addrs().is_empty());
+    let pref_idx = probe
+        .v3_evidence
+        .preferred_egress
+        .expect("应保留首选出口索引") as usize;
+    assert_eq!(
+        probe.v3_evidence.egresses[pref_idx].public_ip,
+        Ipv4Addr::new(61, 183, 115, 203)
+    );
+    assert_eq!(
+        probe.v3_evidence.egresses[pref_idx].distinct_server_count,
+        2
+    );
+
     let mut mixed = probe.observations;
     mixed.push(StunServerObservation {
         server_ip: Ipv4Addr::new(1, 0, 0, 1).into(),
         mapped_addr: "209.95.133.75:13309".parse().unwrap(),
     });
-    assert_eq!(
-        classify_stun_topology(45000, &mixed).predicted_external_addrs(),
-        vec![addr]
-    );
+    let mixed_probe = classify_stun_topology(45000, &mixed);
+    assert_eq!(mixed_probe.mapping, MappingBehavior::Unknown);
+    assert!(!mixed_probe.confirmed_cone);
+    assert!(mixed_probe.predicted_external_addrs().is_empty());
+
+    // 只有零矛盾 + >=2 个不同 server_ip 才允许判定 EndpointIndependent。
+    let unanimous = classify(&[59781, 59781], false);
+    assert_eq!(unanimous.topology, StunNatTopology::Cone);
+    assert_eq!(unanimous.mapping, MappingBehavior::EndpointIndependent);
+    assert!(unanimous.confirmed_cone);
+    assert_eq!(unanimous.predicted_external_addrs(), vec![addr]);
+
     let single = classify(&[59781], false);
     assert!(!single.port_preserved && !single.confirmed_cone);
     assert_eq!(single.to_cone_probe_result().unwrap().external_addr, addr);
+}
+
+/// 实测 9 个公网出口 IP 的多出口 CGNAT 池必须全部保留（不再在 4 个处截断），超过 16 个则按上限截断。
+#[test]
+fn multi_exit_cgnat_preserves_nine_and_caps_at_sixteen() {
+    let nine_ips = [
+        [43, 227, 137, 125],
+        [43, 227, 139, 125],
+        [103, 46, 244, 125],
+        [111, 48, 134, 218],
+        [111, 48, 134, 90],
+        [111, 48, 134, 253],
+        [111, 48, 114, 90],
+        [58, 48, 102, 220],
+        [58, 48, 102, 221],
+    ];
+    let samples: Vec<StunObservationSample> = nine_ips
+        .iter()
+        .enumerate()
+        .map(|(i, ip)| StunObservationSample {
+            server_addr: SocketAddr::from(([198, 51, 100, 1 + i as u8], 3478)),
+            logical_tx_id: [(i + 1) as u8; 12],
+            send_order: i,
+            response_origin: None,
+            other_addr: None,
+            mapped_addr: SocketAddr::from((*ip, 40000 + i as u16)),
+            rtt_ms: 25,
+        })
+        .collect();
+    let probe = classify_stun_samples(39000, &samples);
+    assert_eq!(probe.public_ipv4_count, 9);
+    assert_eq!(probe.v3_evidence.egresses.len(), 9);
+    assert_eq!(probe.v3_evidence.global_mapping, MappingBehavior::Unknown);
+    assert_eq!(
+        probe.v3_evidence.egress_behavior,
+        StunEgressBehavior::DestinationDependent
+    );
+    assert!(!probe.confirmed_cone);
+
+    let twenty_samples: Vec<StunObservationSample> = (0..20)
+        .map(|i| StunObservationSample {
+            server_addr: SocketAddr::from(([198, 51, 100, 1 + i as u8], 3478)),
+            logical_tx_id: [(i + 1) as u8; 12],
+            send_order: i,
+            response_origin: None,
+            other_addr: None,
+            mapped_addr: SocketAddr::from(([203, 0, 113, 1 + i as u8], 41000 + i as u16)),
+            rtt_ms: 20,
+        })
+        .collect();
+    let capped = classify_stun_samples(39000, &twenty_samples);
+    assert_eq!(capped.v3_evidence.egresses.len(), MAX_STUN_EGRESS_SUMMARIES);
+    assert_eq!(capped.public_ipv4_count, MAX_STUN_EGRESS_SUMMARIES as u8);
+}
+
+/// 实测 `111.48.134.218` 的带抖动递增序列（`+2..+15`）必须识别为 `SequentialWindow`。
+#[test]
+fn detects_jittered_sequential_window_from_live_home_sequence() {
+    let ports = [59358u16, 59373, 59379, 59381, 59390, 59395];
+    let samples: Vec<StunObservationSample> = ports
+        .iter()
+        .enumerate()
+        .map(|(i, port)| StunObservationSample {
+            server_addr: SocketAddr::from(([198, 51, 100, 1 + i as u8], 3478)),
+            logical_tx_id: [(i + 1) as u8; 12],
+            send_order: i,
+            response_origin: None,
+            other_addr: None,
+            mapped_addr: SocketAddr::from(([111, 48, 134, 218], *port)),
+            rtt_ms: 30,
+        })
+        .collect();
+    let probe = classify_stun_samples(40000, &samples);
+    assert_eq!(probe.v3_evidence.egresses.len(), 1);
+    assert_eq!(
+        probe.v3_evidence.egresses[0].allocation,
+        StunPortAllocationV3::SequentialWindow {
+            min_step: 2,
+            max_step: 15,
+            median_step: 6,
+            parity_mask: 0b11,
+            sample_count: 6,
+            confidence: 75,
+        }
+    );
+}
+
+/// 基于带端口的 `server_addr` 精确区分 ADM（同 IP 异端口复用）与 APDM（同 IP 异端口变化）。
+#[test]
+fn distinguishes_adm_from_apdm_using_destination_port() {
+    let adm_samples = [
+        StunObservationSample {
+            server_addr: "198.51.100.10:3478".parse().unwrap(),
+            logical_tx_id: [1; 12],
+            send_order: 0,
+            response_origin: None,
+            other_addr: None,
+            mapped_addr: "61.183.115.203:50000".parse().unwrap(),
+            rtt_ms: 20,
+        },
+        StunObservationSample {
+            server_addr: "198.51.100.10:3479".parse().unwrap(),
+            logical_tx_id: [2; 12],
+            send_order: 1,
+            response_origin: None,
+            other_addr: None,
+            mapped_addr: "61.183.115.203:50000".parse().unwrap(),
+            rtt_ms: 20,
+        },
+        StunObservationSample {
+            server_addr: "198.51.100.20:3478".parse().unwrap(),
+            logical_tx_id: [3; 12],
+            send_order: 2,
+            response_origin: None,
+            other_addr: None,
+            mapped_addr: "61.183.115.203:50004".parse().unwrap(),
+            rtt_ms: 22,
+        },
+    ];
+    let adm = classify_stun_samples(40000, &adm_samples);
+    assert_eq!(adm.mapping, MappingBehavior::AddressDependent);
+    assert_eq!(
+        adm.v3_evidence.global_mapping,
+        MappingBehavior::AddressDependent
+    );
+
+    let apdm_samples = [
+        adm_samples[0],
+        StunObservationSample {
+            mapped_addr: "61.183.115.203:50002".parse().unwrap(),
+            ..adm_samples[1]
+        },
+        adm_samples[2],
+    ];
+    let apdm = classify_stun_samples(40000, &apdm_samples);
+    assert_eq!(apdm.mapping, MappingBehavior::AddressPortDependent);
+    assert_eq!(
+        apdm.v3_evidence.global_mapping,
+        MappingBehavior::AddressPortDependent
+    );
 }
 
 /// 正负步长以最后一次发包为基准，混合出口、非线性和越界端口均不能生成伪候选。

@@ -27,9 +27,11 @@ use nndesk_transport::{
 
 use crate::host_ext_handlers::WebRtcSessionSlot;
 
-/// 无头被控端扩展能力位（退役的独立应用/目录位已不在 `KNOWN_FEATURE_BITS` 内）。
-pub const HOST_EXT_FEATURE_BITS: u64 =
-    nndesk_protocol::KNOWN_FEATURE_BITS | nndesk_protocol::FEAT_CURSOR_PRESENTATION;
+/// 无头被控端扩展能力位：显式开启穿透 V3 与视频交付反馈（独立应用位已退役，不恢复）。
+pub const HOST_EXT_FEATURE_BITS: u64 = nndesk_protocol::KNOWN_FEATURE_BITS
+    | nndesk_protocol::FEAT_CURSOR_PRESENTATION
+    | nndesk_protocol::FEAT_TRAVERSAL_V3
+    | nndesk_protocol::FEAT_VIDEO_DELIVERY_FEEDBACK;
 
 const STATIC_NIC_REFRESH_TTL: Duration = Duration::from_secs(15);
 const STUN_ENV_CACHE_TTL: Duration = Duration::from_secs(30);

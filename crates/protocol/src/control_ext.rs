@@ -43,6 +43,10 @@ pub const FEAT_CURSOR_PRESENTATION: u64 = 1 << 14;
 /// 参考 `FEAT_CURSOR_PRESENTATION` 先例，暂不并入 `KNOWN_FEATURE_BITS`，由已适配的组合根显式宣告，
 /// 避免尚未适配的跨仓端（`nndesk-web` / `nndesk-mobile`）收到 `AcceptWithPath` 中止上传。
 pub const FEAT_TRANSFER_RESOLVED_PATH: u64 = 1 << 15;
+/// 特性位：支持 NAT Traversal V3 四消息协同握手与多出口档案（暂不并入 `KNOWN_FEATURE_BITS`，由组合根显式宣告）。
+pub const FEAT_TRAVERSAL_V3: u64 = 1 << 20;
+/// 特性位：支持 29 字节 `DatagramPacket::VideoDeliveryFeedback` 接收端交付速率反馈（独立协商，暂不并入 `KNOWN_FEATURE_BITS`）。
+pub const FEAT_VIDEO_DELIVERY_FEEDBACK: u64 = 1 << 21;
 /// 当前版本已定义的全部特性位（未来新增位只许追加更高位）。
 pub const KNOWN_FEATURE_BITS: u64 = FEAT_DIAG_PROBE
     | FEAT_REMOTE_FILE_OFFER
@@ -247,6 +251,107 @@ pub enum P2pUpgradeMessage {
     TraversalV2Ready {
         session_nonce: u64,
     },
+    /// Traversal V3 发起（inner tag 11）：携带多出口档案、资源上限与直连候选（无 `TraversalV3Go`）。
+    TraversalV3Offer {
+        session_nonce: u64,
+        cert_sha256: [u8; 32],
+        #[serde(deserialize_with = "deserialize_bounded_v3_profile")]
+        profile: nndesk_domain::NatProfileV3,
+        resource_limit: nndesk_domain::TraversalResourceLimit,
+        #[serde(deserialize_with = "deserialize_bounded_candidates")]
+        direct_candidates: Vec<String>,
+    },
+    /// Traversal V3 应答（inner tag 12）：提交应答侧多出口档案与资源上限。
+    TraversalV3Answer {
+        session_nonce: u64,
+        cert_sha256: [u8; 32],
+        #[serde(deserialize_with = "deserialize_bounded_v3_profile")]
+        profile: nndesk_domain::NatProfileV3,
+        resource_limit: nndesk_domain::TraversalResourceLimit,
+        #[serde(deserialize_with = "deserialize_bounded_candidates")]
+        direct_candidates: Vec<String>,
+    },
+    /// Traversal V3 计划（inner tag 13）：携带发起方预留与应答方请求 socket 数，供双方确定性收敛。
+    TraversalV3Plan {
+        session_nonce: u64,
+        plan: nndesk_domain::TraversalPlanV3,
+    },
+    /// Traversal V3 就绪（inner tag 14）：携带应答方实际可用 IPv4 打洞 socket 池总数。
+    TraversalV3Ready {
+        session_nonce: u64,
+        actual_sockets: u16,
+    },
+}
+
+/// 在反序列化阶段严格限制 `NatProfileV3.egresses` 数量不超过 `MAX_V3_EGRESS_PROFILES`。
+fn deserialize_bounded_egresses<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Vec<nndesk_domain::EgressNatProfile>, D::Error> {
+    struct EgressSeq;
+    impl<'de> serde::de::Visitor<'de> for EgressSeq {
+        type Value = Vec<nndesk_domain::EgressNatProfile>;
+
+        /// 描述有界出口序列预期，便于解码错误定位。
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("有界 V3 NAT 出口档案列表")
+        }
+
+        /// 先校验长度提示再逐项读取，同时兜底未知长度序列。
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let hint = seq.size_hint().unwrap_or(0);
+            if hint > nndesk_domain::MAX_V3_EGRESS_PROFILES {
+                return Err(serde::de::Error::custom("V3 NAT 出口数量超出上限"));
+            }
+            let mut egresses = Vec::with_capacity(hint);
+            while egresses.len() < nndesk_domain::MAX_V3_EGRESS_PROFILES {
+                let Some(item) = seq.next_element::<nndesk_domain::EgressNatProfile>()? else {
+                    return Ok(egresses);
+                };
+                egresses.push(item);
+            }
+            if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                return Err(serde::de::Error::custom("V3 NAT 出口数量超出上限"));
+            }
+            Ok(egresses)
+        }
+    }
+    de.deserialize_seq(EgressSeq)
+}
+
+/// 与 `nndesk_domain::NatProfileV3` 字段顺序严格一致的反序列化影子结构，用于在分配前拦截超限 `egresses`。
+#[derive(Deserialize)]
+struct BoundedNatProfileV3 {
+    generation: u64,
+    global_mapping: nndesk_domain::MappingBehavior,
+    filtering: nndesk_domain::FilteringBehavior,
+    egress_behavior: nndesk_domain::EgressBehavior,
+    preferred_egress: Option<u8>,
+    #[serde(deserialize_with = "deserialize_bounded_egresses")]
+    egresses: Vec<nndesk_domain::EgressNatProfile>,
+    ipv4_udp: nndesk_domain::Reachability,
+    ipv6_udp: nndesk_domain::Reachability,
+    confidence: u8,
+}
+
+/// 将影子结构零拷贝转换为领域 `NatProfileV3`，确保线缆布局 100% 等价且反序列化有界。
+fn deserialize_bounded_v3_profile<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<nndesk_domain::NatProfileV3, D::Error> {
+    let raw = BoundedNatProfileV3::deserialize(de)?;
+    Ok(nndesk_domain::NatProfileV3 {
+        generation: raw.generation,
+        global_mapping: raw.global_mapping,
+        filtering: raw.filtering,
+        egress_behavior: raw.egress_behavior,
+        preferred_egress: raw.preferred_egress,
+        egresses: raw.egresses,
+        ipv4_udp: raw.ipv4_udp,
+        ipv6_udp: raw.ipv6_udp,
+        confidence: raw.confidence,
+    })
 }
 
 struct BoundedText(std::ops::RangeInclusive<usize>);

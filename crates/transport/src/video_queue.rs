@@ -64,6 +64,14 @@ pub struct VideoQueueMetrics {
     pub reset_in_flight_streams: u64,
     pub superseded_by_keyframe_frames: u64,
     pub received_reset_streams: u64,
+    /// 独立的参考链断裂事件数（每段断链仅计 1 次，避免把级联抑制的依赖 P 帧误计为多次网络丢包）。
+    pub gop_chain_incidents: u64,
+    /// 参考链断裂后被抑制/丢弃的依赖 P 帧数。
+    pub dependent_skipped_frames: u64,
+    /// 持续背压下在采集阶段主动跳过的帧数（与网络丢包严格分离）。
+    pub capture_skipped_frames: u64,
+    /// 持续背压下在编码前主动跳过的帧数（与网络丢包严格分离）。
+    pub encoder_skipped_frames: u64,
 }
 
 impl VideoQueueMetrics {
@@ -72,6 +80,13 @@ impl VideoQueueMetrics {
     pub fn total_send_drops(&self) -> u64 {
         self.dropped_backlog_frames
             .saturating_add(self.dropped_expired_frames)
+            .saturating_add(self.reset_in_flight_streams)
+    }
+
+    /// 返回面向 ABR 的独立网络拥塞/断链信号数：以 `gop_chain_incidents` 与 `reset_in_flight_streams`
+    /// 为准，绝不把级联抑制的 `dependent_skipped_frames`、采集/编码跳过或 IDR 正常替代放大为网络丢包。
+    pub fn total_network_loss_signals(&self) -> u64 {
+        self.gop_chain_incidents
             .saturating_add(self.reset_in_flight_streams)
     }
 
@@ -103,6 +118,18 @@ impl VideoQueueMetrics {
         self.received_reset_streams = self
             .received_reset_streams
             .saturating_add(other.received_reset_streams);
+        self.gop_chain_incidents = self
+            .gop_chain_incidents
+            .saturating_add(other.gop_chain_incidents);
+        self.dependent_skipped_frames = self
+            .dependent_skipped_frames
+            .saturating_add(other.dependent_skipped_frames);
+        self.capture_skipped_frames = self
+            .capture_skipped_frames
+            .saturating_add(other.capture_skipped_frames);
+        self.encoder_skipped_frames = self
+            .encoder_skipped_frames
+            .saturating_add(other.encoder_skipped_frames);
     }
 }
 
@@ -189,6 +216,8 @@ pub struct VideoFrameBacklog {
     budget_generation: u64,
     /// 等待发送协程处理的恢复清理代次；只有完全匹配才能消费，防止旧代次清理新代次状态。
     resume_cleanup_generation: Option<u64>,
+    /// 当前未偿还的序列化视频借债 `U`（字节），由发送循环实时同步，供采集/编码准入点零额外锁读取。
+    outstanding_debt_bytes: u64,
 }
 
 impl VideoFrameBacklog {
@@ -215,7 +244,28 @@ impl VideoFrameBacklog {
             paused_watermark_seq: None,
             budget_generation: 0,
             resume_cleanup_generation: None,
+            outstanding_debt_bytes: 0,
         }
+    }
+
+    /// 同步当前发送侧未偿还的序列化借债 `U`（字节）。
+    pub fn set_outstanding_debt_bytes(&mut self, debt_bytes: u64) {
+        self.outstanding_debt_bytes = debt_bytes;
+    }
+
+    /// 返回当前未偿还的序列化视频借债 `U`（字节），供采集/编码端背压准入使用。
+    pub fn outstanding_debt_bytes(&self) -> u64 {
+        self.outstanding_debt_bytes
+    }
+
+    /// 记录一次采集阶段因持续背压跳过的帧。
+    pub fn record_capture_skipped(&mut self) {
+        self.metrics.capture_skipped_frames = self.metrics.capture_skipped_frames.saturating_add(1);
+    }
+
+    /// 记录一次编码前因持续背压跳过的帧。
+    pub fn record_encoder_skipped(&mut self) {
+        self.metrics.encoder_skipped_frames = self.metrics.encoder_skipped_frames.saturating_add(1);
     }
 
     /// 返回队列当前所属的路由代次，供显示槽位入队时标记帧所属 epoch。
@@ -232,6 +282,11 @@ impl VideoFrameBacklog {
     /// 刷新当前目标编码码率（kbps），用于在大体积 4K IDR 遭遇低码率链路时按真实序列化耗时动态放宽传输预算。
     pub fn update_target_bitrate(&mut self, bitrate_kbps: u32) {
         self.target_bitrate_kbps = (bitrate_kbps > 0).then_some(bitrate_kbps);
+    }
+
+    /// 返回当前已同步的目标编码码率（kbps），供背压滞留估算折算序列化借债排空时长。
+    pub(crate) fn target_bitrate_kbps(&self) -> Option<u32> {
+        self.target_bitrate_kbps
     }
 
     /// 返回队首最旧待发帧的当前排队滞留时长（队列为空时返回 `Duration::ZERO`），供多订阅者编码背压聚合采样。
@@ -317,8 +372,12 @@ impl VideoFrameBacklog {
         true
     }
 
-    /// 标记参考链因丢失指定序号帧而断裂，记录修复阈值并置即时 IDR 需求。
+    /// 标记参考链因丢失指定序号帧而断裂，记录修复阈值并置即时 IDR 需求；
+    /// 仅在参考链从健康转为断裂时累计一次 `gop_chain_incidents`。
     fn mark_reference_chain_broken(&mut self, dropped_seq: u64) {
+        if !self.reference_chain_broken {
+            self.metrics.gop_chain_incidents = self.metrics.gop_chain_incidents.saturating_add(1);
+        }
         self.reference_chain_broken = true;
         self.broken_after_seq = Some(
             self.broken_after_seq
@@ -453,6 +512,8 @@ impl VideoFrameBacklog {
                 evicted.push(frame.header.frame_seq);
                 self.metrics.dropped_backlog_frames =
                     self.metrics.dropped_backlog_frames.saturating_add(1);
+                self.metrics.dependent_skipped_frames =
+                    self.metrics.dependent_skipped_frames.saturating_add(1);
                 self.mark_reference_chain_broken(frame.header.frame_seq);
                 return evicted;
             }
@@ -489,6 +550,8 @@ impl VideoFrameBacklog {
                         evicted.push(removed_seq);
                         self.metrics.dropped_backlog_frames =
                             self.metrics.dropped_backlog_frames.saturating_add(1);
+                        self.metrics.dependent_skipped_frames =
+                            self.metrics.dependent_skipped_frames.saturating_add(1);
                         self.mark_reference_chain_broken(removed_seq);
                     }
                 }
@@ -688,6 +751,8 @@ impl VideoFrameBacklog {
                 expired_seqs.push(dropped_seq);
                 self.metrics.dropped_expired_frames =
                     self.metrics.dropped_expired_frames.saturating_add(1);
+                self.metrics.dependent_skipped_frames =
+                    self.metrics.dependent_skipped_frames.saturating_add(1);
                 self.mark_reference_chain_broken(dropped_seq);
                 continue;
             }

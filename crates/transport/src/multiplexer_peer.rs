@@ -43,10 +43,23 @@ impl Drop for IrohPeerTransport {
 
 #[async_trait::async_trait]
 impl PeerTransport for IrohPeerTransport {
-    /// 手动强制中继会撤销在途探测并使已发布的直连进入回退。
+    /// 主连接的用途不受媒体链路切换影响。
+    fn connection_purpose(&self) -> nndesk_application::ports::transport::ConnectionPurpose {
+        crate::quic_adapter::negotiated_purpose(&self.conn).expect("validated NNDesk ALPN")
+    }
+
+    /// 手动强制中继（本机域）会撤销在途探测并使已发布的直连进入回退。
     fn set_p2p_force_relay(&self, enabled: bool) {
+        self.mux.writer.set_local_force_relay(enabled);
         if let Some(actor) = &self.upgrade {
             actor.force_relay(enabled);
+        }
+    }
+    /// 远端 `SetForceRelay` 仅更新远端域，绝不清除本机或拨号期不可变强制中继约束。
+    fn set_remote_p2p_force_relay(&self, enabled: bool) {
+        self.mux.writer.set_remote_force_relay(enabled);
+        if let Some(actor) = &self.upgrade {
+            actor.remote_force_relay(enabled);
         }
     }
     /// 将动态端口调用分派至同一具象会话控制器。

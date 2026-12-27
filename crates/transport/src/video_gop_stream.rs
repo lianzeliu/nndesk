@@ -27,7 +27,8 @@ use tokio_util::sync::CancellationToken;
 
 pub use crate::video_idr_demand::{
     DeltaAdmission, GopBudgetStep, GopPacingSample, estimate_gop_drain_rate_bps,
-    evaluate_delta_admission, evaluate_gop_budget_step,
+    evaluate_delta_admission, evaluate_delta_admission_with_rb, evaluate_gop_budget_step,
+    evaluate_gop_budget_step_with_rb,
 };
 use crate::{
     video_display_hub::DisplaySlotBackpressureHandle,
@@ -381,18 +382,41 @@ pub(crate) fn park_active_gop(
     }
 }
 
-/// 读取当前待发队列队首最旧滞留时长并上报至屏幕槽位背压句柄，驱动多订阅者背压令牌即时刷新。
+/// 读取当前待发队列队首最旧滞留时长与序列化借债排空时长并上报至屏幕槽位背压句柄，
+/// 驱动 Windows/macOS/Linux/SW 采集与编码管线共享统一的借债感知背压抑制信号。
 pub(crate) fn report_backlog_lag(
     backlog: &Arc<StdMutex<VideoFrameBacklog>>,
     bp_handle: Option<&Arc<DisplaySlotBackpressureHandle>>,
     now: Instant,
 ) {
     if let Some(bp) = bp_handle {
-        let lag = backlog
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .oldest_pending_lag(now);
-        bp.report_lag(lag);
+        let (pending_lag, debt_bytes, target_kbps) = {
+            let guard = backlog
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                guard.oldest_pending_lag(now),
+                guard.outstanding_debt_bytes(),
+                guard.target_bitrate_kbps(),
+            )
+        };
+        let debt_drain_lag = if debt_bytes > 0 {
+            let rate_kbps = target_kbps
+                .unwrap_or(nndesk_domain::stream::MIN_ENCODER_BITRATE_KBPS)
+                .max(nndesk_domain::stream::MIN_ENCODER_BITRATE_KBPS);
+            let bytes_per_sec = u64::from(rate_kbps).saturating_mul(1_000) / 8;
+            if bytes_per_sec > 0 {
+                let drain_ns = (u128::from(debt_bytes) * 1_000_000_000u128)
+                    .div_ceil(u128::from(bytes_per_sec))
+                    .min(u128::from(u64::MAX)) as u64;
+                Duration::from_nanos(drain_ns)
+            } else {
+                Duration::ZERO
+            }
+        } else {
+            Duration::ZERO
+        };
+        bp.report_lag(pending_lag.max(debt_drain_lag));
     }
 }
 
@@ -458,19 +482,27 @@ pub struct GopBudgetWaitCtx<'a> {
     pub sample_pacing: &'a mut (dyn FnMut() -> GopPacingSample + Send),
 }
 
-/// 在将下一帧增量 P 帧写入 `active_gop` 前执行准入等待：每个轮询周期重采样当前速率/预算/路径，
-/// 直接返回最新 `slot_bps` 供成功落盘或超时疏散复用；等待期间刷新背压滞留，
-/// 可被取消令牌、抢占通知、路径换代或剩余截止时间即时中断。
-pub async fn wait_for_gop_send_budget(ctx: GopBudgetWaitCtx<'_>) -> GopBudgetWaitResult {
+/// 带独立校验突发速率 `rb_bps` 的写前准入等待入口：每次轮询同步重采样 `R_0`/`B` 与 `R_b`，
+/// 并在 `VideoFrameBacklog` 上实时同步未偿还视频借债 `U` 供编码端背压准入使用。
+pub async fn wait_for_gop_send_budget_with_rb(
+    ctx: GopBudgetWaitCtx<'_>,
+    sample_rb_bps: &mut (dyn FnMut(&GopPacingSample) -> u64 + Send),
+) -> GopBudgetWaitResult {
     loop {
         let now = Instant::now();
         let pacing = (ctx.sample_pacing)();
         let slot_bps = pacing.slot_bps;
+        let rb_bps = sample_rb_bps(&pacing);
         let remaining = ctx
             .budget
             .saturating_sub(now.saturating_duration_since(ctx.enqueued_at));
         let unsent = ctx.estimator.estimated_unsent_bytes(now, slot_bps);
-        match evaluate_gop_budget_step(&pacing, unsent, ctx.frame_bytes, remaining) {
+        ctx.backlog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_outstanding_debt_bytes(unsent);
+        match evaluate_gop_budget_step_with_rb(&pacing, rb_bps, unsent, ctx.frame_bytes, remaining)
+        {
             GopBudgetStep::Ready => {
                 return GopBudgetWaitResult {
                     outcome: VideoWriteOutcome::Sent,
@@ -528,6 +560,14 @@ pub async fn wait_for_gop_send_budget(ctx: GopBudgetWaitCtx<'_>) -> GopBudgetWai
             }
         }
     }
+}
+
+/// 在将下一帧增量 P 帧写入 `active_gop` 前执行准入等待：每个轮询周期重采样当前速率/预算/路径，
+/// 直接返回最新 `slot_bps` 供成功落盘或超时疏散复用；等待期间刷新背压滞留，
+/// 可被取消令牌、抢占通知、路径换代或剩余截止时间即时中断。
+pub async fn wait_for_gop_send_budget(ctx: GopBudgetWaitCtx<'_>) -> GopBudgetWaitResult {
+    let mut fallback_rb = |sample: &GopPacingSample| sample.slot_bps;
+    wait_for_gop_send_budget_with_rb(ctx, &mut fallback_rb).await
 }
 
 /// 使用真实估算器判定首个完整 IDR 流是否排空；排空时驱动队列确认首帧交付。

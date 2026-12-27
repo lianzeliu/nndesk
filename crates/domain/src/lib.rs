@@ -19,6 +19,7 @@ pub mod session;
 pub mod stream;
 pub mod transfer;
 pub mod traversal_policy;
+pub mod traversal_v3;
 pub mod virtual_display_classify;
 
 pub use cursor::{
@@ -67,6 +68,16 @@ pub use transfer::{
 };
 pub use traversal_policy::{
     PunchRole, TraversalPlan, TraversalStrategy, plan_traversal, predicted_ports_for_peer,
+};
+pub use traversal_v3::{
+    DEFAULT_NOMINATION_GRACE_MS, EffectiveTraversalPlanV3, EgressBehavior, EgressNatProfile,
+    MAX_V3_EGRESS_PROFILES, MAX_V3_GUESSES, MAX_V3_NOMINATION_GRACE_MS, MAX_V3_PPS,
+    MAX_V3_PREDICTED_TARGETS, MAX_V3_PROBE_DURATION_MS, MAX_V3_SOCKETS,
+    MIN_BIRTHDAY_DIFFICULT_SOCKETS, MIN_BIRTHDAY_GUESSES, MOBILE_DEFAULT_MAX_PPS,
+    MOBILE_DEFAULT_MAX_SOCKETS, NatProfileV3, PARITY_EVEN_BIT, PARITY_ODD_BIT, PlanV3Input,
+    PortAllocationV3, Reachability, TraversalPlanV3, TraversalResourceLimit, TraversalRole,
+    TraversalTierBudget, TraversalV3AbortReason, derive_effective_plan_v3, plan_traversal_v3,
+    tier_budget_v3,
 };
 pub use virtual_display_classify::{
     DISPLAY_MONITOR_ACTIVE_FLAG, DxgiRawOutputMeta, GdiMonitorRecord, MS_BASIC_RENDER_DEVICE_ID,

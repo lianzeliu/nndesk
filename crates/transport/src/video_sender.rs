@@ -19,21 +19,25 @@ use std::{
     time::{Duration, Instant},
 };
 
-use iroh::endpoint::{Connection, VarInt};
-use nndesk_protocol::VIDEO_FRAME_HEADER_SIZE;
+use iroh::endpoint::{Connection, PathId, VarInt};
+use nndesk_protocol::{DatagramPacket, VIDEO_FRAME_HEADER_SIZE};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::{
     multiplexer_sidecar::{MediaRoute, RouteEpochOutcome, run_until_route_epoch},
+    video_delivery_feedback::{
+        DeliveryFeedbackSample, DeliveryPathIdentity, DeliveryRateBounds,
+        VideoDeliveryFeedbackEstimator, to_wire_epoch,
+    },
     video_display_hub::DisplaySlotBackpressureHandle,
     video_gop_stream::{
         ActiveGopStream, DrainingGopAdjudication, DrainingGopSlot, GopBudgetWaitCtx,
         GopPacingSample, SenderSlotHooks as LegacySenderSlotHooks,
         confirm_first_idr_drain_if_complete, mark_mid_write_reset_in_backlog,
         mark_prewrite_drop_in_backlog, park_active_gop, report_backlog_lag,
-        wait_for_gop_send_budget,
+        wait_for_gop_send_budget_with_rb,
     },
     video_idr_demand::{resolve_video_pacing, wait_optional_delay},
     video_queue::{QueuedVideoFrame, VideoFrameBacklog},
@@ -41,6 +45,81 @@ use crate::{
         SenderDeferredOutcome, SenderFrameSelection, SenderRecoveryCoordinator,
     },
 };
+
+/// 供 Wave 3 `multiplexer*.rs` 注入 `FEAT_VIDEO_DELIVERY_FEEDBACK` 协商状态、反馈包与路径身份的发送端句柄。
+#[derive(Clone, Debug)]
+pub struct SenderFeedbackHandle {
+    display_id: u16,
+    estimator: Arc<StdMutex<VideoDeliveryFeedbackEstimator>>,
+}
+
+impl SenderFeedbackHandle {
+    /// 创建绑定到指定 `display_id` 的交付反馈句柄（初始启用态由特性位协商决定）。
+    pub fn new(display_id: u16, delivery_feedback_enabled: bool) -> Self {
+        Self {
+            display_id,
+            estimator: Arc::new(StdMutex::new(VideoDeliveryFeedbackEstimator::new(
+                delivery_feedback_enabled,
+            ))),
+        }
+    }
+
+    /// 切换双边 `FEAT_VIDEO_DELIVERY_FEEDBACK` 协商状态；关闭时立即清空估值并回退 `R_0`。
+    pub fn set_enabled(&self, delivery_feedback_enabled: bool) {
+        self.estimator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .set_enabled(delivery_feedback_enabled);
+    }
+
+    /// 同步完整路径身份（含 native Iroh `PathId`）；任意字段变化均立即失效旧 `R_b`。
+    pub fn sync_identity(
+        &self,
+        route_epoch: u64,
+        connection_generation: u64,
+        stream_incarnation: u64,
+        native_path_id: Option<PathId>,
+    ) -> bool {
+        let identity = DeliveryPathIdentity {
+            route_epoch: to_wire_epoch(route_epoch),
+            connection_generation,
+            stream_incarnation,
+            native_path_id,
+            display_id: self.display_id,
+        };
+        self.estimator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .sync_identity(identity)
+    }
+
+    /// 吸收接收端回传的 `DatagramPacket::VideoDeliveryFeedback` 数据包。
+    pub fn ingest_datagram(&self, packet: &DatagramPacket, now: Instant) -> bool {
+        let Some(sample) = DeliveryFeedbackSample::from_datagram(packet) else {
+            return false;
+        };
+        self.estimator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .ingest(sample, now)
+    }
+
+    /// 主动失效当前 `R_b` 估值与历史采样基线（如显示器重启或路径代次变化）。
+    pub fn invalidate(&self) {
+        self.estimator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .invalidate();
+    }
+
+    /// 计算给定边界约束下的当前生效 `R_b`（字节/秒）。
+    pub fn effective_rb_bps(&self, bounds: DeliveryRateBounds, now: Instant) -> u64 {
+        self.estimator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .effective_rb_bps(bounds, now)
+    }
+}
 
 pub use crate::video_idr_demand::{
     IDR_CALLBACK_THROTTLE, IDR_STALL_REMINDER_INTERVAL, IdrNeededCallback, SenderIdrDemandState,
@@ -309,6 +388,31 @@ pub(crate) async fn run_video_sender_with_slot(
     hooks: SenderSlotHooks,
     shutdown: CancellationToken,
 ) {
+    run_video_sender_with_slot_and_feedback(
+        route,
+        backlog,
+        video_notify,
+        preempt_notify,
+        on_idr_needed,
+        hooks,
+        None,
+        shutdown,
+    )
+    .await;
+}
+
+/// 支持注入 `SenderFeedbackHandle` 的内部视频发送主循环（Wave 3 可直接接入特征协商与活跃路径身份）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_video_sender_with_slot_and_feedback(
+    route: MediaRoute,
+    backlog: Arc<StdMutex<VideoFrameBacklog>>,
+    video_notify: Arc<Notify>,
+    preempt_notify: Arc<Notify>,
+    on_idr_needed: IdrNeededCallback,
+    hooks: SenderSlotHooks,
+    feedback: Option<SenderFeedbackHandle>,
+    shutdown: CancellationToken,
+) {
     let SenderSlotHooks {
         shared_skip_flag,
         bp_handle,
@@ -390,17 +494,26 @@ pub(crate) async fn run_video_sender_with_slot(
                 let _ = guard.take_drop_idr_demand();
             }
             recovery.on_route_epoch_reset(now, &shared_skip_flag);
+            if let Some(ref fb) = feedback {
+                fb.invalidate();
+            }
             last_epoch = epoch;
         }
         // 先完成代次切换清理再进入循环门控，确保旧 epoch 抑制与旧延迟关键帧不会跳过新链路恢复回调。
         recovery.begin_cycle(&backlog, now, &shared_skip_flag, &on_idr_needed);
         let link_snap = crate::stats::inspect_route(&conn, epoch);
+        if let Some(ref fb) = feedback {
+            let _ = fb.sync_identity(epoch, 0, 0, link_snap.path_id);
+        }
         let slots_now = active_slot_count.load(Ordering::Acquire).max(1);
         let configured_raw = target_bitrate_kbps.load(Ordering::Acquire);
         let resolved = resolve_video_pacing(&link_snap, slots_now, configured_raw);
         let drain_rate_bps = resolved.slot_bps;
         let budget_bytes = resolved.budget_bytes;
         let effective_kbps = resolved.effective_kbps;
+        let current_unsent = active_gop.as_ref().map_or(0, |gop| {
+            gop.estimator.estimated_unsent_bytes(now, drain_rate_bps)
+        });
         let draining_finished_keyframe = draining_gop.poll_finish_if_drained(now, drain_rate_bps);
         let active_first_drained = active_gop.as_ref().is_some_and(|gop| {
             confirm_first_idr_drain_if_complete(&backlog, &gop.estimator, now, drain_rate_bps)
@@ -410,6 +523,7 @@ pub(crate) async fn run_video_sender_with_slot(
             let mut guard = backlog
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.set_outstanding_debt_bytes(current_unsent);
             guard.update_link_state(link_snap.rtt, link_snap.path_kind);
             if effective_kbps > 0 {
                 guard.update_target_bitrate(effective_kbps);
@@ -677,22 +791,54 @@ pub(crate) async fn run_video_sender_with_slot(
                     strict_relay_pacing: pacing.strict_relay_pacing,
                 }
             };
+            let mut sample_rb_bps = |pacing: &GopPacingSample| -> u64 {
+                let Some(ref fb) = feedback else {
+                    return pacing.slot_bps;
+                };
+                let (cur_epoch, cur_conn) = route.snapshot();
+                let cur_snap = crate::stats::inspect_route(&cur_conn, cur_epoch);
+                let _ = fb.sync_identity(cur_epoch, 0, 0, cur_snap.path_id);
+                let cwnd_cap_bps = cur_snap
+                    .path_stats
+                    .as_ref()
+                    .filter(|s| s.cwnd > 0 && !cur_snap.rtt.is_zero())
+                    .map(|s| {
+                        ((s.cwnd as f64) / cur_snap.rtt.as_secs_f64().max(0.000_5)).max(1.0) as u64
+                    });
+                let slots = active_slot_count.load(Ordering::Acquire).max(1) as u64;
+                let configured = target_bitrate_kbps.load(Ordering::Acquire);
+                let agg_bps = (configured > 0)
+                    .then(|| (u64::from(configured).saturating_mul(1_000) / 8 / slots).max(1));
+                let policy_cap_bps = agg_bps.unwrap_or(pacing.slot_bps).max(pacing.slot_bps);
+                fb.effective_rb_bps(
+                    DeliveryRateBounds {
+                        r0_bps: pacing.slot_bps,
+                        policy_cap_bps,
+                        cwnd_cap_bps,
+                        aggregate_display_cap_bps: agg_bps,
+                    },
+                    Instant::now(),
+                )
+            };
             let wait_result = match run_until_sender_interrupt(
                 &route,
                 epoch,
                 &mut budget_pause_rx,
                 last_pause_generation,
-                wait_for_gop_send_budget(GopBudgetWaitCtx {
-                    estimator: &mut gop.estimator,
-                    frame_bytes: delta_wire_bytes as u64,
-                    enqueued_at: frame.enqueued_at,
-                    budget,
-                    backlog: &backlog,
-                    bp_handle: bp_handle.as_deref(),
-                    preempt_notify: &preempt_notify,
-                    shutdown: &shutdown,
-                    sample_pacing: &mut sample_pacing,
-                }),
+                wait_for_gop_send_budget_with_rb(
+                    GopBudgetWaitCtx {
+                        estimator: &mut gop.estimator,
+                        frame_bytes: delta_wire_bytes as u64,
+                        enqueued_at: frame.enqueued_at,
+                        budget,
+                        backlog: &backlog,
+                        bp_handle: bp_handle.as_deref(),
+                        preempt_notify: &preempt_notify,
+                        shutdown: &shutdown,
+                        sample_pacing: &mut sample_pacing,
+                    },
+                    &mut sample_rb_bps,
+                ),
             )
             .await
             {
@@ -861,9 +1007,17 @@ pub(crate) async fn run_video_sender_with_slot(
         let finish_now = Instant::now();
         match write_outcome {
             VideoWriteOutcome::Sent => {
-                if let Some(gop) = active_gop.as_mut() {
+                let updated_debt = if let Some(gop) = active_gop.as_mut() {
                     gop.record_written(wire_frame_bytes, is_keyframe, finish_now, latest_slot_bps);
-                }
+                    gop.estimator
+                        .estimated_unsent_bytes(finish_now, latest_slot_bps)
+                } else {
+                    0
+                };
+                backlog
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .set_outstanding_debt_bytes(updated_debt);
                 recovery.record_frame_write_success(
                     &backlog,
                     is_keyframe,
@@ -907,6 +1061,9 @@ pub(crate) async fn run_video_sender_with_slot(
         bp.report_lag(Duration::ZERO);
     }
 }
+
+#[cfg(test)]
+use crate::video_gop_stream::wait_for_gop_send_budget;
 
 #[cfg(test)]
 #[path = "../tests/unit/video_route_epoch.rs"]

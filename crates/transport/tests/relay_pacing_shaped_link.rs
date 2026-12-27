@@ -818,3 +818,380 @@ fn dequeue_time_expiration_behind_old_idr_preserves_recovery_demand_on_idle_prod
     ));
     assert_eq!(callback_count.load(Ordering::SeqCst), 2);
 }
+
+/// 验证 `DatagramPacket::VideoDeliveryFeedback` 精确 29 字节大端往返，
+/// 拒绝 `route_epoch == 0`、截断帧与尾随字节。
+#[test]
+fn video_delivery_feedback_29b_wire_roundtrip_and_rejections() {
+    use nndesk_protocol::{DatagramPacket, VIDEO_DELIVERY_FEEDBACK_WIRE_LEN};
+
+    assert_eq!(VIDEO_DELIVERY_FEEDBACK_WIRE_LEN, 29);
+    let pkt = DatagramPacket::VideoDeliveryFeedback {
+        route_epoch: u16::MAX,
+        display_id: 2,
+        latest_frame_seq: 0x0102_0304_0506_0708,
+        received_wire_bytes: 0x1112_1314_1516_1718,
+        receiver_elapsed_us: 0x2122_2324_2526_2728,
+    };
+    let encoded = pkt.to_bytes().expect("encode feedback");
+    assert_eq!(encoded.len(), 29);
+    assert_eq!(encoded[0], 0x07);
+    assert_eq!(&encoded[1..3], &u16::MAX.to_be_bytes());
+    assert_eq!(&encoded[3..5], &2u16.to_be_bytes());
+    assert_eq!(&encoded[5..13], &0x0102_0304_0506_0708u64.to_be_bytes());
+    assert_eq!(&encoded[13..21], &0x1112_1314_1516_1718u64.to_be_bytes());
+    assert_eq!(&encoded[21..29], &0x2122_2324_2526_2728u64.to_be_bytes());
+    assert_eq!(
+        DatagramPacket::decode(&encoded).expect("decode feedback"),
+        pkt
+    );
+
+    // 拒绝 route_epoch == 0。
+    let zero_epoch = DatagramPacket::VideoDeliveryFeedback {
+        route_epoch: 0,
+        display_id: 0,
+        latest_frame_seq: 1,
+        received_wire_bytes: 100,
+        receiver_elapsed_us: 1000,
+    };
+    assert!(zero_epoch.to_bytes().is_err());
+    let mut bad_bytes = encoded.clone();
+    bad_bytes[1] = 0;
+    bad_bytes[2] = 0;
+    assert!(DatagramPacket::decode(&bad_bytes).is_err());
+
+    // 拒绝截断与多余尾随字节。
+    assert!(DatagramPacket::decode(&encoded[..28]).is_err());
+    let mut extra = encoded.clone();
+    extra.push(0xAA);
+    assert!(DatagramPacket::decode(&extra).is_err());
+}
+
+/// 验证精确 `evaluate_delta_admission_with_rb` 规则：
+/// - `D == 0` 优先返回 `Drop`（修复过期小帧被误放行缺陷）；
+/// - 超大帧在 `U > 0` 时绝不放行；
+/// - 超大帧在 `U == 0` 且 `Rb` 足够时放行（并验证 `u128` 防溢出大整数运算）。
+#[test]
+fn evaluate_delta_admission_with_rb_enforces_deadline_first_and_wide_math() {
+    use nndesk_transport::video_gop_stream::{DeltaAdmission, evaluate_delta_admission_with_rb};
+
+    // 过期小帧必须 Drop，即使 U + F <= B。
+    assert_eq!(
+        evaluate_delta_admission_with_rb(0, 100, 10_000, 100_000, 200_000, Duration::ZERO),
+        DeltaAdmission::Drop
+    );
+    // 常规帧在预算内放行。
+    assert_eq!(
+        evaluate_delta_admission_with_rb(
+            3_000,
+            2_000,
+            7_420,
+            92_750,
+            200_000,
+            Duration::from_millis(160)
+        ),
+        DeltaAdmission::Admit
+    );
+    // 超大帧（30 KB > 7.42 KB）：R0 不足但校验后 Rb = 250 KB/s 在 160ms 内可排空 40 KB，U == 0 时放行。
+    assert_eq!(
+        evaluate_delta_admission_with_rb(
+            0,
+            30_000,
+            7_420,
+            92_750,
+            250_000,
+            Duration::from_millis(160)
+        ),
+        DeltaAdmission::Admit
+    );
+    // 超大帧且 U > 0：严禁借债放行。
+    assert_eq!(
+        evaluate_delta_admission_with_rb(
+            1,
+            30_000,
+            7_420,
+            92_750,
+            250_000,
+            Duration::from_millis(160)
+        ),
+        DeltaAdmission::Drop
+    );
+    // 大整数防溢出：u64::MAX / 2 级字节不会 wrap 为小值误放行。
+    assert_eq!(
+        evaluate_delta_admission_with_rb(
+            0,
+            u64::MAX / 2,
+            10_000,
+            1_000_000,
+            1_000_000,
+            Duration::from_secs(10)
+        ),
+        DeltaAdmission::Drop
+    );
+}
+
+/// 验证按 `(display_id, route_epoch)` 隔离合并 IDR 请求，以及编码前背压跳过与带滞回分辨率自适应。
+#[test]
+fn idr_coalescing_and_encoder_backpressure_adaptation_preserve_native_geometry() {
+    use nndesk_transport::video_idr_demand::{
+        DisplayEpochIdrCoalescer, EncoderAdmissionDecision, EncoderBackpressureAdapter,
+    };
+
+    let t0 = Instant::now();
+    let mut coalescer = DisplayEpochIdrCoalescer::new();
+    // 同屏同代次 150ms 内合并。
+    assert!(coalescer.on_gop_broken(0, 1, t0));
+    assert!(!coalescer.on_gop_broken(0, 1, t0 + Duration::from_millis(50)));
+    // 不同屏幕独立触发。
+    assert!(coalescer.on_gop_broken(1, 1, t0 + Duration::from_millis(50)));
+    // 切换至新 route_epoch 立即解除旧代次节流并清理旧条目。
+    coalescer.reset_for_route_epoch(0, 2, t0 + Duration::from_millis(60));
+    assert!(coalescer.poll_scheduled_callback(0, 2, t0 + Duration::from_millis(60)));
+    assert_eq!(coalescer.len(), 2);
+
+    // 编码端背压与分辨率自适应（2560x1440 原生几何永不被改写）。
+    let mut adapter = EncoderBackpressureAdapter::new(2_560, 1_440);
+    assert_eq!(adapter.native_geometry(), (2_560, 1_440));
+    // 关键帧永不被常规背压抑制。
+    assert_eq!(
+        adapter.admit_before_encode(50_000, 10_000, true, false),
+        EncoderAdmissionDecision::Encode
+    );
+    // 持续 U > B 触发编码前跳过并独立计数。
+    assert_eq!(
+        adapter.admit_before_encode(15_000, 10_000, false, false),
+        EncoderAdmissionDecision::Encode
+    );
+    assert_eq!(
+        adapter.admit_before_encode(15_000, 10_000, false, false),
+        EncoderAdmissionDecision::Encode
+    );
+    assert_eq!(
+        adapter.admit_before_encode(15_000, 10_000, false, false),
+        EncoderAdmissionDecision::SkipBackpressure
+    );
+    assert_eq!(adapter.encoder_skipped_frames, 1);
+    assert_eq!(adapter.capture_skipped_frames, 0);
+
+    // 持续超大 delta 触发降分辨率，几何始终保持 2560x1440。
+    let mut downscaled = None;
+    for tick in 0..10u64 {
+        if let Some(dims) = adapter.observe_encoded_delta(
+            24_000,
+            92_750,
+            20,
+            true,
+            t0 + Duration::from_millis(tick * 300),
+        ) {
+            downscaled = Some(dims);
+            break;
+        }
+    }
+    let (w, h) = downscaled.expect("持续超预算 delta 应触发编码分辨率下调");
+    assert!(w < 2_560 && h < 1_440 && w % 2 == 0 && h % 2 == 0);
+    assert_eq!(adapter.native_geometry(), (2_560, 1_440));
+
+    // 持续富裕且无背压下经滞回恢复上一档。
+    let mut recovered = None;
+    for tick in 0..35u64 {
+        if let Some(dims) = adapter.observe_encoded_delta(
+            2_000,
+            250_000,
+            20,
+            false,
+            t0 + Duration::from_secs(5) + Duration::from_millis(tick * 300),
+        ) {
+            recovered = Some(dims);
+            break;
+        }
+    }
+    assert_eq!(recovered, Some((2_560, 1_440)));
+}
+
+/// Layer C 整形链路矩阵测试：`2560×1440` over `2.664 Mbps`（333 KB/s）共享瓶颈，
+/// 覆盖 RTT `[30, 80, 150, 300] ms`、屏幕数 `[1, 2, 5]`、反馈 `[present, absent, delayed, lost]`
+/// 与 `Direct -> Relay -> Direct` 切换，验证无 `4 fps / 742 Kbps` 死亡螺旋、队列有界且指标独立分离。
+#[test]
+fn layer_c_2k_over_2664kbps_shared_bottleneck_avoids_death_spiral() {
+    use nndesk_application::ports::transport::PeerConnectionStats;
+    use nndesk_domain::StreamProfile;
+    use nndesk_transport::{
+        AbrConfig, AbrController, RelayCapPolicy,
+        video_gop_stream::{DeltaAdmission, evaluate_delta_admission_with_rb},
+        video_idr_demand::EncoderBackpressureAdapter,
+    };
+
+    const VPS_BOTTLENECK_KBPS: u32 = 2_664;
+    const VPS_BOTTLENECK_BPS: u64 = (VPS_BOTTLENECK_KBPS as u64) * 1_000 / 8;
+
+    #[derive(Clone, Copy, Debug)]
+    enum FeedbackMode {
+        Present,
+        Absent,
+        Delayed,
+        Lost,
+    }
+
+    let mut scenarios_checked = 0usize;
+    for rtt_ms in [30_u32, 80, 150, 300] {
+        for displays in [1_usize, 2, 5] {
+            for mode in [
+                FeedbackMode::Present,
+                FeedbackMode::Absent,
+                FeedbackMode::Delayed,
+                FeedbackMode::Lost,
+            ] {
+                let policy = RelayCapPolicy::Custom {
+                    cap_kbps: VPS_BOTTLENECK_KBPS,
+                };
+                let mut abr_cfg =
+                    AbrConfig::from_profile_with_relay(&StreamProfile::balanced(), policy);
+                abr_cfg.initial_bitrate_kbps = 24_000;
+                let mut abr = AbrController::new_for_path(abr_cfg, TransportPathKind::DirectLan, 3);
+                let mut adapter = EncoderBackpressureAdapter::new(2_560, 1_440);
+                let mut backlog = VideoFrameBacklog::new(VideoQueueConfig::default());
+                let t0 = Instant::now();
+                let mut now = t0;
+
+                // Phase 1: Direct 健康稳定态。
+                let _ = abr.observe(&nndesk_transport::AbrSample {
+                    stats: PeerConnectionStats {
+                        path_kind: TransportPathKind::DirectLan,
+                        rtt_ms: 3,
+                        ..PeerConnectionStats::default()
+                    },
+                    dropped_video_frames: 0,
+                    sampled_at: now,
+                });
+
+                // Phase 2: 切入 2.664 Mbps VPS Relay，冷启动种子必须 <= 1_800 kbps（绝非 8–16 Mbps）。
+                now += Duration::from_millis(300);
+                let entry = abr.observe(&nndesk_transport::AbrSample {
+                    stats: PeerConnectionStats {
+                        path_kind: TransportPathKind::Relay,
+                        rtt_ms,
+                        ..PeerConnectionStats::default()
+                    },
+                    dropped_video_frames: 0,
+                    sampled_at: now,
+                });
+                assert!(
+                    entry.recommended_bitrate_kbps <= 1_800,
+                    "Direct->Relay 冷启动种子过高：rtt={rtt_ms}, displays={displays}, got={}",
+                    entry.recommended_bitrate_kbps
+                );
+
+                // 模拟稳态运行 36 拍（约 10.8s），校验队列延迟有界、无死亡螺旋且分辨率滞回稳定。
+                let mut admitted_frames = 0u64;
+                let mut scale_changes = 0u32;
+                let mut min_relay_bitrate = entry.recommended_bitrate_kbps;
+                let mut max_queue_age = Duration::ZERO;
+                let mut estimator = GopStreamEstimator::new(now);
+
+                for tick in 0..36u64 {
+                    now += Duration::from_millis(300);
+                    let d = abr.observe(&nndesk_transport::AbrSample {
+                        stats: PeerConnectionStats {
+                            path_kind: TransportPathKind::Relay,
+                            rtt_ms,
+                            ..PeerConnectionStats::default()
+                        },
+                        dropped_video_frames: backlog.metrics().total_network_loss_signals(),
+                        sampled_at: now,
+                    });
+                    min_relay_bitrate = min_relay_bitrate.min(d.recommended_bitrate_kbps);
+
+                    let slot_pacing = compute_relay_link_pacing(
+                        TransportPathKind::Relay,
+                        Duration::from_millis(u64::from(rtt_ms)),
+                        None,
+                        displays,
+                        d.recommended_bitrate_kbps,
+                    );
+                    let r0 = slot_pacing.slot_bps;
+                    let rb = match mode {
+                        FeedbackMode::Present => (VPS_BOTTLENECK_BPS / displays as u64).max(r0),
+                        FeedbackMode::Delayed if tick % 2 == 0 => {
+                            (VPS_BOTTLENECK_BPS / displays as u64).max(r0)
+                        }
+                        FeedbackMode::Absent | FeedbackMode::Lost | FeedbackMode::Delayed => r0,
+                    };
+
+                    // 随着编码自适应下调分辨率，常规 delta 字节数按比例收敛。
+                    let scale_pct = adapter.current_scale_percent() as u64;
+                    let base_delta_bytes =
+                        ((24_000u64 * scale_pct * scale_pct) / 10_000).max(2_400);
+                    let frame_bytes =
+                        base_delta_bytes.min(slot_pacing.budget_bytes.max(base_delta_bytes));
+                    let unsent = estimator.estimated_unsent_bytes(now, r0);
+                    backlog.set_outstanding_debt_bytes(unsent);
+                    if adapter
+                        .observe_encoded_delta(
+                            frame_bytes,
+                            r0,
+                            d.recommended_fps,
+                            unsent > slot_pacing.budget_bytes,
+                            now,
+                        )
+                        .is_some()
+                    {
+                        scale_changes += 1;
+                    }
+                    let age = Duration::from_millis(if unsent > slot_pacing.budget_bytes {
+                        120
+                    } else {
+                        20
+                    });
+                    max_queue_age = max_queue_age.max(age);
+                    let remaining = relay_delta_deadline().saturating_sub(age);
+                    if evaluate_delta_admission_with_rb(
+                        unsent,
+                        frame_bytes,
+                        slot_pacing.budget_bytes,
+                        r0,
+                        rb,
+                        remaining,
+                    ) == DeltaAdmission::Admit
+                    {
+                        estimator.record_written(frame_bytes as usize, false, now, r0);
+                        admitted_frames += 1;
+                    }
+                }
+
+                // 断言无 4fps/742Kbps 死亡螺旋、队列年龄 <= 160ms、原生几何未变、自适应震荡有限。
+                assert!(
+                    max_queue_age <= relay_delta_deadline(),
+                    "队列年龄越界：rtt={rtt_ms}, displays={displays}, mode={mode:?}, age={max_queue_age:?}"
+                );
+                assert!(
+                    min_relay_bitrate >= 1_000,
+                    "无丢包 2.664 Mbps 链路上不应塌缩至 742 Kbps：rtt={rtt_ms}, displays={displays}, mode={mode:?}, min={min_relay_bitrate}"
+                );
+                assert_eq!(adapter.native_geometry(), (2_560, 1_440));
+                assert!(
+                    scale_changes <= 4,
+                    "分辨率自适应滞回应避免高频来回抖动：changes={scale_changes}"
+                );
+                assert!(
+                    displays == 5 || admitted_frames > 0,
+                    "单/双屏 2.664 Mbps 链路上应稳定放行增量帧"
+                );
+
+                // Phase 3: Direct 恢复，ABR 立即跃迁回高码率区间。
+                now += Duration::from_millis(300);
+                let restored = abr.observe(&nndesk_transport::AbrSample {
+                    stats: PeerConnectionStats {
+                        path_kind: TransportPathKind::DirectLan,
+                        rtt_ms: 3,
+                        ..PeerConnectionStats::default()
+                    },
+                    dropped_video_frames: backlog.metrics().total_network_loss_signals(),
+                    sampled_at: now,
+                });
+                assert!(restored.recommended_bitrate_kbps > 10_000);
+                scenarios_checked += 1;
+            }
+        }
+    }
+    assert_eq!(scenarios_checked, 48);
+}

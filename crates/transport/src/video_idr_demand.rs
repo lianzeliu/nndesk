@@ -108,8 +108,54 @@ pub enum DeltaAdmission {
     Drop,
 }
 
-/// 按“未排空字节 + 本帧字节 <= 80ms 预算字节”执行 Relay 严格增量准入，
-/// 并保留完全排空时单帧超大 P 帧在截止时间内可一次性放行的例外，避免慢中继上正常大 P 帧永久卡死。
+/// 按“D == 0 优先 Drop”、常规帧 `U + F <= B` 与超大单帧 `U == 0 && F * 1e9 <= Rb * D_ns` 执行精确 Relay 准入。
+///
+/// 设计原因（对应冻结架构第 3 节第 6 项）：
+/// - 必须先判 `remaining_deadline == 0 => Drop`，修复过期小帧在 `U + F <= B` 分支被误放行的缺陷；
+/// - 常规帧 `F <= B` 仍使用保守常规速率 `R_0` 计算等待并受 `D` 封顶（调用方等待后须重采样）；
+/// - 超大单帧 `F > B` 仅在 `U == 0` 且校验后的突发交付速率 `R_b` 足以在 `D` 内排空时放行，
+///   全过程使用 `u128` 宽整数运算防止大字节数或长截止时间溢出，准入后调用方须将完整 `F` 计入 `U`。
+pub fn evaluate_delta_admission_with_rb(
+    estimated_unsent_bytes: u64,
+    frame_bytes: u64,
+    budget_bytes: u64,
+    r0_bps: u64,
+    rb_bps: u64,
+    remaining_deadline: Duration,
+) -> DeltaAdmission {
+    if remaining_deadline.is_zero() {
+        return DeltaAdmission::Drop;
+    }
+    let r0 = r0_bps.max(1);
+    let rb = rb_bps.max(1);
+    if frame_bytes <= budget_bytes {
+        let total = estimated_unsent_bytes.saturating_add(frame_bytes);
+        if total <= budget_bytes {
+            return DeltaAdmission::Admit;
+        }
+        let excess_bytes = total.saturating_sub(budget_bytes);
+        let wait_nanos = (excess_bytes as u128)
+            .saturating_mul(1_000_000_000)
+            .div_ceil(r0 as u128)
+            .max(1);
+        let wait =
+            Duration::from_nanos(wait_nanos.min(u64::MAX as u128) as u64).min(remaining_deadline);
+        return if wait.is_zero() {
+            DeltaAdmission::Drop
+        } else {
+            DeltaAdmission::Wait(wait)
+        };
+    }
+    let frame_nanos = (frame_bytes as u128).saturating_mul(1_000_000_000);
+    let available_nanos = remaining_deadline.as_nanos().saturating_mul(rb as u128);
+    if estimated_unsent_bytes == 0 && frame_nanos <= available_nanos {
+        DeltaAdmission::Admit
+    } else {
+        DeltaAdmission::Drop
+    }
+}
+
+/// 兼容单速率调用入口：缺省 `R_b = R_0`，直接委托 `evaluate_delta_admission_with_rb`。
 pub fn evaluate_delta_admission(
     estimated_unsent_bytes: u64,
     frame_bytes: u64,
@@ -117,36 +163,14 @@ pub fn evaluate_delta_admission(
     slot_bps: u64,
     remaining_deadline: Duration,
 ) -> DeltaAdmission {
-    let rate = slot_bps.max(1);
-    if frame_bytes > budget_bytes {
-        let frame_nanos = (frame_bytes as u128).saturating_mul(1_000_000_000);
-        let available_nanos = remaining_deadline.as_nanos().saturating_mul(rate as u128);
-        return if estimated_unsent_bytes == 0 && frame_nanos <= available_nanos {
-            DeltaAdmission::Admit
-        } else {
-            DeltaAdmission::Drop
-        };
-    }
-    if estimated_unsent_bytes.saturating_add(frame_bytes) <= budget_bytes {
-        return DeltaAdmission::Admit;
-    }
-    if remaining_deadline.is_zero() {
-        return DeltaAdmission::Drop;
-    }
-    let excess_bytes = estimated_unsent_bytes
-        .saturating_add(frame_bytes)
-        .saturating_sub(budget_bytes);
-    let wait_nanos = (excess_bytes as u128)
-        .saturating_mul(1_000_000_000)
-        .div_ceil(rate as u128)
-        .max(1);
-    let wait =
-        Duration::from_nanos(wait_nanos.min(u64::MAX as u128) as u64).min(remaining_deadline);
-    if wait.is_zero() {
-        DeltaAdmission::Drop
-    } else {
-        DeltaAdmission::Wait(wait)
-    }
+    evaluate_delta_admission_with_rb(
+        estimated_unsent_bytes,
+        frame_bytes,
+        budget_bytes,
+        slot_bps,
+        slot_bps,
+        remaining_deadline,
+    )
 }
 
 /// 预算等待期间重新采样到的同源速率耦合策略与路径代次变化信号。
@@ -170,11 +194,10 @@ pub enum GopBudgetStep {
     Drop,
 }
 
-/// 按当前注入的链路策略裁决单帧增量预算准入：
-/// - Relay / Connecting 执行 `unsent + frame_bytes <= budget_bytes` 的严格帧包含准入与超大单帧例外；
-/// - DirectLan / DirectWan 保持原有仅检查 `unsent <= max_bytes` 的宽松语义，绝不让单帧大小或剩余截止误触发 IDR 恢复。
-pub fn evaluate_gop_budget_step(
+/// 携带独立校验突发速率 `rb_bps` 的单步预算准入裁决。
+pub fn evaluate_gop_budget_step_with_rb(
     sample: &GopPacingSample,
+    rb_bps: u64,
     estimated_unsent_bytes: u64,
     frame_bytes: u64,
     remaining_deadline: Duration,
@@ -183,11 +206,12 @@ pub fn evaluate_gop_budget_step(
         return GopBudgetStep::Drop;
     }
     if sample.strict_relay_pacing {
-        return match evaluate_delta_admission(
+        return match evaluate_delta_admission_with_rb(
             estimated_unsent_bytes,
             frame_bytes,
             sample.budget_bytes,
             sample.slot_bps,
+            rb_bps,
             remaining_deadline,
         ) {
             DeltaAdmission::Admit => GopBudgetStep::Ready,
@@ -207,6 +231,24 @@ pub fn evaluate_gop_budget_step(
     } else {
         GopBudgetStep::Wait(remaining_deadline.min(BACKPRESSURE_POLL_STEP))
     }
+}
+
+/// 按当前注入的链路策略裁决单帧增量预算准入：
+/// - Relay / Connecting 执行 `unsent + frame_bytes <= budget_bytes` 的严格帧包含准入与超大单帧例外；
+/// - DirectLan / DirectWan 保持原有仅检查 `unsent <= max_bytes` 的宽松语义，绝不让单帧大小或剩余截止误触发 IDR 恢复。
+pub fn evaluate_gop_budget_step(
+    sample: &GopPacingSample,
+    estimated_unsent_bytes: u64,
+    frame_bytes: u64,
+    remaining_deadline: Duration,
+) -> GopBudgetStep {
+    evaluate_gop_budget_step_with_rb(
+        sample,
+        sample.slot_bps,
+        estimated_unsent_bytes,
+        frame_bytes,
+        remaining_deadline,
+    )
 }
 
 const LAN_MIN_DRAIN_BPS: u64 = 4 * 1024 * 1024;
@@ -584,5 +626,267 @@ where
                 }
             }
         }
+    }
+}
+
+/// 按 `(display_id, route_epoch)` 严格隔离并合并 IDR 请求的调度器。
+///
+/// 设计原因：同屏同代次的突发连丢或重复流 Reset 必须在 `150ms` 窗口内合并为单次 IDR 触发，
+/// 同时不同屏幕或切换至新 `route_epoch` 的恢复请求绝不互相节流或吞没。
+#[derive(Clone, Debug, Default)]
+pub struct DisplayEpochIdrCoalescer {
+    entries: std::collections::HashMap<(u16, u64), SenderIdrDemandState>,
+}
+
+impl DisplayEpochIdrCoalescer {
+    /// 创建空的 `(display_id, route_epoch)` IDR 合并调度器。
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 记录指定屏幕与代次的断链事件，返回是否应立即发出 IDR 请求。
+    pub fn on_gop_broken(&mut self, display_id: u16, route_epoch: u64, now: Instant) -> bool {
+        self.entries
+            .entry((display_id, route_epoch))
+            .or_default()
+            .on_gop_broken(now)
+    }
+
+    /// 标记指定屏幕与代次已出队关键帧。
+    pub fn on_keyframe_dequeued(&mut self, display_id: u16, route_epoch: u64) {
+        if let Some(state) = self.entries.get_mut(&(display_id, route_epoch)) {
+            state.on_keyframe_dequeued();
+        }
+    }
+
+    /// 标记指定屏幕与代次已完整发送关键帧并清除等待计时。
+    pub fn on_keyframe_sent(&mut self, display_id: u16, route_epoch: u64) {
+        if let Some(state) = self.entries.get_mut(&(display_id, route_epoch)) {
+            state.on_keyframe_sent();
+        }
+    }
+
+    /// 为新代次重置该屏状态并清理严格早于 `current_epoch` 的陈旧条目，防止映射无限增长。
+    pub fn reset_for_route_epoch(&mut self, display_id: u16, current_epoch: u64, now: Instant) {
+        self.entries
+            .retain(|&(d, epoch), _| d != display_id || epoch >= current_epoch);
+        self.entries
+            .entry((display_id, current_epoch))
+            .or_default()
+            .reset_for_route_epoch(now);
+    }
+
+    /// 轮询指定屏幕与代次的节流尾沿或 `500ms` 催促回调。
+    pub fn poll_scheduled_callback(
+        &mut self,
+        display_id: u16,
+        route_epoch: u64,
+        now: Instant,
+    ) -> bool {
+        self.entries
+            .get_mut(&(display_id, route_epoch))
+            .is_some_and(|state| state.poll_scheduled_callback(now))
+    }
+
+    /// 返回当前跟踪的 `(display_id, route_epoch)` 条目数（供测试断言清理语义）。
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 返回是否无活跃追踪条目。
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// 编码前背压准入决策：区分允许编码、持续背压抑制跳过与关键帧无条件放行。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EncoderAdmissionDecision {
+    Encode,
+    SkipBackpressure,
+}
+
+/// 编码分辨率自适应阶梯（百分比 × 100）：始终独立于协商显示几何与输入坐标映射。
+pub const ADAPTATION_SCALE_PERCENTS: [u32; 5] = [100, 85, 75, 62, 50];
+const ADAPT_DOWNSCALE_RATIO: f64 = 1.25;
+const ADAPT_UPSCALE_RATIO: f64 = 0.65;
+const ADAPT_DOWNSCALE_STREAK: u8 = 6;
+const ADAPT_UPSCALE_STREAK: u8 = 24;
+const ADAPT_COOLDOWN: Duration = Duration::from_secs(2);
+const ADAPT_SUSTAINED_DEBT_TICKS: u8 = 3;
+const ADAPT_MIN_WIDTH: u32 = 640;
+const ADAPT_MIN_HEIGHT: u32 = 360;
+
+/// 面向持续背压的编码端限流与带滞回分辨率自适应状态机。
+///
+/// 设计原因（对应冻结架构第 3 节第 7 项）：
+/// 仅靠传输丢帧与降码率无法让持续 40 KB delta 适配 742 Kbps（92.75 KB/s）链路；
+/// 当未偿还视频借债 `U` 持续高于队列预算 `B` 时在编码前抑制冗余帧生产，
+/// 当常规帧大小反复超过可持续单帧预算时按阶梯下调**编码分辨率**，仅在持续富裕且无拥塞时带滞回回升，
+/// 全程绝不修改协商显示几何尺寸 `(native_width, native_height)` 或输入坐标映射。
+#[derive(Clone, Debug)]
+pub struct EncoderBackpressureAdapter {
+    native_width: u32,
+    native_height: u32,
+    scale_index: usize,
+    debt_streak: u8,
+    oversize_streak: u8,
+    headroom_streak: u8,
+    ewma_delta_bytes: Option<f64>,
+    last_scale_change_at: Option<Instant>,
+    pub capture_skipped_frames: u64,
+    pub encoder_skipped_frames: u64,
+}
+
+impl EncoderBackpressureAdapter {
+    /// 以协商的原生显示几何尺寸初始化（初始比例 `100%`）。
+    pub fn new(native_width: u32, native_height: u32) -> Self {
+        Self {
+            native_width: native_width.max(2),
+            native_height: native_height.max(2),
+            scale_index: 0,
+            debt_streak: 0,
+            oversize_streak: 0,
+            headroom_streak: 0,
+            ewma_delta_bytes: None,
+            last_scale_change_at: None,
+            capture_skipped_frames: 0,
+            encoder_skipped_frames: 0,
+        }
+    }
+
+    /// 同步原生协商几何尺寸（如切换显示器或系统分辨率变化时重置缩放阶梯，绝不反向改写显示几何）。
+    pub fn set_native_geometry(&mut self, native_width: u32, native_height: u32) {
+        let w = native_width.max(2);
+        let h = native_height.max(2);
+        if self.native_width != w || self.native_height != h {
+            self.native_width = w;
+            self.native_height = h;
+            self.scale_index = 0;
+            self.oversize_streak = 0;
+            self.headroom_streak = 0;
+            self.ewma_delta_bytes = None;
+            self.last_scale_change_at = None;
+        }
+    }
+
+    /// 返回不可被自适应篡改的协商原生显示几何尺寸。
+    pub fn native_geometry(&self) -> (u32, u32) {
+        (self.native_width, self.native_height)
+    }
+
+    /// 返回当前生效的编码分辨率比例（百分比，例如 `100` / `85` / `75` / `62` / `50`）。
+    pub fn current_scale_percent(&self) -> u32 {
+        ADAPTATION_SCALE_PERCENTS[self.scale_index]
+    }
+
+    /// 计算当前阶梯对应的偶数对齐编码分辨率（不小于 `640×360` 或原生尺寸）。
+    pub fn current_encode_dimensions(&self) -> (u32, u32) {
+        let pct = self.current_scale_percent();
+        if pct >= 100 {
+            return (self.native_width, self.native_height);
+        }
+        let min_w = ADAPT_MIN_WIDTH.min(self.native_width);
+        let min_h = ADAPT_MIN_HEIGHT.min(self.native_height);
+        let raw_w = ((u64::from(self.native_width) * u64::from(pct)) / 100) as u32;
+        let raw_h = ((u64::from(self.native_height) * u64::from(pct)) / 100) as u32;
+        let w = (raw_w.max(min_w) & !1).max(2);
+        let h = (raw_h.max(min_h) & !1).max(2);
+        (w, h)
+    }
+
+    /// 评估采集/编码前是否因持续未偿还借债 `U` 而抑制冗余帧生产。
+    ///
+    /// 约束：关键帧永不被常规背压抑制；`U > 2*B` 立即抑制，`U > B` 连续达到阈值后抑制。
+    pub fn admit_before_encode(
+        &mut self,
+        outstanding_debt_bytes: u64,
+        queue_budget_bytes: u64,
+        is_keyframe: bool,
+        is_capture_stage: bool,
+    ) -> EncoderAdmissionDecision {
+        if is_keyframe {
+            return EncoderAdmissionDecision::Encode;
+        }
+        let budget = queue_budget_bytes.max(1);
+        if outstanding_debt_bytes > budget.saturating_mul(2) {
+            self.debt_streak = self.debt_streak.saturating_add(1);
+            self.record_skip(is_capture_stage);
+            return EncoderAdmissionDecision::SkipBackpressure;
+        }
+        if outstanding_debt_bytes > budget {
+            self.debt_streak = self.debt_streak.saturating_add(1);
+            if self.debt_streak >= ADAPT_SUSTAINED_DEBT_TICKS {
+                self.record_skip(is_capture_stage);
+                return EncoderAdmissionDecision::SkipBackpressure;
+            }
+        } else {
+            self.debt_streak = 0;
+        }
+        EncoderAdmissionDecision::Encode
+    }
+
+    fn record_skip(&mut self, is_capture_stage: bool) {
+        if is_capture_stage {
+            self.capture_skipped_frames = self.capture_skipped_frames.saturating_add(1);
+        } else {
+            self.encoder_skipped_frames = self.encoder_skipped_frames.saturating_add(1);
+        }
+    }
+
+    /// 喂入常规编码 delta 帧平均字节数与可持续服务速率，按滞回规则返回是否需要切换编码分辨率。
+    pub fn observe_encoded_delta(
+        &mut self,
+        avg_delta_bytes: u64,
+        service_bps: u64,
+        target_fps: u16,
+        is_backpressured: bool,
+        now: Instant,
+    ) -> Option<(u32, u32)> {
+        if avg_delta_bytes == 0 || service_bps == 0 {
+            return None;
+        }
+        let fps = f64::from(target_fps.max(1));
+        let sustainable_per_frame = (service_bps as f64 / fps).max(1.0);
+        let sample = avg_delta_bytes as f64;
+        let ewma = match self.ewma_delta_bytes {
+            None => sample,
+            Some(prev) => prev * 0.65 + sample * 0.35,
+        };
+        self.ewma_delta_bytes = Some(ewma);
+
+        let cooldown_ready = self
+            .last_scale_change_at
+            .is_none_or(|prev| now.saturating_duration_since(prev) >= ADAPT_COOLDOWN);
+
+        if ewma > sustainable_per_frame * ADAPT_DOWNSCALE_RATIO {
+            self.oversize_streak = self.oversize_streak.saturating_add(1);
+            self.headroom_streak = 0;
+            if cooldown_ready
+                && self.oversize_streak >= ADAPT_DOWNSCALE_STREAK
+                && self.scale_index + 1 < ADAPTATION_SCALE_PERCENTS.len()
+            {
+                self.scale_index += 1;
+                self.oversize_streak = 0;
+                self.last_scale_change_at = Some(now);
+                return Some(self.current_encode_dimensions());
+            }
+        } else if !is_backpressured && ewma < sustainable_per_frame * ADAPT_UPSCALE_RATIO {
+            self.headroom_streak = self.headroom_streak.saturating_add(1);
+            self.oversize_streak = 0;
+            if cooldown_ready
+                && self.headroom_streak >= ADAPT_UPSCALE_STREAK
+                && self.scale_index > 0
+            {
+                self.scale_index -= 1;
+                self.headroom_streak = 0;
+                self.last_scale_change_at = Some(now);
+                return Some(self.current_encode_dimensions());
+            }
+        } else {
+            self.oversize_streak = 0;
+            self.headroom_streak = 0;
+        }
+        None
     }
 }

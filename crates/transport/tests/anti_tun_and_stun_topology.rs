@@ -480,8 +480,8 @@ async fn four_server_stun_classifies_cone_symmetric_udp_blocked_without_rebindin
         Some(SocketAddr::from_str("114.114.114.1:54321").expect("sa"))
     );
 
-    // 1) 三台国内异源服务器一致返回 221.216.10.5:41234 + 一台海外分流返回代理出口 45.76.1.9:60001 -> Cone!
-    let cone_obs = vec![
+    // 1a) 两台一致 + 一台矛盾：V3 严禁误报 Cone/EndpointIndependent，但保留 preferred_egress 共识。
+    let contradicted_obs = vec![
         StunServerObservation {
             server_ip: IpAddr::from_str("110.43.1.1").expect("s1"),
             mapped_addr: SocketAddr::from_str("221.216.10.5:41234").expect("m"),
@@ -493,6 +493,34 @@ async fn four_server_stun_classifies_cone_symmetric_udp_blocked_without_rebindin
         StunServerObservation {
             server_ip: IpAddr::from_str("104.18.3.3").expect("s4"),
             mapped_addr: SocketAddr::from_str("45.76.1.9:60001").expect("proxy"),
+        },
+    ];
+    let contradicted = classify_stun_topology(41200, &contradicted_obs);
+    assert_eq!(contradicted.topology, StunNatTopology::Unknown);
+    assert_eq!(
+        NatTopologyKind::from(contradicted.topology),
+        NatTopologyKind::Unknown
+    );
+    assert!(!contradicted.confirmed_cone);
+    assert_eq!(
+        contradicted.external_addr,
+        Some(SocketAddr::from_str("221.216.10.5:41234").expect("ext"))
+    );
+    assert!(contradicted.v3_evidence.preferred_egress.is_some());
+
+    // 1b) 三台异源零矛盾一致 -> Cone!
+    let cone_obs = vec![
+        StunServerObservation {
+            server_ip: IpAddr::from_str("110.43.1.1").expect("s1"),
+            mapped_addr: SocketAddr::from_str("221.216.10.5:41234").expect("m"),
+        },
+        StunServerObservation {
+            server_ip: IpAddr::from_str("120.92.2.2").expect("s2"),
+            mapped_addr: SocketAddr::from_str("221.216.10.5:41234").expect("m"),
+        },
+        StunServerObservation {
+            server_ip: IpAddr::from_str("104.18.3.3").expect("s4"),
+            mapped_addr: SocketAddr::from_str("221.216.10.5:41234").expect("m"),
         },
     ];
     let cone = classify_stun_topology(41200, &cone_obs);

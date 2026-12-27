@@ -11,13 +11,23 @@ use nndesk_domain::TransportPathKind;
 use crate::{
     abr::{
         AbrAdjustmentReason, AbrController, AbrLinkActivity, BitrateEvalCtx, CongestionLevel,
-        CongestionSignals,
+        CongestionSignals, RelayCapPolicy,
     },
     abr_config::{
         LAN_MIN_INSTANT_SEVERE_QUEUE_DELAY_MS, LAN_MIN_MILD_QUEUE_DELAY_MS,
-        LAN_MIN_SEVERE_QUEUE_DELAY_MS, step_down_fps, step_up_fps,
+        LAN_MIN_SEVERE_QUEUE_DELAY_MS, custom_relay_cold_start_seed, step_down_fps, step_up_fps,
     },
 };
+
+/// 计算随当前码率连续缩放的最小加性步长/上调斜率下限（kbps）。
+///
+/// 设计原因：固定 250/500 kbps 地板在低码率区间（如 742–2000 kbps）会制造 +67% 阶跃震荡与边界跳变；
+/// 按当前码率比例连续缩放（普通 10%，预热 5%，区间 `[25, 500]` / `[25, 250]`）可彻底消除 2000 kbps 处跳变。
+fn continuous_recovery_floor_kbps(current_kbps: f32, in_warmup: bool) -> f32 {
+    let base_ratio = if in_warmup { 0.05 } else { 0.10 };
+    let ceiling = if in_warmup { 250.0 } else { 500.0 };
+    (current_kbps.max(0.0) * base_ratio).clamp(25.0, ceiling)
+}
 
 const MILD_CONFIRM_TICKS: u8 = 2;
 const OSCILLATION_WINDOW: Duration = Duration::from_secs(15);
@@ -302,6 +312,13 @@ impl AbrController {
                             _ => self.current_bitrate_kbps.min(cap_kbps),
                         };
                         self.current_bitrate_kbps.max(boost_target).min(cap_kbps)
+                    } else if matches!(self.last_path, TransportPathKind::Relay)
+                        && let RelayCapPolicy::Custom { cap_kbps: custom } =
+                            self.config.relay_cap_policy
+                        && !self.has_validated_relay_rate
+                    {
+                        let seed = custom_relay_cold_start_seed(custom) as f32;
+                        self.current_bitrate_kbps.min(seed).min(cap_kbps)
                     } else {
                         self.current_bitrate_kbps.min(cap_kbps)
                     };
@@ -317,6 +334,13 @@ impl AbrController {
                             .config
                             .idle_wakeup_safe_cap(self.last_path, effective_rtt_u32);
                         self.current_bitrate_kbps.min(safe_cap).min(cap_kbps)
+                    } else if matches!(self.last_path, TransportPathKind::Relay)
+                        && let RelayCapPolicy::Custom { cap_kbps: custom } =
+                            self.config.relay_cap_policy
+                        && !self.has_validated_relay_rate
+                    {
+                        let seed = custom_relay_cold_start_seed(custom) as f32;
+                        self.current_bitrate_kbps.min(seed).min(cap_kbps)
                     } else {
                         self.current_bitrate_kbps.min(cap_kbps)
                     };
@@ -357,6 +381,9 @@ impl AbrController {
                     );
                 }
                 self.healthy_streak = self.healthy_streak.saturating_add(1);
+                if self.last_path == TransportPathKind::Relay && self.healthy_streak >= 2 {
+                    self.has_validated_relay_rate = true;
+                }
                 if self.healthy_streak >= OSCILLATION_RESET_HEALTHY_TICKS {
                     self.oscillation_streak = 0;
                 }
@@ -365,17 +392,14 @@ impl AbrController {
                     return (cap_kbps, AbrAdjustmentReason::Steady, false);
                 }
 
-                let ratio = if self.bbr_warmup_ticks > 0 {
+                let in_warmup = self.bbr_warmup_ticks > 0;
+                let ratio = if in_warmup {
                     self.bbr_warmup_ticks -= 1;
                     (self.config.additive_increase_ratio * 0.5).max(0.02)
                 } else {
                     self.config.additive_increase_ratio
                 };
-                let min_step = if self.bbr_warmup_ticks > 0 {
-                    250.0
-                } else {
-                    500.0
-                };
+                let min_step = continuous_recovery_floor_kbps(self.current_bitrate_kbps, in_warmup);
                 let additive_step = (self.current_bitrate_kbps * ratio).max(min_step);
                 let target = (self.current_bitrate_kbps + additive_step).min(cap_kbps);
                 (target, AbrAdjustmentReason::AdditiveRecovery, false)
@@ -405,10 +429,10 @@ impl AbrController {
         } else {
             self.config.max_step_change_ratio
         };
-        let min_delta = if in_bbr_warmup && target > current {
-            250.0
+        let min_delta = if target > current {
+            continuous_recovery_floor_kbps(current, in_bbr_warmup)
         } else {
-            500.0
+            1.0
         };
         let max_delta = (current * max_ratio).max(min_delta);
         if target > current {

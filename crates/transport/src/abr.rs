@@ -158,6 +158,8 @@ pub struct AbrController {
     pub(crate) last_path: TransportPathKind,
     /// 是否已绑定真实启动路径或收到过真实链路采样；未绑定时热重配仅按安全下限钳位，避免推断路径造成中继抬升。
     pub(crate) has_known_path: bool,
+    /// 当前中继路径下是否已观测到经健康窗口验证的稳定码率；冷启动或容量失效时置 `false` 以使用保守种子。
+    pub(crate) has_validated_relay_rate: bool,
     pub(crate) last_quic_path_id: Option<PathId>,
     pub(crate) rtt_window: SlidingMinRttTracker,
     pub(crate) baseline_rtt_ms: Option<f32>,
@@ -198,6 +200,7 @@ impl AbrController {
             current_fps: initial_fps,
             last_path: TransportPathKind::Connecting,
             has_known_path: false,
+            has_validated_relay_rate: false,
             last_quic_path_id: None,
             rtt_window: SlidingMinRttTracker::new(),
             baseline_rtt_ms: None,
@@ -267,6 +270,7 @@ impl AbrController {
         self.last_congestion_at = None;
         self.last_congestion_bitrate_kbps = None;
         self.last_update_at = None;
+        self.has_validated_relay_rate = false;
     }
 
     /// 热更新目标 `StreamProfile` 上下限（如控制中心切换画质档位或帧率），不断开连接即刻生效。
@@ -283,7 +287,13 @@ impl AbrController {
                 new_config.effective_path_bitrate_bounds(self.last_path, last_rtt_ms);
             let path_floor = path_floor as f32;
             let path_cap_f32 = path_cap as f32;
-            if self.prev_congestion == CongestionLevel::Healthy && max_increased {
+            if self.prev_congestion == CongestionLevel::Healthy
+                && max_increased
+                && matches!(
+                    self.last_path,
+                    TransportPathKind::DirectLan | TransportPathKind::DirectWan
+                )
+            {
                 let boost = (new_config.initial_bitrate_kbps as f32).min(path_cap_f32);
                 self.current_bitrate_kbps = self.current_bitrate_kbps.max(boost);
             }
@@ -477,6 +487,10 @@ impl AbrController {
             TransportPathKind::Relay | TransportPathKind::Connecting
         ) && effective_rtt_u32 >= 500;
 
+        let cold_custom_relay_entry = path_changed
+            && sample.stats.path_kind == TransportPathKind::Relay
+            && matches!(self.config.relay_cap_policy, RelayCapPolicy::Custom { .. })
+            && !self.has_validated_relay_rate;
         let was_in_warmup = self.bbr_warmup_ticks > 0 && !is_idle_window;
         let (raw_target, reason, should_request_idr) =
             self.compute_target_bitrate(BitrateEvalCtx {
@@ -492,7 +506,15 @@ impl AbrController {
         let is_extreme = relay_emergency
             || signals.instant_loss_pct >= self.config.extreme_loss_pct
             || self.smoothed_loss_pct >= self.config.extreme_loss_pct;
-        let bounded_target = if path_upgraded && congestion == CongestionLevel::Healthy {
+        let bounded_target = if cold_custom_relay_entry {
+            let seed = match self.config.relay_cap_policy {
+                RelayCapPolicy::Custom { cap_kbps: custom } => {
+                    crate::abr_config::custom_relay_cold_start_seed(custom) as f32
+                }
+                RelayCapPolicy::PublicDefault => cap_kbps,
+            };
+            raw_target.min(seed).clamp(floor_kbps, cap_kbps)
+        } else if path_upgraded && congestion == CongestionLevel::Healthy {
             raw_target.clamp(floor_kbps, cap_kbps)
         } else {
             self.apply_smoothing_and_slew_limit(

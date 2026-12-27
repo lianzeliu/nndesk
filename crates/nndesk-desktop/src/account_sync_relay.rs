@@ -37,7 +37,12 @@ pub(super) fn discovery_hint(
     let discovery = nat_discovery.filter(|discovery| discovery.is_v2());
     if let Some(discovery) = discovery {
         for site in discovery.stun_sites.iter().take(8) {
-            hint.add_stun_site(&site.host, site.ports);
+            hint.add_stun_site_with_discovery(
+                &site.id,
+                &site.host,
+                site.ports,
+                site.supports_rfc5780,
+            );
         }
     }
 
@@ -67,7 +72,7 @@ pub(super) fn discovery_hint(
         return hint;
     }
     if let Some(port) = legacy_quic_port {
-        hint.set_qad_configured(advertised, advertised, port);
+        hint.set_qad_configured_from_relay_url(advertised, advertised, port);
     }
     hint
 }

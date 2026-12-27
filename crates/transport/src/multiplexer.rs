@@ -38,7 +38,7 @@ use crate::{
         DisplayIdrNeededCallback, IdrCallbackSlots, VideoDisplayBackpressureHub, VideoSendHub,
     },
     video_queue::{QueuedVideoFrame, VideoFrameBacklog, VideoQueueConfig, VideoQueueMetrics},
-    video_receiver::{IncomingVideoQueue, VideoRecvEvent, run_video_receiver},
+    video_receiver::{IncomingVideoQueue, VideoRecvEvent, run_video_receiver_with_feedback},
     video_sender::IdrNeededCallback,
 };
 
@@ -143,13 +143,30 @@ impl IrohPeerTransport {
         ));
         let recv_hook = build_throttled_recv_reset_hook(Arc::clone(&receiver_reset_cb));
         let epoch = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let delivery_feedback_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let primary = crate::quic_adapter::QuicConn::Iroh(conn.clone());
-        let video_recv_task = tokio::spawn(run_video_receiver(
+        let primary_feedback_cb = {
+            let route = route.clone();
+            Arc::new(move |packet: nndesk_protocol::DatagramPacket| {
+                if let Ok(encoded) = packet.to_bytes() {
+                    let (_, active_conn) = route.snapshot();
+                    if active_conn
+                        .max_datagram_size()
+                        .is_none_or(|max| encoded.len() <= max)
+                    {
+                        let _ = active_conn.send_datagram(Bytes::from(encoded));
+                    }
+                }
+            })
+        };
+        let video_recv_task = tokio::spawn(run_video_receiver_with_feedback(
             primary.clone(),
             epoch.clone(),
             Arc::clone(&incoming_video),
             Arc::clone(&rx_metrics),
             recv_hook.clone(),
+            delivery_feedback_enabled.clone(),
+            Some(primary_feedback_cb),
             shutdown.clone(),
         ));
 
@@ -158,6 +175,7 @@ impl IrohPeerTransport {
         let dg_task = tokio::spawn(crate::multiplexer_sidecar::pump_datagrams(
             primary,
             datagrams.clone(),
+            video_hub.clone(),
             shutdown.clone(),
         ));
         let (ingress, control_rx) = crate::control_ingress::ControlIngress::new();
@@ -173,6 +191,7 @@ impl IrohPeerTransport {
             ingress,
             route,
             received_epoch: epoch,
+            delivery_feedback_enabled,
             video: video_hub.clone(),
             callbacks: idr_callbacks.clone(),
             queue: incoming_video.clone(),
@@ -181,6 +200,23 @@ impl IrohPeerTransport {
             bulk: bulk_tx,
             datagrams,
             cancel: shutdown.clone(),
+        });
+        let mut policy_rx = mux.writer.traversal_state().subscribe();
+        let feedback_mux = Arc::clone(&mux);
+        let feedback_cancel = shutdown.clone();
+        let feedback_sync_task = tokio::spawn(async move {
+            feedback_mux.refresh_delivery_feedback_enabled();
+            loop {
+                tokio::select! {
+                    _ = feedback_cancel.cancelled() => break,
+                    changed = policy_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        feedback_mux.refresh_delivery_feedback_enabled();
+                    }
+                }
+            }
         });
         Ok(Self {
             mux,
@@ -205,6 +241,7 @@ impl IrohPeerTransport {
                 video_recv_task,
                 dg_task,
                 read_task,
+                feedback_sync_task,
             ]),
             force_relay_guard: None,
         })

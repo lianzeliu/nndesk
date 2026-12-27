@@ -180,12 +180,24 @@ pub trait BulkStream: Send + Sync {
 /// 单条 P2P 对端四平面复用连接端口。
 #[async_trait::async_trait]
 pub trait PeerTransport: Send + Sync {
-    /// 实时策略可以在既有中继连接上开启，必须立即约束正在准备的升级轮次。
+    /// 只信任传输层协商的用途；未扩展的旧适配器仅支持桌面。
+    fn connection_purpose(&self) -> ConnectionPurpose {
+        ConnectionPurpose::Desktop
+    }
+
+    /// 实时本机强制中转策略可以在既有中继连接上开启，必须立即约束正在准备的升级轮次。
     fn set_p2p_force_relay(&self, _enabled: bool) {}
+    /// 远端 `SetForceRelay` 信令仅更新远端策略域；默认实现只在开启时回退旧接口，
+    /// 确保远端发送 `false` 绝不清除本机或拨号期不可变强制中转策略。
+    fn set_remote_p2p_force_relay(&self, enabled: bool) {
+        if enabled {
+            self.set_p2p_force_relay(true);
+        }
+    }
     /// 三个组合入口共用相同分派，能力帧继续交给应用层保存，专属升级信令在此消费。
     fn route_p2p_control(&self, message: &ControlMessage) -> bool {
         match message {
-            ControlMessage::SetForceRelay { enabled } => self.set_p2p_force_relay(*enabled),
+            ControlMessage::SetForceRelay { enabled } => self.set_remote_p2p_force_relay(*enabled),
             ControlMessage::PeerCapabilitiesExt { feature_bits, .. } => {
                 self.configure_p2p_upgrade(*feature_bits)
             }

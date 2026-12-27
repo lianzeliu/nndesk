@@ -7,13 +7,18 @@ use crate::{
     quic_adapter::QuicConn,
     video_display_hub::{IdrCallbackSlots, VideoSendHub},
     video_queue::VideoFrameBacklog,
-    video_receiver::{IncomingVideoQueue, run_video_receiver},
+    video_receiver::{
+        DeliveryFeedbackCallback, IncomingVideoQueue, run_video_receiver_with_feedback,
+    },
     video_sender::IdrNeededCallback,
 };
 use iroh::endpoint::Connection;
 use nndesk_application::AppError;
-use nndesk_protocol::{BulkChannelKind, DatagramPacket};
-use std::sync::{Arc, Mutex, RwLock, atomic::AtomicU64};
+use nndesk_protocol::{BulkChannelKind, DatagramPacket, FEAT_VIDEO_DELIVERY_FEEDBACK};
+use std::sync::{
+    Arc, Mutex, RwLock,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -126,11 +131,10 @@ impl MediaRoute {
     pub(crate) fn epoch(&self) -> u64 {
         self.state.read().unwrap().0
     }
-    /// 在同一写锁内发布新路由与代次并广播 watch 信号，确保 `snapshot` 与代次等待者观察顺序一致，
-    /// 避免先观察到新代次后等待旧代次而空转的竞态。
+    /// 在同一写锁内发布新路由与回绕安全代次（`u16::MAX -> 1`，绝不产生 `0`）并广播 watch 信号。
     pub(crate) fn publish(&self, conn: QuicConn) -> u64 {
         let mut state = self.state.write().unwrap();
-        let epoch = state.0 + 1;
+        let epoch = crate::video_epoch::next_wire_epoch(state.0);
         *state = (epoch, conn);
         self.epoch_tx.send_replace(epoch);
         epoch
@@ -179,6 +183,7 @@ pub(crate) struct SidecarMux {
     pub ingress: Arc<ControlIngress>,
     pub route: MediaRoute,
     pub received_epoch: Arc<AtomicU64>,
+    pub delivery_feedback_enabled: Arc<AtomicBool>,
     pub video: Arc<VideoSendHub>,
     pub callbacks: IdrCallbackSlots,
     pub queue: Arc<IncomingVideoQueue>,
@@ -207,6 +212,33 @@ impl SidecarMux {
         epoch
     }
 
+    /// 根据双边已发布/已接收的能力位同步 `FEAT_VIDEO_DELIVERY_FEEDBACK` 开关至收发两侧。
+    pub(crate) fn refresh_delivery_feedback_enabled(&self) {
+        let snap = self.writer.traversal_state().snapshot();
+        let enabled = ((snap.local_published_features & snap.remote_received_features)
+            & FEAT_VIDEO_DELIVERY_FEEDBACK)
+            != 0;
+        self.delivery_feedback_enabled
+            .store(enabled, Ordering::Release);
+        self.video.set_delivery_feedback_enabled(enabled);
+    }
+
+    /// 构造沿当前活跃 `MediaRoute` 最尽力发送 `VideoDeliveryFeedback` 数据报的回调。
+    pub(crate) fn delivery_feedback_callback(&self) -> DeliveryFeedbackCallback {
+        let route = self.route.clone();
+        Arc::new(move |packet: DatagramPacket| {
+            if let Ok(encoded) = packet.to_bytes() {
+                let (_, conn) = route.snapshot();
+                if conn
+                    .max_datagram_size()
+                    .is_none_or(|max| encoded.len() <= max)
+                {
+                    let _ = conn.send_datagram(bytes::Bytes::from(encoded));
+                }
+            }
+        })
+    }
+
     /// 直连读泵与失活监测共用同一轮旁路租约，关闭直连不会关闭主流队列。
     pub(crate) async fn serve(
         &self,
@@ -218,6 +250,7 @@ impl SidecarMux {
         let conn = sidecar.connection();
         let direct = QuicConn::Noq(conn.clone());
         let cancel = self.cancel.child_token();
+        let feedback_cb = self.delivery_feedback_callback();
         tokio::select! {
             _ = self.cancel.cancelled()=>(),
             _ = conn.closed()=>(),
@@ -225,17 +258,28 @@ impl SidecarMux {
             _ = self.primary.closed()=>(),
             _ = self.ingress.direct(nonce,recv,&self.writer.receipts)=>(),
             _ = run_bi_stream_router(direct.clone(),ControlPlane::pending(),self.bulk.clone(),cancel.clone())=>(),
-            _ = run_video_receiver(direct.clone(),self.received_epoch.clone(),self.queue.clone(),self.metrics.clone(),self.reset.clone(),cancel.clone())=>(),
-            _ = pump_datagrams(direct.clone(), self.datagrams.clone(),cancel.clone())=>(),
+            _ = run_video_receiver_with_feedback(
+                direct.clone(),
+                self.received_epoch.clone(),
+                self.queue.clone(),
+                self.metrics.clone(),
+                self.reset.clone(),
+                self.delivery_feedback_enabled.clone(),
+                Some(feedback_cb),
+                cancel.clone(),
+            )=>(),
+            _ = pump_datagrams(direct.clone(), self.datagrams.clone(), self.video.clone(), cancel.clone())=>(),
         }
         cancel.cancel();
     }
 }
 
-/// 单条路径退出只终结自身接收泵，主路径仍负责会话终态。
+/// 单条路径退出只终结自身接收泵，主路径仍负责会话终态；
+/// 入站 `VideoDeliveryFeedback` 直接旁路注入对应屏幕的发送反馈估计器，不透传给业务层。
 pub(crate) async fn pump_datagrams(
     conn: QuicConn,
     tx: mpsc::Sender<DatagramItem>,
+    video: Arc<VideoSendHub>,
     cancel: CancellationToken,
 ) {
     let future = async {
@@ -244,9 +288,14 @@ pub(crate) async fn pump_datagrams(
                 Ok(raw) if matches!(conn, QuicConn::Noq(_)) && raw.as_ref() == HEARTBEAT => {
                     continue;
                 }
-                Ok(raw) => DatagramPacket::decode(&raw)
-                    .map(Some)
-                    .map_err(AppError::from),
+                Ok(raw) => match DatagramPacket::decode(&raw) {
+                    Ok(packet @ DatagramPacket::VideoDeliveryFeedback { .. }) => {
+                        let _ = video.ingest_delivery_feedback(&packet, std::time::Instant::now());
+                        continue;
+                    }
+                    Ok(packet) => Ok(Some(packet)),
+                    Err(err) => Err(AppError::from(err)),
+                },
                 Err(err) => {
                     if matches!(conn, QuicConn::Iroh(_)) {
                         let result = match err {
