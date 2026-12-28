@@ -4,18 +4,20 @@
 //! @author kongweiguang
 
 #[cfg(windows)]
-use std::mem::size_of;
+use std::{mem::size_of, time::Duration};
 
 #[cfg(windows)]
 use windows::Win32::{
     Devices::Display::{
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
-        DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QDC_ALL_PATHS,
-        QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS, QueryDisplayConfig, SDC_ALLOW_CHANGES,
-        SDC_APPLY, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
+        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+        DISPLAYCONFIG_MODE_INFO_TYPE_TARGET, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_PIXELFORMAT_32BPP, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+        DISPLAYCONFIG_SOURCE_MODE, DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes,
+        QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, QUERY_DISPLAY_CONFIG_FLAGS, QueryDisplayConfig,
+        SDC_ALLOW_CHANGES, SDC_APPLY, SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
     },
-    Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS},
+    Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, POINTL},
 };
 
 #[cfg(windows)]
@@ -23,9 +25,15 @@ use crate::platform::{
     virtual_display::{
         TopologyRestoreOp, is_virtual_topology_entry, plan_topology_restore_preserving_virtuals,
     },
+    virtual_display_ccd_attach::{
+        CcdAttachCandidate, CcdAttachLookup, CcdAttachOps, CcdAttachPolicy,
+        classify_ccd_attach_candidates, compute_attach_position, execute_virtual_display_attach,
+    },
     virtual_display_ccd_restore::*,
     virtual_display_win::{
-        apply_in_memory_display_mode, capture_host_topology_snapshot, utf16_null_terminated,
+        WaitEventGuard, apply_in_memory_display_mode, attach_in_memory_display_positioned,
+        capture_host_topology_snapshot, is_host_display_adapter_active,
+        resolve_best_in_memory_mode, utf16_null_terminated,
     },
 };
 use crate::{
@@ -58,7 +66,13 @@ pub(crate) fn activate_windows_virtual_adapter(
         let _ = capture_active_ccd_topology_snapshot();
     }
     if !adapter.active {
-        let _ = attach_path_in_memory_ccd(&adapter.device_name);
+        attach_windows_virtual_adapter_in_memory(
+            &adapter.device_name,
+            snapshot,
+            width,
+            height,
+            refresh_hz,
+        )?;
     }
     let (actual_width, _) =
         apply_in_memory_display_mode(&adapter.device_name, width, height, refresh_hz)?;
@@ -290,40 +304,222 @@ pub(crate) fn query_ccd_buffers(
     Err(ccd_err("QueryDisplayConfig 多次重试后缓冲区仍不足"))
 }
 
-/// 尝试在内存态激活刚通过 IddCx 握手但尚未附着桌面的虚拟屏路径（过滤无效目标与已占用 `sourceId`，重置 `INVALID` 索引交内核分配）。
+/// 真实 Windows CCD/GDI 零注册表内存态附着执行器，按三级策略将未附着虚拟屏并入桌面拓扑。
 #[cfg(windows)]
-fn attach_path_in_memory_ccd(device_name: &str) -> Result<(), InfraError> {
-    let (mut paths, modes) = query_ccd_buffers(QDC_ALL_PATHS)?;
-    let active_src: Vec<_> = paths
-        .iter()
-        .filter(|p| (p.flags & CCD_PATH_ACTIVE_BIT) != 0)
-        .map(|p| (p.sourceInfo.adapterId, p.sourceInfo.id))
-        .collect();
-    let cands: Vec<_> = paths
-        .iter()
-        .map(|p| {
-            let active = (p.flags & CCD_PATH_ACTIVE_BIT) != 0;
-            let avail = p.targetInfo.targetAvailable.as_bool();
-            let busy = active_src.contains(&(p.sourceInfo.adapterId, p.sourceInfo.id));
-            let hit = !active
-                && avail
-                && !busy
-                && source_gdi_name(p).is_some_and(|g| g.eq_ignore_ascii_case(device_name));
-            (active, avail, busy, hit)
-        })
-        .collect();
-    let Some(idx) = pick_attachable_ccd_path_index(&cands) else {
-        return Ok(());
+struct WindowsCcdAttachOps<'a> {
+    device_name: &'a str,
+    fallback_snapshot: &'a DisplayTopologySnapshot,
+    width: u32,
+    height: u32,
+    refresh_hz: u16,
+    last_ccd: Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)>,
+    wait_event: WaitEventGuard,
+}
+
+#[cfg(windows)]
+impl CcdAttachOps for WindowsCcdAttachOps<'_> {
+    /// 查询目标设备当前是否已在 GDI 枚举中具备 `DISPLAY_DEVICE_ATTACHED_TO_DESKTOP` 标志。
+    fn is_gdi_active(&mut self) -> Result<bool, InfraError> {
+        is_host_display_adapter_active(self.device_name)
+    }
+
+    /// 采集 `QDC_ALL_PATHS` 并按活跃态、目标就绪度以及源/目标占用冲突分类候选路径。
+    fn probe_ccd_attachable(&mut self) -> Result<CcdAttachLookup, InfraError> {
+        let (paths, modes) = query_ccd_buffers(QDC_ALL_PATHS)?;
+        let active_src: Vec<_> = paths
+            .iter()
+            .filter(|p| (p.flags & CCD_PATH_ACTIVE_BIT) != 0)
+            .map(|p| (p.sourceInfo.adapterId, p.sourceInfo.id))
+            .collect();
+        let active_tgt: Vec<_> = paths
+            .iter()
+            .filter(|p| (p.flags & CCD_PATH_ACTIVE_BIT) != 0)
+            .map(|p| (p.targetInfo.adapterId, p.targetInfo.id))
+            .collect();
+        let candidates: Vec<CcdAttachCandidate> = paths
+            .iter()
+            .map(|p| CcdAttachCandidate {
+                active: (p.flags & CCD_PATH_ACTIVE_BIT) != 0,
+                target_available: p.targetInfo.targetAvailable.as_bool(),
+                source_busy: active_src.contains(&(p.sourceInfo.adapterId, p.sourceInfo.id)),
+                target_busy: active_tgt.contains(&(p.targetInfo.adapterId, p.targetInfo.id)),
+                gdi_matched: source_gdi_name(p)
+                    .is_some_and(|g| g.eq_ignore_ascii_case(self.device_name)),
+            })
+            .collect();
+        let lookup = classify_ccd_attach_candidates(&candidates);
+        if matches!(lookup, CcdAttachLookup::Attachable(_)) {
+            self.last_ccd = Some((paths, modes));
+        }
+        Ok(lookup)
+    }
+
+    /// Tier 1：预检旧活跃路径索引与路由冲突，为新路径追加显式源模式后执行零注册表 CCD 提交。
+    fn apply_ccd_with_explicit_source_mode(&mut self, path_index: usize) -> Result<(), InfraError> {
+        let (paths, modes) = self
+            .last_ccd
+            .as_ref()
+            .ok_or_else(|| ccd_err("缺少可提交的 CCD 缓存快照"))?;
+        let Some(raw_new_path) = paths.get(path_index) else {
+            return Err(ccd_err(format!("CCD 附着路径下标越界：{path_index}")));
+        };
+        let mut new_path = *raw_new_path;
+        let mut active_paths: Vec<DISPLAYCONFIG_PATH_INFO> = paths
+            .iter()
+            .copied()
+            .filter(|p| (p.flags & CCD_PATH_ACTIVE_BIT) != 0)
+            .collect();
+
+        let mut seen_src = Vec::with_capacity(active_paths.len());
+        let mut seen_dst = Vec::with_capacity(active_paths.len());
+        let mut active_rects = Vec::with_capacity(active_paths.len());
+        for (i, p) in active_paths.iter().enumerate() {
+            // SAFETY: 读取 Win32 `DISPLAYCONFIG_PATH_INFO` 模式索引联合字段。
+            let src_idx = unsafe { p.sourceInfo.Anonymous.modeInfoIdx };
+            let dst_idx = unsafe { p.targetInfo.Anonymous.modeInfoIdx };
+            let Some(src_mode) = modes
+                .get(src_idx as usize)
+                .filter(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE)
+            else {
+                return Err(ccd_err(format!(
+                    "旧活跃路径 #{i} 源模式索引无效：{src_idx}"
+                )));
+            };
+            if dst_idx != CCD_MODE_IDX_INVALID
+                && !modes
+                    .get(dst_idx as usize)
+                    .is_some_and(|m| m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET)
+            {
+                return Err(ccd_err(format!(
+                    "旧活跃路径 #{i} 目标模式索引无效或类型不匹配：{dst_idx}"
+                )));
+            }
+            let src_key = (p.sourceInfo.adapterId, p.sourceInfo.id);
+            let dst_key = (p.targetInfo.adapterId, p.targetInfo.id);
+            if seen_src.contains(&src_key) || seen_dst.contains(&dst_key) {
+                return Err(ccd_err(format!("旧活跃路径 #{i} 存在 source/target 冲突")));
+            }
+            seen_src.push(src_key);
+            seen_dst.push(dst_key);
+            // SAFETY: 上方已校验 `infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE`。
+            let sm = unsafe { src_mode.Anonymous.sourceMode };
+            active_rects.push((sm.position.x, sm.position.y, sm.width, sm.height));
+        }
+
+        let new_src_key = (new_path.sourceInfo.adapterId, new_path.sourceInfo.id);
+        let new_dst_key = (new_path.targetInfo.adapterId, new_path.targetInfo.id);
+        if seen_src.contains(&new_src_key) || seen_dst.contains(&new_dst_key) {
+            return Err(ccd_err("目标附着路径与现有活跃路径存在 source/target 冲突"));
+        }
+
+        let (pos_x, pos_y) = compute_attach_position(&active_rects);
+        let chosen = resolve_best_in_memory_mode(
+            self.device_name,
+            self.width,
+            self.height,
+            self.refresh_hz,
+        )?;
+        let mut tier1_modes = modes.clone();
+        let new_idx =
+            u32::try_from(tier1_modes.len()).map_err(|_| ccd_err("CCD 模式表下标溢出"))?;
+        let mut new_src_mode = DISPLAYCONFIG_MODE_INFO {
+            infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+            id: new_path.sourceInfo.id,
+            adapterId: new_path.sourceInfo.adapterId,
+            ..Default::default()
+        };
+        new_src_mode.Anonymous.sourceMode = DISPLAYCONFIG_SOURCE_MODE {
+            width: chosen.width,
+            height: chosen.height,
+            pixelFormat: DISPLAYCONFIG_PIXELFORMAT_32BPP,
+            position: POINTL { x: pos_x, y: pos_y },
+        };
+        tier1_modes.push(new_src_mode);
+
+        new_path.flags |= CCD_PATH_ACTIVE_BIT;
+        new_path.sourceInfo.Anonymous.modeInfoIdx = new_idx;
+        new_path.targetInfo.Anonymous.modeInfoIdx = CCD_MODE_IDX_INVALID;
+        active_paths.push(new_path);
+
+        let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+        // SAFETY: 仅提交内存态 CCD 拓扑，严禁传入 `SDC_SAVE_TO_DATABASE`。
+        let rc = unsafe { SetDisplayConfig(Some(&active_paths), Some(&tier1_modes), flags) };
+        (rc == ERROR_SUCCESS.0 as i32)
+            .then_some(())
+            .ok_or_else(|| ccd_err(format!("Tier1 SetDisplayConfig 失败（错误码 {rc}）")))
+    }
+
+    /// Tier 2：重置全部活跃路径模式索引并传 `modes = None`，交由 Windows CCD 内核统一协商模式。
+    fn apply_ccd_modeless_topology(&mut self, path_index: usize) -> Result<(), InfraError> {
+        let (paths, _) = self
+            .last_ccd
+            .as_ref()
+            .ok_or_else(|| ccd_err("缺少可提交的 CCD 缓存快照"))?;
+        let Some(raw_new_path) = paths.get(path_index) else {
+            return Err(ccd_err(format!("CCD 附着路径下标越界：{path_index}")));
+        };
+        let mut paths_no_modes: Vec<DISPLAYCONFIG_PATH_INFO> = paths
+            .iter()
+            .copied()
+            .filter(|p| (p.flags & CCD_PATH_ACTIVE_BIT) != 0)
+            .collect();
+        let mut new_path = *raw_new_path;
+        new_path.flags |= CCD_PATH_ACTIVE_BIT;
+        paths_no_modes.push(new_path);
+        for p in &mut paths_no_modes {
+            p.sourceInfo.Anonymous.modeInfoIdx = CCD_MODE_IDX_INVALID;
+            p.targetInfo.Anonymous.modeInfoIdx = CCD_MODE_IDX_INVALID;
+        }
+        let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
+        // SAFETY: 全部路径索引已置 `INVALID` 且传入 `None` 模式表，严禁传入 `SDC_SAVE_TO_DATABASE`。
+        let rc = unsafe { SetDisplayConfig(Some(&paths_no_modes), None, flags) };
+        (rc == ERROR_SUCCESS.0 as i32)
+            .then_some(())
+            .ok_or_else(|| ccd_err(format!("Tier2 SetDisplayConfig 失败（错误码 {rc}）")))
+    }
+
+    /// Tier 3：实时计算非重叠桌面坐标（无头回落 `(0, 0)`）并执行零注册表 GDI 定位附着。
+    fn apply_gdi_positioned_in_memory(&mut self) -> Result<(), InfraError> {
+        let live_snapshot =
+            capture_host_topology_snapshot().unwrap_or_else(|_| self.fallback_snapshot.clone());
+        let (pos_x, pos_y) = live_snapshot.right_most_active_edge_excluding(self.device_name);
+        attach_in_memory_display_positioned(
+            self.device_name,
+            pos_x,
+            pos_y,
+            self.width,
+            self.height,
+            self.refresh_hz,
+        )
+    }
+
+    /// 通过 RAII 封装的临时内核事件执行有界等待。
+    fn wait_step(&mut self, step: Duration) {
+        self.wait_event.wait(step);
+    }
+}
+
+/// 通过「有界轮询 + 三级零注册表附着 + GDI 活跃核验」将 Windows 虚拟显示器可靠附着到桌面。
+#[cfg(windows)]
+fn attach_windows_virtual_adapter_in_memory(
+    device_name: &str,
+    fallback_snapshot: &DisplayTopologySnapshot,
+    width: u32,
+    height: u32,
+    refresh_hz: u16,
+) -> Result<(), InfraError> {
+    let mut ops = WindowsCcdAttachOps {
+        device_name,
+        fallback_snapshot,
+        width,
+        height,
+        refresh_hz,
+        last_ccd: None,
+        wait_event: WaitEventGuard::new(),
     };
-    paths[idx].flags |= CCD_PATH_ACTIVE_BIT;
-    paths[idx].sourceInfo.Anonymous.modeInfoIdx = CCD_MODE_IDX_INVALID;
-    paths[idx].targetInfo.Anonymous.modeInfoIdx = CCD_MODE_IDX_INVALID;
-    paths.retain(|p| (p.flags & CCD_PATH_ACTIVE_BIT) != 0);
-    let flags = SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES;
-    let rc = unsafe { SetDisplayConfig(Some(&paths), Some(&modes), flags) };
-    (rc == ERROR_SUCCESS.0 as i32)
-        .then_some(())
-        .ok_or_else(|| ccd_err(format!("内存态激活虚拟显示输出路径失败（错误码 {rc}）")))
+    let tier = execute_virtual_display_attach(&mut ops, device_name, CcdAttachPolicy::DEFAULT)?;
+    tracing::info!(device = %device_name, ?tier, "虚拟显示器已通过内存态策略附着到桌面");
+    Ok(())
 }
 
 /// 查询单条 CCD 路径源端对应的 GDI 设备名（如 `\\.\DISPLAY1`）。

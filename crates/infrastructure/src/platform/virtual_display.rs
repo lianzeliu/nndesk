@@ -10,6 +10,7 @@ pub use nndesk_domain::{VirtualDisplayDriverKind, classify_virtual_driver};
 use serde::{Deserialize, Serialize};
 
 pub use crate::platform::{
+    virtual_display_ccd_attach::*,
     virtual_display_ccd_restore::*,
     virtual_display_manager::{HEADLESS_RECLAIM_GRACE, SystemVirtualDisplayPort},
     virtual_display_state::*,

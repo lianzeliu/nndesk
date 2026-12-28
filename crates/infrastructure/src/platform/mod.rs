@@ -56,6 +56,8 @@ pub mod virtual_display;
 #[cfg(feature = "desktop")]
 pub(crate) mod virtual_display_ccd;
 #[cfg(feature = "desktop")]
+pub mod virtual_display_ccd_attach;
+#[cfg(feature = "desktop")]
 pub mod virtual_display_ccd_restore;
 #[cfg(feature = "desktop")]
 pub(crate) mod virtual_display_manager;
