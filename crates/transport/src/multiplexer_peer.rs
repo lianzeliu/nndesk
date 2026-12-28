@@ -45,7 +45,7 @@ impl Drop for IrohPeerTransport {
 impl PeerTransport for IrohPeerTransport {
     /// 主连接的用途不受媒体链路切换影响。
     fn connection_purpose(&self) -> nndesk_application::ports::transport::ConnectionPurpose {
-        crate::quic_adapter::negotiated_purpose(&self.conn).expect("validated NNDesk ALPN")
+        nndesk_application::ports::transport::ConnectionPurpose::Desktop
     }
 
     /// 手动强制中继（本机域）会撤销在途探测并使已发布的直连进入回退。

@@ -41,6 +41,13 @@ impl Default for RelayPolicy {
     }
 }
 
+/// 连接用途（fork 已删独立应用，仅桌面远控）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ConnectionPurpose {
+    #[default]
+    Desktop,
+}
+
 /// 发起 P2P 建链所需的对端寻址信息。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PeerAddress {

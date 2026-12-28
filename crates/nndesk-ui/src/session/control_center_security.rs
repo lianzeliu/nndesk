@@ -466,7 +466,7 @@ pub(crate) fn render_security_tab(
     let elevation_pending = view.uipi_elevation.is_pending();
     let elevation_gate = evaluate_remote_elevation_action_gate(
         view.is_streaming(),
-        view.effective_access_mode() == AccessMode::FullControl,
+        view.snapshot.access_mode == nndesk_domain::AccessMode::FullControl,
         view.snapshot.remote_os,
         elevation_pending,
     );

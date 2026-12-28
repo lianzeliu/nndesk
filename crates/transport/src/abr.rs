@@ -14,7 +14,7 @@ use iroh::endpoint::PathId;
 use nndesk_application::ports::transport::PeerConnectionStats;
 use nndesk_domain::{StreamProfile, TransportPathKind};
 
-pub use crate::abr_config::{AbrConfig, initial_bitrate_for_path};
+pub use crate::abr_config::{AbrConfig, RelayCapPolicy, initial_bitrate_for_path};
 use crate::{abr_config::path_tier, stats::SlidingMinRttTracker};
 
 /// 采样到的实时链路拥塞等级。

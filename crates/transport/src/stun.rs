@@ -827,7 +827,7 @@ async fn collect_round_on_socket(
             && !is_unusable_direct_ip(target.ip())
             && !sent_targets.iter().any(|p| p.target == target)
         {
-            send_probe(socket, target, &mut sent_targets).await;
+            send_probe(socket, target, phase_deadline, &mut sent_targets).await;
         }
     }
     while !dns_tasks.is_empty() {
@@ -844,7 +844,7 @@ async fn collect_round_on_socket(
                 {
                     continue;
                 }
-                send_probe(socket, target, &mut sent_targets).await;
+                send_probe(socket, target, phase_deadline, &mut sent_targets).await;
             }
             Ok(Some(_)) => {}
             Ok(None) | Err(_) => break,
@@ -877,7 +877,7 @@ async fn collect_round_on_socket(
     let mut ordered: Vec<Option<StunObservationSample>> = vec![None; sent_targets.len()];
     let mut seen_tx_ids: HashSet<[u8; 12]> = HashSet::with_capacity(sent_targets.len());
     let mut had_non_public_response = false;
-    let overall_deadline = tokio::time::Instant::now() + DEFAULT_STUN_PROBE_BUDGET;
+    let recv_deadline = (tokio::time::Instant::now() + DEFAULT_STUN_PROBE_BUDGET).min(phase_deadline);
     let mut settle_deadline: Option<tokio::time::Instant> = None;
     let mut buf = [0u8; 256];
 

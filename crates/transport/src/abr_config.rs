@@ -398,8 +398,8 @@ pub fn initial_bitrate_for_path_with_relay(
             if rtt_ms >= 150 { 5_000 } else { 6_000 }
         }
         (TransportPathKind::Relay, RelayCapPolicy::PublicDefault) => 3_000,
-        TransportPathKind::Connecting => 2_500,
-        TransportPathKind::DirectLan | TransportPathKind::DirectWan => config.initial_bitrate_kbps,
+        (TransportPathKind::Connecting, _) => 2_500,
+        (TransportPathKind::DirectLan | TransportPathKind::DirectWan, _) => config.initial_bitrate_kbps,
     };
     preferred.clamp(floor, cap)
 }

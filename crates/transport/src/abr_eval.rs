@@ -11,11 +11,11 @@ use nndesk_domain::TransportPathKind;
 use crate::{
     abr::{
         AbrAdjustmentReason, AbrController, AbrLinkActivity, BitrateEvalCtx, CongestionLevel,
-        CongestionSignals, RelayCapPolicy,
+        CongestionSignals,
     },
     abr_config::{
         LAN_MIN_INSTANT_SEVERE_QUEUE_DELAY_MS, LAN_MIN_MILD_QUEUE_DELAY_MS,
-        LAN_MIN_SEVERE_QUEUE_DELAY_MS, custom_relay_cold_start_seed, step_down_fps, step_up_fps,
+        LAN_MIN_SEVERE_QUEUE_DELAY_MS, RelayCapPolicy, custom_relay_cold_start_seed, step_down_fps, step_up_fps,
     },
 };
 

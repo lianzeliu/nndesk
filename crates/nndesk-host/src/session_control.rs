@@ -380,7 +380,7 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                     if is_uipi_recovery_candidate_reliable_event(ev)
             );
             let mut media_profile_transaction = None;
-            let mut explicit_display_switch_revision = None;
+            let mut explicit_display_switch_revision: Option<u64> = None;
             let mut input_attempt_seq = None;
             let mut input_dispatched = false;
             let handle_res = match &msg {

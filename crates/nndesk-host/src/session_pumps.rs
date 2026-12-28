@@ -398,6 +398,7 @@ pub async fn spawn_session_pumps(
         voice_intercom_enabled: Arc::clone(&voice_intercom_enabled),
         mic_player: Arc::clone(&mic_player),
         voice_op_lock: Arc::clone(&voice_op_lock),
+        runner_op_lock: Arc::new(AsyncMutex::new(())),
         input_uipi_blocked: Arc::clone(&input_uipi_blocked),
         control_state: Arc::clone(&control_state),
         system_control: deps.system_control.clone(),
