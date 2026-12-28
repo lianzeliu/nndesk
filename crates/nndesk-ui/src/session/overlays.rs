@@ -6,7 +6,7 @@
 //! @author kongweiguang
 
 use gpui_kit::{
-    AnyElement, Context, FontWeight,
+    AnyElement, Context, FontWeight, MouseButton,
     assets::IconName,
     component::{
         Disableable as _, Icon, Sizable as _,
@@ -98,6 +98,7 @@ pub fn render_uac_warning_bar(
     div()
         .id("session-uac-warning-bar")
         .occlude()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .max_w(max_bar_width)
         .pl(px(12.0))
         .pr(px(6.0))

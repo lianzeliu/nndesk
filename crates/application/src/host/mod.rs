@@ -9,6 +9,7 @@ pub mod host_orchestrator;
 mod incoming_handshake;
 mod slot_ownership;
 mod topology_sync;
+pub mod uipi_tracker;
 
 pub use auth::{
     ColorFormatArbitration, DefaultHostAuthVerifier, HostAuthVerifier, apply_software_codec_clamp,
@@ -21,3 +22,4 @@ pub use host_orchestrator::{
     HostMediaProfileTransaction, HostSessionConfig, HostSessionOrchestrator, HostSessionRecord,
 };
 pub use topology_sync::{PendingTopologyDelivery, SessionTopologySyncState};
+pub use uipi_tracker::{InputUipiBlockTracker, is_uipi_recovery_candidate_reliable_event};

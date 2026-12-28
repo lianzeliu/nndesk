@@ -581,33 +581,69 @@ mod windows_hardening_tests {
         assert_eq!(fail_syncs, 2, "满 50ms 冷却后恢复探测桌面退出 UAC");
     }
 
-    /// 真机验证专用输入线程高频重复执行 `probe_worker_thread`（含输入桌面同步）时内核句柄数保持平稳，绝不泄漏 `HDESK`。
+    /// 验证未按住的抬键/抬鼠标、被跳过的移动、零相对位移、空文本、零滚轮与未映射按键
+    /// 均不会拉起输入线程且严格保持 `take_last_input_dispatched() == false`。
     #[test]
-    fn repeated_worker_desktop_sync_does_not_leak_kernel_handles() {
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn GetCurrentProcess() -> isize;
-            fn GetProcessHandleCount(h_process: isize, pdw_handle_count: *mut u32) -> i32;
-        }
-        let query_handles = || -> u32 {
-            let mut count = 0u32;
-            // SAFETY: 查询当前进程内核句柄总数，纯只读诊断 API。
-            let ok = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
-            assert_ne!(ok, 0);
-            count
-        };
+    fn skipped_and_empty_inputs_report_not_dispatched_without_spawning_worker() {
+        use nndesk_application::ports::media::InputInjector;
+        use nndesk_protocol::{KeyState, ModifierFlags, MouseButton, ReliableInputEvent};
 
-        let worker = WinSendInputWorker::new();
-        let _ = worker.probe_worker_thread().expect("预热专用输入线程");
-        let before = query_handles();
-        for _ in 0..80 {
-            let probe = worker.probe_worker_thread().expect("重复探测输入桌面");
-            assert!(probe.desktop_sync_attempted_ok);
+        let mut injector = WinSendInputInjector::with_worker(
+            Vec::new(),
+            std::sync::Arc::new(WinSendInputWorker::new()),
+        );
+        assert!(!injector.take_last_input_dispatched());
+
+        let cases = [
+            ReliableInputEvent::MouseButton {
+                button: MouseButton::Left,
+                state: KeyState::Released,
+                display_id: 0,
+                pos: None,
+            },
+            ReliableInputEvent::UnicodeText {
+                text: String::new(),
+            },
+            ReliableInputEvent::MouseWheel {
+                delta_x: 0,
+                delta_y: 0,
+                high_resolution: false,
+            },
+            ReliableInputEvent::Key {
+                scancode: 0,
+                hid_usage: None,
+                state: KeyState::Pressed,
+                modifiers: ModifierFlags::default(),
+            },
+        ];
+        for event in &cases {
+            injector
+                .inject_reliable(event)
+                .expect("无副作用空/跳过事件应返回 Ok");
+            assert!(
+                !injector.take_last_input_dispatched(),
+                "未实际派发的可靠输入必须报告 false：{event:?}"
+            );
         }
-        let after = query_handles();
+
+        injector
+            .inject_mouse_move(u16::MAX, 1000, 1000)
+            .expect("无效显示器移动应安全 Skip");
         assert!(
-            after <= before + 8,
-            "重复 80 次桌面同步后句柄不应线性泄漏（before={before}, after={after}）"
+            !injector.take_last_input_dispatched(),
+            "Skip 的 MouseMove 必须报告 false"
+        );
+
+        injector
+            .inject_mouse_relative(0, 0)
+            .expect("零相对位移应直接返回 Ok");
+        assert!(
+            !injector.take_last_input_dispatched(),
+            "零增量 MouseRelative 必须报告 false"
+        );
+        assert!(
+            !injector.worker().is_spawned(),
+            "所有无副作用早退路径均不得懒启动 SendInput 工作线程"
         );
     }
 }

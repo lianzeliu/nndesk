@@ -34,7 +34,7 @@ use crate::{
             rollback_resolution_transition_if_expired, sync_baseline_display_resolutions,
         },
         topbar_tabs::{reconcile_session_slots, reconcile_snapshot_slots},
-        uipi_elevation_model::is_passive_uipi_block_probe,
+        uipi_elevation_model::UipiBannerState,
         video_canvas::ScaleMode,
     },
 };
@@ -140,11 +140,14 @@ impl RemoteSessionView {
                 | SystemControlKind::EnableHostService
                 | SystemControlKind::HostServiceTakeover
         ) {
-            if ack.accepted {
-                self.uac_secure_desktop_warning = false;
-                self.uac_warning_dismissed = false;
-            } else if is_passive_uipi_block_probe(&ack) {
-                self.set_uac_secure_desktop_warning(true, cx);
+            let mut banner = UipiBannerState {
+                warning_active: self.uac_secure_desktop_warning,
+                dismissed: self.uac_warning_dismissed,
+            };
+            if banner.apply_ack(&ack) {
+                self.uac_secure_desktop_warning = banner.warning_active;
+                self.uac_warning_dismissed = banner.dismissed;
+                cx.notify();
             }
             self.uipi_elevation.consume_ack(&ack)
         } else {

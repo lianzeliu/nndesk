@@ -45,11 +45,18 @@ pub use controlled_banner::{
 };
 pub use file_transfer::FileTransferView;
 pub use session::{
-    RemoteSessionView,
+    HostAudioSwitchGate, RemoteElevationActionGate, RemoteSessionView,
     capabilities::{
         AckOutcome, BannerTone, ControlCapabilityDecision, SessionFeature, SystemControlAckTracker,
         TrackedSystemControlAck, evaluate_feature_capability, resolve_local_display_spec,
     },
+    capture_policy::{
+        FullscreenInputLockTransition, OsInputLockInput, OsInputLockPlan,
+        WindowInputLockToggleResult, resolve_fullscreen_input_lock_transition,
+        resolve_os_input_lock_plan, resolve_window_input_lock_toggle,
+    },
+    evaluate_host_audio_switch_gates, evaluate_host_audio_switch_gates_with_confirmation,
+    evaluate_remote_elevation_action_gate,
     fullscreen_hud::{FULLSCREEN_INITIAL_REVEAL_DURATION, FullscreenHudState},
     input_bridge::{
         InputBridge, KeyDispatchOutcome, LOCAL_CAPTURE_KEY_CONTEXT, LocalShortcutAction,

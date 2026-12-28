@@ -28,9 +28,9 @@ pub use host::{
     AUTO_VIRTUAL_DISPLAY_SLOT, AssistAuthMode, ColorFormatArbitration, CommittedHostMediaProfile,
     DefaultHostAuthVerifier, EffectiveStreamConstraint, HostAuthVerifier,
     HostMediaProfileTransaction, HostSessionConfig, HostSessionOrchestrator, HostSessionRecord,
-    PendingTopologyDelivery, SessionTopologySyncState, SessionVirtualDisplaySlots,
-    apply_software_codec_clamp, negotiate_stream_for_display, negotiate_stream_parameters,
-    resolve_color_and_hdr_exclusivity, resolve_h264_profile_hint,
+    InputUipiBlockTracker, PendingTopologyDelivery, SessionTopologySyncState, SessionVirtualDisplaySlots, apply_software_codec_clamp,
+    is_uipi_recovery_candidate_reliable_event, negotiate_stream_for_display,
+    negotiate_stream_parameters, resolve_color_and_hdr_exclusivity, resolve_h264_profile_hint,
 };
 pub use nndesk_domain::{
     AiPromptRole, AudioDeviceBrief, CursorBackendCapabilities, CursorCaptureMode,

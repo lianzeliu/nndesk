@@ -35,7 +35,7 @@ use std::{
 
 use nndesk_application::{
     AppError, AudioEndpointPort, ControlMessage, FileTransferService, HostSessionOrchestrator,
-    HostSessionRecord,
+    HostSessionRecord, InputUipiBlockTracker,
     ports::{
         media::{AudioPlayer, DisplayInfo, EncoderConfig, InputInjector, ScreenCapturer},
         system::HostPowerControlPort,
@@ -372,7 +372,7 @@ pub async fn spawn_session_pumps(
     let active_codec = Arc::new(Mutex::new(record.negotiated.selected_codec));
 
     let voice_op_lock = Arc::new(AsyncMutex::new(()));
-    let input_uipi_blocked = Arc::new(AtomicBool::new(false));
+    let input_uipi_blocked = Arc::new(InputUipiBlockTracker::new());
     let virtual_clip_shelf = Arc::new(VirtualClipboardShelf::new());
     // 出站去重与入站覆写共享同一代次：远端写入本机剪贴板后必须作废旧出站摘要。
     let clipboard_outbound = nndesk_infrastructure::ClipboardOutboundGuard::new();

@@ -1200,3 +1200,57 @@ fn security_shield_and_quick_popover_honor_reconcile_and_recovery_pending_states
             .contains("恢复未完成")
     );
 }
+
+/// 回归测试（Issue #70）：验证控制中心「安全」页常驻「启用高权限控制」按钮门控矩阵。
+#[test]
+fn remote_elevation_action_gate_covers_all_disabled_and_enabled_states() {
+    use nndesk_ui::evaluate_remote_elevation_action_gate;
+
+    // 1. 未串流
+    let not_streaming =
+        evaluate_remote_elevation_action_gate(false, true, Some(DeviceOs::Windows), false);
+    assert!(!not_streaming.enabled);
+    assert_eq!(
+        not_streaming.disabled_reason,
+        Some("session.control_center.sec_elevation_not_streaming")
+    );
+    assert_eq!(
+        not_streaming.localized_disabled_reason(),
+        Some("会话尚未进入串流阶段，暂不可请求启用高权限控制")
+    );
+
+    // 2. 仅观看
+    let view_only =
+        evaluate_remote_elevation_action_gate(true, false, Some(DeviceOs::Windows), false);
+    assert!(!view_only.enabled);
+    assert_eq!(
+        view_only.disabled_reason,
+        Some("session.control_center.sec_elevation_view_only")
+    );
+
+    // 3. macOS / Linux 不支持 Windows 系统服务提权
+    for os in [DeviceOs::MacOs, DeviceOs::Linux] {
+        let unsupported = evaluate_remote_elevation_action_gate(true, true, Some(os), false);
+        assert!(!unsupported.enabled);
+        assert_eq!(
+            unsupported.disabled_reason,
+            Some("session.control_center.sec_elevation_unsupported_os")
+        );
+    }
+
+    // 4. 在途请求禁用防连点
+    let pending = evaluate_remote_elevation_action_gate(true, true, Some(DeviceOs::Windows), true);
+    assert!(!pending.enabled);
+    assert_eq!(
+        pending.disabled_reason,
+        Some("session.control_center.sec_elevation_pending_toast")
+    );
+
+    // 5. Windows 或尚未上报 OS 的旧端且完全控制、已串流、无在途请求时放行
+    for os in [Some(DeviceOs::Windows), None] {
+        let ready = evaluate_remote_elevation_action_gate(true, true, os, false);
+        assert!(ready.enabled);
+        assert_eq!(ready.disabled_reason, None);
+        assert_eq!(ready.localized_disabled_reason(), None);
+    }
+}

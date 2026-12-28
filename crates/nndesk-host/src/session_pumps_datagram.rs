@@ -10,7 +10,7 @@ use std::sync::{
 };
 
 use nndesk_application::{
-    AppError, ControlMessage, SystemControlKind,
+    AppError, ControlMessage, InputUipiBlockTracker, SystemControlKind,
     ports::{
         media::{AudioFrame, AudioPlayer, InputInjector},
         transport::PeerTransport,
@@ -35,7 +35,7 @@ pub(crate) struct DatagramRxArgs {
     pub mic_passthrough_enabled: Arc<AtomicBool>,
     pub voice_intercom_enabled: Arc<AtomicBool>,
     pub mic_player: Arc<Mutex<Option<Box<dyn AudioPlayer>>>>,
-    pub input_uipi_blocked: Arc<AtomicBool>,
+    pub input_uipi_blocked: Arc<InputUipiBlockTracker>,
     pub granted_mode: AccessMode,
     /// 编排器与会话身份：已获接受的前台指针交互才能转移剪贴板归属。
     pub orchestrator: Arc<nndesk_application::HostSessionOrchestrator>,
@@ -71,9 +71,12 @@ pub(crate) fn spawn_datagram_rx_task(mut args: DatagramRxArgs) -> JoinHandle<()>
                     y_norm,
                     ..
                 } if args.granted_mode == AccessMode::FullControl => {
-                    let res = {
+                    let (attempt_seq, res) = {
                         let mut inj = args.injector.lock().unwrap_or_else(|p| p.into_inner());
-                        inj.inject_mouse_move(display_id, x_norm, y_norm)
+                        let attempt_seq = args.input_uipi_blocked.begin_attempt();
+                        let res = inj.inject_mouse_move(display_id, x_norm, y_norm);
+                        let _ = inj.take_last_input_dispatched();
+                        (attempt_seq, res)
                     };
                     if res.is_ok() {
                         moves_since_claim = moves_since_claim.wrapping_add(1);
@@ -87,15 +90,19 @@ pub(crate) fn spawn_datagram_rx_task(mut args: DatagramRxArgs) -> JoinHandle<()>
                         &args.peer,
                         &args.webrtc_slot,
                         &args.input_uipi_blocked,
+                        attempt_seq,
                         res,
                     );
                 }
                 DatagramPacket::MouseRelative { dx, dy, .. }
                     if args.granted_mode == AccessMode::FullControl =>
                 {
-                    let res = {
+                    let (attempt_seq, res) = {
                         let mut inj = args.injector.lock().unwrap_or_else(|p| p.into_inner());
-                        inj.inject_mouse_relative(dx, dy)
+                        let attempt_seq = args.input_uipi_blocked.begin_attempt();
+                        let res = inj.inject_mouse_relative(dx, dy);
+                        let _ = inj.take_last_input_dispatched();
+                        (attempt_seq, res)
                     };
                     if res.is_ok() {
                         moves_since_claim = moves_since_claim.wrapping_add(1);
@@ -108,6 +115,7 @@ pub(crate) fn spawn_datagram_rx_task(mut args: DatagramRxArgs) -> JoinHandle<()>
                         &args.peer,
                         &args.webrtc_slot,
                         &args.input_uipi_blocked,
+                        attempt_seq,
                         res,
                     );
                 }
@@ -158,34 +166,25 @@ pub(crate) fn spawn_datagram_rx_task(mut args: DatagramRxArgs) -> JoinHandle<()>
     })
 }
 
-/// 非阻塞保序同步无头被控端输入注入的 UIPI 提权拦截态。
+/// 非阻塞保序上报无头被控端高频指针输入命中的 UIPI 提权拦截上升沿：
+/// 鼠标移动/相对位移的 `Ok(())` 绝不清除阻断态，避免光标滑过普通像素或 `Skip` 造成顶缘横幅闪烁。
 fn sync_uipi_blocked_edge(
     peer: &IrohPeerTransport,
     webrtc_slot: &WebRtcSessionSlot,
-    uipi_blocked: &AtomicBool,
+    uipi_blocked: &InputUipiBlockTracker,
+    attempt_seq: u64,
     result: Result<(), AppError>,
 ) {
-    match result {
-        Ok(()) if uipi_blocked.swap(false, Ordering::AcqRel) => {
-            let _ = webrtc_slot.try_enqueue_or_p2p(
-                peer,
-                ControlMessage::SystemControlAck {
-                    action: SystemControlKind::InputElevationRequired,
-                    accepted: true,
-                    detail: None,
-                },
-            );
-        }
-        Err(AppError::PermissionDenied(reason)) if !uipi_blocked.swap(true, Ordering::AcqRel) => {
-            let _ = webrtc_slot.try_enqueue_or_p2p(
-                peer,
-                ControlMessage::SystemControlAck {
-                    action: SystemControlKind::InputElevationRequired,
-                    accepted: false,
-                    detail: Some(reason),
-                },
-            );
-        }
-        _ => {}
+    if let Err(AppError::PermissionDenied(reason)) = result
+        && uipi_blocked.record_blocked(attempt_seq)
+    {
+        let _ = webrtc_slot.try_enqueue_or_p2p(
+            peer,
+            ControlMessage::SystemControlAck {
+                action: SystemControlKind::InputElevationRequired,
+                accepted: false,
+                detail: Some(reason),
+            },
+        );
     }
 }

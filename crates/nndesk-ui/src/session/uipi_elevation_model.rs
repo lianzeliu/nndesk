@@ -185,21 +185,83 @@ pub const fn should_show_uac_warning_bar_for_phase(
     matches!(phase, SessionPhase::Streaming) && uac_secure_desktop_warning && !uac_warning_dismissed
 }
 
+/// 顶缘 UIPI 高权限提示横幅的粘性显示与手动收起状态（纯内存状态机，便于外置测试覆盖全转移矩阵）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UipiBannerState {
+    pub warning_active: bool,
+    pub dismissed: bool,
+}
+
+impl UipiBannerState {
+    /// 按提权相关 `SystemControlAck` 推进横幅状态，返回状态是否发生变化。
+    ///
+    /// 设计约束：
+    /// - 被动恢复通知（`InputElevationRequired { accepted: true, detail: None/empty }`）对未关闭横幅保持粘性，
+    ///   防止用户点击「启用高权限控制」途中横幅突然消失；
+    /// - 若用户此前已手动点击 `×` 收起横幅，则被动恢复同时清空 `warning_active` 与 `dismissed`，
+    ///   确保后续再次命中高权限窗口时横幅能重新出现；
+    /// - 显式提权成功（`EnableHostService` / `HostServiceTakeover` / 非空文案的 `InputElevationRequired`）
+    ///   一律同时清空两者。
+    pub fn apply_ack(&mut self, ack: &SystemControlAck) -> bool {
+        let prev = *self;
+        if !matches!(
+            ack.action,
+            SystemControlKind::InputElevationRequired
+                | SystemControlKind::EnableHostService
+                | SystemControlKind::HostServiceTakeover
+        ) {
+            return false;
+        }
+        if is_passive_uipi_recovery_probe(ack) {
+            if self.dismissed {
+                self.warning_active = false;
+                self.dismissed = false;
+            }
+        } else if ack.accepted {
+            self.warning_active = false;
+            self.dismissed = false;
+        } else if is_passive_uipi_block_probe(ack) {
+            self.warning_active = true;
+        }
+        *self != prev
+    }
+
+    /// 按会话级轮询的 `uac_warning` 布尔标志同步状态，返回状态是否发生变化。
+    ///
+    /// `active == true` 时保留 `dismissed`（不打扰已手动收起的用户）；
+    /// `active == false` 时同时归零两者。
+    pub fn set_warning(&mut self, active: bool) -> bool {
+        let prev = *self;
+        if !active {
+            self.dismissed = false;
+        }
+        self.warning_active = active;
+        *self != prev
+    }
+
+    /// 记录用户在当前高权限拦截周期内手动收起横幅。
+    pub fn dismiss(&mut self) {
+        self.dismissed = true;
+    }
+}
+
 impl RemoteSessionView {
     /// 更新被控端高权限窗口（UIPI / UAC 安全桌面）权限不足提示开关，并在解除拦截时自动重置手动关闭标记。
     ///
     /// 设计原因与约束：
-    /// - 当 `active` 从 `true` 恢复为 `false`（远端切回普通窗口或高权限系统服务已接管）时，必须同步将 `uac_warning_dismissed`
-    ///   归零为 `false`，确保下次远端再次进入高权限窗口时提示横幅能重新触发；
+    /// - 状态转移统一委托给纯状态机 `UipiBannerState::set_warning`；
     /// - 绝不在被动 `uac_warning = false` 边沿清空 `uipi_elevation` 在途状态或误报“已启用高权限控制”，
     ///   主动提权结果只由结构化 `EnableHostService` / `HostServiceTakeover` 回执驱动。
     pub fn set_uac_secure_desktop_warning(&mut self, active: bool, cx: &mut Context<Self>) {
         let was_active = self.uac_secure_desktop_warning;
-        if !active {
-            self.uac_warning_dismissed = false;
-        }
+        let mut banner = UipiBannerState {
+            warning_active: self.uac_secure_desktop_warning,
+            dismissed: self.uac_warning_dismissed,
+        };
+        banner.set_warning(active);
+        self.uac_secure_desktop_warning = banner.warning_active;
+        self.uac_warning_dismissed = banner.dismissed;
         if was_active != active {
-            self.uac_secure_desktop_warning = active;
             cx.notify();
         }
     }
@@ -215,7 +277,12 @@ impl RemoteSessionView {
 
     /// 响应顶缘 UIPI 横幅右侧 `×` 按钮：在当前触发周期内手动收起横幅并立即归还画布焦点。
     pub(crate) fn dismiss_uac_warning_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.uac_warning_dismissed = true;
+        let mut banner = UipiBannerState {
+            warning_active: self.uac_secure_desktop_warning,
+            dismissed: self.uac_warning_dismissed,
+        };
+        banner.dismiss();
+        self.uac_warning_dismissed = banner.dismissed;
         self.restore_canvas_capture_state(window, cx);
     }
 

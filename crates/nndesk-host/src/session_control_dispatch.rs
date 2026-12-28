@@ -272,7 +272,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
         }
         ControlMessage::RequestInputElevation => {
             if ctx.granted_mode == AccessMode::FullControl {
-                ctx.input_uipi_blocked.store(false, Ordering::Release);
+                ctx.input_uipi_blocked.force_clear();
                 enqueue_system_control_ack(
                     &ctx.peer,
                     &ctx.webrtc_slot,

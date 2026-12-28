@@ -507,7 +507,15 @@ pub(super) fn spawn_viewer_control_rx(args: ViewerControlRxArgs) -> JoinHandle<(
                     match action {
                         nndesk_application::SystemControlKind::InputElevationRequired => {
                             if accepted {
-                                args.session.uac_warning.store(false, Ordering::Relaxed);
+                                // 被动 UIPI 恢复探测（detail 为空）绝不自动撤掉横幅，防止用户点击提权途中横幅闪烁；
+                                // 仅带明确非空业务文案的旧版显式提权回执才清除告警。
+                                if detail
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .is_some_and(|s| !s.is_empty())
+                                {
+                                    args.session.uac_warning.store(false, Ordering::Relaxed);
+                                }
                                 if should_auto_reconnect_for_service_takeover(detail.as_deref()) {
                                     args.termination.mark_service_takeover_auto_reconnect();
                                 }

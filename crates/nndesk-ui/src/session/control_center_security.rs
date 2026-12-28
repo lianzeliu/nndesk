@@ -19,6 +19,126 @@ use crate::{
     theme::ThemeTokens,
 };
 
+/// 控制中心「安全」分页「启用高权限控制」常驻按钮的可用性门控结果。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RemoteElevationActionGate {
+    pub enabled: bool,
+    /// 不可用时的 i18n 键名（区分未串流、仅观看、非 Windows 远端与请求在途四态）。
+    pub disabled_reason: Option<&'static str>,
+}
+
+impl RemoteElevationActionGate {
+    /// 将禁用原因键解析为当前语言的提示文案（保留字面量 `t(...)` 调用以通过词典孤儿键审计）。
+    pub fn localized_disabled_reason(&self) -> Option<&'static str> {
+        match self.disabled_reason? {
+            "session.control_center.sec_elevation_not_streaming" => Some("会话尚未进入串流阶段，暂不可请求启用高权限控制"),
+            "session.control_center.sec_elevation_view_only" => Some("当前为仅观看模式，请先切换为控制模式后再请求启用高权限控制"),
+            "session.control_center.sec_elevation_unsupported_os" => Some("仅 Windows 被控端支持远程启用高权限系统服务"),
+            "session.control_center.sec_elevation_pending_toast" => Some("正在等待被控端确认启用高权限控制…"),
+            other => Some(other),
+        }
+    }
+}
+
+/// 统一计算「启用高权限控制」常驻入口可用性：
+/// - 仅在已串流、完全控制、远端为 Windows（或尚未上报 OS 的旧端）且无在途提权请求时可操作；
+/// - 返回结构化 i18n 键名，便于外置回归测试与 UI 禁用提示共用同一真值源。
+pub fn evaluate_remote_elevation_action_gate(
+    streaming: bool,
+    full_control: bool,
+    remote_os: Option<DeviceOs>,
+    pending: bool,
+) -> RemoteElevationActionGate {
+    let disabled_reason = if !streaming {
+        Some("session.control_center.sec_elevation_not_streaming")
+    } else if !full_control {
+        Some("session.control_center.sec_elevation_view_only")
+    } else if !matches!(remote_os, Some(DeviceOs::Windows) | None) {
+        Some("session.control_center.sec_elevation_unsupported_os")
+    } else if pending {
+        Some("session.control_center.sec_elevation_pending_toast")
+    } else {
+        None
+    };
+    RemoteElevationActionGate {
+        enabled: disabled_reason.is_none(),
+        disabled_reason,
+    }
+}
+
+/// 远端扬声器静音与「断开后恢复远端声音设置」开关的统一门控结果。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostAudioSwitchGate {
+    pub mute_enabled: bool,
+    pub restore_enabled: bool,
+    /// 不可用时的清晰中文原因（仅观看/未串流/远端不支持）。
+    pub disabled_reason: Option<String>,
+    /// 仅断连恢复开关的附加门禁原因（例如能力矩阵尚未确认）。
+    pub restore_disabled_reason: Option<String>,
+}
+
+/// 统一计算宿主音频相关开关可用性：
+/// - 静音开关仅在「已串流 + 完整控制模式 + 远端支持静音 + 无在途静音请求」时可操作；
+/// - 断连恢复开关同样要求已串流、完整控制、远端支持静音且无在途恢复请求，避免仅观看/不支持时仍显示可点开关。
+pub fn evaluate_host_audio_switch_gates(
+    streaming: bool,
+    full_control: bool,
+    supports_host_mute: bool,
+    mute_pending: bool,
+    restore_pending: bool,
+) -> HostAudioSwitchGate {
+    let disabled_reason = if !streaming {
+        Some("会话尚未进入串流阶段，暂不可调整远端音频".to_owned())
+    } else if !full_control {
+        Some("当前为仅观看模式，无法控制远端扬声器与断连音频恢复".to_owned())
+    } else if !supports_host_mute {
+        Some("远端暂不支持远程静音外放，无法启用扬声器静音与断连恢复".to_owned())
+    } else {
+        None
+    };
+    HostAudioSwitchGate {
+        mute_enabled: streaming && full_control && supports_host_mute && !mute_pending,
+        restore_enabled: streaming && full_control && supports_host_mute && !restore_pending,
+        disabled_reason,
+        restore_disabled_reason: None,
+    }
+}
+
+/// 在通用门禁之上，要求断连恢复必须取得明确的远端能力矩阵；旧版未知能力不影响静音开关兼容行为。
+pub fn evaluate_host_audio_switch_gates_with_confirmation(
+    streaming: bool,
+    full_control: bool,
+    supports_host_mute: bool,
+    mute_pending: bool,
+    restore_pending: bool,
+    capability_confirmed: bool,
+) -> HostAudioSwitchGate {
+    let mut gate = evaluate_host_audio_switch_gates(
+        streaming,
+        full_control,
+        supports_host_mute,
+        mute_pending,
+        restore_pending,
+    );
+    if !capability_confirmed {
+        gate.restore_enabled = false;
+        if gate.disabled_reason.is_none() {
+            gate.restore_disabled_reason = Some(
+                "尚未确认远端扬声器静音能力，暂不可恢复断连音频设置".to_owned(),
+            );
+        }
+    }
+    gate
+}
+
+/// 恢复开关与动作共用的唯一门禁；当前已勾选状态绝不能绕过不可用原因。
+pub fn restore_host_audio_switch_disabled(
+    gate: &HostAudioSwitchGate,
+    _restore_host_audio: bool,
+) -> bool {
+    !gate.restore_enabled
+}
+
 /// 生成隐私防窥模式卡片底部的可读状态与行为说明（纯函数，便于外置回归测试校验双平台真熄屏与回退口径）。
 ///
 /// 设计原因：
@@ -343,27 +463,71 @@ pub(crate) fn render_security_tab(
         .disabled_reason
         .clone()
         .unwrap_or_else(|| "远端不支持 Ctrl+Alt+Del 安全组合键".to_owned());
+    let elevation_pending = view.uipi_elevation.is_pending();
+    let elevation_gate = evaluate_remote_elevation_action_gate(
+        view.is_streaming(),
+        view.effective_access_mode() == AccessMode::FullControl,
+        view.snapshot.remote_os,
+        elevation_pending,
+    );
+    let elevation_enabled = elevation_gate.enabled;
+    let elevation_reason = elevation_gate
+        .localized_disabled_reason()
+        .unwrap_or("")
+        .to_owned();
+    let elevation_label = if elevation_pending {
+        "正在请求…"
+    } else {
+        "启用高权限控制"
+    };
     let cad_card = apple_group_card(theme)
         .child(apple_section_header(
             theme,
             "快捷安全指令",
             Some(SharedString::from(cad_sc)),
         ))
-        .child(apple_action_button(
-            "cc-sec-cad",
-            Some(IconName::Shield),
-            "发送 Ctrl+Alt+Del",
-            false,
-            !cad_cap.enabled,
-            theme,
-            cx.listener(move |view, _, window, cx| {
-                if cad_cap.enabled {
-                    view.send_ctrl_alt_del(Some(window), cx);
-                } else {
-                    view.show_banner_with_tone(BannerTone::Info, cad_reason.clone(), cx);
-                }
-            }),
-        ));
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.0))
+                .child(apple_action_button(
+                    "cc-sec-cad",
+                    Some(IconName::Shield),
+                    "发送 Ctrl+Alt+Del",
+                    false,
+                    !cad_cap.enabled,
+                    theme,
+                    cx.listener(move |view, _, window, cx| {
+                        if cad_cap.enabled {
+                            view.send_ctrl_alt_del(Some(window), cx);
+                        } else {
+                            view.show_banner_with_tone(BannerTone::Info, cad_reason.clone(), cx);
+                        }
+                    }),
+                ))
+                .child(apple_action_button(
+                    "cc-sec-request-elevation",
+                    Some(IconName::Shield),
+                    elevation_label,
+                    false,
+                    !elevation_enabled,
+                    theme,
+                    cx.listener(move |view, _, window, cx| {
+                        if elevation_enabled {
+                            view.close_control_center_with_focus(window, cx);
+                            view.request_remote_input_elevation(window, cx);
+                        } else {
+                            view.show_banner_with_tone(
+                                BannerTone::Info,
+                                elevation_reason.clone(),
+                                cx,
+                            );
+                        }
+                    }),
+                )),
+        );
 
     div()
         .flex()

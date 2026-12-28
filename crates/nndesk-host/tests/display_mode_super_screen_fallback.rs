@@ -91,22 +91,40 @@ impl ScreenCapturer for SyntheticCapturer {
     }
 }
 
-/// 零副作用输入注入器，记录最新同步的显示器拓扑。
+/// 零副作用输入注入器，记录最新同步的显示器拓扑并支持按需模拟 UIPI 拦截与派发标志。
 struct NoopInjector {
     topologies: Arc<Mutex<Vec<Vec<DisplayInfo>>>>,
+    simulate_uipi: Arc<std::sync::atomic::AtomicBool>,
+    dispatch_ok: Arc<std::sync::atomic::AtomicBool>,
+    last_dispatched: bool,
 }
 
 impl InputInjector for NoopInjector {
-    fn inject_reliable(&mut self, _: &ReliableInputEvent) -> Result<(), AppError> {
+    fn inject_reliable(&mut self, ev: &ReliableInputEvent) -> Result<(), AppError> {
+        self.last_dispatched = false;
+        if !matches!(ev, ReliableInputEvent::ReleaseAllModifiers)
+            && self.simulate_uipi.load(Ordering::Acquire)
+        {
+            return Err(AppError::PermissionDenied(
+                "SendInput 被系统 UIPI 拦截".to_owned(),
+            ));
+        }
+        self.last_dispatched = self.dispatch_ok.load(Ordering::Acquire);
         Ok(())
     }
 
     fn inject_mouse_move(&mut self, _: u16, _: u16, _: u16) -> Result<(), AppError> {
+        self.last_dispatched = self.dispatch_ok.load(Ordering::Acquire);
         Ok(())
     }
 
     fn inject_mouse_relative(&mut self, _: i16, _: i16) -> Result<(), AppError> {
+        self.last_dispatched = self.dispatch_ok.load(Ordering::Acquire);
         Ok(())
+    }
+
+    fn take_last_input_dispatched(&mut self) -> bool {
+        std::mem::take(&mut self.last_dispatched)
     }
 
     fn update_displays(&mut self, displays: Vec<DisplayInfo>) {
@@ -117,6 +135,7 @@ impl InputInjector for NoopInjector {
     }
 
     fn release_all_modifiers(&mut self) -> Result<(), AppError> {
+        self.last_dispatched = false;
         Ok(())
     }
 }
@@ -225,10 +244,12 @@ impl VirtualDisplayPort for MockSuperScreenVdd {
     }
 }
 
-/// 启动隔离无头被控端并建立 `FullControl` 主控连接。
-async fn start_headless_host_session(
+/// 启动隔离无头被控端并建立 `FullControl` 主控连接，支持注入可控 UIPI 拦截与派发标志。
+async fn start_headless_host_session_with_uipi(
     layout: DataDirLayout,
     vdd: Arc<MockSuperScreenVdd>,
+    simulate_uipi: Arc<std::sync::atomic::AtomicBool>,
+    dispatch_ok: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<
     (
         Arc<HeadlessHostRuntime>,
@@ -248,6 +269,9 @@ async fn start_headless_host_session(
     let injector_factory: InjectorFactoryFn = Arc::new(move |_| {
         Ok(Box::new(NoopInjector {
             topologies: Arc::clone(&topologies),
+            simulate_uipi: Arc::clone(&simulate_uipi),
+            dispatch_ok: Arc::clone(&dispatch_ok),
+            last_dispatched: false,
         }))
     });
 
@@ -306,6 +330,27 @@ async fn start_headless_host_session(
         .active_transport()
         .ok_or("建链后必须持有活跃传输句柄")?;
     Ok((host, viewer_ep, transport))
+}
+
+/// 沿用默认非阻断、真实派发成功配置启动隔离无头被控端会话。
+async fn start_headless_host_session(
+    layout: DataDirLayout,
+    vdd: Arc<MockSuperScreenVdd>,
+) -> Result<
+    (
+        Arc<HeadlessHostRuntime>,
+        Arc<IrohTransportEndpoint>,
+        Arc<dyn PeerTransport>,
+    ),
+    Box<dyn Error>,
+> {
+    start_headless_host_session_with_uipi(
+        layout,
+        vdd,
+        Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    )
+    .await
 }
 
 /// 在有界超时内等待匹配目标谓词的控制消息。
@@ -465,6 +510,187 @@ async fn headless_host_set_display_mode_without_vdd_returns_clean_chinese_guidan
 
     assert_eq!(detail, EXPECTED_CLEAN_FALLBACK_HINT);
     assert!(!detail.contains(PHYSICAL_MODE_FALLBACK_VIRTUAL_FEATURE));
+
+    let sd = ShutdownDeadline::from_timeout(Duration::from_secs(4));
+    let _ = transport.close("test done", sd.as_instant()).await;
+    host.shutdown(sd).await?;
+    viewer_ep.shutdown(sd.as_instant()).await?;
+    Ok(())
+}
+
+/// 回归测试（Issue #70）：验证无头被控端在 UIPI 阻断后忽略 `Released`、`MouseMove` 与未实际派发的 `Pressed`，
+/// 仅在真实派发成功且为恢复候选时发送被动 `InputElevationRequired(accepted=true, detail=None)`，
+/// 且 `RequestInputElevation` 会调用 `force_clear()` 阻止随后发出多余恢复通知。
+#[tokio::test]
+async fn headless_host_uipi_tracker_ignores_release_move_and_undispatched_and_force_clears()
+-> TestResult {
+    use nndesk_protocol::{DatagramPacket, KeyState, MouseButton};
+
+    let tmp = TempDir::new()?;
+    let layout = DataDirLayout::from_root(tmp.path())?;
+    let vdd = Arc::new(MockSuperScreenVdd::new(false));
+    let simulate_uipi = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let dispatch_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (host, viewer_ep, transport) = start_headless_host_session_with_uipi(
+        layout,
+        vdd,
+        Arc::clone(&simulate_uipi),
+        Arc::clone(&dispatch_ok),
+    )
+    .await?;
+
+    // 1. Pressed 命中 UIPI 阻断 -> 发出 accepted=false
+    transport
+        .send_control(&ControlMessage::InputReliable(
+            ReliableInputEvent::MouseButton {
+                button: MouseButton::Left,
+                state: KeyState::Pressed,
+                display_id: 0,
+                pos: None,
+            },
+        ))
+        .await?;
+    let blocked = recv_matching_control(&transport, Duration::from_secs(3), |msg| match msg {
+        ControlMessage::SystemControlAck {
+            action: SystemControlKind::InputElevationRequired,
+            accepted,
+            ..
+        } => Some(accepted),
+        _ => None,
+    })
+    .await?;
+    assert!(!blocked);
+
+    // 2. 依次发送 Released、MouseMove 以及未真实派发的 Pressed（dispatch_ok=false）：均不得触发恢复 ACK
+    simulate_uipi.store(false, Ordering::Release);
+    transport
+        .send_control(&ControlMessage::InputReliable(
+            ReliableInputEvent::MouseButton {
+                button: MouseButton::Left,
+                state: KeyState::Released,
+                display_id: 0,
+                pos: None,
+            },
+        ))
+        .await?;
+    transport
+        .send_datagram(&DatagramPacket::MouseMove {
+            seq: 1,
+            display_id: 0,
+            x_norm: 10_000,
+            y_norm: 10_000,
+        })
+        .await?;
+    transport
+        .send_control(&ControlMessage::InputReliable(
+            ReliableInputEvent::MouseButton {
+                button: MouseButton::Left,
+                state: KeyState::Pressed,
+                display_id: 0,
+                pos: None,
+            },
+        ))
+        .await?;
+    let premature =
+        recv_matching_control(&transport, Duration::from_millis(250), |msg| match msg {
+            ControlMessage::SystemControlAck {
+                action: SystemControlKind::InputElevationRequired,
+                accepted: true,
+                ..
+            } => Some(()),
+            _ => None,
+        })
+        .await;
+    assert!(
+        premature.is_err(),
+        "Released / MouseMove / 未实际派发的 Pressed 绝不得发射恢复 ACK"
+    );
+
+    // 3. 真实派发成功的 Pressed -> 发射被动 recovery ACK（detail=None）
+    dispatch_ok.store(true, Ordering::Release);
+    transport
+        .send_control(&ControlMessage::InputReliable(
+            ReliableInputEvent::MouseButton {
+                button: MouseButton::Left,
+                state: KeyState::Pressed,
+                display_id: 0,
+                pos: None,
+            },
+        ))
+        .await?;
+    let detail = recv_matching_control(&transport, Duration::from_secs(3), |msg| match msg {
+        ControlMessage::SystemControlAck {
+            action: SystemControlKind::InputElevationRequired,
+            accepted: true,
+            detail,
+        } => Some(detail),
+        _ => None,
+    })
+    .await?;
+    assert!(detail.is_none());
+
+    // 4. 再次阻断后发送 RequestInputElevation -> force_clear + EnableHostService(accepted=true)，
+    //    随后的真实 Pressed 不得再发出多余的 InputElevationRequired(accepted=true)
+    simulate_uipi.store(true, Ordering::Release);
+    transport
+        .send_control(&ControlMessage::InputReliable(
+            ReliableInputEvent::MouseButton {
+                button: MouseButton::Left,
+                state: KeyState::Pressed,
+                display_id: 0,
+                pos: None,
+            },
+        ))
+        .await?;
+    let blocked_again =
+        recv_matching_control(&transport, Duration::from_secs(3), |msg| match msg {
+            ControlMessage::SystemControlAck {
+                action: SystemControlKind::InputElevationRequired,
+                accepted: false,
+                ..
+            } => Some(()),
+            _ => None,
+        })
+        .await;
+    assert!(blocked_again.is_ok());
+
+    simulate_uipi.store(false, Ordering::Release);
+    transport
+        .send_control(&ControlMessage::RequestInputElevation)
+        .await?;
+    recv_matching_control(&transport, Duration::from_secs(3), |msg| match msg {
+        ControlMessage::SystemControlAck {
+            action: SystemControlKind::EnableHostService,
+            accepted: true,
+            ..
+        } => Some(()),
+        _ => None,
+    })
+    .await?;
+    transport
+        .send_control(&ControlMessage::InputReliable(
+            ReliableInputEvent::MouseButton {
+                button: MouseButton::Left,
+                state: KeyState::Pressed,
+                display_id: 0,
+                pos: None,
+            },
+        ))
+        .await?;
+    let after_force_clear =
+        recv_matching_control(&transport, Duration::from_millis(250), |msg| match msg {
+            ControlMessage::SystemControlAck {
+                action: SystemControlKind::InputElevationRequired,
+                accepted: true,
+                ..
+            } => Some(()),
+            _ => None,
+        })
+        .await;
+    assert!(
+        after_force_clear.is_err(),
+        "force_clear 清除阻断后不应再发出多余的被动恢复 ACK"
+    );
 
     let sd = ShutdownDeadline::from_timeout(Duration::from_secs(4));
     let _ = transport.close("test done", sd.as_instant()).await;

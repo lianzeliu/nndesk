@@ -542,7 +542,15 @@ pub trait InputInjector: Send {
     /// 强制释放所有可能卡住的修饰键（Shift/Ctrl/Alt/Win）。
     fn release_all_modifiers(&mut self) -> Result<(), AppError>;
 
-    /// 绑定桌面连接的唯一会话归属标识，供共享输入协调器区分并发桌面连接。
+    /// 消费最近一次注入是否真正完成系统派发与完整性核验的标志，并重置为 `false`。
+    ///
+    /// 设计约束：用于区分真正下发成功的输入与 `Skip`/空文本/零滚轮/未按住抬起等早退路径，
+    /// 防止未发生真实派发的 `Ok(())` 误触发 UIPI 恢复；默认返回 `true` 以兼容其他平台与测试替身。
+    fn take_last_input_dispatched(&mut self) -> bool {
+        true
+    }
+
+    /// 绑定桌面连接的唯一会话归属标识，供共享输入协调器区分并发桌面与单应用连接。
     fn set_input_owner_session(&mut self, _session_id: nndesk_domain::SessionId, _generation: u64) {
     }
 }

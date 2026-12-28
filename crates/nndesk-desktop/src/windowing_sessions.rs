@@ -269,6 +269,9 @@ pub(super) fn open_remote_session_window(
                 .unwrap_or(0);
             let mut last_cursor_revision =
                 session_for_pump.cursor_revision_for_display(cursor_display_id);
+            // 仅在 `(generation, uac_warning)` 变化时同步至视图，避免被动恢复已复位 UI 后被陈旧 `true` 再次弹回横幅。
+            let mut last_synced_uac_warning: Option<(nndesk_domain::SessionGeneration, bool)> =
+                None;
             loop {
                 let notified = ui_wakeup.notified();
                 tokio::pin!(notified);
@@ -348,8 +351,12 @@ pub(super) fn open_remote_session_window(
                         // 必须先应用快照再推入新解码帧：进入新流 `Streaming` 时快照会清空旧代残帧，
                         // 若先推帧再清空会把刚到位的首帧擦掉并触发假等待。
                         if let Some(snap) = next_snapshot {
+                            let uac_sync_key = (snap.generation, uac_warning);
                             view.apply_snapshot(snap, cx);
-                            view.set_uac_secure_desktop_warning(uac_warning, cx);
+                            if last_synced_uac_warning != Some(uac_sync_key) {
+                                view.set_uac_secure_desktop_warning(uac_warning, cx);
+                                last_synced_uac_warning = Some(uac_sync_key);
+                            }
                         }
                         if let Some(frame) = latest_frame {
                             let presented_seq = frame.frame_seq;

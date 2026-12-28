@@ -653,3 +653,77 @@ fn virtual_display_slot_reconciliation_prevents_optimistic_loss() {
     assert!(slots.is_empty());
     assert_eq!(find_next_available_virtual_slot(&[phys], &[], 3), Some(0));
 }
+
+/// 回归测试（Issue #70）：验证 `UipiBannerState` 粘性横幅全状态转移矩阵：
+/// 被动恢复在未手动收起时保持粘性显示、在已手动收起后清空两者以便下次阻断重弹，
+/// 显式成功回执一律清空两者，且轮询同步 `set_warning(true)` 绝不覆盖已手动收起状态。
+#[test]
+fn uipi_banner_state_matrix_keeps_un_dismissed_banner_sticky_and_resets_after_dismiss_or_ack() {
+    use nndesk_ui::session::uipi_elevation_model::UipiBannerState;
+
+    let mut banner = UipiBannerState::default();
+    let block = uipi_ack(false, Some(PROD_PASSIVE_UIPI_DETAIL));
+    let passive_recovery = uipi_ack(true, None);
+    let whitespace_recovery = uipi_ack(true, Some("   "));
+    let non_passive_recovery = uipi_ack(true, Some("被控端已运行于系统服务高权限模式"));
+    let service_enabled = SystemControlAck {
+        action: SystemControlKind::EnableHostService,
+        accepted: true,
+        detail: None,
+    };
+    let service_takeover = SystemControlAck {
+        action: SystemControlKind::HostServiceTakeover,
+        accepted: true,
+        detail: None,
+    };
+    let service_rejected = SystemControlAck {
+        action: SystemControlKind::EnableHostService,
+        accepted: false,
+        detail: Some("用户取消".to_owned()),
+    };
+    let unrelated = SystemControlAck {
+        action: SystemControlKind::MuteHostAudio,
+        accepted: true,
+        detail: None,
+    };
+
+    // 1. 被动阻断激活横幅；无关与非阻断拒绝不改变状态
+    assert!(banner.apply_ack(&block));
+    assert_eq!(
+        banner,
+        UipiBannerState {
+            warning_active: true,
+            dismissed: false
+        }
+    );
+    assert!(!banner.apply_ack(&unrelated));
+    assert!(!banner.apply_ack(&service_rejected));
+
+    // 2. 未手动收起时，被动恢复（None / 空白文案）必须保持粘性显示
+    assert!(!banner.apply_ack(&passive_recovery));
+    assert!(!banner.apply_ack(&whitespace_recovery));
+    assert!(banner.warning_active && !banner.dismissed);
+
+    // 3. 手动收起后，轮询 set_warning(true) 必须保留 dismissed；被动恢复则清空两者以便下次阻断重弹
+    banner.dismiss();
+    assert!(!banner.set_warning(true));
+    assert!(banner.warning_active && banner.dismissed);
+    assert!(banner.apply_ack(&passive_recovery));
+    assert_eq!(banner, UipiBannerState::default());
+
+    // 4. 下次再次被动阻断应立即重新点亮且 dismissed=false
+    assert!(banner.apply_ack(&block));
+    assert!(banner.warning_active && !banner.dismissed);
+
+    // 5. 显式成功回执（EnableHostService / HostServiceTakeover / 非空 InputElevationRequired）与 set_warning(false) 一律全清
+    for clear_ack in [service_enabled, service_takeover, non_passive_recovery] {
+        let _ = banner.apply_ack(&block);
+        banner.dismiss();
+        assert!(banner.apply_ack(&clear_ack));
+        assert_eq!(banner, UipiBannerState::default());
+        assert!(banner.apply_ack(&block));
+    }
+    banner.dismiss();
+    assert!(banner.set_warning(false));
+    assert_eq!(banner, UipiBannerState::default());
+}

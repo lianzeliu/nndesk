@@ -282,6 +282,8 @@ pub struct WinSendInputInjector {
     uipi_probe: UipiTargetProbe,
     worker: Arc<WinSendInputWorker>,
     owner: super::win_input_owner::InputOwner,
+    /// 记录最近一次输入调用是否真正进入归属、非 `Skip`/非空且同时通过 `SendInput` 与 UIPI 探针。
+    last_input_dispatched: bool,
 }
 
 impl Drop for WinSendInputInjector {
@@ -332,6 +334,7 @@ impl WinSendInputInjector {
             uipi_probe: UipiTargetProbe::new(),
             worker,
             owner: super::win_input_owner::desktop_input_owner(),
+            last_input_dispatched: false,
         };
         injector.apply_display_topology(displays);
         injector
@@ -445,8 +448,9 @@ pub(super) mod held;
 mod desktop_input_ownership_tests;
 
 impl InputInjector for WinSendInputInjector {
-    /// 鼠标先核验设备，再成批投递移动和按键；仅成功投递且通过完整性校验的事件改变账本。
+    /// 鼠标先核验设备，再成批投递移动和按键；仅成功投递且通过完整性校验的事件改变账本并标记真实派发。
     fn inject_reliable(&mut self, event: &ReliableInputEvent) -> Result<(), AppError> {
+        self.last_input_dispatched = false;
         if matches!(event, ReliableInputEvent::ReleaseAllModifiers) {
             return self.release_all_modifiers();
         }
@@ -464,15 +468,18 @@ impl InputInjector for WinSendInputInjector {
                 let result = this
                     .send_resolved_key(resolved, pressed)
                     .and_then(|()| this.uipi_probe.check_foreground());
-                held::commit(&mut this.pressed_keys, resolved, pressed, result)
+                held::commit(&mut this.pressed_keys, resolved, pressed, result)?;
+                this.last_input_dispatched = true;
+                Ok(())
             }
             ReliableInputEvent::UnicodeText { text } => {
-                this.send_unicode_text(text)?;
                 if text.is_empty() {
-                    Ok(())
-                } else {
-                    this.uipi_probe.check_foreground()
+                    return Ok(());
                 }
+                this.send_unicode_text(text)?;
+                this.uipi_probe.check_foreground()?;
+                this.last_input_dispatched = true;
+                Ok(())
             }
             ReliableInputEvent::MouseButton {
                 button,
@@ -510,7 +517,9 @@ impl InputInjector for WinSendInputInjector {
                             Some((sx, sy)) => this.uipi_probe.check_point(sx, sy),
                             None => this.uipi_probe.check_cursor_point(),
                         });
-                held::commit(&mut this.pressed_mouse_buttons, *button, pressed, result)
+                held::commit(&mut this.pressed_mouse_buttons, *button, pressed, result)?;
+                this.last_input_dispatched = true;
+                Ok(())
             }
             ReliableInputEvent::MouseWheel {
                 delta_x,
@@ -529,6 +538,7 @@ impl InputInjector for WinSendInputInjector {
                 if !batch.is_empty() {
                     this.worker.dispatch_inputs(batch)?;
                     this.uipi_probe.check_cursor_point()?;
+                    this.last_input_dispatched = true;
                 }
                 Ok(())
             }
@@ -543,6 +553,7 @@ impl InputInjector for WinSendInputInjector {
         x_norm: u16,
         y_norm: u16,
     ) -> Result<(), AppError> {
+        self.last_input_dispatched = false;
         self.with_owner(|this| {
             let (PointerPlan::Target(rect), vdesk) =
                 this.checked_pointer(display_id, PointerIntent::Move)
@@ -552,19 +563,24 @@ impl InputInjector for WinSendInputInjector {
             this.worker
                 .dispatch_inputs(vec![pointer::absolute_move(rect, vdesk, x_norm, y_norm)])?;
             let (screen_x, screen_y) = map_normalized_to_screen_pixel(rect, x_norm, y_norm);
-            this.uipi_probe.check_point(screen_x, screen_y)
+            this.uipi_probe.check_point(screen_x, screen_y)?;
+            this.last_input_dispatched = true;
+            Ok(())
         })
     }
 
     /// 相对鼠标与可靠消息共享输入代次，避免绕过窗口交接。
     fn inject_mouse_relative(&mut self, dx: i16, dy: i16) -> Result<(), AppError> {
+        self.last_input_dispatched = false;
         self.run_as_owner(dx != 0 || dy != 0, |this| {
             if dx == 0 && dy == 0 {
                 return Ok(());
             }
             let input = build_mouse_input(i32::from(dx), i32::from(dy), 0, MOUSEEVENTF_MOVE);
             this.worker.dispatch_inputs(vec![input])?;
-            this.uipi_probe.check_foreground()
+            this.uipi_probe.check_foreground()?;
+            this.last_input_dispatched = true;
+            Ok(())
         })
     }
 
@@ -581,6 +597,11 @@ impl InputInjector for WinSendInputInjector {
         self.topology.take_needs_resync()
     }
 
+    /// 消费最近一次注入是否真正完成系统派发与 UIPI 校验的标志。
+    fn take_last_input_dispatched(&mut self) -> bool {
+        std::mem::take(&mut self.last_input_dispatched)
+    }
+
     /// 注入器创建后立即绑定真实会话身份，避免所有桌面连接共享占位归属。
     fn set_input_owner_session(&mut self, session_id: SessionId, generation: u64) {
         self.owner = super::win_input_owner::InputOwner::Desktop {
@@ -591,6 +612,7 @@ impl InputInjector for WinSendInputInjector {
 
     /// 批量释放与前台检查共同成功才清空快照，失败时仍能补发；非当前归属只清旧本地账本，不抢当前会话输入。
     fn release_all_modifiers(&mut self) -> Result<(), AppError> {
+        self.last_input_dispatched = false;
         let Some(mut guard) = super::win_input_owner::enter_desktop_input_if_owner(&self.owner)
         else {
             self.pressed_keys.clear();
