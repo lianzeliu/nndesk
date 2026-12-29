@@ -26,6 +26,7 @@ pub use error::{
 pub use executor::{ApplicationTaskExecutor, ShutdownDeadline, TaskHandle, TokioTaskExecutor};
 pub use host::{
     AUTO_VIRTUAL_DISPLAY_SLOT, AssistAuthMode, ColorFormatArbitration, CommittedHostMediaProfile,
+    ControlledTopologyTransitionGuard, DEFAULT_CONTROLLED_TOPOLOGY_RESET_WINDOW,
     DefaultHostAuthVerifier, EffectiveStreamConstraint, HostAuthVerifier,
     HostMediaProfileTransaction, HostSessionConfig, HostSessionOrchestrator, HostSessionRecord,
     InputUipiBlockTracker, PendingTopologyDelivery, SessionTopologySyncState, SessionVirtualDisplaySlots, apply_software_codec_clamp,

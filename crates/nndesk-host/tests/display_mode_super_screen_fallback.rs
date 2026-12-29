@@ -244,12 +244,13 @@ impl VirtualDisplayPort for MockSuperScreenVdd {
     }
 }
 
-/// 启动隔离无头被控端并建立 `FullControl` 主控连接，支持注入可控 UIPI 拦截与派发标志。
+/// 启动隔离无头被控端并建立 `FullControl` 主控连接，支持注入可控 UIPI 拦截、派发标志与输入提权状态。
 async fn start_headless_host_session_with_uipi(
     layout: DataDirLayout,
     vdd: Arc<MockSuperScreenVdd>,
     simulate_uipi: Arc<std::sync::atomic::AtomicBool>,
     dispatch_ok: Arc<std::sync::atomic::AtomicBool>,
+    input_elevation_privilege_override: Option<bool>,
 ) -> Result<
     (
         Arc<HeadlessHostRuntime>,
@@ -287,6 +288,7 @@ async fn start_headless_host_session_with_uipi(
             MemoryClipboardBackend::new(),
         )))),
         power_control_override: Some(Arc::new(PhysicalPanelPowerControl)),
+        input_elevation_privilege_override,
         capturer_factory: Some(capturer_factory),
         injector_factory: Some(injector_factory),
         ..HeadlessHostConfig::production(layout, true)
@@ -349,6 +351,7 @@ async fn start_headless_host_session(
         vdd,
         Arc::new(std::sync::atomic::AtomicBool::new(false)),
         Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        Some(true),
     )
     .await
 }
@@ -536,6 +539,7 @@ async fn headless_host_uipi_tracker_ignores_release_move_and_undispatched_and_fo
         vdd,
         Arc::clone(&simulate_uipi),
         Arc::clone(&dispatch_ok),
+        Some(true),
     )
     .await?;
 
@@ -690,6 +694,129 @@ async fn headless_host_uipi_tracker_ignores_release_move_and_undispatched_and_fo
     assert!(
         after_force_clear.is_err(),
         "force_clear 清除阻断后不应再发出多余的被动恢复 ACK"
+    );
+
+    let sd = ShutdownDeadline::from_timeout(Duration::from_secs(4));
+    let _ = transport.close("test done", sd.as_instant()).await;
+    host.shutdown(sd).await?;
+    viewer_ep.shutdown(sd.as_instant()).await?;
+    Ok(())
+}
+
+/// 验证无头被控端 `RequestInputElevation` 决策矩阵覆盖全部权限、平台与模式组合。
+#[test]
+fn evaluate_headless_input_elevation_request_matrix() {
+    use nndesk_host::evaluate_headless_input_elevation_request;
+
+    // 1. 观看模式无论平台或权限均拒绝
+    let (ok, detail) = evaluate_headless_input_elevation_request(AccessMode::ViewOnly, true, true);
+    assert!(!ok);
+    assert!(detail.contains("观看模式"));
+
+    // 2. 非 Windows 平台即使 FullControl 且标志为 true 也如实拒绝
+    let (ok, detail) =
+        evaluate_headless_input_elevation_request(AccessMode::FullControl, false, true);
+    assert!(!ok);
+    assert!(detail.contains("非 Windows"));
+
+    // 3. Windows + FullControl + 具备 SYSTEM/uiAccess 权限 -> 受理
+    let (ok, detail) =
+        evaluate_headless_input_elevation_request(AccessMode::FullControl, true, true);
+    assert!(ok);
+    assert_eq!(detail, "被控端已运行于系统服务高权限模式");
+
+    // 4. Windows + FullControl + 缺少 SYSTEM/uiAccess 权限 -> 如实拒绝并指引安装启动服务
+    let (ok, detail) =
+        evaluate_headless_input_elevation_request(AccessMode::FullControl, true, false);
+    assert!(!ok);
+    assert!(detail.contains("NNDeskHostService"));
+}
+
+/// 回归测试（Issue #75）：当无头被控端不具备 `SYSTEM / uiAccess` 权限时，
+/// `RequestInputElevation` 必须回发 `EnableHostService(accepted=false)` 且不得调用 `force_clear()` 抹除 UIPI 阻断态。
+#[tokio::test]
+async fn headless_host_without_elevation_privilege_rejects_request_and_keeps_uipi_blocked()
+-> TestResult {
+    use nndesk_protocol::{KeyState, MouseButton};
+
+    let tmp = TempDir::new()?;
+    let layout = DataDirLayout::from_root(tmp.path())?;
+    let vdd = Arc::new(MockSuperScreenVdd::new(false));
+    let simulate_uipi = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let dispatch_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (host, viewer_ep, transport) = start_headless_host_session_with_uipi(
+        layout,
+        vdd,
+        Arc::clone(&simulate_uipi),
+        Arc::clone(&dispatch_ok),
+        Some(false),
+    )
+    .await?;
+
+    // 1. 触发 UIPI 阻断
+    transport
+        .send_control(&ControlMessage::InputReliable(
+            ReliableInputEvent::MouseButton {
+                button: MouseButton::Left,
+                state: KeyState::Pressed,
+                display_id: 0,
+                pos: None,
+            },
+        ))
+        .await?;
+    let blocked = recv_matching_control(&transport, Duration::from_secs(3), |msg| match msg {
+        ControlMessage::SystemControlAck {
+            action: SystemControlKind::InputElevationRequired,
+            accepted,
+            ..
+        } => Some(accepted),
+        _ => None,
+    })
+    .await?;
+    assert!(!blocked);
+
+    // 2. 发起 RequestInputElevation -> 必须如实拒绝（accepted=false）
+    transport
+        .send_control(&ControlMessage::RequestInputElevation)
+        .await?;
+    let (accepted, detail) =
+        recv_matching_control(&transport, Duration::from_secs(3), |msg| match msg {
+            ControlMessage::SystemControlAck {
+                action: SystemControlKind::EnableHostService,
+                accepted,
+                detail,
+            } => Some((accepted, detail.unwrap_or_default())),
+            _ => None,
+        })
+        .await?;
+    assert!(!accepted);
+    assert!(!detail.is_empty());
+
+    // 3. 由于未调用 force_clear()，随后一次真实派发成功的 Pressed 仍必须发出被动恢复 ACK(accepted=true)
+    simulate_uipi.store(false, Ordering::Release);
+    dispatch_ok.store(true, Ordering::Release);
+    transport
+        .send_control(&ControlMessage::InputReliable(
+            ReliableInputEvent::MouseButton {
+                button: MouseButton::Left,
+                state: KeyState::Pressed,
+                display_id: 0,
+                pos: None,
+            },
+        ))
+        .await?;
+    let recovered = recv_matching_control(&transport, Duration::from_secs(3), |msg| match msg {
+        ControlMessage::SystemControlAck {
+            action: SystemControlKind::InputElevationRequired,
+            accepted: true,
+            ..
+        } => Some(()),
+        _ => None,
+    })
+    .await;
+    assert!(
+        recovered.is_ok(),
+        "未高权限拒绝提权请求后不得调用 force_clear()，真实输入恢复时仍应发出被动恢复 ACK"
     );
 
     let sd = ShutdownDeadline::from_timeout(Duration::from_secs(4));

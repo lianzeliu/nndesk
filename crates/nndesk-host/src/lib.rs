@@ -30,6 +30,7 @@ pub use headless_host::{
     detect_host_platform_capabilities,
 };
 pub use service_runner::{VirtualDisplayRestoreGuard, execute_cli, resolve_layout};
+pub use session_control::dispatch::evaluate_headless_input_elevation_request;
 pub use session_media_reconfig::{
     cleanup_voice_state_on_disconnect, format_voice_intercom_opened_detail,
     open_paired_virtual_mic_with,

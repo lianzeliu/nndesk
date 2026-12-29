@@ -16,6 +16,40 @@ use std::{cell::RefCell, mem::size_of_val};
 pub const DF_ALLOWOTHERACCOUNTHOOK_FLAG: u32 = 0x0001;
 /// Win32 `GENERIC_ALL`（`0x1000_0000`）桌面访问掩码。
 pub const GENERIC_ALL_DESKTOP_ACCESS: u32 = 0x1000_0000;
+/// Win32 `DESKTOP_READOBJECTS`（`0x0001`）。
+const DESKTOP_READOBJECTS_FLAG: u32 = 0x0001;
+/// Win32 `DESKTOP_HOOKCONTROL`（`0x0008`）。
+const DESKTOP_HOOKCONTROL_FLAG: u32 = 0x0008;
+/// Win32 `DESKTOP_JOURNALPLAYBACK`（`0x0020`）。
+const DESKTOP_JOURNALPLAYBACK_FLAG: u32 = 0x0020;
+/// Win32 `DESKTOP_ENUMERATE`（`0x0040`）。
+const DESKTOP_ENUMERATE_FLAG: u32 = 0x0040;
+/// Win32 `DESKTOP_WRITEOBJECTS`（`0x0080`）。
+const DESKTOP_WRITEOBJECTS_FLAG: u32 = 0x0080;
+/// Win32 `DESKTOP_SWITCHDESKTOP`（`0x0100`）。
+const DESKTOP_SWITCHDESKTOP_FLAG: u32 = 0x0100;
+/// 当 `GENERIC_ALL` 触发 `ERROR_ACCESS_DENIED (5)` 时的最小输入桌面访问掩码回退（`0x01E9`）。
+///
+/// 精确对应 `windows-sys` / Win32 `winuser.h` 常量：
+/// `DESKTOP_READOBJECTS (0x0001) | DESKTOP_HOOKCONTROL (0x0008) | DESKTOP_JOURNALPLAYBACK (0x0020) | DESKTOP_ENUMERATE (0x0040) | DESKTOP_WRITEOBJECTS (0x0080) | DESKTOP_SWITCHDESKTOP (0x0100)`。
+pub const FALLBACK_INPUT_DESKTOP_ACCESS: u32 = DESKTOP_READOBJECTS_FLAG
+    | DESKTOP_HOOKCONTROL_FLAG
+    | DESKTOP_JOURNALPLAYBACK_FLAG
+    | DESKTOP_ENUMERATE_FLAG
+    | DESKTOP_WRITEOBJECTS_FLAG
+    | DESKTOP_SWITCHDESKTOP_FLAG;
+/// Win32 `ERROR_ACCESS_DENIED` 错误码。
+const ERROR_ACCESS_DENIED: u32 = 5;
+
+/// 单次输入桌面附着尝试的完整诊断快照，供 `SendInput` 失败日志定位打开/附着阶段的具体 Win32 错误码。
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct DesktopSyncReport {
+    pub attached_ok: bool,
+    pub current_desktop: Option<String>,
+    pub target_desktop: Option<String>,
+    pub open_error: Option<u32>,
+    pub attach_error: Option<u32>,
+}
 
 /// Win32 线程输入桌面 RAII 附着守卫。
 pub(crate) struct ThreadDesktopAttachment {
@@ -44,8 +78,12 @@ impl ThreadDesktopAttachment {
         }
     }
 
-    /// 将当前线程同步至活动输入桌面并返回 `(attached_ok, desktop_name)`。
-    pub(crate) fn sync_with_flags(&mut self, open_flags: u32) -> (bool, Option<String>) {
+    /// 将当前线程同步至活动输入桌面并返回完整诊断快照。
+    ///
+    /// 设计原因：当 `OpenInputDesktop(..., GENERIC_ALL)` 因受限 DACL 触发 `ERROR_ACCESS_DENIED (5)` 时，
+    /// 退化为最小输入桌面权限掩码 `FALLBACK_INPUT_DESKTOP_ACCESS` 重试一次；
+    /// 所有未附着或已被替换的 `OpenInputDesktop` 句柄均严格配对 `CloseDesktop` 避免句柄泄漏。
+    pub(crate) fn sync_with_report(&mut self, open_flags: u32) -> DesktopSyncReport {
         #[link(name = "user32")]
         unsafe extern "system" {
             fn OpenInputDesktop(dw_flags: u32, f_inherit: i32, dw_desired_access: u32) -> isize;
@@ -56,32 +94,77 @@ impl ThreadDesktopAttachment {
         #[link(name = "kernel32")]
         unsafe extern "system" {
             fn GetCurrentThreadId() -> u32;
+            fn GetLastError() -> u32;
         }
 
         // SAFETY: 仅对未附着或已被新桌面取代的 `OpenInputDesktop` 句柄调用 `CloseDesktop`，杜绝 `ERROR_BUSY (170)` 泄漏。
         unsafe {
             let current_desktop = GetThreadDesktop(GetCurrentThreadId());
             let current_name = query_desktop_name(current_desktop);
-            let new_desk = OpenInputDesktop(open_flags, 0, GENERIC_ALL_DESKTOP_ACCESS);
+            let mut new_desk = OpenInputDesktop(open_flags, 0, GENERIC_ALL_DESKTOP_ACCESS);
+            let mut open_error = None;
             if new_desk == 0 {
-                return (false, current_name);
+                let err = GetLastError();
+                if err == ERROR_ACCESS_DENIED {
+                    new_desk = OpenInputDesktop(open_flags, 0, FALLBACK_INPUT_DESKTOP_ACCESS);
+                    if new_desk == 0 {
+                        open_error = Some(GetLastError());
+                    }
+                } else {
+                    open_error = Some(err);
+                }
+            }
+            if new_desk == 0 {
+                return DesktopSyncReport {
+                    attached_ok: false,
+                    current_desktop: current_name,
+                    target_desktop: None,
+                    open_error,
+                    attach_error: None,
+                };
             }
             let new_name = query_desktop_name(new_desk);
             if current_desktop != 0 && new_name.is_some() && new_name == current_name {
                 let _ = CloseDesktop(new_desk);
-                return (true, new_name);
+                return DesktopSyncReport {
+                    attached_ok: true,
+                    current_desktop: current_name,
+                    target_desktop: new_name,
+                    open_error: None,
+                    attach_error: None,
+                };
             }
             let attached = SetThreadDesktop(new_desk) != 0;
             if attached {
                 if let Some(old_desk) = self.owned_desktop.replace(new_desk) {
                     let _ = CloseDesktop(old_desk);
                 }
-                (true, new_name)
+                DesktopSyncReport {
+                    attached_ok: true,
+                    current_desktop: current_name,
+                    target_desktop: new_name,
+                    open_error: None,
+                    attach_error: None,
+                }
             } else {
+                let attach_error = Some(GetLastError());
                 let _ = CloseDesktop(new_desk);
-                (false, new_name)
+                DesktopSyncReport {
+                    attached_ok: false,
+                    current_desktop: current_name,
+                    target_desktop: new_name,
+                    open_error: None,
+                    attach_error,
+                }
             }
         }
+    }
+
+    /// 将当前线程同步至活动输入桌面并返回 `(attached_ok, desktop_name)`。
+    pub(crate) fn sync_with_flags(&mut self, open_flags: u32) -> (bool, Option<String>) {
+        let report = self.sync_with_report(open_flags);
+        let name = report.target_desktop.or(report.current_desktop);
+        (report.attached_ok, name)
     }
 }
 

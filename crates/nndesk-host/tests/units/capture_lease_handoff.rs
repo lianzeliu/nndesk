@@ -576,6 +576,7 @@ async fn build_harness(initial_codec: VideoCodecKind) -> LeaseTestHarness {
     let deps = SessionPumpDeps {
         config_root: None,
         is_system_service: false,
+        has_elevated_input_privilege: false,
         viewport_fit: None,
         orchestrator: Arc::clone(&orchestrator),
         file_transfer: Arc::new(FileTransferService::new()),

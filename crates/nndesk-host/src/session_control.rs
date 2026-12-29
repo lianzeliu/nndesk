@@ -3,7 +3,7 @@
 //! @author kongweiguang
 
 #[path = "session_control_dispatch.rs"]
-mod dispatch;
+pub(crate) mod dispatch;
 #[path = "session_control_guard.rs"]
 mod guard_ops;
 #[path = "session_proactive_push.rs"]

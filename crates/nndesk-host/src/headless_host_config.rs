@@ -145,6 +145,8 @@ pub struct HeadlessHostConfig {
     pub clipboard: Option<Arc<SystemClipboardPort>>,
     pub system_control: Option<SystemControlAdapter>,
     pub power_control_override: Option<Arc<dyn HostPowerControlPort>>,
+    /// 可选输入提权状态覆盖（仅测试/诊断注入使用，生产必须为 `None` 以读取真实进程令牌）。
+    pub input_elevation_privilege_override: Option<bool>,
     pub capturer_factory: Option<CapturerFactoryFn>,
     pub injector_factory: Option<InjectorFactoryFn>,
     /// 可选编码器候选构造覆盖（仅测试/诊断注入使用，生产必须为 `None`）。
@@ -174,6 +176,7 @@ impl HeadlessHostConfig {
             clipboard: None,
             system_control: None,
             power_control_override: None,
+            input_elevation_privilege_override: None,
             capturer_factory: None,
             injector_factory: None,
             encoder_override: None,

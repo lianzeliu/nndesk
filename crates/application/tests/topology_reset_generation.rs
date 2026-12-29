@@ -323,3 +323,147 @@ async fn explicit_transitions_set_reset_flag_while_drift_probes_preserve_quarant
             .reset_injector_topology
     );
 }
+
+/// 验证受控显示拓扑变更围栏、待重置时间窗（含身份变化判定与过期清理）及未确认挂载回滚重置代际。
+#[tokio::test]
+async fn controlled_topology_fence_defers_drift_and_promotes_single_identity_change_reset() {
+    let port = SpyVirtualDisplayPort::new();
+    let host = build_host(port);
+    let pin = host
+        .rotate_temporary_pin([1, 3, 5, 7, 9, 2, 4, 6], Utc::now(), 600, false)
+        .expect("rotate pin")
+        .code()
+        .to_owned();
+    let rec = establish_session(&host, &pin, "fence_viewer").await;
+    let mut injector = NoopInjector;
+    let (base_gen, base_reset_gen, initial_displays) = host.displays_with_generation_and_reset();
+    assert_eq!(base_reset_gen, 0);
+    let mut sync = SessionTopologySyncState::new(base_gen);
+
+    // 1. 嵌套受控变更围栏持有期间，后台漂移提交必须返回 None，显式控制提交仍可正常推进。
+    let guard_outer = host.begin_controlled_topology_transition();
+    let guard_inner = host.begin_controlled_topology_transition();
+    assert!(host.is_controlled_topology_transition_active());
+    let mut resized = initial_displays.clone();
+    resized[0].width = 1280;
+    resized[0].height = 720;
+    assert!(
+        host.try_commit_drifted_displays(rec.session_id, base_gen, resized.clone())
+            .is_none(),
+        "受控变更围栏持有期间必须延后后台漂移提交"
+    );
+    drop(guard_inner);
+    assert!(
+        host.is_controlled_topology_transition_active(),
+        "嵌套内层守卫释放后外层围栏仍须保持有效"
+    );
+    assert!(
+        host.try_commit_drifted_displays(rec.session_id, base_gen, resized.clone())
+            .is_none()
+    );
+
+    let explicit_gen = host
+        .try_commit_control_displays_with_reset(
+            rec.session_id,
+            base_gen,
+            resized.clone(),
+            None,
+            true,
+        )
+        .expect("显式控制提交不受后台漂移围栏阻塞");
+    assert_eq!(host.displays_with_generation_and_reset().1, explicit_gen);
+    sync.mark_injector_synced(explicit_gen);
+    sync.mark_delivered(explicit_gen);
+
+    drop(guard_outer);
+    assert!(!host.is_controlled_topology_transition_active());
+
+    // 2. 围栏释放后后台漂移提交恢复正常且默认不触发重置。
+    let mut resized_2 = resized.clone();
+    resized_2[0].width = 1600;
+    resized_2[0].height = 900;
+    let unblocked_gen = host
+        .try_commit_drifted_displays(rec.session_id, explicit_gen, resized_2.clone())
+        .expect("围栏释放后漂移提交必须恢复");
+    assert_eq!(host.displays_with_generation_and_reset().1, explicit_gen);
+    assert!(
+        !sync
+            .pending_delivery(&host, rec.session_id)
+            .expect("pending after unblock")
+            .reset_injector_topology
+    );
+    sync.mark_injector_synced(unblocked_gen);
+    sync.mark_delivered(unblocked_gen);
+
+    // 3. 待重置窗口内纯分辨率变化不触发重置且不消耗窗口；随后身份变化仅触发一次重置并消费窗口。
+    host.mark_controlled_topology_reset_pending(Duration::from_secs(10));
+    let mut pure_resize = resized_2.clone();
+    pure_resize[0].width = 1920;
+    pure_resize[0].height = 1080;
+    let resize_gen = host
+        .try_commit_drifted_displays(rec.session_id, unblocked_gen, pure_resize.clone())
+        .expect("pure resize drift");
+    assert_eq!(host.displays_with_generation_and_reset().1, explicit_gen);
+    sync.mark_injector_synced(resize_gen);
+    sync.mark_delivered(resize_gen);
+
+    let replaced = vec![virtual_display(0, r"\\.\DISPLAY9", 1920, 1080, true)];
+    let reset_drift_gen = host
+        .try_commit_drifted_displays(rec.session_id, resize_gen, replaced.clone())
+        .expect("identity change drift promotes reset");
+    assert_eq!(host.displays_with_generation_and_reset().1, reset_drift_gen);
+    assert!(
+        sync.pending_delivery(&host, rec.session_id)
+            .expect("sees promoted reset")
+            .reset_injector_topology
+    );
+    sync.mark_injector_synced(reset_drift_gen);
+    sync.mark_delivered(reset_drift_gen);
+
+    // 窗口被消费后，再次发生身份变化不得再次晋升为重置。
+    let next_identity = vec![virtual_display(0, r"\\.\DISPLAY10", 1920, 1080, true)];
+    let non_reset_gen = host
+        .try_commit_drifted_displays(rec.session_id, reset_drift_gen, next_identity.clone())
+        .expect("second identity change does not reset");
+    assert_eq!(host.displays_with_generation_and_reset().1, reset_drift_gen);
+    assert!(
+        !sync
+            .pending_delivery(&host, rec.session_id)
+            .expect("no reset after window consumed")
+            .reset_injector_topology
+    );
+    sync.mark_injector_synced(non_reset_gen);
+    sync.mark_delivered(non_reset_gen);
+
+    // 4. 已过期的待重置窗口（Duration::ZERO）绝不触发重置。
+    host.mark_controlled_topology_reset_pending(Duration::ZERO);
+    let after_expired = vec![virtual_display(0, r"\\.\DISPLAY11", 1920, 1080, true)];
+    let expired_gen = host
+        .try_commit_drifted_displays(rec.session_id, non_reset_gen, after_expired)
+        .expect("drift after expired window");
+    assert_eq!(host.displays_with_generation_and_reset().1, reset_drift_gen);
+    sync.mark_injector_synced(expired_gen);
+    sync.mark_delivered(expired_gen);
+
+    // 5. 未确认挂载回滚（rollback_unconfirmed_attachment）成功拆屏时必须原子推进 topology_reset_generation。
+    let (restore_active, before_handles) = host
+        .display_attach_baseline(rec.session_id)
+        .expect("attach baseline");
+    host.handle_control_message(
+        rec.session_id,
+        &ControlMessage::RequestVirtualDisplay {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            make_primary: true,
+        },
+        &mut injector,
+    )
+    .expect("attach unconfirmed virtual display");
+    let before_rb_reset_gen = host.displays_with_generation_and_reset().1;
+    host.rollback_unconfirmed_attachment(rec.session_id, &before_handles, restore_active.as_ref())
+        .expect("rollback unconfirmed attachment");
+    let (after_rb_gen, after_rb_reset_gen, _) = host.displays_with_generation_and_reset();
+    assert_eq!(after_rb_reset_gen, after_rb_gen);
+    assert!(after_rb_reset_gen > before_rb_reset_gen);
+}

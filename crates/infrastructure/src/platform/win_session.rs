@@ -858,7 +858,7 @@ pub fn spawn_worker_in_session(
 
     // 3. 启用 `TokenUIAccess = 1`（需要 LocalSystem 的 `SE_TCB_NAME` 特权），确保对 Windows 10/11
     //    `ScreenClippingHost.exe` 等 `uiAccess=true` 系统截图/辅助覆盖层也能无障碍注入键鼠；
-    //    非 SYSTEM 测试环境下若返回错误仅记录 debug 日志并放行，不阻断启动。
+    //    非 SYSTEM 测试环境下若返回错误仅记录 warn 日志并放行，不阻断启动。
     let ui_access = 1u32;
     // SAFETY: `ui_access` 为 4 字节 `DWORD`，与 `TokenUIAccess` 布局一致。
     if let Err(err) = unsafe {
@@ -869,10 +869,10 @@ pub fn spawn_worker_in_session(
             std::mem::size_of::<u32>() as u32,
         )
     } {
-        tracing::debug!(
+        tracing::warn!(
             session_id,
             desktop = target_desktop,
-            "为 Worker 主令牌启用 TokenUIAccess 失败（非 SYSTEM 环境下可忽略）：{err}"
+            "为 Worker 主令牌启用 TokenUIAccess 失败（对 uiAccess=true 的高权限窗口可能阻断 SendInput；非 SYSTEM 环境下可忽略）：{err}"
         );
     }
 

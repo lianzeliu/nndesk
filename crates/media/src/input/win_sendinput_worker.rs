@@ -39,11 +39,13 @@ use windows::Win32::UI::{
 
 pub(crate) use crate::input::win_desktop_attach::sync_current_thread_to_input_desktop_with_name;
 pub use crate::input::win_desktop_attach::{
-    DF_ALLOWOTHERACCOUNTHOOK_FLAG, GENERIC_ALL_DESKTOP_ACCESS, sync_current_thread_to_input_desktop,
+    DF_ALLOWOTHERACCOUNTHOOK_FLAG, FALLBACK_INPUT_DESKTOP_ACCESS, GENERIC_ALL_DESKTOP_ACCESS,
+    sync_current_thread_to_input_desktop,
 };
 use crate::input::{
     DesktopRect, NNDESK_INJECTED_EXTRA_INFO, VirtualDesktopBounds,
-    win_desktop_attach::ThreadDesktopAttachment,
+    win_desktop_attach::{DesktopSyncReport, ThreadDesktopAttachment},
+    win_window_input::{InputBlockReason, WindowInputOutcome},
 };
 
 /// 专用零窗口输入注入 OS 线程标准名称。
@@ -444,35 +446,78 @@ impl Drop for WinSendInputWorker {
     }
 }
 
-/// 桌面控制批次在专用线程跟随当前输入桌面执行。
+/// 专用线程 `SendInput` 拒绝告警的最小节流间隔（2s），避免高频鼠标触发日志风暴。
+const SENDINPUT_WARN_INTERVAL: Duration = Duration::from_secs(2);
+
+/// 仅桌面控制允许跟随桌面，窗口批次拒绝跨桌面或部分重放。
+///
+/// 诊断设计：`SendInput` 返回 `0` 时立即捕获 `GetLastError()`，防止后续 `sync_desktop` 覆盖线程错误码，
+/// 并结合最近一次桌面同步报告与自身令牌权限做 2s 节流 `warn!` 输出。
 fn win_input_worker_loop(rx: Receiver<WorkerCommand>) {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLastError() -> u32;
+    }
+
     let mut throttle = DesktopSyncThrottle::default();
     let mut desktop_attachment = ThreadDesktopAttachment::capture_current();
+    let mut last_sync_report: Option<DesktopSyncReport> = None;
+    let mut last_sendinput_warn_at: Option<Instant> = None;
     while let Ok(cmd) = rx.recv() {
         match cmd {
             WorkerCommand::Dispatch { inputs, reply_tx } => {
                 let now = Instant::now();
+                let input_count = inputs.len();
+                let mut last_send_input_err: Option<u32> = None;
                 let res = run_input_slice_with_desktop_follow(
                     &mut throttle,
                     now,
-                    inputs.len(),
+                    input_count,
                     || {
-                        desktop_attachment
-                            .sync_with_flags(DF_ALLOWOTHERACCOUNTHOOK_FLAG)
-                            .0
+                        let report =
+                            desktop_attachment.sync_with_report(DF_ALLOWOTHERACCOUNTHOOK_FLAG);
+                        let ok = report.attached_ok;
+                        last_sync_report = Some(report);
+                        ok
                     },
                     |offset| {
                         // SAFETY: `offset < inputs.len()` 由循环不变量保证，`&inputs[offset..]` 非空且 `cbSize` 严格匹配。
-                        unsafe { SendInput(&inputs[offset..], size_of::<INPUT>() as i32) }
+                        let sent =
+                            unsafe { SendInput(&inputs[offset..], size_of::<INPUT>() as i32) };
+                        if sent == 0 {
+                            // 立即采样线程最后错误码，避免重试路径中的桌面切换调用覆写。
+                            last_send_input_err = Some(unsafe { GetLastError() });
+                        }
+                        sent
                     },
                 );
+                if matches!(res, Err(AppError::PermissionDenied(_)))
+                    && last_sendinput_warn_at.is_none_or(|prev| {
+                        now.saturating_duration_since(prev) >= SENDINPUT_WARN_INTERVAL
+                    })
+                {
+                    last_sendinput_warn_at = Some(now);
+                    let self_priv =
+                        crate::input::win_sendinput::current_process_privilege().map(|(_, p)| p);
+                    tracing::warn!(
+                        send_input_err = ?last_send_input_err,
+                        input_count,
+                        current_desktop = ?last_sync_report.as_ref().and_then(|r| r.current_desktop.as_deref()),
+                        target_desktop = ?last_sync_report.as_ref().and_then(|r| r.target_desktop.as_deref()),
+                        open_error = ?last_sync_report.as_ref().and_then(|r| r.open_error),
+                        attach_error = ?last_sync_report.as_ref().and_then(|r| r.attach_error),
+                        self_integrity_rid = ?self_priv.map(|p| p.integrity_rid),
+                        self_ui_access = ?self_priv.map(|p| p.ui_access),
+                        "SendInput 返回 0（输入被拒绝或受 UIPI/桌面附着阻断）"
+                    );
+                }
                 let _ = reply_tx.send(res);
             }
             WorkerCommand::Probe { reply_tx } => {
                 let cur = thread::current();
-                let sync_ok = desktop_attachment
-                    .sync_with_flags(DF_ALLOWOTHERACCOUNTHOOK_FLAG)
-                    .0;
+                let report = desktop_attachment.sync_with_report(DF_ALLOWOTHERACCOUNTHOOK_FLAG);
+                let sync_ok = report.attached_ok;
+                last_sync_report = Some(report);
                 throttle.mark_synced_result(Instant::now(), sync_ok);
                 let _ = reply_tx.send(WorkerThreadProbe {
                     thread_id: cur.id(),

@@ -42,9 +42,9 @@ use crate::input::{
 mod uipi;
 
 pub use crate::input::win_sendinput_worker::{
-    DF_ALLOWOTHERACCOUNTHOOK_FLAG, DesktopSyncThrottle, GENERIC_ALL_DESKTOP_ACCESS,
-    INPUT_DESKTOP_SYNC_INTERVAL, WIN_INPUT_WORKER_THREAD_NAME, WinSendInputWorker,
-    WorkerThreadProbe, build_keyboard_input, build_mouse_input,
+    DF_ALLOWOTHERACCOUNTHOOK_FLAG, DesktopSyncThrottle, FALLBACK_INPUT_DESKTOP_ACCESS,
+    GENERIC_ALL_DESKTOP_ACCESS, INPUT_DESKTOP_SYNC_INTERVAL, WIN_INPUT_WORKER_THREAD_NAME,
+    WinSendInputWorker, WorkerThreadProbe, build_keyboard_input, build_mouse_input,
     run_input_batch_with_desktop_follow, run_input_slice_with_desktop_follow,
     scancode_to_virtual_key, shared_win_sendinput_worker, sync_current_thread_to_input_desktop,
 };

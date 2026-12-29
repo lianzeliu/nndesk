@@ -103,6 +103,27 @@ fn current_process_is_interactive_user() -> bool {
         || (upper.starts_with("S-1-12-1-") && parts.len() >= 7)
 }
 
+/// 检测当前无头宿主进程是否真正具备高权限输入注入能力（`SYSTEM` 完整性级别或 `uiAccess=true`）。
+///
+/// 设计原因：仅凭进程运行于 `nndesk-host` 无头形态并不代表已获 `SYSTEM / uiAccess` 权限；
+/// 如实读取当前进程令牌信息可防止主控端被误导回执「已运行于系统服务高权限模式」并错误清除 UIPI 阻断态。
+pub fn detect_has_elevated_input_privilege() -> bool {
+    #[cfg(windows)]
+    {
+        matches!(
+            nndesk_media::input::win_sendinput::current_process_privilege(),
+            Some((_, priv_info))
+                if priv_info.integrity_rid
+                    >= nndesk_media::input::win_sendinput::SECURITY_MANDATORY_SYSTEM_RID
+                    || priv_info.ui_access
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// 将鉴权方式映射为文件系统信任等级（同账号免密与无人值守机主为 `TrustedOwner`，临时协助码为 `AssistPin`）。
 pub const fn map_auth_to_file_trust(auth_method: AuthMethod) -> FileSessionTrust {
     match auth_method {

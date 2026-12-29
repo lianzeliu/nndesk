@@ -190,6 +190,10 @@ pub(crate) struct HostInternalState {
     pub config: HostSessionConfig,
     pub topology_generation: u64,
     pub topology_reset_generation: u64,
+    /// 当前在途的受控显示拓扑变更计数（挂载/卸载/还原虚拟屏及 Windows 息屏防窥切换）。
+    pub controlled_topology_transitions: usize,
+    /// 受控拓扑变更提前取消或息屏防窥生效后，允许一次身份变化的漂移提交触发注入器重置的截止时刻。
+    pub controlled_topology_reset_deadline: Option<std::time::Instant>,
     pub last_physical_displays: Vec<DisplayDescriptor>,
     pub slot_registry: VirtualDisplaySlotRegistry,
     pub keep_virtual_displays_on_disconnect: bool,
@@ -242,6 +246,68 @@ impl HostInternalState {
     }
 }
 
+/// 受控拓扑变更在途取消或息屏防窥后，允许后续一次身份变化漂移提交触发注入器重置的默认时间窗。
+pub const DEFAULT_CONTROLLED_TOPOLOGY_RESET_WINDOW: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
+/// 受控显示拓扑变更围栏守卫：持有期间暂停后台漂移提交，避免与显式虚拟屏/恢复操作竞态导致代际失效或身份表污染。
+///
+/// 设计原因与取舍：析构时使用 `unwrap_or_else(|p| p.into_inner())` 并做 `saturating_sub(1)`，
+/// 确保异步任务取消或栈展开时也能安全释放围栏且不触发二次 panic。
+pub struct ControlledTopologyTransitionGuard {
+    orchestrator: Arc<HostSessionOrchestrator>,
+}
+
+impl Drop for ControlledTopologyTransitionGuard {
+    /// 释放一次受控显示拓扑变更围栏，支持嵌套守卫安全回落至零。
+    fn drop(&mut self) {
+        let mut guard = self
+            .orchestrator
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.controlled_topology_transitions =
+            guard.controlled_topology_transitions.saturating_sub(1);
+    }
+}
+
+/// 校验显示器拓扑快照的完整性与身份唯一性，供显式控制提交与后台漂移提交共用。
+fn validate_display_descriptors(displays: &[DisplayDescriptor]) -> bool {
+    !displays.is_empty()
+        && !displays.iter().enumerate().any(|(index, display)| {
+            display.name.trim().is_empty()
+                || display.width == 0
+                || display.height == 0
+                || displays[..index].iter().any(|other| {
+                    other.id == display.id || other.name.eq_ignore_ascii_case(&display.name)
+                })
+        })
+}
+
+/// 判断前后两份拓扑快照是否存在显示器数量或 `(id, normalized_name)` 身份集合变化。
+///
+/// 设计原因：纯分辨率缩放不改变屏幕身份，不应消耗待重置窗口或清除注入器冲突隔离；
+/// 仅当屏幕增删、重排或被新设备接管编号时才允许晋升为注入器拓扑重置。
+fn displays_have_identity_change(
+    previous: &[DisplayDescriptor],
+    next: &[DisplayDescriptor],
+) -> bool {
+    if previous.len() != next.len() {
+        return true;
+    }
+    let mut prev_ids: Vec<(u16, String)> = previous
+        .iter()
+        .map(|d| (d.id, d.name.trim().to_ascii_lowercase()))
+        .collect();
+    let mut next_ids: Vec<(u16, String)> = next
+        .iter()
+        .map(|d| (d.id, d.name.trim().to_ascii_lowercase()))
+        .collect();
+    prev_ids.sort();
+    next_ids.sort();
+    prev_ids != next_ids
+}
+
 /// 被控端核心编排器：强制执行访问策略、防爆破锁定、能力协商、多槽位虚拟屏归属隔离与同对端重连顶替回收。
 pub struct HostSessionOrchestrator {
     pub(crate) admission: tokio::sync::Mutex<()>,
@@ -288,6 +354,8 @@ impl HostSessionOrchestrator {
                 config,
                 topology_generation: 1,
                 topology_reset_generation: 0,
+                controlled_topology_transitions: 0,
+                controlled_topology_reset_deadline: None,
                 last_physical_displays,
                 slot_registry: VirtualDisplaySlotRegistry::new(),
                 keep_virtual_displays_on_disconnect: false,
@@ -614,24 +682,84 @@ impl HostSessionOrchestrator {
             .contains_key(&session_id)
     }
 
+    /// 开启一次受控显示拓扑变更围栏，持有期间后台漂移提交将被延后直至守卫析构。
+    ///
+    /// 设计原因：挂载独占虚拟屏、卸载或还原拓扑期间若并发执行后台分辨率漂移探测，
+    /// 会提前推进 `topology_generation` 使显式提交失配，并把尚未对齐的 `(display_id, device_name)`
+    /// 写入 `DisplayInputTopologyCache` 触发不可逆冲突隔离。
+    pub fn begin_controlled_topology_transition(
+        self: &Arc<Self>,
+    ) -> ControlledTopologyTransitionGuard {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.controlled_topology_transitions =
+            guard.controlled_topology_transitions.saturating_add(1);
+        ControlledTopologyTransitionGuard {
+            orchestrator: Arc::clone(self),
+        }
+    }
+
+    /// 登记一个有限的待重置时间窗，允许后续一次检测到显示器身份变化的漂移提交重置注入器拓扑映射。
+    ///
+    /// 取舍：多个受控变更重叠时取最晚截止时刻，避免短窗口提前覆盖长窗口。
+    pub fn mark_controlled_topology_reset_pending(&self, window: std::time::Duration) {
+        let candidate = std::time::Instant::now() + window;
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.controlled_topology_reset_deadline = match guard.controlled_topology_reset_deadline {
+            Some(prev) => Some(prev.max(candidate)),
+            None => Some(candidate),
+        };
+    }
+
+    /// 查询当前是否仍有受控显示拓扑变更在途。
+    pub fn is_controlled_topology_transition_active(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .controlled_topology_transitions
+            > 0
+    }
+
     /// 异步分辨率漂移枚举完成后的条件提交：
-    /// 仅当 `session_id` 仍有效且当前 `topology_generation == expected_generation` 时才提交并推进代际；
-    /// 若异步枚举期间用户关闭虚拟屏或发生其他拓扑变更导致代际已推进，直接拒绝过期快照返回 `None`。
-    /// 与直接控制共用快照校验，短暂重复编号不得污染设备绑定历史。
+    /// 仅当 `session_id` 仍有效、`topology_generation == expected_generation` 且无在途受控拓扑变更时才提交；
+    /// 若存在未过期的受控变更待重置窗口且本次检测到显示器身份变化，则仅放行一次 `allow_injector_reset = true`
+    /// 并立即消费截止时刻，防止后续常规漂移误清注入器冲突隔离。
     pub fn try_commit_drifted_displays(
         &self,
         session_id: SessionId,
         expected_generation: u64,
         displays: Vec<DisplayDescriptor>,
     ) -> Option<u64> {
-        // 后台漂移探测不得推进 topology_reset_generation，避免虚拟屏存在时误清输入冲突隔离。
-        self.try_commit_control_displays_with_reset(
-            session_id,
-            expected_generation,
+        if !validate_display_descriptors(&displays) {
+            return None;
+        }
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        if guard.topology_generation != expected_generation {
+            return None;
+        }
+        if !guard.sessions.contains_key(&session_id) {
+            return None;
+        }
+        if guard.controlled_topology_transitions > 0 {
+            return None;
+        }
+        let allow_injector_reset = match guard.controlled_topology_reset_deadline {
+            Some(deadline) if std::time::Instant::now() >= deadline => {
+                guard.controlled_topology_reset_deadline = None;
+                false
+            }
+            Some(_) if displays_have_identity_change(&guard.config.displays, &displays) => {
+                guard.controlled_topology_reset_deadline = None;
+                true
+            }
+            _ => false,
+        };
+        let rebindings = self.take_port_device_rebindings();
+        Some(Self::apply_displays_locked(
+            &mut guard,
             displays,
-            None,
-            false,
-        )
+            &rebindings,
+            allow_injector_reset,
+        ))
     }
 
     /// 锁内原子刷新缓存拓扑、对齐全部活跃/暂存虚拟屏编号、重算活跃会话协商参数并递增拓扑代际。
@@ -685,6 +813,9 @@ impl HostSessionOrchestrator {
             }
         }
         guard.config.displays = displays;
+        if allow_injector_reset {
+            guard.controlled_topology_reset_deadline = None;
+        }
         guard.bump_topology_generation_with_reset(allow_injector_reset)
     }
 
@@ -772,16 +903,7 @@ impl HostSessionOrchestrator {
         attachment: Option<(&VirtualDisplayHandle, u16)>,
         allow_injector_reset: bool,
     ) -> Option<u64> {
-        if displays.is_empty()
-            || displays.iter().enumerate().any(|(index, display)| {
-                display.name.trim().is_empty()
-                    || display.width == 0
-                    || display.height == 0
-                    || displays[..index].iter().any(|other| {
-                        other.id == display.id || other.name.eq_ignore_ascii_case(&display.name)
-                    })
-            })
-        {
+        if !validate_display_descriptors(&displays) {
             return None;
         }
         let mut guard = self.state.lock().expect("host state mutex poisoned");
@@ -896,8 +1018,9 @@ impl HostSessionOrchestrator {
             guard
                 .slot_registry
                 .release_detached_handle(session_id, &current);
-            // 拆除成功立即推进代际：即使后续主流收敛失败，已发出的在途枚举快照也不能再把该屏广播回来。
-            guard.bump_topology_generation();
+            // 拆除成功立即推进代际与重置代际：即使后续主流收敛失败，已发出的在途枚举快照也不能再把该屏广播回来，
+            // 同时允许后续恢复的物理拓扑干净重置注入器设备身份映射。
+            guard.bump_topology_generation_with_reset(true);
         }
         let Some(entry) = guard.sessions.get_mut(&session_id) else {
             return Ok(());

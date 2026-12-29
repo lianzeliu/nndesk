@@ -82,6 +82,8 @@ pub type InjectorFactoryFn =
 pub struct SessionPumpDeps {
     pub config_root: Option<PathBuf>,
     pub is_system_service: bool,
+    /// 当前无头宿主进程是否真实具备 `SYSTEM` 或 `uiAccess=true` 高权限输入注入能力。
+    pub has_elevated_input_privilege: bool,
     pub viewport_fit: Option<Arc<nndesk_infrastructure::HostViewportFitController>>,
     pub orchestrator: Arc<HostSessionOrchestrator>,
     pub file_transfer: Arc<FileTransferService>,

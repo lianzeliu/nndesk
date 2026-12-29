@@ -27,15 +27,15 @@ mod windows_hardening_tests {
     use nndesk_media::input::{
         NNDESK_INJECTED_EXTRA_INFO,
         win_sendinput::{
-            DF_ALLOWOTHERACCOUNTHOOK_FLAG, DesktopSyncThrottle, GENERIC_ALL_DESKTOP_ACCESS,
-            INPUT_DESKTOP_SYNC_INTERVAL, ResolvedWinKey, SECURITY_MANDATORY_HIGH_RID,
-            SECURITY_MANDATORY_MEDIUM_RID, SECURITY_MANDATORY_SYSTEM_RID, TargetPrivilegeProbe,
-            UipiTargetProbe, VK_PAUSE_CODE, VK_SCROLL_CODE, VK_SNAPSHOT_CODE,
-            WIN_INPUT_WORKER_THREAD_NAME, WinKeyAction, WinProcessPrivilege, WinSendInputInjector,
-            WinSendInputWorker, build_keyboard_input, build_mouse_input, check_dual_uipi_targets,
-            is_dual_uipi_blocked, plan_unicode_text_inputs, resolve_win_key,
-            run_input_batch_with_desktop_follow, run_input_slice_with_desktop_follow,
-            scancode_to_virtual_key, win_key_action_to_input,
+            DF_ALLOWOTHERACCOUNTHOOK_FLAG, DesktopSyncThrottle, FALLBACK_INPUT_DESKTOP_ACCESS,
+            GENERIC_ALL_DESKTOP_ACCESS, INPUT_DESKTOP_SYNC_INTERVAL, ResolvedWinKey,
+            SECURITY_MANDATORY_HIGH_RID, SECURITY_MANDATORY_MEDIUM_RID,
+            SECURITY_MANDATORY_SYSTEM_RID, TargetPrivilegeProbe, UipiTargetProbe, VK_PAUSE_CODE,
+            VK_SCROLL_CODE, VK_SNAPSHOT_CODE, WIN_INPUT_WORKER_THREAD_NAME, WinKeyAction,
+            WinProcessPrivilege, WinSendInputInjector, WinSendInputWorker, build_keyboard_input,
+            build_mouse_input, check_dual_uipi_targets, is_dual_uipi_blocked,
+            plan_unicode_text_inputs, resolve_win_key, run_input_batch_with_desktop_follow,
+            run_input_slice_with_desktop_follow, scancode_to_virtual_key, win_key_action_to_input,
         },
     };
     use nndesk_protocol::hid::usage;
@@ -236,6 +236,9 @@ mod windows_hardening_tests {
     fn desktop_sync_throttle_follows_200ms_cadence_and_retries_immediately_on_zero_sent() {
         assert_eq!(DF_ALLOWOTHERACCOUNTHOOK_FLAG, 0x0001);
         assert_eq!(GENERIC_ALL_DESKTOP_ACCESS, 0x1000_0000);
+        // DESKTOP_READOBJECTS (0x0001) | DESKTOP_HOOKCONTROL (0x0008) | DESKTOP_JOURNALPLAYBACK (0x0020)
+        // | DESKTOP_ENUMERATE (0x0040) | DESKTOP_WRITEOBJECTS (0x0080) | DESKTOP_SWITCHDESKTOP (0x0100)
+        assert_eq!(FALLBACK_INPUT_DESKTOP_ACCESS, 0x01E9);
         assert_eq!(INPUT_DESKTOP_SYNC_INTERVAL, Duration::from_millis(200));
 
         let mut throttle = DesktopSyncThrottle::default();
