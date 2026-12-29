@@ -300,6 +300,11 @@ pub trait SessionCommandBridge: Send + Sync {
         MacKeyMapping::default()
     }
 
+    /// 返回 GPUI 正在派发的按键事件的物理键位（USB HID）；默认 `None`，由桥接器按键名解析。
+    fn physical_key_hid(&self) -> Option<u16> {
+        None
+    }
+
     /// 返回当前平台用于反归一化 GPUI `ScrollDelta::Lines` 的系统滚轮倍率。
     ///
     /// 默认返回单位倍率 `(1.0, 1.0)` 以兼容 macOS 及既有测试桩；桌面组合根在 Windows/Linux 上覆写为真实倍率。

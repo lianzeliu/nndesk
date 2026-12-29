@@ -222,7 +222,28 @@ pub fn key_name_to_scancode(key_name: &str) -> Option<u32> {
     hid::hid_to_win_scancode(hid_usage).map(|sc| sc.to_wire_scancode())
 }
 
+/// 判断物理键位是否为键名随布局变化的字符键（主键区字母、数字、符号键与小键盘运算符）。
+///
+/// 约束：小键盘数字与小数点的含义取决于两端各自的 NumLock，继续按键名解析；命名功能键与布局无关。
+const fn is_layout_dependent_hid(hid_usage: u16) -> bool {
+    matches!(hid_usage, 0x04..=0x27 | 0x2D..=0x38 | 0x54..=0x57 | hid::usage::INTL_BACKSLASH)
+}
+
 impl InputBridge {
+    /// 解析当前按键的 HID：字符键优先采用平台上报的物理键位，其余沿用键名解析。
+    pub(super) fn resolve_raw_hid(&self, key_name: &str) -> Option<u16> {
+        self.physical_key_hid
+            .filter(|&hid| is_layout_dependent_hid(hid) || self.is_comma_decimal_key(key_name))
+            .or_else(|| resolve_key_name_to_hid(key_name))
+    }
+
+    /// 判断当前按键是否为输出逗号的小键盘小数点（土耳其语、德语等布局），该键须按文本发送。
+    ///
+    /// 设计原因：美式表中的逗号键位在这些布局上是其他字符，而小键盘键位在远端 NumLock 关闭时会变成 Delete。
+    pub(super) fn is_comma_decimal_key(&self, key_name: &str) -> bool {
+        self.physical_key_hid == Some(0x63) && key_name == ","
+    }
+
     /// 计算应用 `ModifierMappingPolicy` 后的有效协议修饰键位图。
     pub(super) fn effective_mapped_flags(
         &self,

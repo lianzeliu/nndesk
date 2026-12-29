@@ -383,6 +383,11 @@ impl SessionCommandBridge for DesktopSessionBridge {
         self.session.mac_key_mapping()
     }
 
+    /// 返回 GUI 线程正在派发的键盘消息的物理键位。
+    fn physical_key_hid(&self) -> Option<u16> {
+        crate::win_key_message::current_physical_key_hid()
+    }
+
     /// 返回桥接创建时固化的系统滚轮倍率快照。
     ///
     /// 设计原因：锁定版 `gpui-pre-windows 0.3.14` 不响应 `SPI_SETWHEELSCROLLLINES/CHARS`，

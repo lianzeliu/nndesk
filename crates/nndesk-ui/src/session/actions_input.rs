@@ -256,6 +256,8 @@ impl RemoteSessionView {
             }
             OverlayKeyDecision::ForwardToInputBridge => {}
         }
+        self.input_bridge
+            .set_physical_key_hid(self.bridge.physical_key_hid());
         match self.input_bridge.on_key_down(
             &event.keystroke,
             self.snapshot.access_mode,
@@ -318,6 +320,8 @@ impl RemoteSessionView {
         if !self.is_streaming() || self.has_blocking_overlay() {
             return;
         }
+        self.input_bridge
+            .set_physical_key_hid(self.bridge.physical_key_hid());
         if let Some(released) = self
             .input_bridge
             .on_key_up(&event.keystroke, self.snapshot.access_mode)

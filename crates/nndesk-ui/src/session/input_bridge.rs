@@ -88,6 +88,8 @@ pub struct InputBridge {
     pub(super) modifiers: Modifiers,
     pub(super) pressed_modifier_hids: [Option<TrackedKey>; 4],
     pub(super) pressed_keys: HashMap<u16, TrackedKey>,
+    /// 当前按键事件的物理键位；`None` 表示平台未提供，按键名回退解析。
+    pub(super) physical_key_hid: Option<u16>,
     pub(super) cmd_held_keys: Vec<u16>,
     pub(super) pressed_mouse_buttons: HashMap<ProtocolMouseButton, u16>,
     pub(super) last_pointer: Option<NormalizedCoord>,
@@ -120,6 +122,7 @@ impl InputBridge {
             modifiers: Modifiers::none(),
             pressed_modifier_hids: [None; 4],
             pressed_keys: HashMap::new(),
+            physical_key_hid: None,
             cmd_held_keys: Vec::new(),
             pressed_mouse_buttons: HashMap::new(),
             last_pointer: None,
@@ -143,6 +146,13 @@ impl InputBridge {
     /// 返回当前是否应将系统级组合键（如 Win / Alt+Tab）透传给被控端。
     pub const fn should_forward_system_shortcuts(&self) -> bool {
         self.capturing
+    }
+
+    /// 登记即将处理的按键事件的物理键位，必须在每次按下与抬起前调用（无物理键位时传 `None`）。
+    ///
+    /// 设计原因：GPUI 键名是本地布局产生的字符，按美式键位表反查在其他布局上会得到错误键位。
+    pub fn set_physical_key_hid(&mut self, hid_usage: Option<u16>) {
+        self.physical_key_hid = hid_usage;
     }
 
     /// 返回桥接器当前的本机操作系统。
@@ -261,7 +271,7 @@ impl InputBridge {
             return KeyDispatchOutcome::Ignored;
         }
 
-        if prefer_character_input
+        if (prefer_character_input || self.is_comma_decimal_key(&keystroke.key))
             && let Some(text) = keystroke.key_char.as_deref()
             && !text.is_empty()
         {
@@ -272,7 +282,7 @@ impl InputBridge {
             return KeyDispatchOutcome::RemoteEvents(events);
         }
 
-        let Some(raw_hid) = resolve_key_name_to_hid(&keystroke.key) else {
+        let Some(raw_hid) = self.resolve_raw_hid(&keystroke.key) else {
             // 对未命中物理 HID 键表、且未按住功能修饰键的非 ASCII 可打印字符（如欧语重音字母或小众输入法字符）
             // 回退至 `UnicodeText` 注入，避免静默吞键；纯 ASCII 字符已全量覆盖于物理 HID 表，
             // 因此未知功能键名（即便误带 ASCII `key_char`）仍严格保持忽略，杜绝误注入。
@@ -342,7 +352,7 @@ impl InputBridge {
         keystroke: &Keystroke,
         access_mode: AccessMode,
     ) -> Option<ReliableInputEvent> {
-        let raw_hid = resolve_key_name_to_hid(&keystroke.key)?;
+        let raw_hid = self.resolve_raw_hid(&keystroke.key)?;
         self.cmd_held_keys.retain(|&h| h != raw_hid);
         let tracked = self.pressed_keys.remove(&raw_hid)?;
         if access_mode == AccessMode::ViewOnly {

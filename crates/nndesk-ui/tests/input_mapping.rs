@@ -16,6 +16,9 @@ use nndesk_ui::{
 #[path = "input_mapping/remote_passthrough.rs"]
 mod remote_passthrough;
 
+#[path = "input_mapping/physical_layout.rs"]
+mod physical_layout;
+
 /// 构造仅开启 Ctrl+Alt 的按键事件，用于验证最高优先级本地保留组合键。
 fn ctrl_alt_key(key: &str) -> Keystroke {
     Keystroke {

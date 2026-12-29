@@ -31,6 +31,7 @@ pub mod viewer_wire_seq;
 pub mod virtual_clip_bridge;
 pub mod win_cursor_lock;
 pub mod win_key_hook;
+pub mod win_key_message;
 pub mod win_taskbar_identity;
 pub mod win_window_ops;
 pub mod windowing;
