@@ -22,6 +22,7 @@ use crate::{
             system_clipboard_privacy_marked,
         },
         clipboard_worker::PersistentClipboardWorkerBackend,
+        virtual_file_source::is_own_virtual_clipboard_sequence,
         win_virtual_file_drop::system_clipboard_has_virtual_origin_marker,
     },
 };
@@ -299,5 +300,10 @@ impl ClipboardBackend for ArboardClipboardBackend {
     /// 检测系统剪贴板当前是否持有本机挂载的远端虚拟文件来源标记 `NNDeskVirtualClipboardOrigin`。
     fn is_virtual_clipboard_origin(&self) -> bool {
         system_clipboard_has_virtual_origin_marker()
+    }
+
+    /// 判断给定序列号是否属于本进程真实 OS 剪贴板写入的虚拟文件提供序列。
+    fn is_own_virtual_sequence(&self, seq: u64) -> bool {
+        is_own_virtual_clipboard_sequence(seq)
     }
 }

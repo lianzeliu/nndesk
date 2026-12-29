@@ -218,6 +218,12 @@ pub trait ClipboardBackend: Send + Sync {
     fn is_virtual_clipboard_origin(&self) -> bool {
         false
     }
+
+    /// 判断给定序列号是否属于当前 OS 剪贴板后端自己写入的虚拟文件提供序列；
+    /// 默认返回 `false`，避免内存态/Mock 后端被进程全局真实 OS 剪贴板历史污染。
+    fn is_own_virtual_sequence(&self, _seq: u64) -> bool {
+        false
+    }
 }
 
 /// 专用剪贴板后台单线程内持有的单实例驱动抽象。

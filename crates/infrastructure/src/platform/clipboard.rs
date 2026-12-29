@@ -312,7 +312,7 @@ impl SystemClipboardPort {
             return Ok(None);
         }
         if self.backend.is_virtual_clipboard_origin()
-            || cur_seq.is_some_and(is_own_virtual_clipboard_sequence)
+            || cur_seq.is_some_and(|seq| self.backend.is_own_virtual_sequence(seq))
             || state.is_virtual_offer_sequence(cur_seq)
         {
             if self.backend.change_sequence() != cur_seq {
@@ -395,33 +395,37 @@ impl SystemClipboardPort {
     }
 
     /// 读取核心：序列号快路径 → 隐私探测 → 读取 → 再次隐私探测（夹逼竞态）→ 多指纹防回环判定。
+    ///
+    /// 设计约束：无论 `deduplicate_local` 为 `true` 还是 `false`，都始终采样 `seq_before` 与读后
+    /// `seq_after` 用于虚拟剪贴板源与虚拟文件提供序列守卫；`deduplicate_local` 仅控制
+    /// `last_polled_seq` 游标的跳过/回写以及 `evaluate_read_set` 的本地去重。
     fn read_inner(&self, deduplicate_local: bool) -> Result<Option<ClipboardPayload>, InfraError> {
         let mut state = self.lock_guard()?;
-        let seq_before = if deduplicate_local {
-            let seq = self.backend.change_sequence();
-            if let Some(current) = seq
-                && self
-                    .last_polled_seq
-                    .lock()
-                    .ok()
-                    .is_some_and(|last| *last == Some(current))
-            {
-                return Ok(None);
-            }
-            seq
-        } else {
-            None
-        };
+        let seq_before = self.backend.change_sequence();
+        if deduplicate_local
+            && let Some(current) = seq_before
+            && self
+                .last_polled_seq
+                .lock()
+                .ok()
+                .is_some_and(|last| *last == Some(current))
+        {
+            return Ok(None);
+        }
         if self.backend.is_virtual_clipboard_origin()
-            || seq_before.is_some_and(is_own_virtual_clipboard_sequence)
+            || seq_before.is_some_and(|seq| self.backend.is_own_virtual_sequence(seq))
             || state.is_virtual_offer_sequence(seq_before)
         {
             state.on_non_payload_format();
-            self.mark_polled(seq_before);
+            if deduplicate_local {
+                self.mark_polled(seq_before);
+            }
             return Ok(None);
         }
         if self.backend.is_privacy_marked() {
-            self.mark_polled(seq_before);
+            if deduplicate_local {
+                self.mark_polled(seq_before);
+            }
             return Ok(None);
         }
         let now = Instant::now();
@@ -431,25 +435,36 @@ impl SystemClipboardPort {
             } else {
                 state.on_empty_read(now);
             }
-            self.mark_polled(seq_before);
+            if deduplicate_local {
+                self.mark_polled(seq_before);
+            }
             return Ok(None);
         };
-        // 读取与首次探测之间若密码管理器恰好写入机密内容，第二次探测兜底拦截，宁可丢一次也不外泄。
+        let seq_after = self.backend.change_sequence();
+        // 读取与首次探测之间若恰好写入虚拟文件或机密内容，第二次探测兜底拦截，宁可丢一次也不回环或外泄。
         if self.backend.is_virtual_clipboard_origin()
-            || seq_before.is_some_and(is_own_virtual_clipboard_sequence)
+            || seq_before.is_some_and(|seq| self.backend.is_own_virtual_sequence(seq))
             || state.is_virtual_offer_sequence(seq_before)
+            || seq_after.is_some_and(|seq| self.backend.is_own_virtual_sequence(seq))
+            || state.is_virtual_offer_sequence(seq_after)
         {
             state.on_non_payload_format();
-            self.mark_polled(seq_before);
+            if deduplicate_local {
+                self.mark_polled(seq_before);
+            }
             return Ok(None);
         }
         if self.backend.is_privacy_marked() {
-            self.mark_polled(seq_before);
+            if deduplicate_local {
+                self.mark_polled(seq_before);
+            }
             return Ok(None);
         }
         let payload = normalize_clipboard_payload(raw_payload);
         let fingerprints = clipboard_fingerprints(&payload)?;
-        self.mark_polled(seq_before);
+        if deduplicate_local {
+            self.mark_polled(seq_before);
+        }
         match state.evaluate_read_set(&fingerprints, deduplicate_local, now) {
             ClipboardReadDecision::SuppressRemoteEcho
             | ClipboardReadDecision::SuppressUnchangedLocal => Ok(None),
