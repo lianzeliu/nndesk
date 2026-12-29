@@ -42,6 +42,7 @@ use crate::audio::{
     AudioDeviceBrief, AudioHotRebindTracker, AudioRenderReferenceTap, DEFAULT_AUDIO_REBIND_BACKOFF,
     OPUS_AUDIO_FRAME_MS, OpusAudioEncoder, STREAM_AUDIO_CHANNELS, STREAM_AUDIO_SAMPLE_RATE,
     capture_timeline::CaptureSeqMapper,
+    default_cpal_host,
     devices::{
         enumerate_audio_output_devices, normalize_device_selector, resolve_output_device,
         try_open_with_default_fallback,
@@ -197,7 +198,7 @@ impl CpalAudioCapturer {
     pub fn select_device(&mut self, device_selector: Option<&str>) -> Result<(), AppError> {
         let normalized = normalize_device_selector(device_selector);
         if let Some(target) = normalized.as_deref() {
-            let host = cpal::default_host();
+            let host = default_cpal_host();
             let _ = resolve_output_device(&host, Some(target))?;
         }
         // 先干净关闭旧流释放底层 WASAPI/CPAL 句柄，再在新端点上启动采集流。
@@ -388,7 +389,7 @@ fn open_loopback_backend(
         // 解析目标输出设备 WASAPI Endpoint ID：
         // - `None` 时检查系统默认输出设备；若无默认物理输出设备，仅尝试查找虚拟扬声器输出设备；
         // - `Some(sel)` 时通过输出设备列表将友好名称或 ID 统一解析为精确 WASAPI Endpoint ID。
-        let host = cpal::default_host();
+        let host = default_cpal_host();
         let resolved_endpoint_id = if let Some(sel) = device_selector {
             let dev = resolve_output_device(&host, Some(sel))?;
             Some(
@@ -417,7 +418,7 @@ fn open_loopback_backend(
         }
     }
 
-    let host = cpal::default_host();
+    let host = default_cpal_host();
     let device = resolve_output_device(&host, device_selector)?;
     let supported = device
         .default_output_config()

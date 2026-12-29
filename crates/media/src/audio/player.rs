@@ -36,7 +36,7 @@ use crate::audio::{
     MAX_CATCHUP_DRIFT_PPM, MAX_STEADY_DRIFT_PPM, RingStats, STREAM_AUDIO_CHANNELS,
     STREAM_AUDIO_SAMPLE_RATE, SpscConsumer, SpscProducer, StatefulResampler,
     cpal_stream::{CpalOutputErrorSink, build_f32_output_stream_from_device},
-    default_playback_reference_tap,
+    default_cpal_host, default_playback_reference_tap,
     devices::{
         enumerate_audio_output_devices, normalize_device_selector, resolve_output_device,
         try_open_with_default_fallback,
@@ -1022,7 +1022,7 @@ impl CpalAudioPlayer {
         }
         let normalized = normalize_device_selector(device_selector);
         {
-            let host = cpal::default_host();
+            let host = default_cpal_host();
             let _ = resolve_output_device(&host, normalized.as_deref())?;
         }
 
@@ -1180,7 +1180,7 @@ fn build_playback_session(
     reference_tap: Option<Arc<AudioRenderReferenceTap>>,
     invalidated: Arc<AtomicBool>,
 ) -> Result<PlaybackSession, AppError> {
-    let host = cpal::default_host();
+    let host = default_cpal_host();
     let device = resolve_output_device(&host, target_device)?;
     let supported = device
         .default_output_config()

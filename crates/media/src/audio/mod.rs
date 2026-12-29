@@ -92,6 +92,83 @@ pub fn monotonic_now_us() -> u64 {
         .min(u128::from(u64::MAX)) as u64
 }
 
+/// 获取已完成 Windows WASAPI COM MTA 锚点初始化的 `cpal::Host`。
+///
+/// 根因说明（`cpal 0.18.2` WASAPI 后端）：
+/// `cpal` 内部通过进程级 `static ENUMERATOR: OnceLock<IMMDeviceEnumerator>` 缓存单例设备枚举器
+/// （COM `ThreadingModel = Both`）。若首个调用线程为短生命周期 STA 线程，或其退出时执行
+/// `CoUninitialize()` 且进程内再无其他 MTA 引用，COM 运行时会卸载 `MMDevApi.dll` 并销毁该套间状态，
+/// 导致后续线程再次访问 `OnceLock` 中残留的 `IMMDeviceEnumerator` 时触发悬垂指针 UAF / 崩溃。
+///
+/// 取舍：Windows 下首次调用时启动单个常驻轻量守护线程并永久持有 `COINIT_MULTITHREADED` 引用，
+/// 在该线程内预热 `cpal::default_host().default_output_device()`，把 `ENUMERATOR` 固定锚定在
+/// 进程级 MTA；代价仅为一个常驻 `park()` 线程（零轮询、零 CPU 占用）。
+#[cfg(feature = "desktop")]
+pub fn default_cpal_host() -> cpal::Host {
+    #[cfg(windows)]
+    ensure_cpal_wasapi_com_anchor();
+    cpal::default_host()
+}
+
+/// 确保进程级常驻 MTA 线程已初始化并将 `cpal` 的全局 `IMMDeviceEnumerator` 锚定在 MTA 套间。
+///
+/// 通过 `OnceLock` 保证全局仅初始化一次，并使用带 `Drop` 守卫的 `sync_channel(1)` 握手：
+/// 即使锚点线程初始化途中 panic 或提前返回，守卫析构也会立即唤醒调用方，避免永久死锁。
+#[cfg(all(feature = "desktop", windows))]
+fn ensure_cpal_wasapi_com_anchor() {
+    static CPAL_COM_ANCHOR: OnceLock<()> = OnceLock::new();
+    CPAL_COM_ANCHOR.get_or_init(|| {
+        /// RAII 握手守卫：无论初始化成功、提前返回还是 panic 展开，均向调用方发送就绪信号。
+        struct ReadyGuard(Option<std::sync::mpsc::SyncSender<()>>);
+
+        impl Drop for ReadyGuard {
+            /// 析构时非阻塞发送就绪信号，确保等待中的首次调用方不会被异常路径永久阻塞。
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.try_send(());
+                }
+            }
+        }
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let spawn_result = std::thread::Builder::new()
+            .name("nndesk-cpal-com-anchor".to_owned())
+            .spawn(move || {
+                use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+
+                let ready_guard = ReadyGuard(Some(ready_tx));
+                // SAFETY: 在全新专用 OS 线程首次初始化进程级 MTA；刻意不调用 `CoUninitialize()`，
+                // 以永久维持 MTA 引用计数并防止 `MMDevApi.dll` 被卸载。
+                let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                if hr.is_err() {
+                    tracing::warn!(
+                        ?hr,
+                        "cpal WASAPI COM MTA 锚点线程 CoInitializeEx(COINIT_MULTITHREADED) 失败"
+                    );
+                    return;
+                }
+                let _com_anchor_hr = hr;
+                // 必须直接调用 `cpal::default_host()` 而非 `default_cpal_host()`，防止重入 `OnceLock` 死锁。
+                let _ = cpal::default_host().default_output_device();
+                drop(ready_guard);
+                loop {
+                    std::thread::park();
+                }
+            });
+
+        match spawn_result {
+            Ok(_handle) => {
+                let _ = ready_rx.recv();
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "启动 nndesk-cpal-com-anchor 守护线程失败，短生命周期线程枚举音频设备存在 COM 卸载风险：{err}"
+                );
+            }
+        }
+    });
+}
+
 /// 探测本机是否存在真实的系统音频环回采集能力（Windows WASAPI 渲染端点 / macOS 14.2+ CoreAudio Tap / Linux `.monitor` 源）。
 ///
 /// 安全约束：Windows 下仅检查默认输出设备或已安装的虚拟扬声器输出设备，
@@ -100,7 +177,7 @@ pub fn monotonic_now_us() -> u64 {
 pub fn has_audio_capture_endpoint() -> bool {
     #[cfg(windows)]
     {
-        let host = cpal::default_host();
+        let host = default_cpal_host();
         host.default_output_device().is_some() || probe_virtual_speaker_output_device().is_some()
     }
     #[cfg(target_os = "macos")]
@@ -120,7 +197,7 @@ pub fn has_audio_capture_endpoint() -> bool {
 /// 探测本机是否存在可用于远程声音播放的输出音频端点。
 #[cfg(feature = "desktop")]
 pub fn has_audio_playback_endpoint() -> bool {
-    let host = cpal::default_host();
+    let host = default_cpal_host();
     host.default_output_device().is_some() || !enumerate_audio_output_devices().is_empty()
 }
 

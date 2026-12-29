@@ -9,13 +9,14 @@ use std::{collections::HashSet, f32::consts::TAU, sync::Arc};
 use nndesk_media::audio::{
     AudioDeviceBrief, AudioRenderReferenceTap, MicrophoneAecProcessor,
     OPUS_FRAME_SAMPLES_PER_CHANNEL, STREAM_AUDIO_SAMPLE_RATE, StatefulResampler,
-    VirtualAudioFamily,
+    VirtualAudioFamily, default_cpal_host,
     devices::{
         classify_virtual_audio_family, deduplicate_audio_devices, enumerate_audio_input_devices,
         enumerate_audio_output_devices, is_virtual_mic_render_endpoint_name,
         is_virtual_speaker_endpoint_name, normalize_device_selector, resolve_input_device,
         resolve_output_device, resolve_paired_virtual_mic_devices,
     },
+    has_audio_capture_endpoint, has_audio_playback_endpoint,
 };
 
 /// 计算信号均方根（RMS）。
@@ -240,7 +241,7 @@ fn audio_device_selectors_isolate_output_from_microphone_and_enumerate_cleanly()
         );
     }
 
-    let host = cpal::default_host();
+    let host = default_cpal_host();
     // 传入不存在的输出设备标识符必须报错，严禁静默回退。
     assert!(resolve_output_device(&host, Some("__nonexistent_output_endpoint_id__")).is_err());
     assert!(resolve_input_device(&host, Some("__nonexistent_mic_endpoint_id__")).is_err());
@@ -569,4 +570,30 @@ fn windows_wasapi_loopback_emits_continuous_10ms_opus_frames_even_when_silent() 
         frames_collected >= 3,
         "即使桌面无应用播放声音，WASAPI Loopback 也必须在 10ms 保活驱动下连续产出帧（实得 {frames_collected} 帧）"
     );
+}
+
+/// 回归测试：验证 `default_cpal_host()` 的进程级 MTA 锚点可防止 `cpal 0.18.2` 全局
+/// `IMMDeviceEnumerator` 在连续短生命周期线程退出（触发 TLS `CoUninitialize()`）后因
+/// `MMDevApi.dll` 卸载而发生悬垂指针崩溃。
+#[test]
+fn cpal_enumeration_survives_sequential_short_lived_threads() {
+    for idx in 0..4 {
+        let handle = std::thread::Builder::new()
+            .name(format!("cpal-enum-probe-{idx}"))
+            .spawn(|| {
+                let has_capture = has_audio_capture_endpoint();
+                let has_playback = has_audio_playback_endpoint();
+                let outputs = enumerate_audio_output_devices();
+                let inputs = enumerate_audio_input_devices();
+                (has_capture, has_playback, outputs.len(), inputs.len())
+            })
+            .expect("创建短生命周期音频枚举回归测试线程成功");
+        let (_has_capture, _has_playback, _output_count, _input_count) = handle
+            .join()
+            .unwrap_or_else(|_| panic!("第 {idx} 个短生命周期线程枚举音频设备时发生 panic"));
+        // 线程 join 后留出短暂窗口，确保 Windows TLS 析构与 COM 卸载路径完全收束后再进入下一轮。
+        if idx < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
 }

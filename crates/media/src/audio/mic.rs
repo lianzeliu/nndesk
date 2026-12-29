@@ -31,7 +31,7 @@ use crate::audio::{
         CpalOutputErrorSink, HOTSWAP_FADE_IN_FRAMES_48K, RawPcmCaptureChunk, apply_hotswap_fade_in,
         build_raw_pcm_input_stream_from_device,
     },
-    default_playback_reference_tap,
+    default_cpal_host, default_playback_reference_tap,
     devices::{
         enumerate_audio_input_devices, normalize_device_selector, resolve_input_device,
         try_open_with_default_fallback,
@@ -126,7 +126,7 @@ impl CpalMicrophoneCapturer {
     pub fn select_device(&mut self, device_selector: Option<&str>) -> Result<(), AppError> {
         let normalized = normalize_device_selector(device_selector);
         {
-            let host = cpal::default_host();
+            let host = default_cpal_host();
             let _ = resolve_input_device(&host, normalized.as_deref())?;
         }
         self.stream = None;
@@ -277,7 +277,7 @@ fn build_microphone_capture_stream(
     device_selector: Option<&str>,
     invalidated: Arc<AtomicBool>,
 ) -> Result<(Stream, Receiver<RawPcmCaptureChunk>, CpalOutputErrorSink), AppError> {
-    let host = cpal::default_host();
+    let host = default_cpal_host();
     let device = resolve_input_device(&host, device_selector)?;
     let supported = device
         .default_input_config()

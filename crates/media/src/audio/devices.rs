@@ -609,7 +609,7 @@ where
 
 /// 枚举当前主机全部可用的音频播放（输出）设备列表（已保序去重，默认设备排在首位）。
 pub fn enumerate_audio_output_devices() -> Vec<AudioDeviceInfo> {
-    let host = cpal::default_host();
+    let host = super::default_cpal_host();
     let default_id = host
         .default_output_device()
         .map(|dev| DefaultEndpointIdentity::from_device(&dev));
@@ -621,7 +621,7 @@ pub fn enumerate_audio_output_devices() -> Vec<AudioDeviceInfo> {
 
 /// 枚举当前主机全部可用的麦克风（输入）设备列表（已保序去重，默认设备排在首位）。
 pub fn enumerate_audio_input_devices() -> Vec<AudioDeviceInfo> {
-    let host = cpal::default_host();
+    let host = super::default_cpal_host();
     let default_id = host
         .default_input_device()
         .map(|dev| DefaultEndpointIdentity::from_device(&dev));
