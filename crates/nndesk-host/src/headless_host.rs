@@ -530,9 +530,12 @@ impl HeadlessHostRuntime {
             });
         }
 
-        let host_for_loop = Arc::clone(&host);
+        let host_weak = Arc::downgrade(&host);
+        let endpoint_for_loop = Arc::clone(&host.endpoint);
+        let cancel_for_loop = host.cancel.clone();
         let accept_handle = runtime.spawn(async move {
-            host_for_loop.run_accept_loop().await;
+            HeadlessHostRuntime::run_accept_loop(host_weak, endpoint_for_loop, cancel_for_loop)
+                .await;
         });
         *host.accept_task.lock().await = Some(accept_handle);
         spawn_maintenance_tasks(runtime, &host, config.follow_input_desktop);

@@ -522,6 +522,117 @@ async fn await_bridge(bridge: JoinHandle<()>) {
         .expect("bridge 不应 panic");
 }
 
+/// 编码帧 sender 断开后，会话级唯一主屏 bridge 必须存活等待热切换或恢复安装新代次通道，
+/// 且在会话取消令牌触发后有界退出（避免运行器重建期间永久杀死主屏视频桥接泵）。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn primary_video_bridge_stays_alive_after_disconnect_until_cancelled() {
+    let peers = loopback_peers().await;
+    let map = test_map();
+    let (sender, receiver) = crossbeam_channel::bounded(1);
+    drop(sender);
+    let encoded_rx = Arc::new(Mutex::new((receiver, 1)));
+    let cancel = CancellationToken::new();
+    let mut tasks = Vec::new();
+    super::spawn_primary_video_bridge(&peers.host, &map, &encoded_rx, &cancel, &mut tasks);
+    let mut bridge = tasks.pop().expect("video bridge task");
+    let exited_early = tokio::time::timeout(Duration::from_millis(80), &mut bridge)
+        .await
+        .is_ok();
+    assert!(!exited_early, "旧编码通道断开后主屏桥接泵绝不能提前退出");
+    cancel.cancel();
+    await_bridge(bridge).await;
+    peers.close().await;
+}
+
+/// 失败后发布器按间隔重读最新能力快照并重试；取消令牌应立即打断下一次退避。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn capability_publisher_retries_latest_snapshot_and_cancels_backoff() {
+    let notify = Arc::new(Notify::new());
+    let force = Arc::new(AtomicBool::new(false));
+    let published = Arc::new(Mutex::new(None));
+    let cancel = CancellationToken::new();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let latest_hw = Arc::new(AtomicBool::new(false));
+    let first_send = Arc::new(Notify::new());
+    let attempts_for_send = Arc::clone(&attempts);
+    let hw_for_read = Arc::clone(&latest_hw);
+    let first_send_for_task = Arc::clone(&first_send);
+    let task = tokio::spawn(crate::host_pumps::run_video_capabilities_publisher(
+        Arc::clone(&notify),
+        force,
+        Arc::clone(&published),
+        cancel.clone(),
+        move || {
+            (
+                CodecCapabilities::baseline(),
+                hw_for_read.load(Ordering::Acquire),
+                "test",
+            )
+        },
+        move |_, hw_encode, _| {
+            let attempt = attempts_for_send.fetch_add(1, Ordering::AcqRel) + 1;
+            if attempt == 1 {
+                first_send_for_task.notify_one();
+            }
+            async move { attempt > 1 && hw_encode }
+        },
+    ));
+    notify.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), first_send.notified())
+        .await
+        .expect("首次失败发布必须执行");
+    latest_hw.store(true, Ordering::Release);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while attempts.load(Ordering::Acquire) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("dirty 能力快照必须自动重试");
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("取消必须结束能力发布任务")
+        .expect("能力发布任务不应 panic");
+    assert_eq!(attempts.load(Ordering::Acquire), 2);
+    assert!(
+        published
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some_and(|state| state.hw_encode)
+    );
+
+    let cancel = CancellationToken::new();
+    let cancel_notify = Arc::new(Notify::new());
+    let cancel_attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_for_cancel = Arc::clone(&cancel_attempts);
+    let task = tokio::spawn(crate::host_pumps::run_video_capabilities_publisher(
+        Arc::clone(&cancel_notify),
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(Mutex::new(None)),
+        cancel.clone(),
+        || (CodecCapabilities::baseline(), false, "test"),
+        move |_, _, _| {
+            attempts_for_cancel.fetch_add(1, Ordering::AcqRel);
+            async { false }
+        },
+    ));
+    cancel_notify.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while cancel_attempts.load(Ordering::Acquire) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("失败发布必须开始退避");
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("取消必须打断能力发布退避")
+        .expect("取消路径不应 panic");
+    assert_eq!(cancel_attempts.load(Ordering::Acquire), 1);
+}
+
 /// 五屏总量 300 kbps 必须按权威 plan 得到 75 kbps，而非旧缓存或地板反推的 60 kbps。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn primary_config_uses_authoritative_plan_for_five_displays() {

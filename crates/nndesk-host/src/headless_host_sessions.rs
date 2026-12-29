@@ -18,7 +18,8 @@ use nndesk_media::{
     CaptureFactory, has_audio_capture_endpoint, has_audio_playback_endpoint,
     has_paired_virtual_mic_endpoint,
 };
-use nndesk_transport::{IrohPeerTransport, VideoDisplayBackpressureHub};
+use nndesk_transport::{IrohPeerTransport, IrohTransportEndpoint, VideoDisplayBackpressureHub};
+use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use super::{HeadlessHostRuntime, SESSION_RECLAIM_TIMEOUT};
@@ -28,14 +29,19 @@ use crate::{
 };
 
 impl HeadlessHostRuntime {
-    pub(super) async fn run_accept_loop(self: Arc<Self>) {
+    /// 持续接受入站连接；仅持 `Weak<Self>` 避免 `accept_task -> Arc<Self> -> accept_task` 强引用环。
+    pub(super) async fn run_accept_loop(
+        weak_self: std::sync::Weak<Self>,
+        endpoint: Arc<IrohTransportEndpoint>,
+        cancel: CancellationToken,
+    ) {
         loop {
             let peer = tokio::select! {
-                _ = self.cancel.cancelled() => break,
-                accepted = self.endpoint.accept_peer() => match accepted {
+                _ = cancel.cancelled() => break,
+                accepted = endpoint.accept_peer() => match accepted {
                     Ok(peer) => Arc::new(peer),
                     Err(err) => {
-                        if self.cancel.is_cancelled() || self.endpoint.is_closed() {
+                        if cancel.is_cancelled() || endpoint.is_closed() {
                             break;
                         }
                         warn!("无头被控端接受入站连接失败：{err}");
@@ -45,11 +51,14 @@ impl HeadlessHostRuntime {
                 }
             };
 
-            let host = Arc::clone(&self);
+            let Some(host) = weak_self.upgrade() else {
+                break;
+            };
+            let host_for_task = Arc::clone(&host);
             let task = tokio::spawn(async move {
-                host.handle_accepted_peer(peer).await;
+                host_for_task.handle_accepted_peer(peer).await;
             });
-            let mut tasks = self
+            let mut tasks = host
                 .accepted_tasks
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
@@ -181,10 +190,16 @@ impl HeadlessHostRuntime {
                     old.shutdown(ShutdownDeadline::from_timeout(SESSION_RECLAIM_TIMEOUT))
                         .await;
                 }
-                let host_reap = Arc::clone(&self);
-                tokio::spawn(async move {
-                    reclaim_notify.cancelled().await;
-                    host_reap.reclaim_session(sid).await;
+                let host_weak = Arc::downgrade(&self);
+                let host_cancel = self.cancel.clone();
+                let reclaim_task = tokio::spawn(async move {
+                    tokio::select! {
+                        _ = host_cancel.cancelled() => return,
+                        _ = reclaim_notify.cancelled() => {}
+                    }
+                    if let Some(host_reap) = host_weak.upgrade() {
+                        host_reap.reclaim_session(sid).await;
+                    }
                 });
             }
             Err(err) => {
@@ -414,6 +429,34 @@ impl HeadlessHostRuntime {
 
 impl Drop for HeadlessHostRuntime {
     fn drop(&mut self) {
+        // 同步非阻塞地取消监听并中止全部任务与活跃会话（严禁调用 block_on / block_in_place），
+        // 避免未显式调用 shutdown() 直接释放 Arc<HeadlessHostRuntime> 时拖死 current_thread 运行时析构。
+        self.cancel.cancel();
+        if let Ok(mut accept_guard) = self.accept_task.try_lock()
+            && let Some(handle) = accept_guard.take()
+        {
+            handle.abort();
+        }
+        {
+            let mut tasks = self
+                .accepted_tasks
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for handle in tasks.drain(..) {
+                handle.abort();
+            }
+        }
+        {
+            let mut reclaim_tasks = self.reclaim_tasks.lock().unwrap_or_else(|p| p.into_inner());
+            for handle in reclaim_tasks.drain(..) {
+                handle.abort();
+            }
+        }
+        if let Ok(mut sessions_guard) = self.active_sessions.try_lock() {
+            for (_, session) in sessions_guard.drain() {
+                session.cancel_and_abort_for_drop();
+            }
+        }
         if !self.shutdown_completed.load(Ordering::SeqCst) {
             if let Some(ref inh) = self.sleep_inhibitor {
                 let _ = inh.set_inhibited(false, "host runtime dropped");
