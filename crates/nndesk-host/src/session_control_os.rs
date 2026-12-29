@@ -13,7 +13,10 @@ pub(crate) use display_ops::{
 
 use std::{
     collections::HashSet,
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -39,6 +42,65 @@ use crate::session_control::{
 };
 
 pub(crate) const OS_CONTROL_OP_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// 虚拟显示器驱动创建/切换/卸载独立超时预算（20s），覆盖真实 Windows IddCx/CCD 热插拔与模式协商耗时。
+pub const VIRTUAL_DISPLAY_OP_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// 在途标志 RAII 释放守卫：无论正常返回、超时交接后台 watcher 还是 panic，均可可靠复位标记。
+struct InFlightFlagGuard(Arc<AtomicBool>);
+
+impl Drop for InFlightFlagGuard {
+    /// 释放会话级虚拟屏在途标记，允许后续操作继续进入。
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// 在独立超时预算下执行虚拟屏阻塞操作，并用会话级 `in_flight` 守卫防止超时后反复堆积驱动线程。
+///
+/// 设计原因：Windows IddCx 驱动握手或 CCD 提交偶发超过 6s；直接放弃原任务并允许重试会造成阻塞线程雪崩。
+/// 超时后保持 `in_flight = true` 并由后台 watcher 等待原阻塞线程结束（若为迟到成功的 attach 则同步触发回收），
+/// 最终由 RAII 守卫自动复位标记使会话自愈。
+pub async fn run_virtual_display_blocking_bounded<F, W, Fut>(
+    op_label: &'static str,
+    timeout: Duration,
+    in_flight: Arc<AtomicBool>,
+    orchestrator: Arc<nndesk_application::HostSessionOrchestrator>,
+    op: F,
+    on_late_ok: Option<W>,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), AppError> + Send + 'static,
+    W: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    if in_flight
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err("上一次虚拟屏操作仍在执行中，请稍候重试".to_owned());
+    }
+    let guard = InFlightFlagGuard(in_flight);
+    let mut handle = tokio::task::spawn_blocking(op);
+    match tokio::time::timeout(timeout, &mut handle).await {
+        Ok(Ok(Ok(()))) => Ok(()),
+        Ok(Ok(Err(err))) => Err(err.to_string()),
+        Ok(Err(err)) => Err(format!("{op_label}任务执行异常：{err}")),
+        Err(_) => {
+            orchestrator
+                .mark_controlled_topology_reset_pending(DEFAULT_CONTROLLED_TOPOLOGY_RESET_WINDOW);
+            tokio::spawn(async move {
+                let _guard = guard;
+                if let Ok(Ok(())) = handle.await
+                    && let Some(cleanup) = on_late_ok
+                {
+                    cleanup().await;
+                }
+            });
+            Err(format!("{op_label}执行超时（{}s）", timeout.as_secs()))
+        }
+    }
+}
 
 /// 物理屏分辨率超限且未启用虚拟屏驱动时返回给主控端的人性化中文引导（严禁裸露内部英文标识）。
 pub(super) const PHYSICAL_DISPLAY_FALLBACK_USER_HINT: &str =
@@ -481,19 +543,35 @@ pub(crate) fn spawn_attach_virtual_display_op(
     );
 }
 
-/// 在阻塞线程池中有界执行单条 `HostSessionOrchestrator::handle_control_message` 控制消息处理。
-async fn handle_control_blocking(
-    ctx: &ControlContext,
+/// 在阻塞线程池中有界执行虚拟显示器控制消息，绝不持有 `input_injector` 锁。
+async fn handle_virtual_display_blocking(
+    ctx: &Arc<ControlContext>,
     op_label: &'static str,
     msg: ControlMessage,
+    late_attach_rollback: Option<PendingDisplayAttach>,
 ) -> Result<(), String> {
     let orch = Arc::clone(&ctx.orchestrator);
-    let inj = Arc::clone(&ctx.injector);
     let sid = ctx.session_id;
-    run_blocking_bounded(op_label, move || {
-        let mut inj_guard = inj.lock().unwrap_or_else(|p| p.into_inner());
-        orch.handle_control_message(sid, &msg, &mut **inj_guard)
-    })
+    let in_flight = Arc::clone(&ctx.virtual_display_op_in_flight);
+    let orch_for_op = Arc::clone(&orch);
+    let on_late_ok = late_attach_rollback.map(|mut attempt| {
+        let orch_for_rb = Arc::clone(&orch);
+        move || async move {
+            let _ = tokio::task::spawn_blocking(move || {
+                attempt.observe_attached(&orch_for_rb, sid);
+                let _ = attempt.rollback(&orch_for_rb, sid);
+            })
+            .await;
+        }
+    });
+    run_virtual_display_blocking_bounded(
+        op_label,
+        VIRTUAL_DISPLAY_OP_TIMEOUT,
+        in_flight,
+        orch,
+        move || orch_for_op.handle_virtual_display_control(sid, &msg),
+        on_late_ok,
+    )
     .await
 }
 
@@ -538,7 +616,8 @@ pub(super) async fn attach_virtual_display_locked(
     let _transition_guard = ctx.orchestrator.begin_controlled_topology_transition();
     let mut attempt = PendingDisplayAttach::begin(&ctx.orchestrator, ctx.session_id);
 
-    handle_control_blocking(ctx, "激活虚拟显示器", req_msg).await?;
+    handle_virtual_display_blocking(ctx, "激活虚拟显示器", req_msg, Some(attempt.clone())).await?;
+    attempt.observe_attached(&ctx.orchestrator, ctx.session_id);
     if ctx.cancel.is_cancelled() {
         ctx.orchestrator
             .mark_controlled_topology_reset_pending(DEFAULT_CONTROLLED_TOPOLOGY_RESET_WINDOW);
@@ -668,10 +747,11 @@ pub(crate) fn spawn_detach_virtual_display_op(ctx: Arc<ControlContext>, display_
         ctx.subordinate_runners
             .unsubscribe_display(display_id)
             .await;
-        if let Err(reason) = handle_control_blocking(
+        if let Err(reason) = handle_virtual_display_blocking(
             &ctx,
             "卸载虚拟显示器",
             ControlMessage::DetachVirtualDisplay { display_id },
+            None,
         )
         .await
         {
@@ -702,8 +782,13 @@ pub(crate) fn spawn_restore_displays_op(ctx: Arc<ControlContext>) {
                 Duration::from_secs(2),
             ))
             .await;
-        let virtual_res =
-            handle_control_blocking(&ctx, "还原虚拟显示器", ControlMessage::RestoreDisplays).await;
+        let virtual_res = handle_virtual_display_blocking(
+            &ctx,
+            "还原虚拟显示器",
+            ControlMessage::RestoreDisplays,
+            None,
+        )
+        .await;
 
         let control = Arc::clone(&ctx.system_control);
         let mode_res = run_blocking_bounded("还原物理分辨率与缩放设置", move || {

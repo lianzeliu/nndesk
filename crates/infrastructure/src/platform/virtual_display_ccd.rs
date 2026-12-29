@@ -4,7 +4,10 @@
 //! @author kongweiguang
 
 #[cfg(windows)]
-use std::{mem::size_of, time::Duration};
+use std::{
+    mem::size_of,
+    time::{Duration, Instant},
+};
 
 #[cfg(windows)]
 use windows::Win32::{
@@ -32,7 +35,7 @@ use crate::platform::{
     virtual_display_ccd_restore::*,
     virtual_display_win::{
         WaitEventGuard, apply_in_memory_display_mode, attach_in_memory_display_positioned,
-        capture_host_topology_snapshot, is_host_display_adapter_active,
+        capture_host_topology_snapshot, is_host_display_adapter_active, read_current_display_mode,
         resolve_best_in_memory_mode, utf16_null_terminated,
     },
 };
@@ -52,7 +55,26 @@ fn ccd_err(reason: impl Into<String>) -> InfraError {
     }
 }
 
+/// 判断刚附着的虚拟屏当前活跃模式是否已满足目标几何与刷新率（允许 59/60Hz ±1Hz 取整误差及驱动默认 0/1）。
+#[cfg(windows)]
+fn active_mode_matches_target(
+    cur_width: u32,
+    cur_height: u32,
+    cur_hz: u16,
+    target_width: u32,
+    target_height: u32,
+    target_hz: u16,
+) -> bool {
+    cur_width == target_width
+        && cur_height == target_height
+        && (cur_hz <= 1 || (i32::from(cur_hz) - i32::from(target_hz)).abs() <= 1)
+}
+
 /// 在已就绪的 Windows 虚拟显示器上应用内存态分辨率/高刷，并按挂载模式编排 CCD 拓扑。
+///
+/// 性能与诊断设计：刚附着的适配器若已处于目标模式（兼容 `59/60Hz` ±1Hz 取整误差），
+/// 直接跳过重复的第二次 `apply_in_memory_display_mode`（省去 500ms–2s 切模与枚举耗时），
+/// 并在失败时输出 `attach` / `mode_apply` / `promote` 各阶段耗时定位线上慢点。
 #[cfg(windows)]
 pub(crate) fn activate_windows_virtual_adapter(
     adapter: &DisplayAdapterInfo,
@@ -65,27 +87,102 @@ pub(crate) fn activate_windows_virtual_adapter(
     if cached_physical_ccd_baseline().is_none() && snapshot.active_physical_count() > 0 {
         let _ = capture_active_ccd_topology_snapshot();
     }
-    if !adapter.active {
-        attach_windows_virtual_adapter_in_memory(
+    let mut attach_ms = 0u128;
+    let mut mode_apply_ms = 0u128;
+    let mut promote_ms = 0u128;
+    let just_attached = !adapter.active;
+    if just_attached {
+        let t0 = Instant::now();
+        let res = attach_windows_virtual_adapter_in_memory(
             &adapter.device_name,
             snapshot,
             width,
             height,
             refresh_hz,
-        )?;
+        );
+        attach_ms = t0.elapsed().as_millis();
+        if let Err(err) = res {
+            tracing::warn!(
+                device = %adapter.device_name,
+                attach_ms,
+                mode_apply_ms,
+                promote_ms,
+                error = %err,
+                "Windows 虚拟屏激活失败（attach 阶段）"
+            );
+            return Err(err);
+        }
     }
-    let (actual_width, _) =
-        apply_in_memory_display_mode(&adapter.device_name, width, height, refresh_hz)?;
 
-    match mount_mode {
+    let skipped_mode_apply = if just_attached {
+        read_current_display_mode(&adapter.device_name).and_then(|(_, _, w, h, hz, _)| {
+            active_mode_matches_target(w, h, hz, width, height, refresh_hz).then_some(w)
+        })
+    } else {
+        None
+    };
+
+    let actual_width = if let Some(w) = skipped_mode_apply {
+        w
+    } else {
+        let t1 = Instant::now();
+        let res = apply_in_memory_display_mode(&adapter.device_name, width, height, refresh_hz);
+        mode_apply_ms = t1.elapsed().as_millis();
+        match res {
+            Ok((w, _)) => w,
+            Err(err) => {
+                tracing::warn!(
+                    device = %adapter.device_name,
+                    attach_ms,
+                    mode_apply_ms,
+                    promote_ms,
+                    error = %err,
+                    "Windows 虚拟屏激活失败（mode_apply 阶段）"
+                );
+                return Err(err);
+            }
+        }
+    };
+
+    let promote_res = match mount_mode {
         VirtualDisplayMountMode::Extended => Ok(()),
         VirtualDisplayMountMode::HeadlessPrimary => {
-            promote_virtual_to_primary_ccd(&adapter.device_name, actual_width, snapshot, false, &[])
+            let t2 = Instant::now();
+            let res = promote_virtual_to_primary_ccd(
+                &adapter.device_name,
+                actual_width,
+                snapshot,
+                false,
+                &[],
+            );
+            promote_ms = t2.elapsed().as_millis();
+            res
         }
         VirtualDisplayMountMode::SuperScreenExclusive => {
-            promote_virtual_to_primary_ccd(&adapter.device_name, actual_width, snapshot, true, &[])
+            let t2 = Instant::now();
+            let res = promote_virtual_to_primary_ccd(
+                &adapter.device_name,
+                actual_width,
+                snapshot,
+                true,
+                &[],
+            );
+            promote_ms = t2.elapsed().as_millis();
+            res
         }
+    };
+    if let Err(err) = promote_res {
+        tracing::warn!(
+            device = %adapter.device_name,
+            attach_ms,
+            mode_apply_ms,
+            promote_ms,
+            error = %err,
+            "Windows 虚拟屏激活失败（promote 阶段）"
+        );
+        return Err(err);
     }
+    Ok(())
 }
 
 /// 专供 `MonitorPowerOff` 真断信号熄屏：将防窥虚拟屏置为 `(0, 0)` 主桌面，用 CCD 关断所有物理屏信号，同时保留用户自建扩展虚拟屏在线。

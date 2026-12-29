@@ -25,10 +25,19 @@ pub const AUTO_VIRTUAL_DISPLAY_SLOT: u8 = u8::MAX;
 
 /// 单条入站远控会话持有的多槽位虚拟屏与多屏流订阅集合。
 #[derive(Clone, Debug, Default)]
+/// 最近一次虚拟屏挂载/改分辨率操作分类，供超时回滚区分原地改分辨率与新建/替换。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum VirtualDisplayAttachOp {
+    Create { handle: VirtualDisplayHandle },
+    Replace { handle: VirtualDisplayHandle },
+    InPlaceResize { previous: VirtualDisplayHandle, current: VirtualDisplayHandle },
+}
+
 pub struct SessionVirtualDisplaySlots {
     extend_slots: BTreeMap<u8, VirtualDisplayHandle>,
     super_screen: Option<VirtualDisplayHandle>,
     subscribed_displays: BTreeMap<u16, StreamProfile>,
+    last_attach_op: Option<VirtualDisplayAttachOp>,
 }
 
 impl SessionVirtualDisplaySlots {
@@ -356,78 +365,257 @@ impl SessionVirtualDisplaySlots {
         self.subscribed_displays.remove(&display_id).is_some()
     }
 
-    /// 先校验扩展槽位与配额，避免请求被拒时丢失独占屏及其订阅。
-    /// 扩展屏以驱动实际分配的槽位登记，零号槽同样有效，令牌格式不参与选槽。
-    /// 返回槽位异常时拒绝登记，只允许按可核实的新设备身份回滚，不能凭错误槽号拆屏。
+    /// 返回指定编号在当前拓扑中匹配的已激活虚拟屏句柄副本（供三阶段锁外卸载准备阶段使用）。
+    pub(crate) fn find_display_handle_cloned(
+        &self,
+        display_id: u16,
+        live: Option<&DisplayDescriptor>,
+    ) -> Option<VirtualDisplayHandle> {
+        self.find_display_handle(display_id, live).cloned()
+    }
+
+    /// 仅从内存状态移除与 `(slot, mode, token)` 完全一致的句柄及其订阅，不触发底层驱动调用。
+    ///
+    /// 设计原因：供三阶段短锁路径在 Phase 2 驱动操作完成后原子提交内存态，绝不误删并发新增或替换的新屏。
+    pub(crate) fn remove_exact_handle(&mut self, expected: &VirtualDisplayHandle) -> bool {
+        let removed = match expected.mode {
+            VirtualDisplayMode::SuperScreenExclusive => {
+                if self.super_screen.as_ref().is_some_and(|handle| {
+                    handle.slot == expected.slot
+                        && handle.mode == expected.mode
+                        && handle.token == expected.token
+                }) {
+                    self.super_screen.take()
+                } else {
+                    None
+                }
+            }
+            VirtualDisplayMode::Extend => {
+                if self.extend_slots.get(&expected.slot).is_some_and(|handle| {
+                    handle.slot == expected.slot
+                        && handle.mode == expected.mode
+                        && handle.token == expected.token
+                }) {
+                    self.extend_slots.remove(&expected.slot)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(handle) = removed {
+            self.subscribed_displays.remove(&handle.display_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 批量清理 Phase 2 挂载/切换期间已在驱动侧成功卸载的旧句柄，保留其他并发订阅变动。
+    pub(crate) fn apply_detached_handles_locked(&mut self, detached: &[VirtualDisplayHandle]) {
+        for handle in detached {
+            let _ = self.remove_exact_handle(handle);
+        }
+    }
+
+    /// 在 Phase 3 短锁内提交 Phase 2 成功挂载或原地改分辨率的句柄及操作分类，不覆盖并发订阅更新。
+    pub(crate) fn commit_attached_handle_locked(
+        &mut self,
+        handle: &VirtualDisplayHandle,
+        op: VirtualDisplayAttachOp,
+    ) {
+        match handle.mode {
+            VirtualDisplayMode::SuperScreenExclusive => {
+                self.super_screen = Some(handle.clone());
+            }
+            VirtualDisplayMode::Extend => {
+                self.extend_slots.insert(handle.slot, handle.clone());
+            }
+        }
+        self.last_attach_op = Some(op);
+    }
+
+    /// 保留原有同步入口并委托给可记录已拆句柄的内部实现。
     pub fn attach_virtual_display(
         &mut self,
         port: &dyn VirtualDisplayPort,
         physical_display_count: usize,
         spec: VirtualDisplaySpec,
     ) -> Result<VirtualDisplayHandle, AppError> {
+        let (result, _) =
+            self.attach_virtual_display_recording_detached(port, physical_display_count, spec);
+        result.map(|(handle, _)| handle)
+    }
+
+    /// 在仅持有 `virtual_display_op_lock` 的 Phase 2 副本上执行虚拟屏硬件挂载，并返回途中已成功卸载的旧句柄列表。
+    ///
+    /// 设计原因：即使后续创建新屏失败，调用方仍可在 Phase 3 短锁中精确同步已卸载旧屏的内存状态；
+    /// 成功时则仅把变更增量合并回权威 `SessionVirtualDisplaySlots`，绝不覆盖 Phase 2 期间的并发订阅变动。
+    pub(crate) fn attach_virtual_display_recording_detached(
+        &mut self,
+        port: &dyn VirtualDisplayPort,
+        physical_display_count: usize,
+        spec: VirtualDisplaySpec,
+    ) -> (
+        Result<(VirtualDisplayHandle, VirtualDisplayAttachOp), AppError>,
+        Vec<VirtualDisplayHandle>,
+    ) {
+        let mut detached_handles = Vec::new();
         let requested_slot = spec.slot;
         let width = spec.width;
         let height = spec.height;
         let refresh_hz = spec.refresh_hz;
         let mode = spec.mode;
         if width == 0 || height == 0 || refresh_hz == 0 {
-            return Err(AppError::InvalidState(
-                "虚拟显示器宽高与刷新率均必须大于 0".to_owned(),
-            ));
+            return (
+                Err(AppError::InvalidState(
+                    "虚拟显示器宽高与刷新率均必须大于 0".to_owned(),
+                )),
+                detached_handles,
+            );
         }
 
-        match mode {
+        let res = match mode {
             VirtualDisplayMode::SuperScreenExclusive => {
                 // 切入独占超级屏前，先按槽位逆序安全卸下所有已挂载的扩展虚拟屏。
-                self.detach_all_extend_slots(port)?;
-                if let Some(prev_super) = self.super_screen.as_ref() {
-                    self.detach_by_display_id(port, prev_super.display_id)?;
+                if let Err(err) =
+                    self.detach_all_extend_slots_recording(port, &mut detached_handles)
+                {
+                    return (Err(err), detached_handles);
                 }
-                let mut handle = port.attach_virtual_display(VirtualDisplaySpec::super_screen(
-                    width, height, refresh_hz,
-                ))?;
+                let mut replaced = false;
+                if let Some(prev_super) = self.super_screen.clone() {
+                    match port.resize_virtual_display(&prev_super, width, height, refresh_hz) {
+                        Ok(Some(mut resized)) => {
+                            if resized.slot != prev_super.slot
+                                || resized.device_name().is_none_or(|d| d.trim().is_empty())
+                            {
+                                return (
+                                    Err(AppError::InvalidState(format!(
+                                        "独占虚拟屏原地改分辨率返回句柄无效（期望槽位 {}，实际槽位 {}）",
+                                        prev_super.slot, resized.slot
+                                    ))),
+                                    detached_handles,
+                                );
+                            }
+                            resized.display_id = prev_super.display_id;
+                            resized.mode = VirtualDisplayMode::SuperScreenExclusive;
+                            self.super_screen = Some(resized.clone());
+                            let op = VirtualDisplayAttachOp::InPlaceResize {
+                                previous: prev_super,
+                                current: resized.clone(),
+                            };
+                            self.last_attach_op = Some(op.clone());
+                            return (Ok((resized, op)), detached_handles);
+                        }
+                        Ok(None) => {}
+                        Err(err) => return (Err(err), detached_handles),
+                    }
+                    replaced = true;
+                    match self.detach_by_display_id(port, prev_super.display_id) {
+                        Ok(removed) => detached_handles.push(removed),
+                        Err(err) => return (Err(err), detached_handles),
+                    }
+                }
+                let mut handle = match port.attach_virtual_display(
+                    VirtualDisplaySpec::super_screen(width, height, refresh_hz),
+                ) {
+                    Ok(handle) => handle,
+                    Err(err) => return (Err(err), detached_handles),
+                };
                 handle.mode = VirtualDisplayMode::SuperScreenExclusive;
                 self.super_screen = Some(handle.clone());
-                Ok(handle)
+                let op = if replaced {
+                    VirtualDisplayAttachOp::Replace {
+                        handle: handle.clone(),
+                    }
+                } else {
+                    VirtualDisplayAttachOp::Create {
+                        handle: handle.clone(),
+                    }
+                };
+                self.last_attach_op = Some(op.clone());
+                Ok((handle, op))
             }
             VirtualDisplayMode::Extend => {
-                let target_slot = self.resolve_extend_slot(requested_slot)?;
+                let target_slot = match self.resolve_extend_slot(requested_slot) {
+                    Ok(slot) => slot,
+                    Err(err) => return (Err(err), detached_handles),
+                };
                 let replacing_same_slot = self.extend_slots.contains_key(&target_slot);
 
                 if !replacing_same_slot {
                     if self.extend_slots.len() >= MAX_EXTEND_VIRTUAL_DISPLAYS {
-                        return Err(AppError::InvalidState(format!(
-                            "扩展虚拟显示器数量已达上限（最多 {MAX_EXTEND_VIRTUAL_DISPLAYS} 块）"
-                        )));
+                        return (
+                            Err(AppError::InvalidState(format!(
+                                "扩展虚拟显示器数量已达上限（最多 {MAX_EXTEND_VIRTUAL_DISPLAYS} 块）"
+                            ))),
+                            detached_handles,
+                        );
                     }
                     let total_after =
                         physical_display_count.saturating_add(self.extend_slots.len() + 1);
                     if total_after > MAX_TOTAL_DISPLAYS {
-                        return Err(AppError::InvalidState(format!(
-                            "显示器总数已达上限（物理屏 {physical_display_count} 块 + 虚拟屏最多合计 {MAX_TOTAL_DISPLAYS} 块）"
-                        )));
+                        return (
+                            Err(AppError::InvalidState(format!(
+                                "显示器总数已达上限（物理屏 {physical_display_count} 块 + 虚拟屏最多合计 {MAX_TOTAL_DISPLAYS} 块）"
+                            ))),
+                            detached_handles,
+                        );
                     }
-                    if let Some(prev_super) = self.super_screen.as_ref() {
-                        self.detach_by_display_id(port, prev_super.display_id)?;
+                    if let Some(prev_super) = self.super_screen.clone() {
+                        match self.detach_by_display_id(port, prev_super.display_id) {
+                            Ok(removed) => detached_handles.push(removed),
+                            Err(err) => return (Err(err), detached_handles),
+                        }
                     }
-                } else if let Some(existing) = self.extend_slots.get(&target_slot) {
+                } else if let Some(existing) = self.extend_slots.get(&target_slot).cloned() {
+                    match port.resize_virtual_display(&existing, width, height, refresh_hz) {
+                        Ok(Some(mut resized)) => {
+                            if resized.slot != existing.slot
+                                || resized.device_name().is_none_or(|d| d.trim().is_empty())
+                            {
+                                return (
+                                    Err(AppError::InvalidState(format!(
+                                        "扩展虚拟屏原地改分辨率返回句柄无效（期望槽位 {}，实际槽位 {}）",
+                                        existing.slot, resized.slot
+                                    ))),
+                                    detached_handles,
+                                );
+                            }
+                            resized.display_id = existing.display_id;
+                            resized.mode = VirtualDisplayMode::Extend;
+                            self.extend_slots.insert(target_slot, resized.clone());
+                            let op = VirtualDisplayAttachOp::InPlaceResize {
+                                previous: existing,
+                                current: resized.clone(),
+                            };
+                            self.last_attach_op = Some(op.clone());
+                            return (Ok((resized, op)), detached_handles);
+                        }
+                        Ok(None) => {}
+                        Err(err) => return (Err(err), detached_handles),
+                    }
                     // 仅更新同一槽位自身的旧句柄，绝不触碰其他槽位的扩展虚拟屏！
                     match port.detach_virtual_display(existing) {
                         Ok(()) | Err(AppError::NotFound(_)) => {
                             let old_id = existing.display_id;
                             self.subscribed_displays.remove(&old_id);
                             self.extend_slots.remove(&target_slot);
+                            detached_handles.push(existing);
                         }
-                        Err(err) => return Err(err),
+                        Err(err) => return (Err(err), detached_handles),
                     }
                 }
 
-                let mut handle = port.attach_virtual_display(VirtualDisplaySpec::extend(
+                let mut handle = match port.attach_virtual_display(VirtualDisplaySpec::extend(
                     target_slot,
                     width,
                     height,
                     refresh_hz,
-                ))?;
+                )) {
+                    Ok(handle) => handle,
+                    Err(err) => return (Err(err), detached_handles),
+                };
                 let invalid = if usize::from(handle.slot) >= MAX_EXTEND_VIRTUAL_DISPLAYS {
                     Some(AppError::InvalidState(format!(
                         "驱动返回的扩展虚拟显示器槽位 #{} 越界",
@@ -446,17 +634,31 @@ impl SessionVirtualDisplaySlots {
                         && let Err(rollback) = port.detach_virtual_display(&handle)
                         && !matches!(rollback, AppError::NotFound(_))
                     {
-                        return Err(AppError::Internal(format!(
-                            "{error}，新屏回滚失败：{rollback}"
-                        )));
+                        return (
+                            Err(AppError::Internal(format!(
+                                "{error}，新屏回滚失败：{rollback}"
+                            ))),
+                            detached_handles,
+                        );
                     }
-                    return Err(error);
+                    return (Err(error), detached_handles);
                 }
                 handle.mode = VirtualDisplayMode::Extend;
                 self.extend_slots.insert(handle.slot, handle.clone());
-                Ok(handle)
+                let op = if replacing_same_slot {
+                    VirtualDisplayAttachOp::Replace {
+                        handle: handle.clone(),
+                    }
+                } else {
+                    VirtualDisplayAttachOp::Create {
+                        handle: handle.clone(),
+                    }
+                };
+                self.last_attach_op = Some(op.clone());
+                Ok((handle, op))
             }
-        }
+        };
+        (res, detached_handles)
     }
 
     /// 驱动只按槽位给出临时编号（Windows IddCx 为 `slot + 1`），第二块屏的临时号会与第一块已重绑的真实号，
@@ -695,14 +897,19 @@ impl SessionVirtualDisplaySlots {
         }
     }
 
-    fn detach_all_extend_slots(&mut self, port: &dyn VirtualDisplayPort) -> Result<(), AppError> {
+    fn detach_all_extend_slots_recording(
+        &mut self,
+        port: &dyn VirtualDisplayPort,
+        detached: &mut Vec<VirtualDisplayHandle>,
+    ) -> Result<(), AppError> {
         let slots_desc: Vec<u8> = self.extend_slots.keys().copied().rev().collect();
         for slot in slots_desc {
-            if let Some(handle) = self.extend_slots.get(&slot) {
-                match port.detach_virtual_display(handle) {
+            if let Some(handle) = self.extend_slots.get(&slot).cloned() {
+                match port.detach_virtual_display(&handle) {
                     Ok(()) | Err(AppError::NotFound(_)) => {
                         self.subscribed_displays.remove(&handle.display_id);
                         self.extend_slots.remove(&slot);
+                        detached.push(handle);
                     }
                     Err(err) => return Err(err),
                 }

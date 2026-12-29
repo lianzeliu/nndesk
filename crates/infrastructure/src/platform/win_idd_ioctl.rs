@@ -198,6 +198,12 @@ mod sys_ioctl {
     const SHARE_RW: u32 = 0x0000_0001 | 0x0000_0002;
     const OPEN_EXISTING: u32 = 3;
     const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+    /// Parsec VDD 异步 IOCTL 有界等待超时（5s），防止驱动挂起导致内核调用永久卡死。
+    const PARSEC_IOCTL_WAIT_TIMEOUT_MS: u32 = 5_000;
+    /// 取消挂起 IO 后的有界收尾等待（1s），确保驱动不再写入栈上 `RawOverlapped`。
+    const PARSEC_IOCTL_CANCEL_WAIT_MS: u32 = 1_000;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
 
     #[repr(C)]
     struct RawOverlapped {
@@ -258,6 +264,8 @@ mod sys_ioctl {
             bytes_transferred: *mut u32,
             wait: i32,
         ) -> i32;
+        fn WaitForSingleObject(handle: isize, timeout_ms: u32) -> u32;
+        fn CancelIoEx(file: isize, overlapped: *const RawOverlapped) -> i32;
     }
 
     fn first_device_interface_path(guid_u128: u128) -> Option<Vec<u16>> {
@@ -344,39 +352,85 @@ mod sys_ioctl {
         }
         let _evt_guard = OwnedRawHandle(event);
 
-        let mut overlapped = RawOverlapped {
-            internal: 0,
-            internal_high: 0,
-            offset: 0,
-            offset_high: 0,
-            h_event: event,
-        };
-        let mut out_val = 0u32;
+        // 将 OVERLAPPED 与输出缓冲放在堆上：若 CancelIoEx 后内核驱动仍未在有界时间内结束 IRP，
+        // 宁可泄露出极小的堆缓冲与事件句柄也不得让内核写入已销毁的栈帧（消除悬垂写 UB）。
+        #[repr(C)]
+        struct ParsecIoctlIoState {
+            overlapped: RawOverlapped,
+            out_val: u32,
+        }
+        let mut io_state = Box::new(ParsecIoctlIoState {
+            overlapped: RawOverlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: event,
+            },
+            out_val: 0,
+        });
         let mut transferred = 0u32;
+        let mut timed_out = false;
+        let mut kernel_still_pending = false;
         let ok = unsafe {
             let mut r = DeviceIoControl(
                 handle,
                 code,
                 in_buf.as_ptr().cast::<c_void>(),
                 in_buf.len() as u32,
-                (&mut out_val as *mut u32).cast::<c_void>(),
+                (&mut io_state.out_val as *mut u32).cast::<c_void>(),
                 4,
                 &mut transferred,
-                &mut overlapped,
+                &mut io_state.overlapped,
             );
             if r == 0 && GetLastError() == ERROR_IO_PENDING {
-                r = GetOverlappedResult(handle, &overlapped, &mut transferred, 1);
+                let wait_rc = WaitForSingleObject(event, PARSEC_IOCTL_WAIT_TIMEOUT_MS);
+                if wait_rc == WAIT_OBJECT_0 {
+                    r = GetOverlappedResult(handle, &io_state.overlapped, &mut transferred, 0);
+                } else {
+                    timed_out = wait_rc == WAIT_TIMEOUT;
+                    let _ = CancelIoEx(handle, &io_state.overlapped);
+                    let cancel_wait = WaitForSingleObject(event, PARSEC_IOCTL_CANCEL_WAIT_MS);
+                    if cancel_wait == WAIT_OBJECT_0 {
+                        let _ =
+                            GetOverlappedResult(handle, &io_state.overlapped, &mut transferred, 0);
+                    } else {
+                        kernel_still_pending = true;
+                    }
+                    r = 0;
+                }
             }
             r
         };
-        if ok == 0 {
+        if kernel_still_pending {
+            tracing::error!(
+                ioctl_code = format_args!("0x{code:08x}"),
+                "Parsec VDD IOCTL 取消后仍未完成，已刻意保留堆缓冲与事件句柄以防内核悬垂写"
+            );
+            let _ = Box::into_raw(io_state);
+            std::mem::forget(_evt_guard);
             return Err(VirtualDisplayDiagnostic {
                 kind: VirtualDisplayDiagKind::DriverHandshakeTimeout,
-                message: format!("Parsec VDD IOCTL 0x{code:08x} 失败"),
+                message: format!("Parsec VDD IOCTL 0x{code:08x} 等待超时且驱动取消未完成"),
+                user_action_hint: "请检查 Parsec VDD 驱动状态，必要时重启被控端主机".to_owned(),
+            });
+        }
+        if ok == 0 {
+            let message = if timed_out {
+                format!(
+                    "Parsec VDD IOCTL 0x{code:08x} 等待超时（{}ms）",
+                    PARSEC_IOCTL_WAIT_TIMEOUT_MS
+                )
+            } else {
+                format!("Parsec VDD IOCTL 0x{code:08x} 失败")
+            };
+            return Err(VirtualDisplayDiagnostic {
+                kind: VirtualDisplayDiagKind::DriverHandshakeTimeout,
+                message,
                 user_action_hint: "请检查 Parsec VDD 驱动状态".to_owned(),
             });
         }
-        Ok(out_val)
+        Ok(io_state.out_val)
     }
 
     pub(super) fn amyuni_ioctl(code: u32, packet: &[u8]) -> Result<(), VirtualDisplayDiagnostic> {

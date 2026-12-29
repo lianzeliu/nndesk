@@ -571,6 +571,17 @@ pub trait VirtualDisplayPort: Send + Sync {
         self.create_or_activate(spec)
     }
 
+    /// 原地改虚拟屏分辨率；默认不支持，返回 None 走旧拆建路径。
+    fn resize_virtual_display(
+        &self,
+        _handle: &VirtualDisplayHandle,
+        _width: u32,
+        _height: u32,
+        _refresh_hz: u16,
+    ) -> Result<Option<VirtualDisplayHandle>, AppError> {
+        Ok(None)
+    }
+
     /// 单独拔除并还原单个虚拟显示器槽位句柄（默认委托 `restore_physical_topology`）。
     fn detach_virtual_display(&self, handle: &VirtualDisplayHandle) -> Result<(), AppError> {
         self.restore_physical_topology(handle)

@@ -703,6 +703,105 @@ async fn headless_host_uipi_tracker_ignores_release_move_and_undispatched_and_fo
     Ok(())
 }
 
+/// 回归测试（Issue #76）：确认无头端虚拟屏超时预算大于 6s（>=20s），
+/// 且会话级 `in_flight` 守卫在超时后拒绝并发堆积并在原阻塞线程迟到完成后自动复位自愈。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn headless_virtual_display_timeout_budget_and_in_flight_reentry_guard() -> TestResult {
+    use nndesk_application::{DefaultHostAuthVerifier, HostSessionConfig, HostSessionOrchestrator};
+    use nndesk_host::{VIRTUAL_DISPLAY_OP_TIMEOUT, run_virtual_display_blocking_bounded};
+    use std::sync::Condvar;
+    use std::sync::atomic::AtomicBool;
+
+    assert!(VIRTUAL_DISPLAY_OP_TIMEOUT > Duration::from_secs(6));
+    assert!(VIRTUAL_DISPLAY_OP_TIMEOUT >= Duration::from_secs(20));
+
+    let orch = Arc::new(HostSessionOrchestrator::new(
+        nndesk_domain::AccessPolicy::default(),
+        HostSessionConfig {
+            host_name: "vdd-timeout-host".to_owned(),
+            host_os: DeviceOs::Windows,
+            capabilities: CodecCapabilities::baseline(),
+            displays: vec![sample_physical_display().to_descriptor()],
+            default_profile: StreamProfile::balanced(),
+        },
+        Arc::new(DefaultHostAuthVerifier),
+        None,
+    )?);
+    let in_flight = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let late_cleaned = Arc::new(tokio::sync::Notify::new());
+
+    // 1. 触发一次短超时操作（原线程仍被 Condvar 阻塞）
+    let gate_op = Arc::clone(&gate);
+    let cleanup_notify = Arc::clone(&late_cleaned);
+    let first = run_virtual_display_blocking_bounded(
+        "测试挂载",
+        Duration::from_millis(40),
+        Arc::clone(&in_flight),
+        Arc::clone(&orch),
+        move || {
+            let (lock, cv) = &*gate_op;
+            let mut release = lock.lock().expect("gate lock");
+            while !*release {
+                release = cv.wait(release).expect("gate wait");
+            }
+            Ok(())
+        },
+        Some(move || async move {
+            cleanup_notify.notify_one();
+        }),
+    )
+    .await;
+    assert!(first.is_err());
+    assert!(in_flight.load(Ordering::Acquire));
+
+    // 2. 在途期间重试必须被拒绝且不堆积新阻塞线程
+    let second = run_virtual_display_blocking_bounded(
+        "测试挂载",
+        Duration::from_secs(1),
+        Arc::clone(&in_flight),
+        Arc::clone(&orch),
+        || Ok(()),
+        None::<fn() -> std::future::Ready<()>>,
+    )
+    .await;
+    assert_eq!(
+        second.as_ref().map_err(String::as_str),
+        Err("上一次虚拟屏操作仍在执行中，请稍候重试")
+    );
+
+    // 3. 放行原阻塞线程后，watcher 完成迟到回收并复位 in_flight 标记
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().expect("gate lock") = true;
+        cv.notify_all();
+    }
+    tokio::time::timeout(Duration::from_secs(2), late_cleaned.notified())
+        .await
+        .expect("迟到完成必须触发清理回调");
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while in_flight.load(Ordering::Acquire) {
+        assert!(
+            Instant::now() < deadline,
+            "in_flight 标记未在 watcher 结束后复位"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    // 4. 复位后下一次操作正常成功
+    let third = run_virtual_display_blocking_bounded(
+        "测试挂载",
+        Duration::from_secs(1),
+        Arc::clone(&in_flight),
+        Arc::clone(&orch),
+        || Ok(()),
+        None::<fn() -> std::future::Ready<()>>,
+    )
+    .await;
+    assert!(third.is_ok());
+    Ok(())
+}
+
 /// 验证无头被控端 `RequestInputElevation` 决策矩阵覆盖全部权限、平台与模式组合。
 #[test]
 fn evaluate_headless_input_elevation_request_matrix() {
