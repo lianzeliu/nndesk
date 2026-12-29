@@ -355,12 +355,8 @@ impl HostSessionOrchestrator {
             make_primary,
             permission_label,
         } = req;
-        let port = self
-            .virtual_display_port
-            .clone()
-            .ok_or_else(|| AppError::InvalidState("当前主机未启用虚拟显示器能力".to_owned()))?;
-        // Phase 1: 短持 state 锁校验权限、配额并克隆槽位工作副本，随后立即释放。
-        let (expected_gen, resolved_slot, phys_plus_other, mut slots_work) = {
+        // Phase 1: 短持 state 锁完成权限、配额校验与端口可用性检查，克隆槽位工作副本后立即释放。
+        let (port, expected_gen, resolved_slot, phys_plus_other, mut slots_work) = {
             let guard = self.state.lock().expect("host state mutex poisoned");
             let entry = guard
                 .sessions
@@ -375,6 +371,10 @@ impl HostSessionOrchestrator {
                 return Err(AppError::PermissionDenied("此操作需要桌面视频会话".into()));
             }
             require_full_control(entry.record.granted_mode, permission_label)?;
+            let port = self
+                .virtual_display_port
+                .clone()
+                .ok_or_else(|| AppError::InvalidState("当前主机未启用虚拟显示器能力".to_owned()))?;
             let resolved_slot = guard.slot_registry.resolve_slot_for_session(
                 &entry.display_slots,
                 session_id,
@@ -392,6 +392,7 @@ impl HostSessionOrchestrator {
                 .occupied_slots_excluding(session_id)
                 .len();
             (
+                port,
                 entry.record.session_generation,
                 resolved_slot,
                 physical_count.saturating_add(other_virtual_count),
@@ -478,10 +479,14 @@ impl HostSessionOrchestrator {
 
         if let Some(ghost) = reclaim_ghost {
             let _ = port.detach_virtual_display(&ghost);
+            Err(AppError::NotFound(format!(
+                "会话 {session_id} 已断开、换代或权限变更，已回收滞后挂载的虚拟显示器"
+            )))
+        } else {
+            Err(AppError::InvalidState(format!(
+                "会话 {session_id} 已断开、换代或失去完全控制权限，已中止虚拟显示器状态提交"
+            )))
         }
-        Err(AppError::NotFound(format!(
-            "会话 {session_id} 已断开或已换代，已回收滞后挂载的虚拟显示器"
-        )))
     }
 
     /// 虚拟屏卸载三阶段短锁实现。
@@ -497,12 +502,8 @@ impl HostSessionOrchestrator {
             Untracked(String),
         }
 
-        let port = self
-            .virtual_display_port
-            .clone()
-            .ok_or_else(|| AppError::InvalidState("当前主机未启用虚拟显示器能力".to_owned()))?;
-        // Phase 1: 短锁校验并定位待卸载目标。
-        let (expected_gen, plan) = {
+        // Phase 1: 短锁完成权限校验、端口可用性检查并定位待卸载目标。
+        let (port, expected_gen, plan) = {
             let guard = self.state.lock().expect("host state mutex poisoned");
             let detach_target = guard
                 .config
@@ -528,6 +529,10 @@ impl HostSessionOrchestrator {
                 return Err(AppError::PermissionDenied("此操作需要桌面视频会话".into()));
             }
             require_full_control(entry.record.granted_mode, "卸载远端虚拟显示器")?;
+            let port = self
+                .virtual_display_port
+                .clone()
+                .ok_or_else(|| AppError::InvalidState("当前主机未启用虚拟显示器能力".to_owned()))?;
             if owned_by_other {
                 return Err(AppError::Conflict(format!(
                     "虚拟显示器 #{display_id} 正被另一活跃远控会话占用，无法单独关闭"
@@ -557,7 +562,7 @@ impl HostSessionOrchestrator {
                     "未找到已激活的虚拟显示器 #{display_id}"
                 )));
             };
-            (entry.record.session_generation, plan)
+            (port, entry.record.session_generation, plan)
         };
 
         // Phase 2: 零 state 锁执行驱动卸载。
@@ -770,6 +775,9 @@ impl HostSessionOrchestrator {
                     .restore_handle_after_failed_teardown(handle);
             }
             reconcile_restored_displays(entry, &detached_ids, &host_caps, &updated_displays)?;
+        } else if !failed_owned.is_empty() {
+            // 会话在 Phase 2 并发断开或换代时，保留 Phase 1 已认领但卸载失败的句柄，防止成为无人追踪的孤儿屏。
+            state.retained_virtual_displays.extend(failed_owned);
         }
         if let Some(err) = first_error {
             return Err(err);
