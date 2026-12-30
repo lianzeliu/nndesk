@@ -976,6 +976,7 @@ fn host_deps(
         }),
         injector_factory: Arc::new(|_| Ok(Box::new(NoopInputInjector))),
         encoder_override: Some(encoder_override),
+        relay_cap_policy_provider: Arc::new(|| nndesk_transport::RelayCapPolicy::Custom { cap_kbps: 10_000 }),
     }
 }
 

@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use crate::{
+    abr_config::RelayCapPolicy,
     multiplexer_sidecar::{MediaRoute, RouteEpochOutcome, run_until_route_epoch},
     video_delivery_feedback::{
         DeliveryFeedbackSample, DeliveryPathIdentity, VideoDeliveryFeedbackEstimator, to_wire_epoch,
@@ -45,22 +46,97 @@ use crate::{
     },
 };
 
+/// 将 `RelayCapPolicy` 编码为无锁原子值：`0` 表示公共默认 N0（4 Mbps），非零为已归一化的自建上限（kbps）。
+///
+/// 设计约束：`MIN_CUSTOM_RELAY_CAP_BITRATE_KBPS >= 1_000`，因此零值与合法自定义上限严格互斥，
+/// 发送枢纽与各显示槽可零写锁共享同一 `Arc<AtomicU32>`。
+pub(crate) fn encode_relay_cap_policy(policy: RelayCapPolicy) -> u32 {
+    match policy {
+        RelayCapPolicy::PublicDefault => 0,
+        RelayCapPolicy::Custom { .. } => policy.normalized().cap_kbps(),
+    }
+}
+
+/// 将无锁原子编码还原为归一化后的 `RelayCapPolicy`（`0` 回退 `PublicDefault` 4 Mbps 保护线）。
+pub(crate) fn decode_relay_cap_policy(raw_kbps: u32) -> RelayCapPolicy {
+    if raw_kbps == 0 {
+        RelayCapPolicy::PublicDefault
+    } else {
+        RelayCapPolicy::Custom { cap_kbps: raw_kbps }.normalized()
+    }
+}
+
 /// 供 Wave 3 `multiplexer*.rs` 注入 `FEAT_VIDEO_DELIVERY_FEEDBACK` 协商状态、反馈包与路径身份的发送端句柄。
 #[derive(Clone, Debug)]
 pub struct SenderFeedbackHandle {
     display_id: u16,
     estimator: Arc<StdMutex<VideoDeliveryFeedbackEstimator>>,
+    relay_cap_policy_kbps: Arc<AtomicU32>,
 }
 
 impl SenderFeedbackHandle {
-    /// 创建绑定到指定 `display_id` 的交付反馈句柄（初始启用态由特性位协商决定）。
+    /// 创建绑定到指定 `display_id` 的交付反馈句柄（初始启用态由特性位协商决定，默认公共中继 4 Mbps 上限）。
     pub fn new(display_id: u16, delivery_feedback_enabled: bool) -> Self {
         Self {
             display_id,
             estimator: Arc::new(StdMutex::new(VideoDeliveryFeedbackEstimator::new(
                 delivery_feedback_enabled,
             ))),
+            relay_cap_policy_kbps: Arc::new(AtomicU32::new(0)),
         }
+    }
+
+    /// 绑定由 `VideoSendHub` 统一持有的无锁中继码率上限原子槽，确保策略热更新即时透传至所有活跃与新建显示槽。
+    pub(crate) fn with_relay_cap_policy(mut self, relay_cap_policy_kbps: Arc<AtomicU32>) -> Self {
+        self.relay_cap_policy_kbps = relay_cap_policy_kbps;
+        self
+    }
+
+    /// 更新本句柄关联的中继码率上限策略（内部归一化并编码为无锁 `AtomicU32`）。
+    pub fn set_relay_cap_policy(&self, policy: RelayCapPolicy) {
+        self.relay_cap_policy_kbps
+            .store(encode_relay_cap_policy(policy), Ordering::Release);
+    }
+
+    /// 读取当前生效的中继码率上限策略（默认值 `0` 严格映射为 `PublicDefault`）。
+    pub fn relay_cap_policy(&self) -> RelayCapPolicy {
+        decode_relay_cap_policy(self.relay_cap_policy_kbps.load(Ordering::Acquire))
+    }
+
+    /// 按当前活跃中继策略、实时路径类型、RTT 与活跃显示槽数计算单屏 `policy_cap_bps`（字节/秒）。
+    ///
+    /// 集中维护该换算逻辑，避免发送循环 `sample_rb_bps` 与回归测试各自复制 `/ 8` 和分槽口径导致漂移。
+    pub fn policy_cap_bps(
+        &self,
+        path_kind: nndesk_domain::TransportPathKind,
+        rtt_ms: u32,
+        active_slots: usize,
+    ) -> u64 {
+        let slots = active_slots.max(1) as u64;
+        let path_cap_bps = u64::from(
+            crate::abr_config::AbrConfig::default()
+                .with_relay_policy(self.relay_cap_policy())
+                .effective_path_bitrate_cap(path_kind, rtt_ms),
+        )
+        .saturating_mul(1_000)
+            / 8;
+        (path_cap_bps / slots).max(1)
+    }
+
+    /// 记录发送端刚写出的静止保活脉冲帧序号，防止反馈窗口跨越空闲静默期误压塌 `R_b`。
+    pub(crate) fn note_keepalive_frame(&self, frame_seq: u64) {
+        self.estimator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .note_keepalive_frame(frame_seq);
+    }
+
+    /// 记录发送端刚完整写出的线缆字节数以及写前是否存在队列积压或未偿还借债压力。
+    pub(crate) fn note_sent_frame(&self, wire_bytes: usize, had_pressure: bool) {
+        self.estimator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .note_sent_frame(wire_bytes, had_pressure);
     }
 
     /// 切换双边 `FEAT_VIDEO_DELIVERY_FEEDBACK` 协商状态；关闭时立即清空估值并回退 `R_0`。
@@ -317,6 +393,21 @@ where
             RouteEpochOutcome::RouteChanged => SenderOperationOutcome::RouteChanged,
         },
     }
+}
+
+/// 采样当前发送槽是否存在排队积压或未偿还序列化借债，供交付反馈区分应用受限与真实链路饱和。
+fn sample_send_pressure(
+    backlog: &Arc<StdMutex<VideoFrameBacklog>>,
+    active_gop: Option<&ActiveGopStream>,
+    now: Instant,
+    slot_bps: u64,
+) -> bool {
+    let backlog_non_empty = !backlog
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .is_empty();
+    let unsent = active_gop.map_or(0, |gop| gop.estimator.estimated_unsent_bytes(now, slot_bps));
+    backlog_non_empty || unsent > 0
 }
 
 /// 预算打断时立即 reset 当前活跃 GOP，并保留已出队关键帧的恢复需求。
@@ -777,6 +868,12 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
             }
         };
 
+        let mut had_pressure = sample_send_pressure(
+            &backlog,
+            active_gop.as_ref(),
+            Instant::now(),
+            latest_slot_bps,
+        );
         if is_keyframe {
             let kf_now = Instant::now();
             if let Some(verdict) =
@@ -837,16 +934,9 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
                     .map(|s| {
                         ((s.cwnd as f64) / cur_snap.rtt.as_secs_f64().max(0.000_5)).max(1.0) as u64
                     });
-                let slots = active_slot_count.load(Ordering::Acquire).max(1) as u64;
-                let path_cap_bps = u64::from(
-                    crate::abr_config::AbrConfig::default()
-                        .effective_path_bitrate_cap(cur_snap.path_kind, cur_snap.rtt_ms),
-                )
-                .saturating_mul(1_000)
-                    / 8;
-                // `R_0` is already constrained by the live target and pacing; spare capacity comes
-                // from the path policy, split across active displays without raising a policy cap.
-                let policy_cap_bps = (path_cap_bps / slots).max(1);
+                let slots = active_slot_count.load(Ordering::Acquire).max(1);
+                // `R_0` 已受实时目标码率与 pacing 约束；额外突发余量取自当前活跃中继策略上限并按屏拆分。
+                let policy_cap_bps = fb.policy_cap_bps(cur_snap.path_kind, cur_snap.rtt_ms, slots);
                 fb.effective_rb_bps(
                     DeliveryRateBounds {
                         r0_bps: pacing.slot_bps,
@@ -985,6 +1075,12 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
             active_gop = Some(ActiveGopStream::new(send, Instant::now()));
         }
 
+        had_pressure |= sample_send_pressure(
+            &backlog,
+            active_gop.as_ref(),
+            Instant::now(),
+            latest_slot_bps,
+        );
         let write_budget = budget
             .saturating_sub(frame.enqueued_at.elapsed())
             .max(Duration::from_millis(1));
@@ -1055,6 +1151,12 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .set_outstanding_debt_bytes(updated_debt);
+                if let Some(ref fb) = feedback {
+                    if is_keepalive {
+                        fb.note_keepalive_frame(frame.header.frame_seq);
+                    }
+                    fb.note_sent_frame(wire_frame_bytes, had_pressure);
+                }
                 recovery.record_frame_write_success(
                     &backlog,
                     is_keyframe,

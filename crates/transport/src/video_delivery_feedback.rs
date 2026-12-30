@@ -116,6 +116,14 @@ impl DeliveryRateBounds {
     }
 }
 
+/// 区分基线重锚定原因，避免保活脉冲刷新过期计时或抹除上一窗口的应用受限托底证据。
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ReanchorMode {
+    InitialBaseline,
+    StaleGap,
+    Keepalive,
+}
+
 /// 发送端单屏视频交付速率 `R_b` 估计器（纯内存状态机，支持确定性回归测试）。
 #[derive(Clone, Debug, Default)]
 pub struct VideoDeliveryFeedbackEstimator {
@@ -127,6 +135,15 @@ pub struct VideoDeliveryFeedbackEstimator {
     has_baseline: bool,
     estimated_rb_bps: Option<u64>,
     last_updated_at: Option<Instant>,
+    /// 静止保活脉冲推进到的最大帧号；覆盖或跨越该序号的反馈窗口须重新锚定基线。
+    idle_through_seq: Option<u64>,
+    /// 发送端是否已上报过真实发送/保活活动；保持默认 `false` 以兼容仅喂入样本的调用方。
+    sender_tracking_active: bool,
+    window_had_pressure: bool,
+    window_sent_bytes: u64,
+    last_window_had_pressure: bool,
+    last_window_sent_bytes: u64,
+    last_window_delta_us: u64,
 }
 
 impl VideoDeliveryFeedbackEstimator {
@@ -166,12 +183,71 @@ impl VideoDeliveryFeedbackEstimator {
         self.has_baseline = false;
         self.estimated_rb_bps = None;
         self.last_updated_at = None;
+        self.idle_through_seq = None;
+        self.sender_tracking_active = false;
+        self.window_had_pressure = false;
+        self.window_sent_bytes = 0;
+        self.last_window_had_pressure = false;
+        self.last_window_sent_bytes = 0;
+        self.last_window_delta_us = 0;
+    }
+
+    /// 标记发送端发出了静止保活脉冲帧，确保跨越或包含该帧号的反馈窗口重新锚定基线而不压塌 `R_b`。
+    pub(crate) fn note_keepalive_frame(&mut self, frame_seq: u64) {
+        self.sender_tracking_active = true;
+        self.idle_through_seq = Some(
+            self.idle_through_seq
+                .map_or(frame_seq, |prev| prev.max(frame_seq)),
+        );
+    }
+
+    /// 累计当前反馈窗口内已完整写出的线缆字节数与拥塞压力状态，用于区分应用受限与真实链路饱和。
+    pub(crate) fn note_sent_frame(&mut self, wire_bytes: usize, had_pressure: bool) {
+        self.sender_tracking_active = true;
+        self.window_sent_bytes = self.window_sent_bytes.saturating_add(wire_bytes as u64);
+        self.window_had_pressure |= had_pressure;
+    }
+
+    /// 将采样基线重新锚定至 `sample` 并清空当前窗口累计，避免跨保活或超长静默期平均低吞吐。
+    ///
+    /// - `StaleGap`：超过过期门限时同步清空 `estimated_rb_bps` 与上一窗口证明并刷新 `last_updated_at`，
+    ///   确保严格回退 `R_0` 而不复活过期估值；
+    /// - `Keepalive`：仅推进帧号/字节/时长锚点并清理当前窗口，刻意**不刷新** `last_updated_at` 也
+    ///   **不清空** `last_window_*`，防止保活脉冲永久续期旧低估值或复活被应用受限抑制的冷启动估值。
+    fn reanchor_baseline(
+        &mut self,
+        sample: DeliveryFeedbackSample,
+        now: Instant,
+        mode: ReanchorMode,
+    ) {
+        self.has_baseline = true;
+        self.last_frame_seq = sample.latest_frame_seq;
+        self.last_received_wire_bytes = sample.received_wire_bytes;
+        self.last_receiver_elapsed_us = sample.receiver_elapsed_us;
+        self.window_had_pressure = false;
+        self.window_sent_bytes = 0;
+        if mode != ReanchorMode::Keepalive {
+            self.last_updated_at = Some(now);
+            self.last_window_had_pressure = false;
+            self.last_window_sent_bytes = 0;
+            self.last_window_delta_us = 0;
+        }
+        if mode == ReanchorMode::StaleGap {
+            self.estimated_rb_bps = None;
+        }
+        if self
+            .idle_through_seq
+            .is_some_and(|idle_seq| sample.latest_frame_seq >= idle_seq)
+        {
+            self.idle_through_seq = None;
+        }
     }
 
     /// 吸收一条接收端交付反馈样本。
     ///
     /// 返回 `true` 表示本次成功更新了有效 `R_b` 估值；首条基线样本、未启用、代际不匹配、
-    /// 乱序倒退或窗口字节/时长不足时均返回 `false`。
+    /// 乱序倒退、超过过期门限的静默间隔重锚定、跨越保活脉冲重锚定、应用受限无压力下行抑制，
+    /// 以及窗口字节/时长不足时均返回 `false`。
     pub fn ingest(&mut self, sample: DeliveryFeedbackSample, now: Instant) -> bool {
         if !self.enabled || sample.route_epoch == 0 {
             return false;
@@ -183,11 +259,7 @@ impl VideoDeliveryFeedbackEstimator {
             return false;
         }
         if !self.has_baseline {
-            self.has_baseline = true;
-            self.last_frame_seq = sample.latest_frame_seq;
-            self.last_received_wire_bytes = sample.received_wire_bytes;
-            self.last_receiver_elapsed_us = sample.receiver_elapsed_us;
-            self.last_updated_at = Some(now);
+            self.reanchor_baseline(sample, now, ReanchorMode::InitialBaseline);
             return false;
         }
         // 严格拒绝乱序、重复或倒退样本，绝不污染 `R_b`。
@@ -195,6 +267,19 @@ impl VideoDeliveryFeedbackEstimator {
             || sample.received_wire_bytes < self.last_received_wire_bytes
             || sample.receiver_elapsed_us <= self.last_receiver_elapsed_us
         {
+            return false;
+        }
+        // 使用发送端单调时钟拦截跨长静默期样本，保留 receiver_elapsed_us 极值溢出保护测试语义。
+        if self.last_updated_at.is_some_and(|prev| {
+            now.saturating_duration_since(prev) > DELIVERY_FEEDBACK_STALE_TIMEOUT
+        }) {
+            self.reanchor_baseline(sample, now, ReanchorMode::StaleGap);
+            return false;
+        }
+        if let Some(idle_seq) = self.idle_through_seq
+            && (self.last_frame_seq < idle_seq || sample.latest_frame_seq <= idle_seq)
+        {
+            self.reanchor_baseline(sample, now, ReanchorMode::Keepalive);
             return false;
         }
 
@@ -210,15 +295,30 @@ impl VideoDeliveryFeedbackEstimator {
             return false;
         }
 
+        let sent_bytes = self.window_sent_bytes;
+        let had_pressure = self.window_had_pressure;
         self.last_frame_seq = sample.latest_frame_seq;
         self.last_received_wire_bytes = sample.received_wire_bytes;
         self.last_receiver_elapsed_us = sample.receiver_elapsed_us;
         self.last_updated_at = Some(now);
+        self.window_sent_bytes = 0;
+        self.window_had_pressure = false;
+        self.last_window_sent_bytes = sent_bytes;
+        self.last_window_had_pressure = had_pressure;
+        self.last_window_delta_us = delta_us;
 
         // 宽整数计算：delta_bytes * 1_000_000 / delta_us * 0.85，零溢出与浮点误差。
         let raw_bps = ((delta_bytes as u128) * 1_000_000u128) / (delta_us as u128);
         let safe_bps = (raw_bps * SAFETY_FACTOR_NUM) / SAFETY_FACTOR_DEN;
         let measured = safe_bps.clamp(1, u64::MAX as u128) as u64;
+
+        // 无队列积压且无未偿还借债时吞吐下降属于应用受限轻负载，不拉低已有链路容量估值。
+        if self.sender_tracking_active
+            && !had_pressure
+            && self.estimated_rb_bps.is_some_and(|prev| measured < prev)
+        {
+            return false;
+        }
 
         let smoothed = match self.estimated_rb_bps {
             None => measured,
@@ -237,8 +337,9 @@ impl VideoDeliveryFeedbackEstimator {
 
     /// 计算当前生效的突发服务速率 `R_b`（字节/秒）。
     ///
-    /// 若反馈关闭、无估值或已超时过期，严格回退至 `R_0`；新鲜估值允许低于 `R_0`，但不低于 1 B/s，
-    /// 并同时受 `policy_cap_bps`、`cwnd_cap_bps` 与 `aggregate_display_cap_bps` 约束。
+    /// 若反馈关闭、无估值或已超时过期，严格回退至 `R_0`；存在发送压力时允许估值低于 `R_0`
+    /// （最低 1 B/s）以保留慢速受限链路保护，应用受限且窗口发送字节低于 `r0 * delta_us` 时
+    /// 不跌破 `min(R_0, upper)`，避免轻负载把 50 Mbps 自建中继压塌。
     pub fn effective_rb_bps(&self, bounds: DeliveryRateBounds, now: Instant) -> u64 {
         let r0 = bounds.r0_bps.max(1);
         if !self.enabled {
@@ -254,6 +355,21 @@ impl VideoDeliveryFeedbackEstimator {
             return r0;
         }
         let upper = bounds.effective_upper_bound_bps();
+        // 仅当本窗口确有发送端上报的轻负载写入（`last_window_sent_bytes > 0`）且无压力时才按
+        // `r0 * delta_us` 托底至 `min(R_0, upper)`；`sent_bytes == 0` 说明接收字节来自基线前已
+        // 在途的慢链路积压帧，不能误判为应用受限而屏蔽真实瓶颈下探。
+        if self.sender_tracking_active
+            && !self.last_window_had_pressure
+            && self.last_window_sent_bytes > 0
+            && self.last_window_delta_us > 0
+        {
+            let r0_window_bytes =
+                (u128::from(r0) * u128::from(self.last_window_delta_us)) / 1_000_000u128;
+            if u128::from(self.last_window_sent_bytes) < r0_window_bytes {
+                let floor = r0.min(upper);
+                return rb.clamp(floor, upper);
+            }
+        }
         rb.clamp(1, upper)
     }
 }

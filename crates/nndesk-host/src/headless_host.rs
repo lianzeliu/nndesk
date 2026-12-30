@@ -453,6 +453,7 @@ impl HeadlessHostRuntime {
             capturer_factory,
             injector_factory,
             encoder_override: config.encoder_override.clone(),
+            relay_cap_policy_provider: Arc::new(|| nndesk_transport::RelayCapPolicy::Custom { cap_kbps: 10_000 }),
         };
 
         let cloud_sync = match HostCloudSyncManager::new_with_server_config(

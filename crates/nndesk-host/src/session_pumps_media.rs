@@ -480,6 +480,7 @@ pub(super) struct AbrTaskArgs {
     pub abr: Arc<Mutex<AbrController>>,
     pub active_enc_cfg: Arc<Mutex<EncoderConfig>>,
     pub drift_sync: TopologyDriftSync,
+    pub relay_cap_policy_provider: Arc<dyn Fn() -> nndesk_transport::RelayCapPolicy + Send + Sync>,
     pub cancel: CancellationToken,
 }
 
@@ -498,6 +499,7 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
             abr,
             active_enc_cfg,
             drift_sync,
+            relay_cap_policy_provider,
             cancel,
         } = args;
         let mut interval = tokio::time::interval(Duration::from_millis(250));
@@ -720,6 +722,9 @@ pub(super) fn spawn_abr_task(args: AbrTaskArgs) -> JoinHandle<()> {
                     let (sample, activity) = webrtc_slot.sample_abr_inputs(&peer, is_keepalive);
                     let decision = {
                         let mut guard = abr.lock().unwrap_or_else(|p| p.into_inner());
+                        let relay_cap_policy = relay_cap_policy_provider();
+                        guard.set_relay_cap_policy(relay_cap_policy);
+                        peer.set_video_relay_cap_policy(relay_cap_policy);
                         guard.observe_with_activity(&sample, activity)
                     };
                     {

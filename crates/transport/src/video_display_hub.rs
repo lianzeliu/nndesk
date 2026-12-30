@@ -29,10 +29,11 @@ pub use crate::video_backpressure_hub::{
     DisplaySlotBackpressureHandle, VideoDisplayBackpressureHub,
 };
 use crate::{
+    abr_config::RelayCapPolicy,
     video_queue::{QueuedVideoFrame, VideoFrameBacklog, VideoQueueConfig, VideoQueueMetrics},
     video_sender::{
         BudgetPauseState, IdrNeededCallback, SenderFeedbackHandle, SenderSlotHooks,
-        run_video_sender_with_slot_and_feedback,
+        encode_relay_cap_policy, run_video_sender_with_slot_and_feedback,
     },
 };
 
@@ -100,6 +101,8 @@ pub(crate) struct VideoSendHub {
     backpressure_hub: StdRwLock<Arc<VideoDisplayBackpressureHub>>,
     active_slot_count: Arc<AtomicUsize>,
     target_bitrate_kbps: Arc<AtomicU32>,
+    /// 无锁共享活跃 `RelayCapPolicy`：`0 => PublicDefault`，非零为归一化自定义上限（kbps）。
+    relay_cap_policy_kbps: Arc<AtomicU32>,
     delivery_feedback_enabled: Arc<AtomicBool>,
     /// 权威快照中的真实主屏；尚未接入快照时才回退为已注册槽位中的最小 ID。
     primary_display_id: StdMutex<Option<u16>>,
@@ -128,6 +131,7 @@ impl VideoSendHub {
             backpressure_hub: StdRwLock::new(VideoDisplayBackpressureHub::new()),
             active_slot_count: Arc::new(AtomicUsize::new(0)),
             target_bitrate_kbps: Arc::new(AtomicU32::new(0)),
+            relay_cap_policy_kbps: Arc::new(AtomicU32::new(0)),
             delivery_feedback_enabled: Arc::new(AtomicBool::new(false)),
             primary_display_id: StdMutex::new(None),
             authoritative_budget: StdMutex::new(None),
@@ -175,6 +179,14 @@ impl VideoSendHub {
         for slot in self.lock_slots().values() {
             slot.feedback_handle.set_enabled(enabled);
         }
+    }
+
+    /// 无锁更新本连接活跃 `RelayCapPolicy`，即时生效于所有已建与新建显示槽的 `sample_rb_bps`。
+    ///
+    /// 采用原子 `AtomicU32`（`0 => PublicDefault`）共享，避免热路径 ABR tick 获取槽位互斥锁。
+    pub(crate) fn set_relay_cap_policy(&self, policy: RelayCapPolicy) {
+        self.relay_cap_policy_kbps
+            .store(encode_relay_cap_policy(policy), Ordering::Release);
     }
 
     /// 将入站 `DatagramPacket::VideoDeliveryFeedback` 路由至对应 `display_id` 发送槽位。
@@ -398,7 +410,8 @@ impl VideoSendHub {
         let feedback_handle = SenderFeedbackHandle::new(
             display_id,
             self.delivery_feedback_enabled.load(Ordering::Acquire),
-        );
+        )
+        .with_relay_cap_policy(Arc::clone(&self.relay_cap_policy_kbps));
         let task = self.runtime.spawn(run_video_sender_with_slot_and_feedback(
             self.conn.clone(),
             Arc::clone(&backlog),

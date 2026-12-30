@@ -1545,3 +1545,185 @@ fn layer_c_2k_over_2664kbps_shared_bottleneck_avoids_death_spiral() {
     }
     assert_eq!(scenarios_checked, 48);
 }
+
+/// 验证活跃 `RelayCapPolicy` 透传至发送端 `R_b` 策略上限：
+/// `Custom { cap_kbps: 50_000 }` 放宽至 50 Mbps（6.25 MB/s），`PublicDefault` 严格维持 4 Mbps（500 KB/s），
+/// `Connecting` 与 `cwnd_cap_bps` 上限约束保持不变。
+#[test]
+fn custom_relay_50mbps_policy_cap_propagates_to_sender_rb_and_public_n0_stays_4mbps() {
+    use nndesk_transport::{
+        RelayCapPolicy,
+        video_sender::{DeliveryRateBounds, SenderFeedbackHandle},
+    };
+
+    let t0 = Instant::now();
+    let fb = SenderFeedbackHandle::new(0, true);
+    // 内部路由代次 0 映射为初始线缆 `route_epoch = 1`（见 `to_wire_epoch`）。
+    assert!(fb.sync_identity(0, 0, 0, None));
+    assert_eq!(fb.relay_cap_policy(), RelayCapPolicy::PublicDefault);
+    assert_eq!(
+        fb.policy_cap_bps(TransportPathKind::Relay, 44, 1),
+        500_000,
+        "公共默认 N0 必须严格维持 4 Mbps (500 KB/s)"
+    );
+
+    // 喂入 40 Mbps（5_000_000 B/s raw * 0.85 = 4_250_000 B/s）新鲜接收端交付样本。
+    let baseline = DatagramPacket::VideoDeliveryFeedback {
+        route_epoch: 1,
+        display_id: 0,
+        latest_frame_seq: 1,
+        received_wire_bytes: 1_000,
+        receiver_elapsed_us: 10_000,
+    };
+    let sample = DatagramPacket::VideoDeliveryFeedback {
+        route_epoch: 1,
+        display_id: 0,
+        latest_frame_seq: 2,
+        received_wire_bytes: 501_000,
+        receiver_elapsed_us: 110_000,
+    };
+    assert!(!fb.ingest_datagram(&baseline, t0));
+    assert!(fb.ingest_datagram(&sample, t0 + Duration::from_millis(100)));
+
+    let now = t0 + Duration::from_millis(100);
+    let public_bounds = DeliveryRateBounds {
+        r0_bps: 225_000,
+        policy_cap_bps: fb.policy_cap_bps(TransportPathKind::Relay, 44, 1),
+        cwnd_cap_bps: None,
+        aggregate_display_cap_bps: None,
+    };
+    assert_eq!(fb.effective_rb_bps(public_bounds, now), 500_000);
+
+    // 热切至 50 Mbps 自建中继：策略上限放宽至 6.25 MB/s，`R_b` 突破 4 Mbps 并受 cwnd 上限钳位。
+    fb.set_relay_cap_policy(RelayCapPolicy::Custom { cap_kbps: 50_000 });
+    assert_eq!(
+        fb.policy_cap_bps(TransportPathKind::Relay, 44, 1),
+        6_250_000
+    );
+    assert_eq!(
+        fb.policy_cap_bps(TransportPathKind::Relay, 44, 2),
+        3_125_000
+    );
+    assert_eq!(
+        fb.policy_cap_bps(TransportPathKind::Connecting, 44, 1),
+        312_500,
+        "Connecting 阶段即使在 50 Mbps 自建中继策略下也必须保持 2.5 Mbps 保守上限"
+    );
+    let custom_bounds = DeliveryRateBounds {
+        r0_bps: 225_000,
+        policy_cap_bps: fb.policy_cap_bps(TransportPathKind::Relay, 44, 1),
+        cwnd_cap_bps: None,
+        aggregate_display_cap_bps: None,
+    };
+    assert_eq!(fb.effective_rb_bps(custom_bounds, now), 4_250_000);
+    let cwnd_limited = DeliveryRateBounds {
+        cwnd_cap_bps: Some(1_500_000),
+        ..custom_bounds
+    };
+    assert_eq!(fb.effective_rb_bps(cwnd_limited, now), 1_500_000);
+
+    // 超界自定义值严格归一化至 [1_000, 50_000] kbps；回切 PublicDefault 立即恢复 4 Mbps 保护线。
+    fb.set_relay_cap_policy(RelayCapPolicy::Custom { cap_kbps: 200_000 });
+    assert_eq!(
+        fb.policy_cap_bps(TransportPathKind::Relay, 44, 1),
+        6_250_000
+    );
+    fb.set_relay_cap_policy(RelayCapPolicy::Custom { cap_kbps: 0 });
+    assert_eq!(
+        fb.relay_cap_policy(),
+        RelayCapPolicy::Custom { cap_kbps: 1_000 },
+        "直接构造 Custom {{ cap_kbps: 0 }} 时必须归一化至最小自定义上限而非误映射为 PublicDefault"
+    );
+    assert_eq!(fb.policy_cap_bps(TransportPathKind::Relay, 44, 1), 125_000);
+    fb.set_relay_cap_policy(RelayCapPolicy::Custom { cap_kbps: 100 });
+    assert_eq!(fb.policy_cap_bps(TransportPathKind::Relay, 44, 1), 125_000);
+    fb.set_relay_cap_policy(RelayCapPolicy::PublicDefault);
+    assert_eq!(fb.policy_cap_bps(TransportPathKind::Relay, 44, 1), 500_000);
+}
+
+/// 验证单次 4K GoP 断链伴随 5 帧依赖 P 帧级联跳过时，
+/// 独立网络丢失信号 `total_network_loss_signals()` 增量仅为 1（而非总丢帧 >= 6），
+/// 在 44ms RTT / 0.0% 丢包下不会误触 `CongestionLevel::Severe` 死亡螺旋。
+#[test]
+fn single_4k_idr_gop_break_with_cascade_skips_does_not_trigger_abr_severe_death_spiral() {
+    use nndesk_transport::{
+        AbrConfig, AbrController, AbrSample, CongestionLevel, PeerConnectionStats, RelayCapPolicy,
+    };
+
+    let t0 = Instant::now();
+    let mut backlog = VideoFrameBacklog::new(VideoQueueConfig {
+        max_pending_frames: 4,
+        ..VideoQueueConfig::default()
+    });
+    // 放入 1 帧 4K IDR + 4 帧 P 帧触发 1 次队列满溢断链，再入队 5 帧依赖 P 帧形成级联跳过。
+    assert!(
+        backlog
+            .push(make_frame(1, true, 180_000, t0), t0)
+            .is_empty()
+    );
+    for seq in 2..=4 {
+        assert!(
+            backlog
+                .push(make_frame(seq, false, 16_000, t0), t0)
+                .is_empty()
+        );
+    }
+    let overflow = backlog.push(make_frame(5, false, 16_000, t0), t0);
+    assert!(!overflow.is_empty());
+    for seq in 6..=10 {
+        let skipped = backlog.push(make_frame(seq, false, 16_000, t0), t0);
+        assert_eq!(skipped, vec![seq]);
+    }
+
+    let metrics = backlog.metrics();
+    assert_eq!(metrics.gop_chain_incidents, 1);
+    assert!(
+        metrics.dependent_skipped_frames >= 5,
+        "应至少累计 5 帧依赖 P 帧级联跳过：got={}",
+        metrics.dependent_skipped_frames
+    );
+    assert!(
+        metrics.total_send_drops() >= 6,
+        "总丢帧数应已被级联跳过放大至 >= 6：got={}",
+        metrics.total_send_drops()
+    );
+    assert_eq!(metrics.total_network_loss_signals(), 1);
+
+    let cfg = AbrConfig::default().with_relay_policy(RelayCapPolicy::Custom { cap_kbps: 50_000 });
+    let mut abr = AbrController::new_for_path(cfg.clone(), TransportPathKind::Relay, 44);
+    let stats_44ms_zero_loss = PeerConnectionStats {
+        path_kind: TransportPathKind::Relay,
+        rtt_ms: 44,
+        packet_loss_pct: 0.0,
+        ..PeerConnectionStats::default()
+    };
+    let _ = abr.observe(&AbrSample {
+        stats: stats_44ms_zero_loss.clone(),
+        dropped_video_frames: 0,
+        sampled_at: t0,
+    });
+    let fixed_decision = abr.observe(&AbrSample {
+        stats: stats_44ms_zero_loss.clone(),
+        dropped_video_frames: metrics.total_network_loss_signals(),
+        sampled_at: t0 + Duration::from_millis(300),
+    });
+    assert_ne!(
+        fixed_decision.congestion_level,
+        CongestionLevel::Severe,
+        "44ms RTT / 0.0% 丢包下使用独立断链信号(增量=1)不应误判 Severe：{fixed_decision:?}"
+    );
+
+    // 对照验证：旧信号 `total_send_drops()`（增量 >= 6）在同一场景会直接误判为 Severe。
+    let mut legacy_abr = AbrController::new_for_path(cfg, TransportPathKind::Relay, 44);
+    let _ = legacy_abr.observe(&AbrSample {
+        stats: stats_44ms_zero_loss.clone(),
+        dropped_video_frames: 0,
+        sampled_at: t0,
+    });
+    let legacy_decision = legacy_abr.observe(&AbrSample {
+        stats: stats_44ms_zero_loss,
+        dropped_video_frames: metrics.total_send_drops(),
+        sampled_at: t0 + Duration::from_millis(300),
+    });
+    assert_eq!(legacy_decision.congestion_level, CongestionLevel::Severe);
+}

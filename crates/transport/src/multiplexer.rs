@@ -29,6 +29,7 @@ use tracing::debug;
 
 use crate::{
     abr::{AbrLinkActivity, AbrSample},
+    abr_config::RelayCapPolicy,
     control_plane::{
         AbrMetricsCursor, CONTROL_STREAM_PRIORITY, ControlPlane, STREAM_TAG_CONTROL,
         build_throttled_recv_reset_hook, run_bi_stream_router,
@@ -397,6 +398,13 @@ impl IrohPeerTransport {
         self.video_hub.set_target_bitrate_kbps(bitrate_kbps);
     }
 
+    /// 同步更新本连接活跃中继码率上限策略，使发送端交付速率 `R_b` 的 `policy_cap_bps` 与 ABR 保持一致。
+    ///
+    /// 设计约束：公共默认 N0 仍编码为 `0` 并严格维持 4 Mbps 保护线，自建私有中继按配置区间归一化后无锁生效。
+    pub fn set_video_relay_cap_policy(&self, policy: RelayCapPolicy) {
+        self.video_hub.set_relay_cap_policy(policy);
+    }
+
     /// 将编码端本轮权威多屏分配原样交给发送枢纽，保证两侧启停同一批显示器。
     ///
     /// 设计约束：调用方必须使用 `StreamBudget` 本次重配返回的同一个快照，不能在传输层
@@ -474,9 +482,10 @@ impl IrohPeerTransport {
         } else {
             (delta_regular, delta_keepalive)
         };
+        // 使用独立断链信号而非总丢帧数，避免单次 GoP 断链级联跳过的依赖 P 帧被放大为 ABR Severe 死亡螺旋。
         let sample = AbrSample {
             stats,
-            dropped_video_frames: qm.total_send_drops(),
+            dropped_video_frames: qm.total_network_loss_signals(),
             sampled_at: Instant::now(),
         };
         let activity = AbrLinkActivity {

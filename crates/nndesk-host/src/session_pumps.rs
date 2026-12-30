@@ -103,6 +103,7 @@ pub struct SessionPumpDeps {
     pub injector_factory: InjectorFactoryFn,
     /// 可选编码器候选构造覆盖，用于确定性故障注入回归测试。
     pub encoder_override: Option<nndesk_media::EncoderSelectionOverride>,
+    pub relay_cap_policy_provider: Arc<dyn Fn() -> nndesk_transport::RelayCapPolicy + Send + Sync>,
 }
 
 /// 为通过鉴权的单条入站连接拉起受管任务（自动识别 `supported_codecs.is_empty()` 免视频轻量会话）。
@@ -133,14 +134,21 @@ pub async fn spawn_session_pumps(
     let negotiated_profile =
         build_negotiated_stream_profile(&record.current_profile, &record.negotiated);
     let st = peer.stats();
-    let path_kbps = initial_bitrate_for_path(&negotiated_profile, st.path_kind, st.rtt_ms);
-    let mut abr_cfg = AbrConfig::from_profile(&negotiated_profile);
+    let relay_cap_policy = (deps.relay_cap_policy_provider)();
+    peer.set_video_relay_cap_policy(relay_cap_policy);
+    let path_kbps = initial_bitrate_for_path_with_relay(
+        &negotiated_profile,
+        st.path_kind,
+        st.rtt_ms,
+        relay_cap_policy,
+    );
+    let mut abr_cfg = AbrConfig::from_profile_with_relay(&negotiated_profile, relay_cap_policy);
     if let Some(cap) = record.session_bitrate_cap_kbps {
         abr_cfg.max_bitrate_kbps = abr_cfg.max_bitrate_kbps.min(cap);
         abr_cfg.min_bitrate_kbps = abr_cfg.min_bitrate_kbps.min(cap);
     }
-    // 按真实路径与 RTT 的有效边界钳位首帧码率：Relay/Connecting 绝不能被 profile 的
-    // `min_bitrate_kbps`（2~10 Mbps）反向抬升，否则启动瞬间即撑爆中继缓冲区。
+    // 按真实路径与 RTT 的有效边界钳位首帧码率与帧率：Relay/Connecting 绝不能被 profile 的
+    // `min_bitrate_kbps`（2~10 Mbps）反向抬升或从首帧起就跑满 60/120fps，避免启动瞬间撑爆中继缓冲区。
     let (path_floor_kbps, path_cap_kbps) =
         abr_cfg.effective_path_bitrate_bounds(st.path_kind, st.rtt_ms);
     let initial_bitrate_kbps = path_kbps
@@ -491,6 +499,7 @@ pub async fn spawn_session_pumps(
                 injector: Arc::clone(&injector),
                 allow_live_enumerate: deps.displays_override.is_none(),
             },
+            relay_cap_policy_provider: Arc::clone(&deps.relay_cap_policy_provider),
             cancel: session_cancel.clone(),
         }));
 
