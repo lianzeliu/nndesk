@@ -624,6 +624,10 @@ pub(super) async fn attach_virtual_display_locked(
         return Ok(());
     }
 
+    let expected_mode = attempt
+        .is_in_place_resize()
+        .then_some((width, height, refresh_hz));
+
     let sid = ctx.session_id;
     let Some((mut base_gen, mut handle)) = ctx.orchestrator.active_display_attachment(sid) else {
         rollback_attach_attempt(ctx, &attempt).await;

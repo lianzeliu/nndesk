@@ -201,6 +201,10 @@ impl HeadlessHostRuntime {
                         host_reap.reclaim_session(sid).await;
                     }
                 });
+                let mut reclaim_tasks =
+                    self.reclaim_tasks.lock().unwrap_or_else(|p| p.into_inner());
+                reclaim_tasks.retain(|handle| !handle.is_finished());
+                reclaim_tasks.push(reclaim_task);
             }
             Err(err) => {
                 if is_desktop_video_session {
@@ -388,18 +392,7 @@ impl HeadlessHostRuntime {
             .unwrap_or_else(|p| p.into_inner())
             .drain(..)
             .collect();
-        for mut task in accepted_tasks {
-            let remaining = deadline.remaining();
-            if remaining.is_zero() {
-                task.abort();
-                let _ = task.await;
-                continue;
-            }
-            if tokio::time::timeout(remaining, &mut task).await.is_err() {
-                task.abort();
-                let _ = task.await;
-            }
-        }
+        drain_and_join_tasks(accepted_tasks, deadline).await;
 
         let sessions: Vec<RunningHostSession> = {
             let mut guard = self.active_sessions.lock().await;
@@ -410,6 +403,15 @@ impl HeadlessHostRuntime {
         for session in sessions {
             session.shutdown(deadline).await;
         }
+
+        // 在 orchestrator.shutdown_all 与 endpoint.shutdown 前有界收束异步回收任务，消除停机期并发析构竞态。
+        let reclaim_tasks: Vec<tokio::task::JoinHandle<()>> = self
+            .reclaim_tasks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .drain(..)
+            .collect();
+        drain_and_join_tasks(reclaim_tasks, deadline).await;
 
         let orch_res = self.orchestrator.shutdown_all(deadline).await;
         if let Some(ref mgr) = self.cloud_sync {
@@ -424,6 +426,22 @@ impl HeadlessHostRuntime {
         self.shutdown_completed.store(true, Ordering::SeqCst);
 
         orch_res.and(ep_res).and(vdisp_res).and(sec_res)
+    }
+}
+
+/// 在停机截止时间内逐个等待任务收束，超时或截止已过则中止并回收句柄，绝不无限阻塞停机。
+async fn drain_and_join_tasks(tasks: Vec<tokio::task::JoinHandle<()>>, deadline: ShutdownDeadline) {
+    for mut task in tasks {
+        let remaining = deadline.remaining();
+        if remaining.is_zero() {
+            task.abort();
+            let _ = task.await;
+            continue;
+        }
+        if tokio::time::timeout(remaining, &mut task).await.is_err() {
+            task.abort();
+            let _ = task.await;
+        }
     }
 }
 

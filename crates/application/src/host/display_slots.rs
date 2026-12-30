@@ -53,6 +53,11 @@ impl SessionVirtualDisplaySlots {
         }
     }
 
+    /// 取出最近一次 `attach_virtual_display` 记录的操作分类（一次性消费）。
+    pub(crate) fn take_last_attach_op(&mut self) -> Option<VirtualDisplayAttachOp> {
+        self.last_attach_op.take()
+    }
+
     /// 返回当前会话已激活的全部虚拟显示器句柄（含扩展槽位与超级屏）。
     pub fn active_handles(&self) -> Vec<VirtualDisplayHandle> {
         let mut out: Vec<VirtualDisplayHandle> = self.extend_slots.values().cloned().collect();

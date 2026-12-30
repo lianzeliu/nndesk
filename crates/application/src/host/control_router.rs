@@ -265,6 +265,129 @@ impl HostSessionOrchestrator {
         apply_media_profile_update(entry, profile, &host_caps, &displays)
     }
 
+    /// 在单次 state-lock 获取中原子鉴权并受理 `SwitchDisplay`，返回该次显式切屏独占的修订号。
+    ///
+    /// 设计原因：调用方将修订号贯穿至物理切屏结算与失败回退，确保 `1 → 2 → 1` 等同 ID 连续切屏下
+    /// 迟到的旧请求无法清除或回滚新请求的状态。fork 已删除连接用途模型，仅保留桌面视频会话门禁。
+    pub fn handle_switch_display_control(
+        &self,
+        session_id: SessionId,
+        display_id: u16,
+    ) -> Result<u64, AppError> {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let state = &mut *guard;
+        let host_caps = state.config.capabilities.clone();
+        let displays_snapshot = state.config.displays.clone();
+        let entry = state
+            .sessions
+            .get_mut(&session_id)
+            .ok_or_else(|| AppError::NotFound(format!("未找到会话 {session_id}")))?;
+        if !entry.record.is_desktop_video_session() {
+            return Err(AppError::PermissionDenied("此操作需要桌面视频会话".into()));
+        }
+        entry.record.active_display_id = display_id;
+        let rev = entry.explicit_display_selection_revision.wrapping_add(1);
+        entry.explicit_display_selection_revision = rev;
+        entry.pending_explicit_display_selection_revision = Some(rev);
+        recompute_session_negotiation(entry, None, &host_caps, &displays_snapshot, None);
+        Ok(rev)
+    }
+
+    /// 仅当会话逻辑显示 ID、协商显示 ID 与显式切屏修订号全部精确匹配时返回权威 `StreamNegotiation`。
+    pub fn session_negotiated_if_explicit_display_selection(
+        &self,
+        session_id: SessionId,
+        expected_display_id: u16,
+        expected_revision: u64,
+    ) -> Option<StreamNegotiation> {
+        let guard = self.state.lock().expect("host state mutex poisoned");
+        let entry = guard.sessions.get(&session_id)?;
+        if entry.record.active_display_id != expected_display_id
+            || entry.record.negotiated.display_id != expected_display_id
+            || entry.explicit_display_selection_revision != expected_revision
+        {
+            return None;
+        }
+        Some(entry.record.negotiated.clone())
+    }
+
+    /// 仅当逻辑显示 ID 与显式切屏修订号同时精确匹配且当前排队标记仍归属该修订时才清除 pending，
+    /// 避免晚到的旧切屏失败（尤其 `1 → 2 → 1` 同 ID 回切）误清更新请求的所有权围栏。
+    pub fn clear_pending_explicit_display_selection_if_revision(
+        &self,
+        session_id: SessionId,
+        expected_display_id: u16,
+        expected_revision: u64,
+    ) {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        if let Some(entry) = guard.sessions.get_mut(&session_id)
+            && entry.record.active_display_id == expected_display_id
+            && entry.explicit_display_selection_revision == expected_revision
+            && entry.pending_explicit_display_selection_revision == Some(expected_revision)
+        {
+            entry.pending_explicit_display_selection_revision = None;
+        }
+    }
+
+    /// 仅当逻辑 `active_display_id` 与显式切屏修订号同时精确匹配时，原子提交采集端真实确认的
+    /// `actual_display_id`（允许合法物理重编号）并仅清除同一修订的 pending 标记。
+    pub fn confirm_explicit_display_switch_if_matches(
+        &self,
+        session_id: SessionId,
+        requested_display_id: u16,
+        expected_revision: u64,
+        actual_display_id: u16,
+    ) -> Option<StreamNegotiation> {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let host_caps = guard.config.capabilities.clone();
+        let displays_snapshot = guard.config.displays.clone();
+        let entry = guard.sessions.get_mut(&session_id)?;
+        if entry.record.active_display_id != requested_display_id
+            || entry.explicit_display_selection_revision != expected_revision
+        {
+            return None;
+        }
+        if entry.pending_explicit_display_selection_revision == Some(expected_revision) {
+            entry.pending_explicit_display_selection_revision = None;
+        }
+        if actual_display_id != requested_display_id
+            || entry.record.negotiated.display_id != actual_display_id
+        {
+            entry.record.active_display_id = actual_display_id;
+            recompute_session_negotiation(entry, None, &host_caps, &displays_snapshot, None);
+        }
+        Some(entry.record.negotiated.clone())
+    }
+
+    /// 仅当逻辑 `active_display_id` 仍为失败目标且修订号精确匹配时，清除同修订 pending 标记；
+    /// 若 `expected_failed_target != actual_display_id` 则回退至采集端实际仍在抓取的 `actual_display_id`。
+    pub fn reconcile_explicit_display_switch_if_matches(
+        &self,
+        session_id: SessionId,
+        expected_failed_target: u16,
+        expected_revision: u64,
+        actual_display_id: u16,
+    ) -> Option<StreamNegotiation> {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        let host_caps = guard.config.capabilities.clone();
+        let displays_snapshot = guard.config.displays.clone();
+        let entry = guard.sessions.get_mut(&session_id)?;
+        if entry.record.active_display_id != expected_failed_target
+            || entry.explicit_display_selection_revision != expected_revision
+        {
+            return None;
+        }
+        if entry.pending_explicit_display_selection_revision == Some(expected_revision) {
+            entry.pending_explicit_display_selection_revision = None;
+        }
+        if expected_failed_target == actual_display_id {
+            return None;
+        }
+        entry.record.active_display_id = actual_display_id;
+        recompute_session_negotiation(entry, None, &host_caps, &displays_snapshot, None);
+        Some(entry.record.negotiated.clone())
+    }
+
     /// 独立处理虚拟显示器控制消息（三阶段短锁设计，彻底解耦 `input_injector` 与 `self.state`）。
     ///
     /// 锁序与并发约束：

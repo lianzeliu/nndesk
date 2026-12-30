@@ -18,9 +18,11 @@ const VIRTUAL_DISPLAY_POLL_MAX_STEPS: usize = 15;
 const VIRTUAL_DISPLAY_SETTLE_STREAK: usize = 2;
 
 /// 仅返回连续落稳的唯一候选，超时保留未确认状态，由挂载任务检查会话后决定是否重试。
+/// 原地改分辨率时传入 `expected_mode`，防止设备名不变时对旧分辨率提前确认收敛。
 pub(super) async fn poll_dxgi_virtual_display(
     prev_names: &HashSet<String>,
     expected_device_name: Option<&str>,
+    expected_mode: Option<(u32, u32, u16)>,
 ) -> Option<(u16, Vec<DisplayInfo>)> {
     let mut settle = VirtualDisplaySettleTracker::new(VIRTUAL_DISPLAY_SETTLE_STREAK);
     for step in 0..VIRTUAL_DISPLAY_POLL_MAX_STEPS {
@@ -34,7 +36,7 @@ pub(super) async fn poll_dxgi_virtual_display(
         .unwrap_or_default();
         let found =
             SessionTopologySyncState::attachment_target(&latest, prev_names, expected_device_name);
-        if settle.observe(found)
+        if settle.observe_with_expected_mode(found, expected_mode)
             && let Some(settled) = found
         {
             return Some((settled.id, latest));

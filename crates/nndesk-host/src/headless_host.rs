@@ -113,6 +113,8 @@ pub struct HeadlessHostRuntime {
     pub(crate) active_sessions: Arc<AsyncMutex<HashMap<SessionId, RunningHostSession>>>,
     /// 已接纳但仍在握手或首帧验证启动阶段的连接处理任务队列；停机时先收束再清空会话。
     pub(super) accepted_tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
+    /// 已派发的异步会话回收任务队列；停机时在清空会话后、`shutdown_all` 前有界等待收束。
+    pub(super) reclaim_tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
     pub(super) shutdown_completed: AtomicBool,
 }
 
@@ -517,6 +519,7 @@ impl HeadlessHostRuntime {
             accept_task: AsyncMutex::new(None),
             active_sessions: Arc::new(AsyncMutex::new(HashMap::new())),
             accepted_tasks: std::sync::Mutex::new(Vec::new()),
+            reclaim_tasks: std::sync::Mutex::new(Vec::new()),
             shutdown_completed: AtomicBool::new(false),
         });
         // 统一启动发布路径：保证首份快照与后续热切换共享同一事实源（含准入快照、能力声明与 DTO 缓存）。

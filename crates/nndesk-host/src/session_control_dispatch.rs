@@ -192,6 +192,7 @@ pub(super) fn dispatch_authorized_control_side_effects(
     clip_writer: Option<&HostLatestClipboardWriter>,
     msg: ControlMessage,
     media_profile_transaction: Option<HostMediaProfileTransaction>,
+    explicit_display_switch_revision: Option<u64>,
 ) {
     if let ControlMessage::PeerCapabilitiesExt { feature_bits, .. } = &msg {
         ctx.subordinate_runners
@@ -222,20 +223,27 @@ pub(super) fn dispatch_authorized_control_side_effects(
             spawn_hot_profile_update_op(Arc::clone(ctx), tx);
         }
         ControlMessage::SwitchDisplay { display_id } if !ctx.video_free => {
+            let Some(expected_revision) = explicit_display_switch_revision else {
+                tracing::error!(session_id = %ctx.session_id, display_id, "SwitchDisplay 缺少显式切屏修订号");
+                return;
+            };
             let c_switch = Arc::clone(ctx);
             tokio::spawn(async move {
-                let _runner_guard = c_switch.runner_op_lock.lock().await;
-                c_switch
-                    .subordinate_runners
-                    .unsubscribe_display(display_id)
-                    .await;
-                if let Err(err) = c_switch
-                    .subordinate_runners
-                    .confirm_primary_display_switch(display_id, c_switch.capture_backend)
-                    .await
-                {
-                    tracing::warn!(%err, display_id, "确认主屏切屏失败，保留旧绑定");
-                }
+                run_locked_explicit_display_switch(
+                    ExplicitSwitchArgs {
+                        runner_op_lock: &c_switch.runner_op_lock,
+                        orchestrator: &c_switch.orchestrator,
+                        session_id: c_switch.session_id,
+                        subordinate_runners: &c_switch.subordinate_runners,
+                        media_runner: &c_switch.media_runner,
+                        capture_backend: c_switch.capture_backend,
+                        webrtc_slot: &c_switch.webrtc_slot,
+                        peer: &c_switch.peer,
+                    },
+                    display_id,
+                    expected_revision,
+                )
+                .await;
             });
         }
         ControlMessage::SubscribeDisplay {

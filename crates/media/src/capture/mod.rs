@@ -243,7 +243,26 @@ impl VirtualDisplaySettleTracker {
 
     /// 喂入本轮命中的虚拟屏快照；仅当几何尺寸有效且连续稳定达到阈值时返回 `true`。
     pub fn observe(&mut self, found: Option<&DisplayInfo>) -> bool {
-        let Some(info) = found.filter(|d| d.width > 0 && d.height > 0) else {
+        self.observe_with_expected_mode(found, None)
+    }
+
+    /// 带期望目标模式 `(width, height, refresh_hz)` 校验的稳定追踪：
+    /// 原地改分辨率期间设备名不变，若轮询仍读到旧分辨率则必须拒收并清零连击，
+    /// 直到连续 `required_streak` 次观测到期望新模式（刷新率容差 `<= 1Hz`）才判定收敛。
+    pub fn observe_with_expected_mode(
+        &mut self,
+        found: Option<&DisplayInfo>,
+        expected_mode: Option<(u32, u32, u16)>,
+    ) -> bool {
+        let Some(info) = found.filter(|d| {
+            d.width > 0
+                && d.height > 0
+                && expected_mode.is_none_or(|(exp_w, exp_h, exp_hz)| {
+                    d.width == exp_w
+                        && d.height == exp_h
+                        && (d.refresh_hz == 0 || d.refresh_hz.abs_diff(exp_hz) <= 1)
+                })
+        }) else {
             self.last_signature = None;
             self.streak = 0;
             return false;

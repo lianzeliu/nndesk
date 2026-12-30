@@ -391,6 +391,10 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                     .orchestrator
                     .handle_profile_update_control(ctx.session_id, profile)
                     .map(|tx| media_profile_transaction = Some(tx)),
+                ControlMessage::SwitchDisplay { display_id } => ctx
+                    .orchestrator
+                    .handle_switch_display_control(ctx.session_id, *display_id)
+                    .map(|rev| explicit_display_switch_revision = Some(rev)),
                 _ => {
                     let mut inj = ctx.injector.lock().unwrap_or_else(|p| p.into_inner());
                     if is_interactive_input_msg {
@@ -488,6 +492,7 @@ pub(crate) fn spawn_control_rx_task(mut args: ControlRxArgs) -> JoinHandle<()> {
                 clip_writer.as_ref().map(|(w, _, _)| w),
                 msg,
                 media_profile_transaction,
+                explicit_display_switch_revision,
             );
 
             if closing {

@@ -962,6 +962,18 @@ impl HostSessionOrchestrator {
         Some((active, entry.display_slots.active_handles()))
     }
 
+    /// 取出最近一次虚拟屏挂载/改分辨率操作分类，供 `PendingDisplayAttach` 在控制消息执行后记录。
+    fn take_last_virtual_display_attach_op(
+        &self,
+        session_id: SessionId,
+    ) -> Option<super::display_slots::VirtualDisplayAttachOp> {
+        let mut guard = self.state.lock().expect("host state mutex poisoned");
+        guard
+            .sessions
+            .get_mut(&session_id)
+            .and_then(|entry| entry.display_slots.take_last_attach_op())
+    }
+
     /// 定向回收本次未被系统确认的虚拟屏挂载，并把会话主流交还挂载前的屏幕。
     ///
     /// 设计原因：驱动已建屏但枚举始终看不到目标时，临时号会作为会话主流长期留在槽位表中，
@@ -1482,6 +1494,7 @@ pub struct PendingDisplayAttach {
     before: Vec<VirtualDisplayHandle>,
     restore_active: Option<DisplayDescriptor>,
     confirmed: bool,
+    op: Option<super::display_slots::VirtualDisplayAttachOp>,
 }
 
 impl PendingDisplayAttach {
@@ -1494,7 +1507,21 @@ impl PendingDisplayAttach {
             before,
             restore_active,
             confirmed: false,
+            op: None,
         }
+    }
+
+    /// 在控制消息完成驱动挂载/改分辨率后，记录本次明确的操作分类（`Create` / `Replace` / `InPlaceResize`）。
+    pub fn observe_attached(&mut self, host: &HostSessionOrchestrator, session_id: SessionId) {
+        self.op = host.take_last_virtual_display_attach_op(session_id);
+    }
+
+    /// 本次尝试是否走了原地改分辨率路径（用于指导轮询校验期望新分辨率，避免旧模式提前确认）。
+    pub fn is_in_place_resize(&self) -> bool {
+        matches!(
+            self.op,
+            Some(super::display_slots::VirtualDisplayAttachOp::InPlaceResize { .. })
+        )
     }
 
     /// 记录一次拓扑提交结果：提交成功即确认身份，后续送达失败不得再回滚。
@@ -1508,12 +1535,13 @@ impl PendingDisplayAttach {
     }
 
     /// 仅对未确认的尝试执行定向回收；已确认或无可回收句柄时不做任何动作（不推进代际）。
+    /// 原地改分辨率绝不走卸载回收：句柄令牌可能已换新，按新增句柄差集会误拆仍在工作的既有屏。
     pub fn rollback(
         &self,
         host: &HostSessionOrchestrator,
         session_id: SessionId,
     ) -> Result<(), AppError> {
-        if self.confirmed {
+        if self.confirmed || self.is_in_place_resize() {
             return Ok(());
         }
         host.rollback_unconfirmed_attachment(session_id, &self.before, self.restore_active.as_ref())
