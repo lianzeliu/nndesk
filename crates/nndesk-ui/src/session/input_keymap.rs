@@ -230,18 +230,24 @@ const fn is_layout_dependent_hid(hid_usage: u16) -> bool {
 }
 
 impl InputBridge {
-    /// 解析当前按键的 HID：字符键优先采用平台上报的物理键位，其余沿用键名解析。
-    pub(super) fn resolve_raw_hid(&self, key_name: &str) -> Option<u16> {
-        self.physical_key_hid
-            .filter(|&hid| is_layout_dependent_hid(hid) || self.is_comma_decimal_key(key_name))
+    /// 解析当前按键的 HID：字符键优先采用本次事件消费的物理键位，其余沿用键名解析。
+    ///
+    /// 设计原因：显式传入已 `take()` 的物理键位，避免函数隐式读取字段造成早退残留。
+    pub(super) fn resolve_raw_hid(physical_key_hid: Option<u16>, key_name: &str) -> Option<u16> {
+        physical_key_hid
+            .filter(|&hid| {
+                is_layout_dependent_hid(hid)
+                    || Self::is_comma_decimal_key(physical_key_hid, key_name)
+            })
             .or_else(|| resolve_key_name_to_hid(key_name))
     }
 
-    /// 判断当前按键是否为输出逗号的小键盘小数点（土耳其语、德语等布局），该键须按文本发送。
+    /// 判断当前按键是否为输出逗号的小键盘小数点（土耳其语、德语等布局）。
     ///
-    /// 设计原因：美式表中的逗号键位在这些布局上是其他字符，而小键盘键位在远端 NumLock 关闭时会变成 Delete。
-    pub(super) fn is_comma_decimal_key(&self, key_name: &str) -> bool {
-        self.physical_key_hid == Some(0x63) && key_name == ","
+    /// 设计原因：美式表中的逗号键位在这些布局上是其他字符，而小键盘键位在远端 NumLock 关闭时会变成 Delete；
+    /// 此处保持纯物理键判定而不耦合修饰键，确保带修饰键时 `resolve_raw_hid` 仍能返回 `0x63`。
+    pub(super) fn is_comma_decimal_key(physical_key_hid: Option<u16>, key_name: &str) -> bool {
+        physical_key_hid == Some(0x63) && key_name == ","
     }
 
     /// 计算应用 `ModifierMappingPolicy` 后的有效协议修饰键位图。
@@ -300,19 +306,20 @@ impl InputBridge {
         });
     }
 
-    /// 清空本地键鼠追踪态而不生成远端事件（用于非推流与观看模式）。
+    /// 清空本地键鼠追踪态而不生成远端事件（用于非推流与观看模式），并丢弃未消费的物理键位。
     pub(super) fn clear_local_tracking(&mut self) {
         self.pressed_keys.clear();
         self.pressed_mouse_buttons.clear();
         self.cmd_held_keys.clear();
         self.pressed_modifier_hids = [None; 4];
         self.modifiers = Modifiers::none();
+        self.physical_key_hid = None;
         self.pinch_accumulator = 0.0;
         self.synthetic_pinch_modifier = None;
         self.wheel_accumulator.reset();
     }
 
-    /// 构造释放全部已按下鼠标键与键盘键（先鼠标键与非修饰键、后修饰键）+ `ReleaseAllModifiers` 的防卡键/防卡拖拽序列并清空本地态。
+    /// 构造释放全部已按下鼠标键与键盘键（先鼠标键与非修饰键、后修饰键）+ `ReleaseAllModifiers` 的防卡键/防卡拖拽序列并清空本地态与未消费物理键位。
     pub(super) fn release_all_for_guard(&mut self) -> Vec<ReliableInputEvent> {
         let mut mouse_held: Vec<(ProtocolMouseButton, u16)> =
             self.pressed_mouse_buttons.drain().collect();
@@ -343,6 +350,7 @@ impl InputBridge {
         self.cmd_held_keys.clear();
         self.pressed_modifier_hids = [None; 4];
         self.modifiers = Modifiers::none();
+        self.physical_key_hid = None;
         self.pinch_accumulator = 0.0;
         self.synthetic_pinch_modifier = None;
         self.wheel_accumulator.reset();

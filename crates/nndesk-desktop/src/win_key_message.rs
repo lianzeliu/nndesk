@@ -72,13 +72,19 @@ mod win_impl {
     }
 
     /// 记录从队列移除的按下/抬起消息的扫描码，随后原样交给下一个钩子。
+    ///
+    /// 设计原因：虽然 Win32 文档描述 `WH_GETMESSAGE` 的 `wParam` 仅为 `PM_REMOVE`/`PM_NOREMOVE`，
+    /// 但 Windows 11 内核实测会原样透传 `PeekMessageW` 的完整 `wRemoveMsg`（含 `PM_NOYIELD`、`PM_QS_*`
+    /// 等高位标志），且锁定版 `gpui-pre-windows 0.3.14` 的 `run_foreground_task` 正是使用
+    /// `PeekMessageW(..., PM_REMOVE | PM_QS_INPUT)` 取出输入消息；严格相等判断会静默漏采，
+    /// 故按位检测 `PM_REMOVE`，并额外校验 `lparam != 0` 以防御异常宿主回调传空指针。
     unsafe extern "system" fn get_message_proc(
         code: i32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if code == HC_ACTION as i32 && wparam as u32 == PM_REMOVE {
-            // SAFETY: `HC_ACTION` 时系统保证 `lparam` 指向有效的 `MSG`。
+        if code == HC_ACTION as i32 && (wparam as u32 & PM_REMOVE) != 0 && lparam != 0 {
+            // SAFETY: `HC_ACTION` 且 `lparam != 0` 时系统保证其指向有效的 `MSG`。
             let msg = unsafe { &*(lparam as *const MSG) };
             if matches!(
                 msg.message,
