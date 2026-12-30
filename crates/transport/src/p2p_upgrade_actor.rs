@@ -628,6 +628,8 @@ impl P2pUpgradeController {
                                 continue;
                             }
                             if !policy_rx.borrow().enabled()
+                                || !session.writer.negotiated_traversal().is_enabled()
+                                || session.writer.is_primary_poisoned()
                                 || !matches!(*stage, Stage::Idle | Stage::Cooldown)
                                 || active != ActivePathClass::Relay
                             {

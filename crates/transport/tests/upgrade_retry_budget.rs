@@ -123,7 +123,8 @@ async fn continuous_maintenance_retry_succeeds_and_resets_budget() {
 async fn force_relay_revocation_cancels_inflight_upgrade() {
     let mut config = EndpointConfig::loopback();
     config.oob_timing.exercise_loopback_relay = true;
-    config.oob_timing.initial_delay = Duration::from_millis(10);
+    // 禁用本用例内的短首试定时器，避免自动轮次与下方手动 `trigger_p2p_upgrade` 竞态抢占在途窗口。
+    config.oob_timing.initial_delay = Duration::from_secs(60);
     let (_viewer, _host, client, server) = pair(config).await;
     client.configure_p2p_upgrade(FEAT_OOB_P2P_UPGRADE);
     server.configure_p2p_upgrade(FEAT_OOB_P2P_UPGRADE);
@@ -135,8 +136,8 @@ async fn force_relay_revocation_cancels_inflight_upgrade() {
         hw_encode: false,
         capture_backend: String::new(),
     };
-    client.send_control(&caps).await.unwrap();
     server.send_control(&caps).await.unwrap();
+    client.send_control(&caps).await.unwrap();
     // 不泵送应答方信令，制造等待回复的在途升级窗口。
     assert!(client.trigger_p2p_upgrade());
     tokio::time::timeout(Duration::from_secs(2), async {
