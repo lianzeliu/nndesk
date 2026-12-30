@@ -97,11 +97,52 @@ pub(crate) const FILE_TRANSFER_MIN_HEIGHT: f32 = 540.0;
 pub(crate) struct WindowRegistry {
     pub(crate) console: Option<(AnyWindowHandle, WeakEntity<MainConsoleView>)>,
     pub(crate) controlled_banner: Option<(AnyWindowHandle, WeakEntity<HostControlledBannerView>)>,
+    pub(crate) next_open_token: u64,
     pub(crate) sessions: HashMap<SessionId, (AnyWindowHandle, WeakEntity<RemoteSessionView>)>,
+    pub(crate) opening_sessions: HashMap<SessionId, u64>,
     pub(crate) secondary_sessions:
         HashMap<(SessionId, u16), (AnyWindowHandle, WeakEntity<RemoteSessionView>)>,
+    pub(crate) opening_secondary_sessions: HashMap<(SessionId, u16), u64>,
     pub(crate) file_transfer_windows:
         HashMap<DeviceId, (AnyWindowHandle, WeakEntity<FileTransferView>)>,
+}
+
+impl WindowRegistry {
+    fn alloc_open_token(&mut self) -> u64 {
+        self.next_open_token = self.next_open_token.wrapping_add(1);
+        self.next_open_token
+    }
+    pub(crate) fn begin_session_open(&mut self, session_id: SessionId) -> Option<u64> {
+        if self.opening_sessions.contains_key(&session_id) { return None; }
+        let token = self.alloc_open_token();
+        self.opening_sessions.insert(session_id, token);
+        Some(token)
+    }
+    pub(crate) fn finish_session_open(&mut self, session_id: SessionId, token: u64) -> bool {
+        if self.opening_sessions.get(&session_id) == Some(&token) {
+            self.opening_sessions.remove(&session_id); true
+        } else { false }
+    }
+    pub(crate) fn cancel_session_open(&mut self, session_id: SessionId) {
+        self.opening_sessions.remove(&session_id);
+        self.opening_secondary_sessions.retain(|(sid, _), _| *sid != session_id);
+    }
+    pub(crate) fn begin_secondary_session_open(&mut self, session_id: SessionId, display_id: u16) -> Option<u64> {
+        let key = (session_id, display_id);
+        if self.opening_secondary_sessions.contains_key(&key) { return None; }
+        let token = self.alloc_open_token();
+        self.opening_secondary_sessions.insert(key, token);
+        Some(token)
+    }
+    pub(crate) fn finish_secondary_session_open(&mut self, session_id: SessionId, display_id: u16, token: u64) -> bool {
+        let key = (session_id, display_id);
+        if self.opening_secondary_sessions.get(&key) == Some(&token) {
+            self.opening_secondary_sessions.remove(&key); true
+        } else { false }
+    }
+    pub(crate) fn cancel_secondary_session_open(&mut self, session_id: SessionId, display_id: u16) {
+        self.opening_secondary_sessions.remove(&(session_id, display_id));
+    }
 }
 
 /// 启动原生 GPUI 事件循环，打开主控制台窗口并持续响应多窗口命令与托盘事件。
@@ -633,3 +674,7 @@ fn activate_console_and_run(
         });
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/units/windowing_open_tokens.rs"]
+mod windowing_open_tokens_tests;

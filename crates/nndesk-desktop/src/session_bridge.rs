@@ -36,6 +36,7 @@ use tracing::warn;
 pub use mouse_coalescer::{CoalescedMouseEvent, MouseMoveCoalescer};
 use os_state::control_message_to_system_kind;
 pub use os_state::{
+    WHEEL_SCROLL_SCALE_CACHE_TTL, WheelScrollScaleCache, cached_local_wheel_system_scroll_scale,
     hidden_cursor_owner_count, is_gui_thread, is_real_gui_thread,
     last_native_cursor_visibility_result, native_hide_failed, native_hide_supported,
     next_native_cursor_visibility_sequence, query_local_wheel_system_scroll_scale,

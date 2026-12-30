@@ -201,6 +201,10 @@ pub(super) fn open_remote_session_window(
             .remove(&(session_id, did));
     }
 
+    let Some(open_token) = (match secondary_display_id {
+        Some(did) => registry.borrow_mut().begin_secondary_session_open(session_id, did),
+        None => registry.borrow_mut().begin_session_open(session_id),
+    }) else { return; };
     let mut initial_snapshot = session.snapshot();
     if let Some(did) = secondary_display_id {
         initial_snapshot.active_display_id = Some(did);
@@ -472,7 +476,16 @@ pub(super) fn open_remote_session_window(
 
         entity
     }) {
-        Ok((any_handle, entity)) => match secondary_display_id {
+        Ok((any_handle, entity)) => {
+            let still_wanted = match secondary_display_id {
+                Some(did) => registry.borrow_mut().finish_secondary_session_open(session_id, did, open_token),
+                None => registry.borrow_mut().finish_session_open(session_id, open_token),
+            };
+            if !still_wanted {
+                let _ = any_handle.update(cx, |_, window, _| window.remove_window());
+                return;
+            }
+            match secondary_display_id {
             Some(did) => {
                 registry
                     .borrow_mut()
@@ -485,8 +498,10 @@ pub(super) fn open_remote_session_window(
                     .sessions
                     .insert(session_id, (any_handle, entity.downgrade()));
             }
-        },
+            }
+        }
         Err(err) => {
+            match secondary_display_id { Some(did) => { registry.borrow_mut().finish_secondary_session_open(session_id, did, open_token); } None => { registry.borrow_mut().finish_session_open(session_id, open_token); } }
             warn!("打开远程桌面会话窗口失败：{err}");
             if let Some(did) = secondary_display_id {
                 let rt_handle = session_for_err.runtime.clone();

@@ -11,6 +11,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread::{self, ThreadId},
+    time::{Duration, Instant},
 };
 
 /// Windows/macOS 专用的有符号原子计数（显示计数 delta / 隐藏深度），
@@ -661,6 +662,66 @@ impl DesktopSessionBridge {
             });
         }
         Ok(())
+    }
+}
+
+/// Windows 滚轮系统倍率线程级缓存 TTL：兼顾高频滚轮/触控板热路径零系统调用与设置变更及时对齐。
+pub const WHEEL_SCROLL_SCALE_CACHE_TTL: Duration = Duration::from_millis(250);
+
+/// 带短时 TTL 的滚轮系统倍率缓存状态机（纯逻辑，供 Windows GUI 线程热路径与单元测试共用）。
+///
+/// 设计原因：官方 `gpui_platform_windows 0.3.0` 已在 `WM_SETTINGCHANGE` 实时更新滚轮倍率，
+/// 若每次 `on_scroll` 都直调两次 `SystemParametersInfoW`，在 120–240Hz 触控板或无极滚轮连滚时会产生数百次/秒
+/// 同步内核调用；通过 250ms TTL 缓存在每次新手势起手立即同步最新系统设置，同时在连续滚动突发内完全零 syscall。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WheelScrollScaleCache {
+    cached: Option<(Instant, nndesk_ui::WheelSystemScrollScale)>,
+}
+
+impl WheelScrollScaleCache {
+    /// 创建空白的滚轮倍率缓存。
+    pub const fn new() -> Self {
+        Self { cached: None }
+    }
+
+    /// 在 `now` 时刻读取缓存倍率；首次调用或距上次刷新达到 `WHEEL_SCROLL_SCALE_CACHE_TTL` 时触发 `query` 刷新。
+    pub fn get_or_refresh(
+        &mut self,
+        now: Instant,
+        query: impl FnOnce() -> nndesk_ui::WheelSystemScrollScale,
+    ) -> nndesk_ui::WheelSystemScrollScale {
+        if let Some((fetched_at, scale)) = self.cached
+            && now.saturating_duration_since(fetched_at) < WHEEL_SCROLL_SCALE_CACHE_TTL
+        {
+            return scale;
+        }
+        let fresh = query();
+        self.cached = Some((now, fresh));
+        fresh
+    }
+}
+
+/// 读取热路径缓存的本机系统滚轮倍率：
+/// - Windows 走线程本地 250ms TTL 缓存，既实时对齐 `gpui_platform_windows 0.3.0` 的 `WM_SETTINGCHANGE` 更新，
+///   又避免高频滚动热路径反复触发 `SystemParametersInfoW` 系统调用；
+/// - Linux / macOS 为编译期常量，直接零开销返回。
+pub fn cached_local_wheel_system_scroll_scale() -> nndesk_ui::WheelSystemScrollScale {
+    #[cfg(windows)]
+    {
+        thread_local! {
+            static SCALE_CACHE: std::cell::RefCell<WheelScrollScaleCache> =
+                const { std::cell::RefCell::new(WheelScrollScaleCache::new()) };
+        }
+        let now = Instant::now();
+        SCALE_CACHE.with(|cache| {
+            cache
+                .borrow_mut()
+                .get_or_refresh(now, query_local_wheel_system_scroll_scale)
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        query_local_wheel_system_scroll_scale()
     }
 }
 
