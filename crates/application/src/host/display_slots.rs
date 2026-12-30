@@ -23,8 +23,6 @@ use crate::{
 /// 自动挑选首个空闲扩展虚拟屏槽位的哨兵值。
 pub const AUTO_VIRTUAL_DISPLAY_SLOT: u8 = u8::MAX;
 
-/// 单条入站远控会话持有的多槽位虚拟屏与多屏流订阅集合。
-#[derive(Clone, Debug, Default)]
 /// 最近一次虚拟屏挂载/改分辨率操作分类，供超时回滚区分原地改分辨率与新建/替换。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VirtualDisplayAttachOp {
@@ -33,6 +31,8 @@ pub enum VirtualDisplayAttachOp {
     InPlaceResize { previous: VirtualDisplayHandle, current: VirtualDisplayHandle },
 }
 
+/// 单条入站远控会话持有的多槽位虚拟屏与多屏流订阅集合。
+#[derive(Clone, Debug, Default)]
 pub struct SessionVirtualDisplaySlots {
     extend_slots: BTreeMap<u8, VirtualDisplayHandle>,
     super_screen: Option<VirtualDisplayHandle>,
@@ -49,6 +49,7 @@ impl SessionVirtualDisplaySlots {
             extend_slots: BTreeMap::new(),
             super_screen: None,
             subscribed_displays,
+            last_attach_op: None,
         }
     }
 
@@ -596,7 +597,7 @@ impl SessionVirtualDisplaySlots {
                         Err(err) => return (Err(err), detached_handles),
                     }
                     // 仅更新同一槽位自身的旧句柄，绝不触碰其他槽位的扩展虚拟屏！
-                    match port.detach_virtual_display(existing) {
+                    match port.detach_virtual_display(&existing) {
                         Ok(()) | Err(AppError::NotFound(_)) => {
                             let old_id = existing.display_id;
                             self.subscribed_displays.remove(&old_id);

@@ -344,6 +344,8 @@ impl HostSessionOrchestrator {
             effective_fallback: None,
             media_revision: 0,
             rollback_snapshot: None,
+            explicit_display_selection_revision: 0,
+            pending_explicit_display_selection_revision: None,
         };
         let (record, stale) = match self.commit_admission(replaced, incoming) {
             Ok(committed) => committed,

@@ -153,6 +153,8 @@ pub(crate) struct ActiveHostSession {
     pub effective_fallback: Option<EffectiveStreamConstraint>,
     pub media_revision: u64,
     pub rollback_snapshot: Option<CommittedHostMediaProfile>,
+    pub explicit_display_selection_revision: u64,
+    pub pending_explicit_display_selection_revision: Option<u64>,
 }
 
 /// A的已提交格式恢复与B候选交叠时，只写A的last-committed fallback，完整保留B的运行协商状态。

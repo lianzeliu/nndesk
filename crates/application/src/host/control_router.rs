@@ -362,11 +362,6 @@ impl HostSessionOrchestrator {
                 .sessions
                 .get(&session_id)
                 .ok_or_else(|| AppError::NotFound(format!("未找到会话 {session_id}")))?;
-            if !entry.record.connection_purpose.allows_host_control(message) {
-                return Err(AppError::PermissionDenied(
-                    "该连接用途不允许此控制消息".into(),
-                ));
-            }
             if !entry.record.is_desktop_video_session() {
                 return Err(AppError::PermissionDenied("此操作需要桌面视频会话".into()));
             }
@@ -520,11 +515,6 @@ impl HostSessionOrchestrator {
                 .sessions
                 .get(&session_id)
                 .ok_or_else(|| AppError::NotFound(format!("未找到会话 {session_id}")))?;
-            if !entry.record.connection_purpose.allows_host_control(message) {
-                return Err(AppError::PermissionDenied(
-                    "该连接用途不允许此控制消息".into(),
-                ));
-            }
             if !entry.record.is_desktop_video_session() {
                 return Err(AppError::PermissionDenied("此操作需要桌面视频会话".into()));
             }
@@ -660,11 +650,6 @@ impl HostSessionOrchestrator {
                 .sessions
                 .get_mut(&session_id)
                 .ok_or_else(|| AppError::NotFound(format!("未找到会话 {session_id}")))?;
-            if !entry.record.connection_purpose.allows_host_control(message) {
-                return Err(AppError::PermissionDenied(
-                    "该连接用途不允许此控制消息".into(),
-                ));
-            }
             if !entry.record.is_desktop_video_session() {
                 return Err(AppError::PermissionDenied("此操作需要桌面视频会话".into()));
             }
