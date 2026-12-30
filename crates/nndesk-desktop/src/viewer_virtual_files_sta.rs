@@ -263,7 +263,7 @@ impl crate::session_bridge::DesktopSessionBridge {
     ///
     /// 关键约束：
     /// - 不再 spawn 后台任务再阻塞等待：超时的读取结果直接丢弃，不可能晚于按键写入控制流；
-    /// - 不信任历史游标：即使本会话曾“发送成功”却被宿主因非归属丢弃，粘贴时也会重新读取并重发；
+    /// - 本机序列号与上次成功同步相同则不重发：旧文本会覆盖远端此后复制的文件剪贴板；
     /// - 只在真正成功入队/发送后才推进 `last_synced_clipboard_seq`。
     pub(crate) async fn paste_sync_now(&self) {
         use nndesk_application::ControlMessage;
@@ -290,6 +290,16 @@ impl crate::session_bridge::DesktopSessionBridge {
             seq_before_read,
             offered_file_seq,
         ) {
+            return;
+        }
+        // 本机剪贴板自上次成功同步后未再变化：绝不重发旧文本/图像。远端此后复制的文件
+        // 才是最新剪贴板，重发旧内容会覆盖远端文件供给，导致 Ctrl+V 粘贴出之前的文本
+        // （右键粘贴不走抢同步所以正常）。只有本机新复制（序列号变化）才抢同步。
+        let last_synced_seq = self
+            .session
+            .last_synced_clipboard_seq
+            .load(Ordering::Acquire);
+        if crate::net_diag::should_skip_pre_paste_unchanged(seq_before_read, last_synced_seq) {
             return;
         }
 

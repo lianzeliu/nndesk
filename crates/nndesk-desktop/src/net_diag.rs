@@ -204,6 +204,13 @@ pub fn should_skip_pre_paste_for_offered_files(
     matches!(current_seq, Some(seq) if seq != 0 && last_offered_file_seq == seq)
 }
 
+/// 判断本机剪贴板自上次成功同步后是否未再变化；未变化时跳过粘贴前抢同步，
+/// 绝不重发旧文本/图像覆盖被控端此后复制的文件剪贴板（右键粘贴不走抢同步故正常）。
+/// 本机新复制会推进序列号，此时不跳过，抢同步照常把新内容送到被控端。
+pub fn should_skip_pre_paste_unchanged(current_seq: Option<u64>, last_synced_seq: u64) -> bool {
+    matches!(current_seq, Some(seq) if seq != 0 && last_synced_seq == seq)
+}
+
 /// 慢读取后提交裁决。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ClipboardPostReadGate {

@@ -45,7 +45,6 @@ pub use crate::input::win_desktop_attach::{
 use crate::input::{
     DesktopRect, NNDESK_INJECTED_EXTRA_INFO, VirtualDesktopBounds,
     win_desktop_attach::{DesktopSyncReport, ThreadDesktopAttachment},
-    win_window_input::{InputBlockReason, WindowInputOutcome},
 };
 
 /// 专用零窗口输入注入 OS 线程标准名称。
