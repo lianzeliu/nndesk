@@ -13,7 +13,7 @@ use crate::{
     console::NoticeKind,
     file_transfer::{
         FileTransferView,
-        state::{FilePaneSide, FilePaneState},
+        state::{FilePaneSide, FilePaneState, normalize_manual_path_input},
     },
 };
 
@@ -137,13 +137,15 @@ impl FileTransferView {
         cx.notify();
     }
 
-    /// 切换指定侧路径栏快捷跳转下拉显隐，关闭对侧下拉并确保窗口根焦点就绪以支持 `Esc` 关闭。
+    /// 切换指定侧路径栏快捷跳转下拉显隐，关闭对侧下拉与两侧路径编辑态，并确保窗口根焦点就绪以支持 `Esc` 关闭。
     pub(crate) fn toggle_quick_jump(
         &mut self,
         side: FilePaneSide,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.local_pane.editing_path = false;
+        self.remote_pane.editing_path = false;
         match side {
             FilePaneSide::Local => {
                 self.local_quick_jump_open = !self.local_quick_jump_open;
@@ -156,6 +158,72 @@ impl FileTransferView {
         }
         window.focus(&self.focus_handle, cx);
         cx.notify();
+    }
+
+    /// 进入指定侧路径栏手动编辑态：收起下拉、退出对侧编辑、预填并全选当前路径以便覆盖输入。
+    pub(crate) fn begin_path_edit(
+        &mut self,
+        side: FilePaneSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.local_quick_jump_open = false;
+        self.remote_quick_jump_open = false;
+        let other = match side {
+            FilePaneSide::Local => FilePaneSide::Remote,
+            FilePaneSide::Remote => FilePaneSide::Local,
+        };
+        self.pane_mut(other).editing_path = false;
+        self.pane_mut(side).editing_path = true;
+
+        let current_path = self.pane(side).current_path.clone();
+        let input = match side {
+            FilePaneSide::Local => &self.local_path_input,
+            FilePaneSide::Remote => &self.remote_path_input,
+        };
+        input.update(cx, |state, cx| {
+            state.set_value(current_path, window, cx);
+            state.select_all(window, cx);
+        });
+        let focus = input.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// 退出指定侧路径栏手动编辑态；失焦触发时传 `restore_focus = false`，避免抢走用户刚点击控件的焦点。
+    pub(crate) fn cancel_path_edit(
+        &mut self,
+        side: FilePaneSide,
+        restore_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.pane(side).editing_path {
+            return;
+        }
+        self.pane_mut(side).editing_path = false;
+        if restore_focus {
+            window.focus(&self.focus_handle, cx);
+        }
+        cx.notify();
+    }
+
+    /// 归一化并提交指定侧路径栏输入，先退出编辑态并将焦点交还根视图以保证后续 `Blur` 幂等。
+    pub(crate) fn submit_path_input(
+        &mut self,
+        side: FilePaneSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = match side {
+            FilePaneSide::Local => &self.local_path_input,
+            FilePaneSide::Remote => &self.remote_path_input,
+        };
+        let raw = input.read(cx).value().to_string();
+        let normalized = normalize_manual_path_input(&raw);
+        self.pane_mut(side).editing_path = false;
+        window.focus(&self.focus_handle, cx);
+        self.navigate_to(side, normalized, true, cx);
     }
 
     /// 关闭两侧全部快捷跳转浮层菜单。

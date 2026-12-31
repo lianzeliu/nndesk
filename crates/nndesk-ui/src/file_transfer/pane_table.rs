@@ -104,7 +104,7 @@ pub(super) fn render_file_rows(
     }
 
     if let Some(err) = &pane.error {
-        let has_current_dir = !pane.current_path.is_empty();
+        let can_return_cached = !pane.current_path.is_empty() || !pane.entries.is_empty();
         return list
             .child(
                 div()
@@ -135,7 +135,7 @@ pub(super) fn render_file_rows(
                                         view.refresh_pane(side, cx);
                                     })),
                             )
-                            .when(has_current_dir, |row| {
+                            .when(can_return_cached, |row| {
                                 row.child(
                                     Button::new(SharedString::from(format!(
                                         "ft-{prefix}-error-back-current"

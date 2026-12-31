@@ -52,6 +52,8 @@ pub struct FileTransferView {
     pub(crate) remote_roots: Vec<RemoteFsEntry>,
     pub(crate) local_quick_jump_open: bool,
     pub(crate) remote_quick_jump_open: bool,
+    pub(crate) local_path_input: Entity<InputState>,
+    pub(crate) remote_path_input: Entity<InputState>,
     pub(crate) local_new_folder_input: Entity<InputState>,
     pub(crate) remote_new_folder_input: Entity<InputState>,
     pub(crate) transfers: Vec<TransferProgressItem>,
@@ -88,10 +90,44 @@ impl FileTransferView {
             .map(|item| item.task.id)
             .collect();
 
+        let local_path_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入路径并按回车跳转（留空返回此电脑）")
+        });
+        let remote_path_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入路径并按回车跳转（留空返回此电脑）")
+        });
         let local_new_folder_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入新文件夹名称"));
         let remote_new_folder_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入远端新文件夹名称"));
+
+        let local_path_sub = cx.subscribe_in(
+            &local_path_input,
+            window,
+            |view, input, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } if !crate::is_ime_composing(input, window, cx) => {
+                    view.submit_path_input(FilePaneSide::Local, window, cx);
+                }
+                // 切到其他应用（如资源管理器复制路径）时窗口也会派发 Blur，仅窗口仍激活时退出编辑态。
+                InputEvent::Blur if window.is_window_active() => {
+                    view.cancel_path_edit(FilePaneSide::Local, false, window, cx);
+                }
+                _ => {}
+            },
+        );
+        let remote_path_sub = cx.subscribe_in(
+            &remote_path_input,
+            window,
+            |view, input, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } if !crate::is_ime_composing(input, window, cx) => {
+                    view.submit_path_input(FilePaneSide::Remote, window, cx);
+                }
+                InputEvent::Blur if window.is_window_active() => {
+                    view.cancel_path_edit(FilePaneSide::Remote, false, window, cx);
+                }
+                _ => {}
+            },
+        );
 
         let local_mkdir_sub = cx.subscribe_in(
             &local_new_folder_input,
@@ -135,6 +171,8 @@ impl FileTransferView {
             remote_roots: Vec::new(),
             local_quick_jump_open: false,
             remote_quick_jump_open: false,
+            local_path_input,
+            remote_path_input,
             local_new_folder_input,
             remote_new_folder_input,
             transfers,
@@ -146,7 +184,12 @@ impl FileTransferView {
             focus_handle,
             pending_root_focus: false,
             _appearance_sub: appearance_sub,
-            _input_subs: vec![local_mkdir_sub, remote_mkdir_sub],
+            _input_subs: vec![
+                local_path_sub,
+                remote_path_sub,
+                local_mkdir_sub,
+                remote_mkdir_sub,
+            ],
         };
 
         view.navigate_to(FilePaneSide::Local, String::new(), false, cx);
@@ -327,6 +370,10 @@ impl Render for FileTransferView {
                         || std::mem::take(&mut view.confirming_cancel_all)
                     {
                         cx.notify();
+                    } else if view.local_pane.editing_path {
+                        view.cancel_path_edit(FilePaneSide::Local, true, window, cx);
+                    } else if view.remote_pane.editing_path {
+                        view.cancel_path_edit(FilePaneSide::Remote, true, window, cx);
                     } else if view.local_pane.creating_folder
                         && !view.local_pane.creating_folder_busy
                     {

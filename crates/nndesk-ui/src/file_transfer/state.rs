@@ -48,6 +48,8 @@ pub struct FilePaneState {
     pub creating_folder: bool,
     /// 新建文件夹请求是否正在后台执行中，防止回车或连点「创建」重复提交。
     pub creating_folder_busy: bool,
+    /// 是否正处于路径栏手动编辑输入态。
+    pub editing_path: bool,
     /// 单调递增的目录导航代次，用于识别并丢弃晚到的过期异步目录快照。
     pub nav_generation: u64,
 }
@@ -120,6 +122,7 @@ impl FilePaneState {
         self.entries = listing.entries;
         self.loading = false;
         self.error = None;
+        self.editing_path = false;
         if path_changed {
             self.selected_paths.clear();
             self.creating_folder = false;
@@ -274,6 +277,41 @@ pub fn display_path_label(current_path: &str) -> String {
     } else {
         current_path.to_owned()
     }
+}
+
+/// 归一化路径栏手动输入的文本，便于直接透传至后端校验而不在界面层臆造安全规则。
+///
+/// 仅处理常见粘贴噪音：去除首尾空白、剥离一对匹配的外层双引号并补全 `C:` 类盘符根目录反斜杠；
+/// 空结果映射回 `""`（「此电脑」根视图），其余相对路径、UNC 或 POSIX 路径原样交由后端 `HostFileAccessGuard` / 本机桥校验。
+pub fn normalize_manual_path_input(raw: &str) -> String {
+    let mut trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        trimmed = trimmed[1..trimmed.len() - 1].trim();
+    }
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return format!("{trimmed}\\");
+    }
+    trimmed.to_owned()
+}
+
+/// 判断远端窗格当前是否展示「系统服务隔离模式」下的受限根列表。
+///
+/// 当远端处于根视图、加载已完成且无错误、条目非空且不含任何 `Drive` 盘符时，
+/// 说明远端以受限服务上下文仅暴露当前用户/公共目录，界面需给出只读提示避免用户误以为丢失磁盘。
+pub fn is_restricted_service_root_listing(side: FilePaneSide, pane: &FilePaneState) -> bool {
+    side == FilePaneSide::Remote
+        && pane.is_at_root()
+        && !pane.loading
+        && pane.error.is_none()
+        && !pane.entries.is_empty()
+        && pane
+            .entries
+            .iter()
+            .all(|entry| entry.kind != RemoteFsEntryKind::Drive)
 }
 
 /// 根据剩余未传字节数与实时字节吞吐率估算剩余传输时间文本（如 `剩余 14s` / `剩余 2m 08s`）。
