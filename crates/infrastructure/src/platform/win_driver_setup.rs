@@ -1782,6 +1782,7 @@ mod win_ops {
                 reason: format!("创建 Explorer 提权跳板临时目录失败：{err}"),
             })?;
         let script_path = temp_dir.path().join("elevate.ps1");
+        let started_file = temp_dir.path().join("started.txt");
         let result_tmp = temp_dir.path().join("result.tmp");
         let result_file = temp_dir.path().join("result.txt");
         let host_dir = host_exe.parent().unwrap_or_else(|| Path::new("."));
@@ -1790,6 +1791,7 @@ mod win_ops {
         let host_exe_b64 = b64(&host_exe.to_string_lossy());
         let arg_b64 = b64(action.cli_arg());
         let host_dir_b64 = b64(&host_dir.to_string_lossy());
+        let started_file_b64 = b64(&started_file.to_string_lossy());
         let result_tmp_b64 = b64(&result_tmp.to_string_lossy());
         let result_file_b64 = b64(&result_file.to_string_lossy());
 
@@ -1803,8 +1805,10 @@ function Decode-Utf8Base64 {{
 $hostExe = Decode-Utf8Base64 '{host_exe_b64}'
 $hostArg = Decode-Utf8Base64 '{arg_b64}'
 $hostDir = Decode-Utf8Base64 '{host_dir_b64}'
+$startedFile = Decode-Utf8Base64 '{started_file_b64}'
 $resultTmp = Decode-Utf8Base64 '{result_tmp_b64}'
 $resultFile = Decode-Utf8Base64 '{result_file_b64}'
+Set-Content -LiteralPath $startedFile -Value 'started' -Encoding UTF8 -ErrorAction SilentlyContinue
 try {{
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = $hostExe
@@ -1840,10 +1844,10 @@ try {{
     $msg = ($_.Exception.Message -replace '[\r\n]+', ' ').Trim()
     Set-Content -LiteralPath $resultTmp -Value "err|$code|$msg" -Encoding UTF8
 }} finally {{
+    Remove-Item -LiteralPath $PSCommandPath, $startedFile -Force -ErrorAction SilentlyContinue
     if (Test-Path -LiteralPath $resultTmp -ErrorAction SilentlyContinue) {{
         Move-Item -LiteralPath $resultTmp -Destination $resultFile -Force -ErrorAction SilentlyContinue
     }}
-    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 }}
 "#
         );
@@ -1866,13 +1870,33 @@ try {{
             "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File {quoted_script}"
         );
         launch_via_explorer_shell(&ps_exe, &ps_args, Some(host_dir), "open", SW_HIDE.0).map_err(
-            |err| InfraError::SystemControl {
-                action: "launch_elevated_host_driver_setup",
-                reason: format!(
-                    "当前进程运行在受限降权令牌下且 Explorer 桌面外壳代理提权失败（{err}）；请彻底退出 nnDesk 后从开始菜单或桌面重新打开再重试"
-                ),
+            |err| {
+                tracing::warn!("受限降权令牌下通过 Explorer 桌面外壳启动驱动提权跳板失败：{err}");
+                InfraError::SystemControl {
+                    action: "launch_elevated_host_driver_setup",
+                    reason: "无法通过桌面外壳唤起管理员权限确认，请彻底退出 nnDesk 后从开始菜单或桌面重新打开再试".to_owned(),
+                }
             },
         )?;
+
+        const START_ACK_TIMEOUT: Duration = Duration::from_secs(12);
+        let start_deadline = Instant::now() + START_ACK_TIMEOUT;
+        while Instant::now() < start_deadline {
+            if started_file.is_file() || result_file.is_file() {
+                break;
+            }
+            std::thread::sleep(POLL_INTERVAL);
+        }
+        if !started_file.is_file() && !result_file.is_file() {
+            tracing::warn!(
+                action = action.cli_arg(),
+                "等待 Explorer 代理提权跳板脚本就绪超时（12 秒）"
+            );
+            return Err(InfraError::SystemControl {
+                action: "launch_elevated_host_driver_setup",
+                reason: "无法通过桌面外壳唤起管理员权限确认，请彻底退出 nnDesk 后从开始菜单或桌面重新打开再试".to_owned(),
+            });
+        }
 
         let deadline = Instant::now() + Duration::from_millis(u64::from(ELEVATED_SETUP_WAIT_MS));
         while Instant::now() < deadline {
