@@ -1727,3 +1727,304 @@ fn single_4k_idr_gop_break_with_cascade_skips_does_not_trigger_abr_severe_death_
     });
     assert_eq!(legacy_decision.congestion_level, CongestionLevel::Severe);
 }
+
+/// Issue #83 Round 2 回归：4K HEVC 经 50 Mbps / 31 ms 自建中继冷启动（1.8 Mbps 种子，180 KB IDR + 12–30 KB P 帧）。
+/// 验证关键帧回执到达即刻将 `U` 核销归零、零误判 `ResetImmediate`、P 帧持续准入，且 ABR 在 12s 内爬升至 >= 16 Mbps。
+#[test]
+fn issue83_4k_hevc_50mbps_31ms_custom_relay_reconciles_idr_and_ramps_abr() {
+    use nndesk_transport::{
+        AbrConfig, AbrController, AbrSample, PeerConnectionStats, RelayCapPolicy,
+        video_gop_stream::{
+            DrainingGopAdjudication, decide_gop_termination, evaluate_gop_budget_step_with_rb,
+        },
+        video_sender::{DeliveryRateBounds, SenderFeedbackHandle},
+    };
+
+    const RELAY_CAP_KBPS: u32 = 50_000;
+    const RELAY_CAP_BPS: u64 = (RELAY_CAP_KBPS as u64) * 1_000 / 8;
+    const RTT: Duration = Duration::from_millis(31);
+    const IDR_BYTES: usize = 180_000;
+    const POLL_STEP: Duration = Duration::from_millis(5);
+
+    let t0 = Instant::now();
+    let policy = RelayCapPolicy::Custom {
+        cap_kbps: RELAY_CAP_KBPS,
+    };
+    let mut cfg = AbrConfig::default().with_relay_policy(policy);
+    let seed_kbps = nndesk_transport::abr_config::initial_bitrate_for_path_with_relay(
+        &nndesk_domain::StreamProfile::balanced(),
+        TransportPathKind::Relay,
+        31,
+        policy,
+    );
+    assert_eq!(seed_kbps, 1_800);
+    cfg.initial_bitrate_kbps = seed_kbps;
+    let mut abr = AbrController::new_for_path(cfg, TransportPathKind::Relay, 31);
+    let fb = SenderFeedbackHandle::new(0, true);
+    fb.set_relay_cap_policy(RelayCapPolicy::Custom {
+        cap_kbps: RELAY_CAP_KBPS,
+    });
+    // 内部代次 0 对应线缆 route_epoch = 1。
+    assert!(fb.sync_identity(0, 0, 0, None));
+    let mut backlog = VideoFrameBacklog::new(VideoQueueConfig::default());
+    let mut estimator = GopStreamEstimator::new(t0);
+    let one_way = Duration::from_millis(16);
+    let mut rx_bytes = 0u64;
+    let mut rx_last_emit: Option<Instant> = None;
+    let mut confirmed_seq: Option<u64> = None;
+    // 在途队列：(sender_arrival_time, rx_seq, cum_bytes, rx_elapsed_us, is_keyframe)
+    let mut in_flight_receipts: std::collections::VecDeque<(Instant, u64, u64, u64, bool)> =
+        std::collections::VecDeque::new();
+    // 模拟发送端写出后经过单向延迟到达接收端，再由接收端按真实规则决定立即/节流回传。
+    let mut in_flight_frames: std::collections::VecDeque<(Instant, u64, u64, bool)> =
+        std::collections::VecDeque::new();
+
+    // 发送初始 4K IDR（seq=1，180 KB），冷启动种子严格为 1_800 kbps；首次采样仅建立基线。
+    let _ = abr.observe(&AbrSample {
+        stats: PeerConnectionStats {
+            path_kind: TransportPathKind::Relay,
+            rtt_ms: 31,
+            packet_loss_pct: 0.0,
+            ..PeerConnectionStats::default()
+        },
+        dropped_video_frames: 0,
+        sampled_at: t0,
+    });
+    let cold_pacing = compute_relay_link_pacing(TransportPathKind::Relay, RTT, None, 1, seed_kbps);
+    estimator.record_written_with_seq(IDR_BYTES, true, Some(1), t0, cold_pacing.slot_bps);
+    in_flight_frames.push_back((t0 + one_way, 1, IDR_BYTES as u64, true));
+
+    // IDR 在 31ms 回执到达前模拟 U > 0；一旦回执到达立即核销归零且零 ResetImmediate。
+    assert!(
+        estimator.estimated_unsent_bytes(t0 + Duration::from_millis(20), cold_pacing.slot_bps) > 0
+    );
+    let mut current_kbps = seed_kbps;
+    let mut next_abr_tick = t0 + Duration::from_millis(300);
+    let mut next_frame_at = t0 + Duration::from_millis(33);
+    let mut seq = 1u64;
+    let mut admitted_deltas = 0u64;
+    let mut false_resets = 0u64;
+    let mut max_kbps = current_kbps;
+    let mut pending_delta: Option<(u64, u64, Instant)> = None;
+    let mut idr_reconciled_at_first_receipt = false;
+    let mut rx_started_at: Option<Instant> = None;
+
+    for step_ms in 1..=12_000u64 {
+        let now = t0 + Duration::from_millis(step_ms);
+        let pacing =
+            compute_relay_link_pacing(TransportPathKind::Relay, RTT, None, 1, current_kbps);
+        let bounds = DeliveryRateBounds {
+            r0_bps: pacing.slot_bps,
+            policy_cap_bps: RELAY_CAP_BPS,
+            cwnd_cap_bps: None,
+            aggregate_display_cap_bps: None,
+        };
+
+        // 帧到达接收端：关键帧绕过 100ms 节流立即回传，普通帧每 100ms 回传一次。
+        while in_flight_frames
+            .front()
+            .is_some_and(|(arrive, _, _, _)| *arrive <= now)
+        {
+            let (rx_now, f_seq, f_bytes, is_kf) = in_flight_frames.pop_front().unwrap();
+            let started = *rx_started_at.get_or_insert(rx_now);
+            rx_bytes = rx_bytes.saturating_add(f_bytes);
+            let due = is_kf
+                || rx_last_emit.is_none_or(|prev| {
+                    rx_now.saturating_duration_since(prev) >= Duration::from_millis(100)
+                });
+            if due {
+                rx_last_emit = Some(rx_now);
+                let elapsed_us = rx_now.saturating_duration_since(started).as_micros() as u64;
+                in_flight_receipts.push_back((
+                    rx_now + one_way,
+                    f_seq,
+                    rx_bytes,
+                    elapsed_us,
+                    is_kf,
+                ));
+            }
+        }
+
+        // 到达发送端的交付反馈包。
+        while in_flight_receipts
+            .front()
+            .is_some_and(|(arrive, _, _, _, _)| *arrive <= now)
+        {
+            let (_, rx_seq, cum_bytes, elapsed_us, is_kf) = in_flight_receipts.pop_front().unwrap();
+            let pkt = DatagramPacket::VideoDeliveryFeedback {
+                route_epoch: 1,
+                display_id: 0,
+                latest_frame_seq: rx_seq,
+                received_wire_bytes: cum_bytes,
+                receiver_elapsed_us: elapsed_us,
+            };
+            let _ = fb.ingest_datagram(&pkt, now);
+            confirmed_seq = Some(confirmed_seq.map_or(rx_seq, |prev| prev.max(rx_seq)));
+            let rb = fb.effective_rb_bps(bounds, now);
+            let eff_drain = pacing.slot_bps.max(rb);
+            estimator.reconcile_confirmed_seq(confirmed_seq, now, eff_drain);
+            if is_kf && rx_seq == 1 {
+                assert_eq!(
+                    estimator.estimated_unsent_bytes(now, eff_drain),
+                    0,
+                    "4K IDR 回执到达后必须立即核销 U 为 0"
+                );
+                assert_eq!(
+                    decide_gop_termination(false, estimator.estimated_unsent_bytes(now, eff_drain)),
+                    DrainingGopAdjudication::FinishGracefully
+                );
+                idr_reconciled_at_first_receipt = true;
+            }
+        }
+
+        let rb = fb.effective_rb_bps(bounds, now);
+        let eff_drain = pacing.slot_bps.max(rb);
+        estimator.reconcile_confirmed_seq(confirmed_seq, now, eff_drain);
+
+        if pending_delta.is_none() && now >= next_frame_at {
+            seq += 1;
+            // 按当前目标码率约束编码器帧大小（在 12–30 KB 区间内），贴合真实编码器 RC 行为。
+            let rc_target_bytes =
+                ((u64::from(current_kbps) * 1_000 / 8) / 30).clamp(12_000, 30_000);
+            let frame_bytes = (12_000 + (seq % 4) * 6_000).min(rc_target_bytes);
+            pending_delta = Some((seq, frame_bytes, now));
+            next_frame_at += Duration::from_millis(33);
+        }
+
+        if let Some((f_seq, f_bytes, enqueued_at)) = pending_delta {
+            let unsent = estimator.estimated_unsent_bytes(now, eff_drain);
+            backlog.set_outstanding_debt_bytes(unsent);
+            let remaining =
+                relay_delta_deadline().saturating_sub(now.saturating_duration_since(enqueued_at));
+            let gop_sample = GopPacingSample {
+                slot_bps: pacing.slot_bps,
+                budget_bytes: pacing.budget_bytes,
+                route_changed: false,
+                strict_relay_pacing: true,
+            };
+            let mut step =
+                evaluate_gop_budget_step_with_rb(&gop_sample, rb, unsent, f_bytes, remaining);
+            if matches!(step, GopBudgetStep::Drop)
+                && estimator.has_unconfirmed_frames()
+                && unsent > 0
+                && !remaining.is_zero()
+                && f_bytes > pacing.budget_bytes
+                && u128::from(f_bytes).saturating_mul(1_000_000_000)
+                    <= u128::from(rb.max(1)).saturating_mul(remaining.as_nanos())
+            {
+                step = GopBudgetStep::Wait(remaining.min(POLL_STEP));
+            }
+            match step {
+                GopBudgetStep::Ready => {
+                    pending_delta = None;
+                    estimator.record_written_with_seq(
+                        f_bytes as usize,
+                        false,
+                        Some(f_seq),
+                        now,
+                        eff_drain,
+                    );
+                    admitted_deltas += 1;
+                    in_flight_frames.push_back((now + one_way, f_seq, f_bytes, false));
+                }
+                GopBudgetStep::Wait(_) => {}
+                GopBudgetStep::Drop => {
+                    pending_delta = None;
+                    false_resets += 1;
+                    backlog.record_in_flight_reset();
+                }
+            }
+        }
+
+        if now >= next_abr_tick {
+            let decision = abr.observe(&AbrSample {
+                stats: PeerConnectionStats {
+                    path_kind: TransportPathKind::Relay,
+                    rtt_ms: 31,
+                    packet_loss_pct: 0.0,
+                    ..PeerConnectionStats::default()
+                },
+                dropped_video_frames: backlog.metrics().total_network_loss_signals(),
+                sampled_at: now,
+            });
+            current_kbps = decision.recommended_bitrate_kbps;
+            max_kbps = max_kbps.max(current_kbps);
+            next_abr_tick += Duration::from_millis(300);
+        }
+    }
+
+    assert!(idr_reconciled_at_first_receipt);
+    assert_eq!(
+        false_resets, 0,
+        "50 Mbps / 31 ms 自建中继闭环不应出现误判 ResetImmediate"
+    );
+    assert!(
+        admitted_deltas >= 200,
+        "P 帧应顺利持续准入：admitted={admitted_deltas}"
+    );
+    assert!(
+        max_kbps >= 16_000,
+        "ABR 应在 12s 内从 1.8 Mbps 爬升至 >= 16 Mbps：max_kbps={max_kbps}"
+    );
+}
+
+/// Issue #83 Round 2 对照回归：2.664 Mbps 慢链路上未确认的 180 KB IDR 在物理交付前绝不提前清零 `U`，
+/// 超大 P 帧保护与无序号/追踪溢出防护不退化。
+#[test]
+fn issue83_slow_2664kbps_link_never_clears_unconfirmed_idr_before_receipt() {
+    use nndesk_transport::video_gop_stream::{DeltaAdmission, evaluate_delta_admission_with_rb};
+
+    const VPS_BPS: u64 = 2_664_000 / 8; // 333_000 B/s
+    const IDR_BYTES: usize = 180_000;
+    let t0 = Instant::now();
+    let pacing = compute_relay_link_pacing(
+        TransportPathKind::Relay,
+        Duration::from_millis(80),
+        None,
+        1,
+        2_664,
+    );
+    assert_eq!(pacing.slot_bps, VPS_BPS);
+
+    let mut est = GopStreamEstimator::new(t0);
+    est.record_written_with_seq(IDR_BYTES, true, Some(10), t0, VPS_BPS);
+    assert!(est.has_unconfirmed_frames());
+
+    // 物理传输期间无回执或仅收到更早帧号回执：U 必须维持 > 0，绝不可提前归零。
+    let mid = t0 + Duration::from_millis(200);
+    est.reconcile_confirmed_seq(None, mid, VPS_BPS);
+    let unsent_mid = est.estimated_unsent_bytes(mid, VPS_BPS);
+    assert!(
+        unsent_mid >= 100_000,
+        "200ms 时 180KB IDR 仍在 2.664Mbps 慢链路上在途：unsent={unsent_mid}"
+    );
+    est.reconcile_confirmed_seq(Some(9), mid, VPS_BPS);
+    assert_eq!(est.estimated_unsent_bytes(mid, VPS_BPS), unsent_mid);
+
+    // 超大 P 帧在未确认 IDR 在途期间仍严格 Drop，保护慢链路不被突发拥塞打崩。
+    assert_eq!(
+        evaluate_delta_admission_with_rb(
+            unsent_mid,
+            40_000,
+            pacing.budget_bytes,
+            VPS_BPS,
+            VPS_BPS,
+            Duration::from_millis(160),
+        ),
+        DeltaAdmission::Drop
+    );
+
+    // 混合无序号写入（frame_seq = None）时，即使旧序号 10 被确认也不得误清未追踪字节。
+    est.record_written(20_000, false, mid, VPS_BPS);
+    est.reconcile_confirmed_seq(Some(10), mid, VPS_BPS);
+    assert!(
+        est.estimated_unsent_bytes(mid, VPS_BPS) > 0,
+        "存在无序号在途写入时不得被 reconcile_confirmed_seq 误清零"
+    );
+
+    // 物理排空完成后自动清空溢出标志，恢复精确追踪。
+    let drained_at = t0 + Duration::from_millis(1_000);
+    assert_eq!(est.estimated_unsent_bytes(drained_at, VPS_BPS), 0);
+    est.reconcile_confirmed_seq(None, drained_at, VPS_BPS);
+    assert!(!est.has_unconfirmed_frames());
+}

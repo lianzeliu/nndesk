@@ -14,6 +14,7 @@
 
 use std::{
     cell::Cell,
+    collections::VecDeque,
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU32, AtomicUsize},
@@ -39,6 +40,8 @@ use crate::{
 /// 排空估算允许的最小正速率（1 B/s）：仅用于防止 0 速率或除零死锁，
 /// 不再以旧 64 KiB/s 地板高估 350 kbps 慢速 Relay 的真实单槽速率。
 pub const MIN_GOP_DRAIN_RATE_BYTES_PER_SEC: u64 = 1;
+/// 单条 GoP 流最多精确追踪的未确认 `(frame_seq, wire_bytes)` 条目数，防止无界内存增长。
+const MAX_UNCONFIRMED_TRACKED_FRAMES: usize = 256;
 
 /// 旧 GoP 流被裁决结束时的动作分类（供单测与指标精确区分优雅 `FIN` 与 `RESET_STREAM(0x1002)`）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,6 +73,8 @@ pub struct GopStreamEstimator {
     last_rate_bps: Cell<u64>,
     frames_written: u64,
     has_complete_keyframe: bool,
+    unconfirmed_frames: VecDeque<(u64, u64)>,
+    unconfirmed_overflowed: bool,
 }
 
 impl GopStreamEstimator {
@@ -82,7 +87,14 @@ impl GopStreamEstimator {
             last_rate_bps: Cell::new(0),
             frames_written: 0,
             has_complete_keyframe: false,
+            unconfirmed_frames: VecDeque::new(),
+            unconfirmed_overflowed: false,
         }
+    }
+
+    /// 返回当前流是否仍存在尚未被接收端确认（或超出精确追踪窗口）的已写入帧。
+    pub fn has_unconfirmed_frames(&self) -> bool {
+        self.unconfirmed_overflowed || !self.unconfirmed_frames.is_empty()
     }
 
     /// 返回本条 GoP 流自打开以来累计完整写入的总字节数（严格单调递增，不受其它流影响）。
@@ -160,7 +172,44 @@ impl GopStreamEstimator {
         Some(Duration::from_secs_f64(secs))
     }
 
-    /// 在单帧 `[帧头 + 可选 epoch 前缀 + 载荷]` 完整写入 `SendStream` 后累加单流水位。
+    /// 在单帧 `[帧头 + 可选 epoch 前缀 + 载荷]` 完整写入 `SendStream` 后累加单流水位并记录未确认帧。
+    ///
+    /// 传入 `None`（旧调用方或无序号写入）时若字节数非零则置 `unconfirmed_overflowed = true`，
+    /// 避免后续 `reconcile_confirmed_seq` 误将未追踪的在途字节钳位归零。
+    pub fn record_written_with_seq(
+        &mut self,
+        bytes: usize,
+        is_keyframe: bool,
+        frame_seq: Option<u64>,
+        now: Instant,
+        drain_rate_bps: u64,
+    ) {
+        self.advance_internal(now, drain_rate_bps);
+        if self.backlog_bytes_f64.get() < 0.5 {
+            self.unconfirmed_frames.clear();
+            self.unconfirmed_overflowed = false;
+        }
+        self.total_written_bytes = self.total_written_bytes.saturating_add(bytes as u64);
+        self.backlog_bytes_f64
+            .set(self.backlog_bytes_f64.get() + bytes as f64);
+        self.frames_written = self.frames_written.saturating_add(1);
+        if is_keyframe {
+            self.has_complete_keyframe = true;
+        }
+        if bytes > 0 {
+            if let Some(seq) = frame_seq {
+                if self.unconfirmed_frames.len() < MAX_UNCONFIRMED_TRACKED_FRAMES {
+                    self.unconfirmed_frames.push_back((seq, bytes as u64));
+                } else {
+                    self.unconfirmed_overflowed = true;
+                }
+            } else {
+                self.unconfirmed_overflowed = true;
+            }
+        }
+    }
+
+    /// 在单帧 `[帧头 + 可选 epoch 前缀 + 载荷]` 完整写入 `SendStream` 后累加单流水位（保持旧公开签名兼容）。
     pub fn record_written(
         &mut self,
         bytes: usize,
@@ -168,13 +217,38 @@ impl GopStreamEstimator {
         now: Instant,
         drain_rate_bps: u64,
     ) {
+        self.record_written_with_seq(bytes, is_keyframe, None, now, drain_rate_bps);
+    }
+
+    /// 结合接收端已单调确认的最大帧号与当前排空速率对账在途借债 `U`。
+    ///
+    /// 仅当精确追踪窗口未溢出且 `frame_seq <= confirmed` 时，才将模拟 `backlog_bytes_f64` 钳位至
+    /// 仍未确认帧的字节之和，确保慢链路尚未确认的 IDR 绝不提前清零，同时高速链路回执落地即核销。
+    pub fn reconcile_confirmed_seq(
+        &mut self,
+        confirmed_seq: Option<u64>,
+        now: Instant,
+        drain_rate_bps: u64,
+    ) {
         self.advance_internal(now, drain_rate_bps);
-        self.total_written_bytes = self.total_written_bytes.saturating_add(bytes as u64);
-        self.backlog_bytes_f64
-            .set(self.backlog_bytes_f64.get() + bytes as f64);
-        self.frames_written = self.frames_written.saturating_add(1);
-        if is_keyframe {
-            self.has_complete_keyframe = true;
+        if self.backlog_bytes_f64.get() < 0.5 {
+            self.unconfirmed_frames.clear();
+            self.unconfirmed_overflowed = false;
+            return;
+        }
+        if let Some(confirmed) = confirmed_seq {
+            self.unconfirmed_frames.retain(|(seq, _)| *seq > confirmed);
+            if !self.unconfirmed_overflowed {
+                let remaining_unconfirmed = self
+                    .unconfirmed_frames
+                    .iter()
+                    .fold(0u64, |acc, (_, bytes)| acc.saturating_add(*bytes));
+                self.backlog_bytes_f64.set(
+                    self.backlog_bytes_f64
+                        .get()
+                        .min(remaining_unconfirmed as f64),
+                );
+            }
         }
     }
 }
@@ -203,16 +277,28 @@ impl ActiveGopStream {
         self.estimator.remaining_drain_delay(now, drain_rate_bps)
     }
 
-    /// 记录一帧完整写入当前 GoP 流。
-    pub(crate) fn record_written(
+    /// 记录一帧完整写入当前 GoP 流并附带帧序号以支持交付回执对账。
+    pub(crate) fn record_written_with_seq(
         &mut self,
         bytes: usize,
         is_keyframe: bool,
+        frame_seq: Option<u64>,
         now: Instant,
         drain_rate_bps: u64,
     ) {
         self.estimator
-            .record_written(bytes, is_keyframe, now, drain_rate_bps);
+            .record_written_with_seq(bytes, is_keyframe, frame_seq, now, drain_rate_bps);
+    }
+
+    /// 根据接收端已确认帧序号与最新有效排空速率对账当前活跃 GoP 流的模拟借债。
+    pub(crate) fn reconcile_confirmed_seq(
+        &mut self,
+        confirmed_seq: Option<u64>,
+        now: Instant,
+        drain_rate_bps: u64,
+    ) {
+        self.estimator
+            .reconcile_confirmed_seq(confirmed_seq, now, drain_rate_bps);
     }
 
     /// 当新 IDR 出队接替本流时执行最终裁决：已排空则 `finish()`，仍有在途残余则立即 `reset(code)` 斩断僵尸重传。
@@ -277,6 +363,18 @@ impl DrainingGopSlot {
         }
         self.inner = Some(active);
         (prev_verdict, false)
+    }
+
+    /// 根据接收端已确认帧序号与最新有效排空速率对账槽内排空流的模拟借债。
+    pub(crate) fn reconcile_confirmed_seq(
+        &mut self,
+        confirmed_seq: Option<u64>,
+        now: Instant,
+        drain_rate_bps: u64,
+    ) {
+        if let Some(gop) = self.inner.as_mut() {
+            gop.reconcile_confirmed_seq(confirmed_seq, now, drain_rate_bps);
+        }
     }
 
     /// 轮询检查槽内保活的 GoP 流是否已自然排空：一旦排空立即 `finish()` 发送 `FIN`；
@@ -382,42 +480,55 @@ pub(crate) fn park_active_gop(
     }
 }
 
+/// 按未偿还字节借债与有效排空速率（缺省回退至目标码率下限）计算借债排空滞留时长。
+fn compute_debt_drain_lag(
+    debt_bytes: u64,
+    drain_rate_bps: u64,
+    target_kbps: Option<u32>,
+) -> Duration {
+    if debt_bytes == 0 {
+        return Duration::ZERO;
+    }
+    let effective_bps = if drain_rate_bps > 0 {
+        drain_rate_bps
+    } else {
+        let rate_kbps = target_kbps
+            .unwrap_or(nndesk_domain::stream::MIN_ENCODER_BITRATE_KBPS)
+            .max(nndesk_domain::stream::MIN_ENCODER_BITRATE_KBPS);
+        u64::from(rate_kbps).saturating_mul(1_000) / 8
+    };
+    if effective_bps == 0 {
+        return Duration::ZERO;
+    }
+    let drain_ns = (u128::from(debt_bytes) * 1_000_000_000u128)
+        .div_ceil(u128::from(effective_bps))
+        .min(u128::from(u64::MAX)) as u64;
+    Duration::from_nanos(drain_ns)
+}
+
 /// 读取当前待发队列队首最旧滞留时长与序列化借债排空时长并上报至屏幕槽位背压句柄，
-/// 驱动 Windows/macOS/Linux/SW 采集与编码管线共享统一的借债感知背压抑制信号。
+/// 返回 `debt_drain_lag` 供空队列睡眠分支合并防死锁自动解除定时器。
 pub(crate) fn report_backlog_lag(
     backlog: &Arc<StdMutex<VideoFrameBacklog>>,
     bp_handle: Option<&Arc<DisplaySlotBackpressureHandle>>,
     now: Instant,
-) {
+    drain_rate_bps: u64,
+) -> Duration {
+    let (pending_lag, debt_bytes, target_kbps) = {
+        let guard = backlog
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (
+            guard.oldest_pending_lag(now),
+            guard.outstanding_debt_bytes(),
+            guard.target_bitrate_kbps(),
+        )
+    };
+    let debt_drain_lag = compute_debt_drain_lag(debt_bytes, drain_rate_bps, target_kbps);
     if let Some(bp) = bp_handle {
-        let (pending_lag, debt_bytes, target_kbps) = {
-            let guard = backlog
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (
-                guard.oldest_pending_lag(now),
-                guard.outstanding_debt_bytes(),
-                guard.target_bitrate_kbps(),
-            )
-        };
-        let debt_drain_lag = if debt_bytes > 0 {
-            let rate_kbps = target_kbps
-                .unwrap_or(nndesk_domain::stream::MIN_ENCODER_BITRATE_KBPS)
-                .max(nndesk_domain::stream::MIN_ENCODER_BITRATE_KBPS);
-            let bytes_per_sec = u64::from(rate_kbps).saturating_mul(1_000) / 8;
-            if bytes_per_sec > 0 {
-                let drain_ns = (u128::from(debt_bytes) * 1_000_000_000u128)
-                    .div_ceil(u128::from(bytes_per_sec))
-                    .min(u128::from(u64::MAX)) as u64;
-                Duration::from_nanos(drain_ns)
-            } else {
-                Duration::ZERO
-            }
-        } else {
-            Duration::ZERO
-        };
         bp.report_lag(pending_lag.max(debt_drain_lag));
     }
+    debt_drain_lag
 }
 
 /// 记录写前阶段因预算耗尽或队列抢占而丢弃帧的统计指标（区分是否已有更新 IDR 接替）。
@@ -482,27 +593,54 @@ pub struct GopBudgetWaitCtx<'a> {
     pub sample_pacing: &'a mut (dyn FnMut() -> GopPacingSample + Send),
 }
 
-/// 带独立校验突发速率 `rb_bps` 的写前准入等待入口：每次轮询同步重采样 `R_0`/`B` 与 `R_b`，
-/// 并在 `VideoFrameBacklog` 上实时同步未偿还视频借债 `U` 供编码端背压准入使用。
-pub async fn wait_for_gop_send_budget_with_rb(
+/// 共享的写前准入等待核心：可选注入接收端交付反馈采样器用于借债对账与冷启动未确认 IDR 有界等待。
+async fn wait_for_gop_send_budget_impl(
     ctx: GopBudgetWaitCtx<'_>,
     sample_rb_bps: &mut (dyn FnMut(&GopPacingSample) -> u64 + Send),
+    mut sample_feedback: Option<&mut (dyn FnMut() -> (bool, Option<u64>) + Send)>,
 ) -> GopBudgetWaitResult {
     loop {
         let now = Instant::now();
         let pacing = (ctx.sample_pacing)();
         let slot_bps = pacing.slot_bps;
         let rb_bps = sample_rb_bps(&pacing);
+        let (fb_enabled, confirmed_seq) = sample_feedback
+            .as_deref_mut()
+            .map_or((false, None), |sampler| sampler());
+        let effective_drain_bps = if fb_enabled {
+            slot_bps.max(rb_bps)
+        } else {
+            slot_bps
+        };
+        ctx.estimator
+            .reconcile_confirmed_seq(confirmed_seq, now, effective_drain_bps);
         let remaining = ctx
             .budget
             .saturating_sub(now.saturating_duration_since(ctx.enqueued_at));
-        let unsent = ctx.estimator.estimated_unsent_bytes(now, slot_bps);
+        let unsent = ctx
+            .estimator
+            .estimated_unsent_bytes(now, effective_drain_bps);
         ctx.backlog
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .set_outstanding_debt_bytes(unsent);
-        match evaluate_gop_budget_step_with_rb(&pacing, rb_bps, unsent, ctx.frame_bytes, remaining)
+        let mut step =
+            evaluate_gop_budget_step_with_rb(&pacing, rb_bps, unsent, ctx.frame_bytes, remaining);
+        // 冷启动未确认大 IDR 期间若 P 帧撞入模拟 U > 0，且当前 R_b 足以在剩余截止时间内排空该帧，
+        // 改为有界等待回执核销而非立刻 Drop→park→IDR 雪崩；不放宽慢速受限链路保护。
+        if matches!(step, GopBudgetStep::Drop)
+            && pacing.strict_relay_pacing
+            && fb_enabled
+            && ctx.estimator.has_unconfirmed_frames()
+            && unsent > 0
+            && !remaining.is_zero()
+            && ctx.frame_bytes > pacing.budget_bytes
+            && u128::from(ctx.frame_bytes).saturating_mul(1_000_000_000)
+                <= u128::from(rb_bps.max(1)).saturating_mul(remaining.as_nanos())
         {
+            step = GopBudgetStep::Wait(remaining.min(BACKPRESSURE_POLL_STEP));
+        }
+        match step {
             GopBudgetStep::Ready => {
                 return GopBudgetWaitResult {
                     outcome: VideoWriteOutcome::Sent,
@@ -517,13 +655,17 @@ pub async fn wait_for_gop_send_budget_with_rb(
             }
             GopBudgetStep::Wait(wait) => {
                 if let Some(bp) = ctx.bp_handle {
-                    let queue_lag = ctx
-                        .backlog
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .oldest_pending_lag(now);
+                    let (queue_lag, target_kbps) = {
+                        let guard = ctx
+                            .backlog
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        (guard.oldest_pending_lag(now), guard.target_bitrate_kbps())
+                    };
                     let current_frame_lag = now.saturating_duration_since(ctx.enqueued_at);
-                    bp.report_lag(queue_lag.max(current_frame_lag));
+                    let debt_drain_lag =
+                        compute_debt_drain_lag(unsent, effective_drain_bps, target_kbps);
+                    bp.report_lag(queue_lag.max(current_frame_lag).max(debt_drain_lag));
                 }
                 if remaining.is_zero() {
                     return GopBudgetWaitResult {
@@ -560,6 +702,24 @@ pub async fn wait_for_gop_send_budget_with_rb(
             }
         }
     }
+}
+
+/// 带交付反馈帧号对账与冷启动有界等待的写前准入入口（供 `video_sender` 闭环调用）。
+pub(crate) async fn wait_for_gop_send_budget_with_feedback(
+    ctx: GopBudgetWaitCtx<'_>,
+    sample_rb_bps: &mut (dyn FnMut(&GopPacingSample) -> u64 + Send),
+    sample_feedback: &mut (dyn FnMut() -> (bool, Option<u64>) + Send),
+) -> GopBudgetWaitResult {
+    wait_for_gop_send_budget_impl(ctx, sample_rb_bps, Some(sample_feedback)).await
+}
+
+/// 带独立校验突发速率 `rb_bps` 的写前准入等待入口：每次轮询同步重采样 `R_0`/`B` 与 `R_b`，
+/// 并在 `VideoFrameBacklog` 上实时同步未偿还视频借债 `U` 供编码端背压准入使用。
+pub async fn wait_for_gop_send_budget_with_rb(
+    ctx: GopBudgetWaitCtx<'_>,
+    sample_rb_bps: &mut (dyn FnMut(&GopPacingSample) -> u64 + Send),
+) -> GopBudgetWaitResult {
+    wait_for_gop_send_budget_impl(ctx, sample_rb_bps, None).await
 }
 
 /// 在将下一帧增量 P 帧写入 `active_gop` 前执行准入等待：每个轮询周期重采样当前速率/预算/路径，

@@ -440,7 +440,13 @@ async fn read_namespaced_stream(
                 if enabled.load(Ordering::Acquire) && callback.is_some() {
                     let wire_epoch = guard.wire_epoch(frame_generation);
                     guard.record_received_frame(wire_epoch, display_id, frame_seq, wire_bytes, now);
-                    guard.poll_ready_samples(true, DELIVERY_FEEDBACK_EMIT_INTERVAL, now)
+                    // 关键帧绕过 100ms 节流立即回传交付回执，使发送端在 4K IDR 落地后立即核销借债。
+                    let emit_interval = if keyframe {
+                        std::time::Duration::ZERO
+                    } else {
+                        DELIVERY_FEEDBACK_EMIT_INTERVAL
+                    };
+                    guard.poll_ready_samples(true, emit_interval, now)
                 } else {
                     Vec::new()
                 }

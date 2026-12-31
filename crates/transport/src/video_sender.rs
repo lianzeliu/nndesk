@@ -20,6 +20,7 @@ use std::{
 };
 
 use iroh::endpoint::{Connection, PathId, VarInt};
+use nndesk_application::ports::transport::DEFAULT_VIDEO_BACKPRESSURE_LAG_THRESHOLD;
 use nndesk_protocol::{DatagramPacket, VIDEO_FRAME_HEADER_SIZE};
 use tokio::sync::{Notify, watch};
 use tokio_util::sync::CancellationToken;
@@ -37,7 +38,7 @@ use crate::{
         GopPacingSample, SenderSlotHooks as LegacySenderSlotHooks,
         confirm_first_idr_drain_if_complete, mark_mid_write_reset_in_backlog,
         mark_prewrite_drop_in_backlog, park_active_gop, report_backlog_lag,
-        wait_for_gop_send_budget_with_rb,
+        wait_for_gop_send_budget_with_feedback,
     },
     video_idr_demand::{resolve_video_pacing, wait_optional_delay},
     video_queue::{QueuedVideoFrame, VideoFrameBacklog},
@@ -168,15 +169,44 @@ impl SenderFeedbackHandle {
             .sync_identity(identity)
     }
 
-    /// 吸收接收端回传的 `DatagramPacket::VideoDeliveryFeedback` 数据包。
-    pub fn ingest_datagram(&self, packet: &DatagramPacket, now: Instant) -> bool {
-        let Some(sample) = DeliveryFeedbackSample::from_datagram(packet) else {
-            return false;
-        };
+    /// 返回交付反馈能力是否处于已协商启用态。
+    pub(crate) fn is_enabled(&self) -> bool {
         self.estimator
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .ingest(sample, now)
+            .is_enabled()
+    }
+
+    /// 返回当前路径身份下接收端已单调确认的最大视频帧序号。
+    pub(crate) fn confirmed_frame_seq(&self) -> Option<u64> {
+        self.estimator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .confirmed_frame_seq()
+    }
+
+    /// 吸收接收端回传的 `DatagramPacket::VideoDeliveryFeedback` 数据包。
+    pub fn ingest_datagram(&self, packet: &DatagramPacket, now: Instant) -> bool {
+        self.ingest_datagram_with_wakeup(packet, now).0
+    }
+
+    /// 在同一把估计器锁内吸收反馈包并原子判定 `(rb_updated, seq_advanced)`，避免唤醒竞态。
+    pub(crate) fn ingest_datagram_with_wakeup(
+        &self,
+        packet: &DatagramPacket,
+        now: Instant,
+    ) -> (bool, bool) {
+        let Some(sample) = DeliveryFeedbackSample::from_datagram(packet) else {
+            return (false, false);
+        };
+        let mut estimator = self
+            .estimator
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev_seq = estimator.confirmed_frame_seq();
+        let rb_updated = estimator.ingest(sample, now);
+        let seq_advanced = estimator.confirmed_frame_seq() != prev_seq;
+        (rb_updated, seq_advanced)
     }
 
     /// 主动失效当前 `R_b` 估值与历史采样基线（如显示器重启或路径代次变化）。
@@ -393,6 +423,35 @@ where
             RouteEpochOutcome::RouteChanged => SenderOperationOutcome::RouteChanged,
         },
     }
+}
+
+/// 采样当前路径的生效交付速率 `R_b`（字节/秒），统一收敛身份同步、cwnd 上限与策略上限。
+///
+/// 由循环顶、关键帧裁决、写前等待与写后记账复用，确保各阶段借债排空速率口径严格一致。
+fn compute_effective_rb_bps(
+    fb: &SenderFeedbackHandle,
+    snap: &crate::stats::ConnectionPathSnapshot,
+    epoch: u64,
+    slots: usize,
+    slot_bps: u64,
+    now: Instant,
+) -> u64 {
+    let _ = fb.sync_identity(epoch, 0, 0, snap.path_id);
+    let cwnd_cap_bps = snap
+        .path_stats
+        .as_ref()
+        .filter(|s| s.cwnd > 0 && !snap.rtt.is_zero())
+        .map(|s| ((s.cwnd as f64) / snap.rtt.as_secs_f64().max(0.000_5)).max(1.0) as u64);
+    let policy_cap_bps = fb.policy_cap_bps(snap.path_kind, snap.rtt_ms, slots);
+    fb.effective_rb_bps(
+        DeliveryRateBounds {
+            r0_bps: slot_bps,
+            policy_cap_bps,
+            cwnd_cap_bps,
+            aggregate_display_cap_bps: None,
+        },
+        now,
+    )
 }
 
 /// 采样当前发送槽是否存在排队积压或未偿还序列化借债，供交付反馈区分应用受限与真实链路饱和。
@@ -625,24 +684,41 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
         // 先完成代次切换清理再进入循环门控，确保旧 epoch 抑制与旧延迟关键帧不会跳过新链路恢复回调。
         recovery.begin_cycle(&backlog, now, &shared_skip_flag, &on_idr_needed);
         let link_snap = crate::stats::inspect_route(&conn, epoch);
-        if let Some(ref fb) = feedback {
-            let _ = fb.sync_identity(epoch, 0, 0, link_snap.path_id);
-        }
         let slots_now = active_slot_count.load(Ordering::Acquire).max(1);
         let configured_raw = target_bitrate_kbps.load(Ordering::Acquire);
         let resolved = resolve_video_pacing(&link_snap, slots_now, configured_raw);
         let drain_rate_bps = resolved.slot_bps;
         let budget_bytes = resolved.budget_bytes;
         let effective_kbps = resolved.effective_kbps;
-        let current_unsent = active_gop.as_ref().map_or(0, |gop| {
-            gop.estimator.estimated_unsent_bytes(now, drain_rate_bps)
+        let fb_enabled = feedback
+            .as_ref()
+            .is_some_and(SenderFeedbackHandle::is_enabled);
+        let rb_bps = feedback.as_ref().map_or(drain_rate_bps, |fb| {
+            compute_effective_rb_bps(fb, &link_snap, epoch, slots_now, drain_rate_bps, now)
         });
-        let draining_finished_keyframe = draining_gop.poll_finish_if_drained(now, drain_rate_bps);
+        let effective_drain_bps = if fb_enabled {
+            drain_rate_bps.max(rb_bps)
+        } else {
+            drain_rate_bps
+        };
+        let confirmed_seq = feedback
+            .as_ref()
+            .and_then(SenderFeedbackHandle::confirmed_frame_seq);
+        if let Some(gop) = active_gop.as_mut() {
+            gop.reconcile_confirmed_seq(confirmed_seq, now, effective_drain_bps);
+        }
+        draining_gop.reconcile_confirmed_seq(confirmed_seq, now, effective_drain_bps);
+        let current_unsent = active_gop.as_ref().map_or(0, |gop| {
+            gop.estimator
+                .estimated_unsent_bytes(now, effective_drain_bps)
+        });
+        let draining_finished_keyframe =
+            draining_gop.poll_finish_if_drained(now, effective_drain_bps);
         let active_first_drained = active_gop.as_ref().is_some_and(|gop| {
-            confirm_first_idr_drain_if_complete(&backlog, &gop.estimator, now, drain_rate_bps)
+            confirm_first_idr_drain_if_complete(&backlog, &gop.estimator, now, effective_drain_bps)
         });
 
-        let (is_empty, queue_drop_broke_gop, oldest_lag, first_idr_draining_now) = {
+        let (is_empty, queue_drop_broke_gop, _oldest_lag, first_idr_draining_now) = {
             let mut guard = backlog
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -662,9 +738,8 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
                 maintenance.first_idr_stream_draining,
             )
         };
-        if let Some(ref bp) = bp_handle {
-            bp.report_lag(oldest_lag);
-        }
+        let debt_drain_lag =
+            report_backlog_lag(&backlog, bp_handle.as_ref(), now, effective_drain_bps);
         recovery.release_protection_if_ready(&backlog, now, &shared_skip_flag, &on_idr_needed);
 
         if queue_drop_broke_gop {
@@ -673,7 +748,7 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
                 &mut draining_gop,
                 &backlog,
                 Instant::now(),
-                drain_rate_bps,
+                effective_drain_bps,
                 reset_code,
             );
             recovery.recover_from_queue_break(
@@ -701,8 +776,9 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
                     let wait_now = Instant::now();
                     let active_delay = active_gop
                         .as_mut()
-                        .and_then(|gop| gop.remaining_drain_delay(wait_now, drain_rate_bps));
-                    let draining_delay = draining_gop.next_drain_delay(wait_now, drain_rate_bps);
+                        .and_then(|gop| gop.remaining_drain_delay(wait_now, effective_drain_bps));
+                    let draining_delay =
+                        draining_gop.next_drain_delay(wait_now, effective_drain_bps);
                     let wakeup_delay = match (active_delay, draining_delay) {
                         (Some(a), Some(b)) => Some(a.min(b)),
                         (Some(a), None) => Some(a),
@@ -735,11 +811,11 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
                 let active_drain_delay = if first_idr_draining_now {
                     active_gop
                         .as_mut()
-                        .and_then(|gop| gop.remaining_drain_delay(now_wait, drain_rate_bps))
+                        .and_then(|gop| gop.remaining_drain_delay(now_wait, effective_drain_bps))
                 } else {
                     None
                 };
-                let draining_delay = draining_gop.next_drain_delay(now_wait, drain_rate_bps);
+                let draining_delay = draining_gop.next_drain_delay(now_wait, effective_drain_bps);
                 let drain_delay = match (active_drain_delay, draining_delay) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (Some(a), None) => Some(a),
@@ -755,6 +831,16 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
                 if first_idr_draining_now && wakeup_delay.is_none() {
                     // 首帧流可能在判定与调度之间刚排空：短轮询回顶确认交付并释放待触发恢复需求。
                     wakeup_delay = Some(Duration::from_millis(1));
+                }
+                // 防死锁不变量：即使空队列且无任何交付回执到达，也按借债排空跨越背压阈值的时长主动回顶刷新，
+                // 确保编码端背压能够在模拟借债自然排空后自动解除。
+                if bp_handle.is_some() && debt_drain_lag > DEFAULT_VIDEO_BACKPRESSURE_LAG_THRESHOLD
+                {
+                    let bp_release_delay = debt_drain_lag
+                        .saturating_sub(DEFAULT_VIDEO_BACKPRESSURE_LAG_THRESHOLD)
+                        .max(Duration::from_millis(1));
+                    wakeup_delay =
+                        Some(wakeup_delay.map_or(bp_release_delay, |d| d.min(bp_release_delay)));
                 }
                 tokio::select! {
                     biased;
@@ -776,16 +862,14 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
                 // 取锁前已发生预算代次切换：不弹出任何帧，直接回顶部处理新代次。
                 continue;
             };
-            if let Some(ref bp) = bp_handle {
-                bp.report_lag(outcome.oldest_pending_lag);
-            }
+            let _ = report_backlog_lag(&backlog, bp_handle.as_ref(), pop_now, effective_drain_bps);
             if outcome.chain_broken {
                 park_active_gop(
                     &mut active_gop,
                     &mut draining_gop,
                     &backlog,
                     Instant::now(),
-                    drain_rate_bps,
+                    effective_drain_bps,
                     reset_code,
                 );
                 recovery.recover_from_queue_break(
@@ -819,7 +903,7 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
             } => (frame, is_keepalive, keyframe_repairs_chain),
             SenderFrameSelection::Deferred | SenderFrameSelection::SkippedDelta => continue,
         };
-        let mut latest_slot_bps = drain_rate_bps;
+        let mut latest_effective_drain_bps = effective_drain_bps;
         let is_keyframe = frame.is_keyframe();
 
         let base_frame_bytes = VIDEO_FRAME_HEADER_SIZE.saturating_add(frame.payload.len());
@@ -841,7 +925,7 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
                 &mut draining_gop,
                 &backlog,
                 Instant::now(),
-                drain_rate_bps,
+                latest_effective_drain_bps,
                 reset_code,
             );
             let superseded_by_idr = mark_prewrite_drop_in_backlog(&backlog, is_keyframe);
@@ -860,7 +944,7 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
                     &mut draining_gop,
                     &backlog,
                     Instant::now(),
-                    drain_rate_bps,
+                    latest_effective_drain_bps,
                     reset_code,
                 );
                 recovery.note_gop_broken(Instant::now(), &shared_skip_flag, &on_idr_needed);
@@ -872,13 +956,44 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
             &backlog,
             active_gop.as_ref(),
             Instant::now(),
-            latest_slot_bps,
+            latest_effective_drain_bps,
         );
         if is_keyframe {
             let kf_now = Instant::now();
-            if let Some(verdict) =
-                draining_gop.adjudicate_for_new_keyframe(kf_now, drain_rate_bps, reset_code)
-            {
+            // 关键帧裁决前重新同步最新确认帧号与 R_b，避免模拟残余借债把已交付的旧流误判为 ResetImmediate。
+            let (kf_confirmed, kf_drain_bps) = if let Some(ref fb) = feedback {
+                let (cur_epoch, cur_conn) = route.snapshot();
+                let cur_snap = crate::stats::inspect_route(&cur_conn, cur_epoch);
+                let slots = active_slot_count.load(Ordering::Acquire).max(1);
+                let configured = target_bitrate_kbps.load(Ordering::Acquire);
+                let cur_pacing = resolve_video_pacing(&cur_snap, slots, configured);
+                let cur_rb = compute_effective_rb_bps(
+                    fb,
+                    &cur_snap,
+                    cur_epoch,
+                    slots,
+                    cur_pacing.slot_bps,
+                    kf_now,
+                );
+                let cur_drain = if fb.is_enabled() {
+                    cur_pacing.slot_bps.max(cur_rb)
+                } else {
+                    cur_pacing.slot_bps
+                };
+                (fb.confirmed_frame_seq(), cur_drain)
+            } else {
+                (confirmed_seq, effective_drain_bps)
+            };
+            draining_gop.reconcile_confirmed_seq(kf_confirmed, kf_now, kf_drain_bps);
+            if let Some(gop) = active_gop.as_mut() {
+                gop.reconcile_confirmed_seq(kf_confirmed, kf_now, kf_drain_bps);
+            }
+            latest_effective_drain_bps = kf_drain_bps;
+            if let Some(verdict) = draining_gop.adjudicate_for_new_keyframe(
+                kf_now,
+                latest_effective_drain_bps,
+                reset_code,
+            ) {
                 let mut guard = backlog
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -890,7 +1005,11 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
                 }
             }
             if let Some(old_gop) = active_gop.take() {
-                let _ = old_gop.adjudicate_on_new_keyframe(kf_now, drain_rate_bps, reset_code);
+                let _ = old_gop.adjudicate_on_new_keyframe(
+                    kf_now,
+                    latest_effective_drain_bps,
+                    reset_code,
+                );
                 backlog
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -926,33 +1045,27 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
                 };
                 let (cur_epoch, cur_conn) = route.snapshot();
                 let cur_snap = crate::stats::inspect_route(&cur_conn, cur_epoch);
-                let _ = fb.sync_identity(cur_epoch, 0, 0, cur_snap.path_id);
-                let cwnd_cap_bps = cur_snap
-                    .path_stats
-                    .as_ref()
-                    .filter(|s| s.cwnd > 0 && !cur_snap.rtt.is_zero())
-                    .map(|s| {
-                        ((s.cwnd as f64) / cur_snap.rtt.as_secs_f64().max(0.000_5)).max(1.0) as u64
-                    });
                 let slots = active_slot_count.load(Ordering::Acquire).max(1);
-                // `R_0` 已受实时目标码率与 pacing 约束；额外突发余量取自当前活跃中继策略上限并按屏拆分。
-                let policy_cap_bps = fb.policy_cap_bps(cur_snap.path_kind, cur_snap.rtt_ms, slots);
-                fb.effective_rb_bps(
-                    DeliveryRateBounds {
-                        r0_bps: pacing.slot_bps,
-                        policy_cap_bps,
-                        cwnd_cap_bps,
-                        aggregate_display_cap_bps: None,
-                    },
+                compute_effective_rb_bps(
+                    fb,
+                    &cur_snap,
+                    cur_epoch,
+                    slots,
+                    pacing.slot_bps,
                     Instant::now(),
                 )
+            };
+            let mut sample_feedback = || -> (bool, Option<u64>) {
+                feedback.as_ref().map_or((false, None), |fb| {
+                    (fb.is_enabled(), fb.confirmed_frame_seq())
+                })
             };
             let wait_result = match run_until_sender_interrupt(
                 &route,
                 epoch,
                 &mut budget_pause_rx,
                 last_pause_generation,
-                wait_for_gop_send_budget_with_rb(
+                wait_for_gop_send_budget_with_feedback(
                     GopBudgetWaitCtx {
                         estimator: &mut gop.estimator,
                         frame_bytes: delta_wire_bytes as u64,
@@ -965,6 +1078,7 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
                         sample_pacing: &mut sample_pacing,
                     },
                     &mut sample_rb_bps,
+                    &mut sample_feedback,
                 ),
             )
             .await
@@ -982,23 +1096,64 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
                 SenderOperationOutcome::RouteChanged => continue,
                 SenderOperationOutcome::Completed(result) => result,
             };
-            latest_slot_bps = wait_result.slot_bps;
+            let latest_slot_bps = wait_result.slot_bps;
+            let post_wait_confirmed = if let Some(ref fb) = feedback {
+                let (cur_epoch, cur_conn) = route.snapshot();
+                let cur_snap = crate::stats::inspect_route(&cur_conn, cur_epoch);
+                let slots = active_slot_count.load(Ordering::Acquire).max(1);
+                let cur_rb = compute_effective_rb_bps(
+                    fb,
+                    &cur_snap,
+                    cur_epoch,
+                    slots,
+                    latest_slot_bps,
+                    Instant::now(),
+                );
+                latest_effective_drain_bps = if fb.is_enabled() {
+                    latest_slot_bps.max(cur_rb)
+                } else {
+                    latest_slot_bps
+                };
+                fb.confirmed_frame_seq()
+            } else {
+                latest_effective_drain_bps = latest_slot_bps;
+                None
+            };
             match wait_result.outcome {
                 VideoWriteOutcome::Sent => {}
                 VideoWriteOutcome::Reset => {
+                    let reset_now = Instant::now();
+                    // 疏散前同步对账排空槽与活跃槽，避免等待退出瞬间已落地回执的旧流被误判 ResetImmediate。
+                    draining_gop.reconcile_confirmed_seq(
+                        post_wait_confirmed,
+                        reset_now,
+                        latest_effective_drain_bps,
+                    );
+                    if let Some(gop) = active_gop.as_mut() {
+                        gop.reconcile_confirmed_seq(
+                            post_wait_confirmed,
+                            reset_now,
+                            latest_effective_drain_bps,
+                        );
+                    }
                     park_active_gop(
                         &mut active_gop,
                         &mut draining_gop,
                         &backlog,
-                        Instant::now(),
-                        latest_slot_bps,
+                        reset_now,
+                        latest_effective_drain_bps,
                         reset_code,
                     );
                     let superseded_by_idr = mark_prewrite_drop_in_backlog(&backlog, false);
                     if !superseded_by_idr {
-                        recovery.note_gop_broken(Instant::now(), &shared_skip_flag, &on_idr_needed);
+                        recovery.note_gop_broken(reset_now, &shared_skip_flag, &on_idr_needed);
                     }
-                    report_backlog_lag(&backlog, bp_handle.as_ref(), Instant::now());
+                    let _ = report_backlog_lag(
+                        &backlog,
+                        bp_handle.as_ref(),
+                        reset_now,
+                        latest_effective_drain_bps,
+                    );
                     continue;
                 }
                 VideoWriteOutcome::ConnectionClosed => break,
@@ -1007,19 +1162,40 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
 
         let open_budget = budget.saturating_sub(frame.enqueued_at.elapsed());
         if open_budget.is_zero() {
+            let expire_now = Instant::now();
+            let expire_confirmed = feedback
+                .as_ref()
+                .and_then(SenderFeedbackHandle::confirmed_frame_seq);
+            draining_gop.reconcile_confirmed_seq(
+                expire_confirmed,
+                expire_now,
+                latest_effective_drain_bps,
+            );
+            if let Some(gop) = active_gop.as_mut() {
+                gop.reconcile_confirmed_seq(
+                    expire_confirmed,
+                    expire_now,
+                    latest_effective_drain_bps,
+                );
+            }
             park_active_gop(
                 &mut active_gop,
                 &mut draining_gop,
                 &backlog,
-                Instant::now(),
-                latest_slot_bps,
+                expire_now,
+                latest_effective_drain_bps,
                 reset_code,
             );
             let superseded_by_idr = mark_prewrite_drop_in_backlog(&backlog, is_keyframe);
             if !superseded_by_idr {
-                recovery.note_gop_broken(Instant::now(), &shared_skip_flag, &on_idr_needed);
+                recovery.note_gop_broken(expire_now, &shared_skip_flag, &on_idr_needed);
             }
-            report_backlog_lag(&backlog, bp_handle.as_ref(), Instant::now());
+            let _ = report_backlog_lag(
+                &backlog,
+                bp_handle.as_ref(),
+                expire_now,
+                latest_effective_drain_bps,
+            );
             continue;
         }
 
@@ -1062,7 +1238,12 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
                     if !superseded_by_idr {
                         recovery.note_gop_broken(Instant::now(), &shared_skip_flag, &on_idr_needed);
                     }
-                    report_backlog_lag(&backlog, bp_handle.as_ref(), Instant::now());
+                    let _ = report_backlog_lag(
+                        &backlog,
+                        bp_handle.as_ref(),
+                        Instant::now(),
+                        latest_effective_drain_bps,
+                    );
                     continue;
                 }
             };
@@ -1079,7 +1260,7 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
             &backlog,
             active_gop.as_ref(),
             Instant::now(),
-            latest_slot_bps,
+            latest_effective_drain_bps,
         );
         let write_budget = budget
             .saturating_sub(frame.enqueued_at.elapsed())
@@ -1141,9 +1322,15 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
         match write_outcome {
             VideoWriteOutcome::Sent => {
                 let updated_debt = if let Some(gop) = active_gop.as_mut() {
-                    gop.record_written(wire_frame_bytes, is_keyframe, finish_now, latest_slot_bps);
+                    gop.record_written_with_seq(
+                        wire_frame_bytes,
+                        is_keyframe,
+                        Some(frame.header.frame_seq),
+                        finish_now,
+                        latest_effective_drain_bps,
+                    );
                     gop.estimator
-                        .estimated_unsent_bytes(finish_now, latest_slot_bps)
+                        .estimated_unsent_bytes(finish_now, latest_effective_drain_bps)
                 } else {
                     0
                 };
@@ -1189,7 +1376,12 @@ pub(crate) async fn run_video_sender_with_slot_and_feedback(
                 break;
             }
         }
-        report_backlog_lag(&backlog, bp_handle.as_ref(), finish_now);
+        let _ = report_backlog_lag(
+            &backlog,
+            bp_handle.as_ref(),
+            finish_now,
+            latest_effective_drain_bps,
+        );
     }
 
     if let Some(old) = active_gop.take() {

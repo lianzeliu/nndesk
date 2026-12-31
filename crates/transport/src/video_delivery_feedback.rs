@@ -135,6 +135,8 @@ pub struct VideoDeliveryFeedbackEstimator {
     has_baseline: bool,
     estimated_rb_bps: Option<u64>,
     last_updated_at: Option<Instant>,
+    /// 当前路径身份下接收端已单调确认的最大视频帧序号（独立于 `R_b` 40ms/4KiB 采样窗口）。
+    confirmed_frame_seq: Option<u64>,
     /// 静止保活脉冲推进到的最大帧号；覆盖或跨越该序号的反馈窗口须重新锚定基线。
     idle_through_seq: Option<u64>,
     /// 发送端是否已上报过真实发送/保活活动；保持默认 `false` 以兼容仅喂入样本的调用方。
@@ -153,6 +155,16 @@ impl VideoDeliveryFeedbackEstimator {
             enabled,
             ..Self::default()
         }
+    }
+
+    /// 返回交付反馈能力是否处于已协商启用态。
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// 返回当前路径身份下接收端已单调确认的最大视频帧序号（不受 `R_b` 采样窗口门槛抑制）。
+    pub fn confirmed_frame_seq(&self) -> Option<u64> {
+        self.confirmed_frame_seq
     }
 
     /// 更新特征位协商状态；关闭时立即清空全部缓存样本与 `R_b` 回退至 `R_0`。
@@ -183,6 +195,7 @@ impl VideoDeliveryFeedbackEstimator {
         self.has_baseline = false;
         self.estimated_rb_bps = None;
         self.last_updated_at = None;
+        self.confirmed_frame_seq = None;
         self.idle_through_seq = None;
         self.sender_tracking_active = false;
         self.window_had_pressure = false;
@@ -258,6 +271,14 @@ impl VideoDeliveryFeedbackEstimator {
         if identity.route_epoch != sample.route_epoch || identity.display_id != sample.display_id {
             return false;
         }
+        // 只要路径身份与代际校验通过即单调推进已确认帧号，使首帧基线、短窗口与关键帧回执都能及时核销借债；
+        // 返回值仍严格表示 `estimated_rb_bps` 是否更新，不改变原有速率估算契约。
+        self.confirmed_frame_seq = Some(
+            self.confirmed_frame_seq
+                .map_or(sample.latest_frame_seq, |prev| {
+                    prev.max(sample.latest_frame_seq)
+                }),
+        );
         if !self.has_baseline {
             self.reanchor_baseline(sample, now, ReanchorMode::InitialBaseline);
             return false;

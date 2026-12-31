@@ -190,6 +190,8 @@ impl VideoSendHub {
     }
 
     /// 将入站 `DatagramPacket::VideoDeliveryFeedback` 路由至对应 `display_id` 发送槽位。
+    ///
+    /// 若 `R_b` 更新或单调确认帧号前进，立即唤醒发送主循环与写前预算等待器以尽快核销借债并解除背压。
     pub(crate) fn ingest_delivery_feedback(
         &self,
         packet: &nndesk_protocol::DatagramPacket,
@@ -199,12 +201,22 @@ impl VideoSendHub {
         else {
             return false;
         };
-        let handle = self
-            .lock_slots()
-            .get(display_id)
-            .map(|slot| slot.feedback_handle.clone());
-        match handle {
-            Some(handle) => handle.ingest_datagram(packet, now),
+        let target = self.lock_slots().get(display_id).map(|slot| {
+            (
+                slot.feedback_handle.clone(),
+                Arc::clone(&slot.video_notify),
+                Arc::clone(&slot.preempt_notify),
+            )
+        });
+        match target {
+            Some((handle, video_notify, preempt_notify)) => {
+                let (rb_updated, seq_advanced) = handle.ingest_datagram_with_wakeup(packet, now);
+                if rb_updated || seq_advanced {
+                    video_notify.notify_one();
+                    preempt_notify.notify_one();
+                }
+                rb_updated
+            }
             None => false,
         }
     }
