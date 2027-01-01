@@ -59,7 +59,7 @@ pub mod video_sender_recovery;
 
 pub use abr::{
     AbrAdjustmentReason, AbrConfig, AbrController, AbrDecision, AbrLinkActivity, AbrSample,
-    CongestionLevel, initial_bitrate_for_path,
+    CongestionLevel, RelayCapPolicy, initial_bitrate_for_path, initial_bitrate_for_path_with_relay,
 };
 pub use bulk_stream::{BULK_WRITE_SLICE_BYTES, IrohBulkStream};
 pub use control_decode::{

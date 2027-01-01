@@ -14,7 +14,9 @@ use iroh::endpoint::PathId;
 use nndesk_application::ports::transport::PeerConnectionStats;
 use nndesk_domain::{StreamProfile, TransportPathKind};
 
-pub use crate::abr_config::{AbrConfig, RelayCapPolicy, initial_bitrate_for_path};
+pub use crate::abr_config::{
+    AbrConfig, RelayCapPolicy, initial_bitrate_for_path, initial_bitrate_for_path_with_relay,
+};
 use crate::{abr_config::path_tier, stats::SlidingMinRttTracker};
 
 /// 采样到的实时链路拥塞等级。
@@ -346,6 +348,12 @@ impl AbrController {
         self.has_known_path = true;
         self.last_raw_rtt_ms = Some(rtt_ms as f32);
         self.reconfigure_from_profile(profile);
+    }
+
+    pub fn set_relay_cap_policy(&mut self, policy: RelayCapPolicy) {
+        let normalized = policy.normalized();
+        self.config.relay_cap_policy = normalized;
+        self.config.relay_cap_bitrate_kbps = normalized.cap_kbps();
     }
 
     /// 返回当前生效的平滑推荐码率（kbps）。

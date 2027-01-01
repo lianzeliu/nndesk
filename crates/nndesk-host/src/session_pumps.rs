@@ -46,7 +46,9 @@ use nndesk_application::{
 use nndesk_domain::{AccessMode, PrivacyScreenMode, StreamProfile};
 use nndesk_infrastructure::{MouseKeysGuard, SystemClipboardPort};
 use nndesk_media::{FrameBufferPool, HostMediaConfig};
-use nndesk_transport::{AbrConfig, AbrController, IrohPeerTransport, initial_bitrate_for_path};
+use nndesk_transport::{
+    AbrConfig, AbrController, IrohPeerTransport, initial_bitrate_for_path_with_relay,
+};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tokio_util::sync::CancellationToken;
 
