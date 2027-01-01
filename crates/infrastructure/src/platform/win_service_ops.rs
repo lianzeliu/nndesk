@@ -450,3 +450,83 @@ pub(super) fn wait_service_stopped_bounded(
     unsafe { QueryServiceStatus(service, &mut status) }.is_ok()
         && status.dwCurrentState == SERVICE_STOPPED
 }
+
+/// 创建目录并按 SDDL 施加受保护 DACL（提权诊断目录用，失败仅影响诊断可读性）。
+#[cfg(windows)]
+pub(crate) fn apply_sddl_dacl_to_directory_win(
+    dir: &std::path::Path,
+    sddl: &str,
+    action: &'static str,
+) -> Result<(), InfraError> {
+    use windows::Win32::{
+        Foundation::{ERROR_SUCCESS, LocalFree},
+        Security::{
+            ACL, Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+                SE_FILE_OBJECT, SetNamedSecurityInfoW,
+            },
+            DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
+            PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        },
+    };
+    use windows::core::{BOOL, PCWSTR, PWSTR};
+
+    std::fs::create_dir_all(dir).map_err(|err| InfraError::storage_io("创建目标目录", err))?;
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let mut dir_wide = wide(&dir.to_string_lossy());
+    let sddl_wide = wide(sddl);
+    let mut raw_sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: sddl_wide 以 NUL 结尾，返回描述符用 LocalFree 释放。
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(sddl_wide.as_ptr()),
+            SDDL_REVISION_1,
+            &mut raw_sd,
+            None,
+        )
+    }
+    .map_err(|err| InfraError::SystemControl {
+        action,
+        reason: format!("解析目录 {} 的 SDDL 失败：{err}", dir.display()),
+    })?;
+    let mut dacl_present = BOOL::default();
+    let mut p_dacl: *mut ACL = std::ptr::null_mut();
+    let mut dacl_defaulted = BOOL::default();
+    // SAFETY: raw_sd 为有效自相对安全描述符。
+    let got = unsafe {
+        GetSecurityDescriptorDacl(raw_sd, &mut dacl_present, &mut p_dacl, &mut dacl_defaulted)
+    };
+    let result = match got {
+        Ok(()) if dacl_present.as_bool() && !p_dacl.is_null() => {
+            // SAFETY: dir_wide 可变 NUL 结尾，p_dacl 在 raw_sd 存活期间有效。
+            let status = unsafe {
+                SetNamedSecurityInfoW(
+                    PWSTR(dir_wide.as_mut_ptr()),
+                    SE_FILE_OBJECT,
+                    DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                    None,
+                    None,
+                    Some(p_dacl),
+                    None,
+                )
+            };
+            if status == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(InfraError::SystemControl {
+                    action,
+                    reason: format!("配置目录 {} ACL 失败（Win32={}）", dir.display(), status.0),
+                })
+            }
+        }
+        _ => Err(InfraError::SystemControl {
+            action,
+            reason: format!("目录 {} 的 SDDL 不包含有效 DACL", dir.display()),
+        }),
+    };
+    // SAFETY: raw_sd 由 Convert 分配，LocalFree 释放。
+    unsafe {
+        let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(raw_sd.0)));
+    }
+    result
+}

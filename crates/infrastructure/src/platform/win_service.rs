@@ -13,6 +13,8 @@ mod ops;
 pub use ops::{
     HostServiceRuntimeState, install_or_update_windows_service, query_windows_service_status,
 };
+#[cfg(windows)]
+pub(crate) use ops::apply_sddl_dacl_to_directory_win;
 
 #[cfg(windows)]
 use std::sync::Mutex;
